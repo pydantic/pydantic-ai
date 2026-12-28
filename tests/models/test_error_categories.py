@@ -6,6 +6,7 @@ provider SDK, using a mock transport where the SDK has an HTTP one and a stub wh
 Mock transports use `localhost` base URLs, which VCR ignores. Exception: the `invalid_tool_name_hint` unit tests below pin matcher
 negatives and its five-tool cap, which are not responses a provider can be made to return; the four positive wordings are recorded
 live in the provider tests.
+The serialized-error tests and the Google response without a request are built in the test, as no provider sends either.
 """
 
 from __future__ import annotations as _annotations
@@ -267,10 +268,10 @@ def _google(handler: Handler) -> Model:
     )
 
 
-def _legacy_google(handler: Handler) -> Model:
+def _legacy_google(handler: Handler, api_key: str = 'test') -> Model:
     """`_google` on a deprecated legacy `httpx.AsyncClient`, whose errors `google.genai` lets through unwrapped."""
     client = GoogleClient(
-        api_key='test',
+        api_key=api_key,
         http_options=HttpOptions(
             base_url='http://localhost',
             httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
@@ -4453,13 +4454,37 @@ async def test_message_without_the_credential_is_unchanged(allow_model_requests:
     assert exc_info.value.message == f'status_code: 401, model_name: gpt-5.2, body: {body["error"]}'
 
 
-async def test_short_credential_is_not_redacted(allow_model_requests: None):
+@pytest.mark.parametrize('handler', [_echo_error, gave_up_on(_echo_error)], ids=['status', 'transport-gave-up'])
+@pytest.mark.parametrize('api_key', ['ollama', '1234567'])
+async def test_short_credential_is_not_redacted(allow_model_requests: None, handler: Handler, api_key: str):
     """A placeholder key, like a local server's, would match ordinary words."""
-    agent = Agent(_keyed_openai(_mock_client(_echo_error), api_key='ollama'))
+    agent = Agent(_keyed_openai(_mock_client(handler), api_key=api_key))
     with pytest.raises(ModelHTTPError) as exc_info:
         await agent.run('hello')
 
-    assert 'Bearer ollama' in exc_info.value.message
+    assert f'Bearer {api_key}' in exc_info.value.message
+
+
+@pytest.mark.parametrize('handler', [_echo_error, gave_up_on(_echo_error)], ids=['status', 'transport-gave-up'])
+async def test_eight_character_credential_is_redacted(allow_model_requests: None, handler: Handler):
+    agent = Agent(_keyed_openai(_mock_client(handler), api_key='12345678'))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('hello')
+
+    assert '12345678' not in exc_info.value.message
+    assert '[redacted]' in exc_info.value.message
+
+
+async def test_echoed_credential_redacted_on_legacy_google_client(allow_model_requests: None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        message = f'Incorrect API key: {request.headers["x-goog-api-key"]}'
+        return httpx.Response(401, json={'error': {'message': message, 'code': 401}})
+
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(_legacy_google(handler, api_key=_API_KEY)).run('hello')
+
+    assert _API_KEY not in exc_info.value.message
+    assert '[redacted]' in exc_info.value.message
 
 
 @pytest.mark.parametrize('status_code', [400, 401], ids=['category-400', 'category-401'])
@@ -4508,20 +4533,21 @@ def test_pickle_of_unredacted_error_keeps_message(pickled: Callable[[ModelHTTPEr
 
 # `encode_model_error(error)` of the error in `_earlier_pickle`'s test, taken before the record could carry a redacted
 # message. An older worker's record has this shape, and an older worker reads this shape.
-_EARLIER_RECORD: dict[str, Any] = {
+_EARLIER_STATE: dict[str, object] = {
+    'body': {'message': 'no such model'},
+    'provider_error_code': None,
+    'provider_error_type': None,
+    'retry_after': None,
+    'in_stream': False,
+    'headers': None,
+    'suggested_model_id': 'other',
+    'hint': 'A hint.',
+}
+_EARLIER_RECORD: dict[str, object] = {
     'module': 'pydantic_ai.exceptions',
     'qualname': 'ModelHTTPError',
     'args': [404, 'my-model', {'message': 'no such model'}],
-    'state': {
-        'body': {'message': 'no such model'},
-        'provider_error_code': None,
-        'provider_error_type': None,
-        'retry_after': None,
-        'in_stream': False,
-        'headers': None,
-        'suggested_model_id': 'other',
-        'hint': 'A hint.',
-    },
+    'state': _EARLIER_STATE,
 }
 
 
@@ -4555,7 +4581,7 @@ async def test_redacted_message_survives_durable_record(allow_model_requests: No
     assert str(restored) == str(error)
     assert _API_KEY not in str(restored)
     # An older worker reads the same arguments and fields; the redacted message is one extra field to it.
-    assert set(record['state']) - set(_EARLIER_RECORD['state']) == {'_pydantic_ai_redacted_message'}
+    assert set(record['state']) - set(_EARLIER_STATE) == {'_pydantic_ai_redacted_message'}
 
 
 async def test_google_error_response_without_a_request(allow_model_requests: None, mocker: MockerFixture):

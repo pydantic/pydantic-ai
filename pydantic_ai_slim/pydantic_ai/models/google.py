@@ -21,6 +21,7 @@ from .._http import (
     LegacyHTTPStatusError as _LegacyHTTPStatusError,
     LegacyTimeoutException as _LegacyTimeoutException,
     LegacyTransportError as _LegacyTransportError,
+    legacy_httpx,
 )
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -528,8 +529,10 @@ def _map_api_error(
             headers=headers,
             in_stream=isinstance(response_status, int) and response_status < 400,
         )
-        if isinstance(e.response, httpx2.Response):  # pyright: ignore[reportUnknownMemberType]
-            # `httpx2` raises `RuntimeError` for a response that has no request.
+        if isinstance(e.response, httpx2.Response) or (  # pyright: ignore[reportUnknownMemberType]
+            legacy_httpx is not None and isinstance(e.response, legacy_httpx.Response)  # pyright: ignore[reportUnknownMemberType]
+        ):
+            # Both raise `RuntimeError` for a response that has no request.
             with suppress(RuntimeError):
                 _model_errors.redact_credentials(error, e.response.request.headers)
         return error

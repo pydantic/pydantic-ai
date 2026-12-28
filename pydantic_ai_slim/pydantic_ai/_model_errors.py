@@ -190,19 +190,20 @@ def redact_credentials(
     credential_headers = frozenset(
         {'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'x-goog-api-key', 'cf-aig-authorization'}
     )
-    # Shorter values are placeholders, like `'ollama'`, which would match ordinary words in a message.
+    # Shorter keys are placeholders, like `'ollama'`, which would match ordinary words in a message.
     min_length = 8
-    secrets = {api_key} if api_key else set[str]()
+    # Each key, with the text it was sent as, which may put an authentication scheme before it.
+    credentials = [(api_key, api_key)] if api_key else []
     for name, value in request_headers.items():
         if name.lower() in credential_headers:
-            _, _, token = value.partition(' ')
-            secrets.update((value, token.strip()))
+            scheme, _, token = value.partition(' ')
+            credentials.append((token.strip() or scheme, value))
+    secrets = {secret for key, sent in credentials if len(key) >= min_length for secret in (key, sent)}
     # A message that renders a `dict` body holds each value as its `repr`.
     secrets |= {repr(secret)[1:-1] for secret in secrets}
     message = error.message
     for secret in sorted(secrets, key=len, reverse=True):
-        if len(secret) >= min_length:
-            message = message.replace(secret, '[redacted]')
+        message = message.replace(secret, '[redacted]')
     if message != error.message:
         error.message = message
         error.args = (message,)
