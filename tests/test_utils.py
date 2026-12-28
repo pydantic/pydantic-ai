@@ -48,12 +48,14 @@ from pydantic_ai._utils import (
     strip_markdown_fences,
     using_thread_executor,
 )
+from pydantic_ai.direct import model_request_stream_sync
+from pydantic_ai.messages import ModelRequest, TextPart
 from pydantic_ai.models.test import TestModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from ._regex_steps import Scan, StepCounter
-from .conftest import no_leaked_tasks, undrivable_event_loop
+from .conftest import ClosedUndrivableEventLoop, no_leaked_tasks, undrivable_event_loop
 from .models.mock_async_stream import MockAsyncStream
 from .realtime.simulation._loop import SimulatedLoop
 
@@ -550,6 +552,41 @@ def test_run_sync_on_undrivable_event_loop():
     assert str(exc_info.value) == snapshot(
         'The current event loop (UndrivableEventLoop) does not implement `run_until_complete()`, which synchronous methods need in order to run their asynchronous implementation. This is the case inside a Temporal workflow, whose event loop can only be driven by Temporal itself. Use the asynchronous method instead, e.g. `await agent.run()` rather than `agent.run_sync()`.'
     )
+
+
+def _stream_agent_text() -> str:
+    with Agent(TestModel()).run_stream_sync('Hello') as result:
+        return result.get_output()
+
+
+def _stream_direct_text() -> str:
+    with model_request_stream_sync(TestModel(), [ModelRequest.user_text_prompt('Hello')]) as stream:
+        list(stream)
+        part = stream.response.parts[0]
+    assert isinstance(part, TextPart)
+    return part.content
+
+
+@pytest.mark.parametrize('call', [_stream_agent_text, _stream_direct_text])
+def test_sync_stream_on_undrivable_event_loop(call: Callable[[], str]):
+    """Sync streaming methods report a loop they can't drive the same way `run_sync()` does."""
+    with undrivable_event_loop():
+        with pytest.raises(UserError) as exc_info:
+            call()
+
+    assert str(exc_info.value) == snapshot(
+        'The current event loop (UndrivableEventLoop) does not implement `run_until_complete()`, which synchronous methods need in order to run their asynchronous implementation. This is the case inside a Temporal workflow, whose event loop can only be driven by Temporal itself. Use the asynchronous method instead, e.g. `await agent.run()` rather than `agent.run_sync()`.'
+    )
+
+
+@pytest.mark.parametrize('call', [_stream_agent_text, _stream_direct_text])
+def test_sync_methods_replace_closed_undrivable_event_loop(call: Callable[[], str]):
+    """A closed loop is replaced even when it couldn't be driven, for methods that replace closed loops."""
+    with undrivable_event_loop(ClosedUndrivableEventLoop):
+        try:
+            assert call() == snapshot('success (no tool calls)')
+        finally:
+            asyncio.get_event_loop().close()
 
 
 def test_run_sync_propagates_not_implemented_error_from_tool():

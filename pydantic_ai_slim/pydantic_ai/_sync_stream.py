@@ -214,6 +214,7 @@ class SyncStreamBridge(Generic[StreamT]):
             )
 
         loop = _utils.get_event_loop()
+        _utils.check_event_loop(loop)
         caller_context = copy_context()
         entered: asyncio.Future[tuple[StreamT, Context]] = loop.create_future()
         exit_requested: asyncio.Future[_ExitInfo] = loop.create_future()

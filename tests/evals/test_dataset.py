@@ -23,7 +23,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._inline_snapshot import snapshot
 from ..clock_utils import LONG_TIMEOUT, Clock
-from ..conftest import IsStr, try_import
+from ..conftest import ClosedUndrivableEventLoop, IsStr, try_import, undrivable_event_loop
 from .utils import render_table
 
 if TYPE_CHECKING:
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 with try_import() as imports_successful:
     from rich.table import Table
 
+    from pydantic_ai.exceptions import UserError
     from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
     from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.models.test import TestModel
@@ -150,6 +151,32 @@ def test_evaluate_sync_creates_missing_event_loop(missing_event_loop: asyncio.Ab
     assert replacement_loop is not missing_event_loop
     assert not replacement_loop.is_closed()
     assert not asyncio.all_tasks(replacement_loop)
+
+
+def test_evaluate_sync_on_undrivable_event_loop():
+    """`evaluate_sync` must report a loop it can't drive instead of a bare `NotImplementedError`."""
+    dataset = Dataset(name='test', cases=[Case(name='case', inputs='input')])
+
+    with undrivable_event_loop():
+        with pytest.raises(UserError) as exc_info:
+            dataset.evaluate_sync(lambda value: value, progress=False)
+
+    assert str(exc_info.value) == snapshot(
+        'The current event loop (UndrivableEventLoop) does not implement `run_until_complete()`, which synchronous methods need in order to run their asynchronous implementation. This is the case inside a Temporal workflow, whose event loop can only be driven by Temporal itself. Use the asynchronous method instead, e.g. `await agent.run()` rather than `agent.run_sync()`.'
+    )
+
+
+def test_evaluate_sync_replaces_closed_undrivable_event_loop():
+    """A closed loop is replaced even when it couldn't be driven."""
+    dataset = Dataset(name='test', cases=[Case(name='case', inputs='input')])
+
+    with undrivable_event_loop(ClosedUndrivableEventLoop):
+        try:
+            report = dataset.evaluate_sync(lambda value: value, progress=False)
+        finally:
+            asyncio.get_event_loop().close()
+
+    assert report.cases[0].output == 'input'
 
 
 class TaskMetadata(BaseModel):

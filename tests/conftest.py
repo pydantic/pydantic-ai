@@ -1148,6 +1148,13 @@ class UndrivableEventLoop(asyncio.AbstractEventLoop):
     """
 
 
+class ClosedUndrivableEventLoop(UndrivableEventLoop):
+    """An undrivable loop that does answer `is_closed()`, so sync methods can replace it."""
+
+    def is_closed(self) -> bool:
+        return True
+
+
 @pytest.fixture
 def fresh_event_loop_policy() -> Iterator[None]:
     """A policy with no current loop, as in a fresh interpreter's main thread, restoring the previous one after.
@@ -1168,10 +1175,10 @@ def fresh_event_loop_policy() -> Iterator[None]:
 
 
 @contextmanager
-def undrivable_event_loop() -> Generator[None]:
+def undrivable_event_loop(loop_type: type[UndrivableEventLoop] = UndrivableEventLoop) -> Generator[None]:
     """Make the current event loop one that can't be driven by the caller."""
     previous = asyncio.get_event_loop()
-    asyncio.set_event_loop(UndrivableEventLoop())
+    asyncio.set_event_loop(loop_type())
     try:
         yield
     finally:

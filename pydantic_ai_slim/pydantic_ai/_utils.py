@@ -63,7 +63,9 @@ from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph._utils import (
     AbstractSpan,
+    check_event_loop as _graph_check_event_loop,
     get_signature as get_signature,
+    is_runtime_owned_event_loop,
     run_until_complete as _graph_run_until_complete,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError
@@ -143,6 +145,14 @@ def run_until_complete(coro: Awaitable[_R]) -> _R:
     """
     try:
         return _graph_run_until_complete(coro)
+    except UnsupportedEventLoopError as e:
+        raise UserError(e.message) from e
+
+
+def check_event_loop(loop: asyncio.AbstractEventLoop, awaitable: object = None) -> None:
+    """Wrap `pydantic_graph`'s `check_event_loop()` to report the failure as a `UserError`."""
+    try:
+        _graph_check_event_loop(loop, awaitable)
     except UnsupportedEventLoopError as e:
         raise UserError(e.message) from e
 
@@ -1400,7 +1410,7 @@ def get_event_loop() -> asyncio.AbstractEventLoop:
     except RuntimeError:
         event_loop = None
 
-    if event_loop is None or event_loop.is_closed():
+    if event_loop is None or (not is_runtime_owned_event_loop(event_loop) and event_loop.is_closed()):
         event_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(event_loop)
     return event_loop
