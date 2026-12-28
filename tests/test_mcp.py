@@ -5297,6 +5297,39 @@ class TestLoadMCPToolsets:
         assert isinstance(stdio.client.transport, StdioTransport)
         assert stdio.client.transport.args == ['-m', 'secret-value']
 
+    @pytest.mark.parametrize(
+        'env_value,expected',
+        [
+            pytest.param('set', 'set', id='set'),
+            pytest.param(None, 'http://{host}/{tenant}', id='unset'),
+        ],
+    )
+    async def test_load_mcp_toolsets_env_var_default_with_braces(
+        self, monkeypatch: pytest.MonkeyPatch, env_value: str | None, expected: str
+    ):
+        """A default holding `{...}` pairs is part of the reference, so none of it is left behind in the value.
+
+        A default with one unmatched `{` still ends at the first `}`."""
+        if env_value is None:
+            monkeypatch.delenv('MCP_TEST_VALUE', raising=False)
+        else:
+            monkeypatch.setenv('MCP_TEST_VALUE', env_value)
+        args = ['${MCP_TEST_VALUE:-http://{host}/{tenant}}', '${MCP_TEST_VALUE:-{}', '${MCP_TEST_VALUE:-a{b}c']
+        config = {'mcpServers': {'alpha': {'command': 'python', 'args': args}}}
+        with TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / 'mcp.json'
+            config_path.write_text(json.dumps(config), encoding='utf-8')
+            toolsets = load_mcp_toolsets(config_path)
+
+        wrapped = toolsets[0].wrapped  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(wrapped, MCPToolset)
+        assert isinstance(wrapped.client.transport, StdioTransport)
+        assert wrapped.client.transport.args == [
+            expected,
+            env_value if env_value is not None else '{',
+            f'{env_value}c' if env_value is not None else 'a{bc',
+        ]
+
     async def test_load_mcp_toolsets_undefined_env_var_raises(self):
         """A `${VAR}` reference without a default and not set in the environment raises a clear `ValueError`."""
         config = {'mcpServers': {'alpha': {'url': 'https://${MCP_TEST_UNDEFINED}/mcp'}}}

@@ -734,11 +734,12 @@ TOOL_SCHEMA_VALIDATOR = pydantic_core.SchemaValidator(
 # Supports both ${VAR_NAME} and ${VAR_NAME:-default} syntax
 # Group 1: variable name
 # Group 2: the ':-' separator (to detect if default syntax is used)
-# Group 3: the default value (can be empty)
+# Group 3: the default value (can be empty). It keeps `{...}` pairs that the reference's own '}' follows, as in
+# `${URL:-http://host/{id}}`, and otherwise ends at the first '}'
 # Group 4: the closing '}', empty when the reference is never closed. Matching an unclosed reference
 # (left unexpanded) consumes it, so a later `${` inside it isn't rescanned to the end of the string;
 # requiring the '}' makes expansion quadratic in the string's length.
-_ENV_VAR_PATTERN = re.compile(r'\$\{([^}:]+)(:-([^}]*))?(\}?)')
+_ENV_VAR_PATTERN = re.compile(r'\$\{([^}:]+)(:-((?:[^{}]|\{[^{}]*\})*(?=\})|[^}]*))?(\}?)')
 
 
 _SHUTDOWN_GRACE_SECONDS = 3
