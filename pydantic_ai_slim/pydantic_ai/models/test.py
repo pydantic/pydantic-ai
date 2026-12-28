@@ -504,13 +504,14 @@ def _seed_date(seed: int) -> str:
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
-"""Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped."""
+"""Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped. It also caps the `minLength` a dict key is built for, and the replacement keys tried."""
 
 
 _MAX_KEY_SUBSCHEMAS = 100
 """Cap on the subschemas visited, and the combinations built, to expand a `propertyNames` schema.
 
-Kept small because every combination is as long as the schema has groups, and every rejected key is checked against all of them."""
+It bounds the expansion, and with it the recursion of `_key_allowed`, which runs only on a schema that expanded in full:
+a cyclic `$ref` never does. Kept small because every combination is as long as the schema has groups."""
 _KeyAlternatives = list[list[dict[str, Any]]]
 
 
@@ -867,7 +868,10 @@ class _JsonSchemaTestData:
         return None
 
     def _rename_keys(self, data: dict[str, Any], properties: dict[str, Any], property_names: object) -> dict[str, Any]:
-        """`data` with each rejected additional key renamed if it can be, or dropped if no key is allowed."""
+        """`data` with each rejected additional key renamed if it can be.
+
+        It is dropped instead if the schema offers no key at all, as `false` does.
+        """
         try:
             alternatives = self._key_alternatives(property_names, itertools.count(1))
         except (KeyError, TypeError, _StepBudgetExceeded):
@@ -882,7 +886,7 @@ class _JsonSchemaTestData:
             if name not in properties and not self._key_allowed(name, property_names, exclusive=False):
                 if not alternatives:
                     continue
-                # With no allowed key left, the rejected one stays, so the object keeps its size.
+                # With no candidate left, the rejected one stays, so the object keeps its size.
                 unused = (key for key in keys if key not in data and key not in properties and key not in renamed)
                 name = next(unused, name)
             renamed[name] = value
@@ -891,7 +895,7 @@ class _JsonSchemaTestData:
     def _key_alternatives(self, schema: object, visits: Iterator[int]) -> _KeyAlternatives:
         """`schema` as alternative lists of schemas, where a key has to satisfy every schema of one list.
 
-        `oneOf` is read as `anyOf`: these are only where candidates come from.
+        `oneOf` is read as `anyOf`: these give the candidates, and `_key_allowed` decides which keys are allowed.
         """
         if next(visits) > _MAX_KEY_SUBSCHEMAS:
             raise _StepBudgetExceeded
