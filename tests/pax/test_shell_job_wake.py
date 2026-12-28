@@ -159,17 +159,6 @@ def _extract_status_path(messages: list[ModelMessage]) -> str:
     )
 
 
-def _extract_stop_command(messages: list[ModelMessage], tool_call_id: str) -> str:
-    """The command that `shell` call's result told the model to run to stop its job."""
-    return next(
-        part.content.split('supervisor; use `', 1)[1].split('`', 1)[0]
-        for msg in messages
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, ToolReturnPart) and part.tool_call_id == tool_call_id and isinstance(part.content, str)
-    )
-
-
 def _extract_pid(messages: list[ModelMessage]) -> int:
     return next(
         int(line.split('PID: ', 1)[1].split(' ', 1)[0])
@@ -1256,7 +1245,14 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
             )
         if turn_step == 3:
             running = f'grep -q \'"exit_code": null\' {shlex.quote(status_path)} 2>/dev/null'
-            stop = _extract_stop_command(messages, 'bg_1')
+            # The stop command the background call's result told the model to run.
+            stop = next(
+                part.content.split('supervisor; use `', 1)[1].split('`', 1)[0]
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart) and part.tool_call_id == 'bg_1' and isinstance(part.content, str)
+            )
             wait_stop = f'{stop}; {bounded_until(f"! {running}")}'
             return ModelResponse(
                 parts=[ToolCallPart('shell', {'command': wait_stop, 'mode': 'foreground'}, tool_call_id='stop_it')]
