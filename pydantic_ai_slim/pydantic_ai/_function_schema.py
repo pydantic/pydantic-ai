@@ -30,6 +30,7 @@ from ._run_context import RunContext
 from ._utils import (
     await_maybe,
     check_object_json_schema,
+    get_signature,
     is_async_callable,
     is_call_ctx,
     is_list,
@@ -309,7 +310,7 @@ class FunctionSchema:
             return args_validator
         try:
             # The call binds to the outermost callable, so a `functools.wraps` wrapper isn't looked through.
-            sig = signature(args_validator, follow_wrapped=False)
+            sig = get_signature(args_validator, follow_wrapped=False)
         except (TypeError, ValueError):
             return args_validator
 
