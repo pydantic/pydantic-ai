@@ -2,7 +2,7 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=false
 
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
@@ -14,6 +14,8 @@ from starlette.requests import Request
 from pydantic_ai import Agent, ModelRetry, RunContext, RunUsage, Tool
 from pydantic_ai.agent import AgentRun, AgentRunResult
 from pydantic_ai.capabilities import PrepareTools, Thinking, WebSearch
+from pydantic_ai.embeddings.settings import EmbeddingSettings
+from pydantic_ai.images.settings import ImageGenerationSettings
 from pydantic_ai.output import (
     Choice,
     Choices,
@@ -25,7 +27,9 @@ from pydantic_ai.output import (
     TextOutput,
     ToolOutput,
 )
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
+from pydantic_ai.transcription.settings import TranscriptionSettings
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 # Define here so we can check `if MYPY` below. This will not be executed, MYPY will always set it to True
@@ -623,3 +627,26 @@ if not MYPY:
         return None
 
     Agent('test', deps_type=MyDeps, capabilities=[PrepareTools(none_prepare)])  # pyright: ignore[reportArgumentType,reportCallIssue]
+
+# --- `extra_body` settings typing (#12185) ---
+
+extra_body_mapping: Mapping[str, object] = {'key': 1}
+
+ModelSettings(extra_body={'key': 1})
+ModelSettings(extra_body=None)
+ModelSettings(extra_body=extra_body_mapping)
+EmbeddingSettings(extra_body={'key': 1})
+EmbeddingSettings(extra_body=None)
+EmbeddingSettings(extra_body=extra_body_mapping)
+ImageGenerationSettings(extra_body={'key': 1})
+ImageGenerationSettings(extra_body=None)
+ImageGenerationSettings(extra_body=extra_body_mapping)
+TranscriptionSettings(extra_body={'key': 1})
+TranscriptionSettings(extra_body=None)
+TranscriptionSettings(extra_body=extra_body_mapping)
+
+# Non-mapping `extra_body` values are type errors on every settings class
+ModelSettings(extra_body=['not-a-mapping'])  # type: ignore[typeddict-item]
+EmbeddingSettings(extra_body='not-a-mapping')  # type: ignore[typeddict-item]
+ImageGenerationSettings(extra_body=123)  # type: ignore[typeddict-item]
+TranscriptionSettings(extra_body=['not-a-mapping'])  # type: ignore[typeddict-item]

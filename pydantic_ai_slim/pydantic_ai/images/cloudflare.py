@@ -152,7 +152,11 @@ class CloudflareImageGenerationModel(ImageGenerationModel):
 
     def _request_body(self, prompt: str, settings: ImageGenerationSettings) -> dict[str, object]:
         """The JSON fields of a request: the prompt, the image size, the native settings and any `extra_body`."""
-        native_settings = _settings_adapter.validate_python(settings)
+        # Validate the native settings without `extra_body`, which is validated separately below so a
+        # malformed runtime value raises `UserError` naming it instead of a raw `ValidationError`.
+        native_settings = _settings_adapter.validate_python(
+            {key: value for key, value in settings.items() if key != 'extra_body'}
+        )
         body: dict[str, object] = {'prompt': prompt}
         if (dimensions := self._dimensions(settings)) is not None:
             body.update(width=dimensions[0], height=dimensions[1])

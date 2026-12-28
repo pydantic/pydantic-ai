@@ -2,7 +2,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Annotated, ClassVar, Literal, cast
+from typing import Annotated, ClassVar, Literal
 
 import httpx2
 from pydantic import Field, TypeAdapter, ValidationError
@@ -219,7 +219,7 @@ def _request_body(
     if (extra_body := model_settings.get('extra_body')) is not None:
         if not isinstance(extra_body, Mapping):
             raise UserError(f'`extra_body` must be a mapping to send it to {api_name}; got {extra_body!r}.')
-        body.update(cast('Mapping[str, object]', extra_body))
+        body.update(extra_body)
     questions = request.questions
     if extra_body is not None and 'questions' in extra_body:
         try:
