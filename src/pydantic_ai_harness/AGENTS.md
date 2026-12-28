@@ -138,9 +138,11 @@ execution (Temporal, DBOS, Prefect), where agents and `@durable_operation` steps
   client, profile, limit). Do not ship static-only tenant options (as happened with `Peers` before #19261).
 - Keep per-run mutable state in `CapabilityState` (never on `self`) and cross-run state behind a pluggable
   persistent protocol accessed via `@durable_operation` (no process-local registries).
-- Resolve I/O inside `@durable_operation`, tool execution, or `on_activate` -- never in `__init__` or
-  `AbstractCapability.for_run(ctx)` (which runs in deterministic workflow code).
-- Derive tenant identity from `RunContext` server-side, never from model tool arguments. A callable returning
+- Do I/O through `@durable_operation`, including from `on_activate` and tools. Hooks run in workflow code and
+  again on replay, and DBOS runs function tools there too. Never do I/O in `__init__` or
+  `AbstractCapability.for_run(ctx)`.
+- Derive tenant identity from authenticated data in `ctx.deps`, never from model tool arguments. A UI client can
+  supply `ctx.conversation_id`, so use it only as a key within a scope taken from `ctx.deps`. A callable returning
   `None`, `""`, or an unexpected type must fail closed (raise `UserError` or disable tools), never fall back
   to an unscoped default or process env. Re-authorize model-supplied handles (`run_id`, `ref`, address) on
   every call and return the same response for "not allowed" and "not found".
