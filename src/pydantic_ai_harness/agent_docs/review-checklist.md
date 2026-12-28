@@ -26,8 +26,9 @@ Verify that the PR links an issue.
   callables and fail closed on `None`/`""`; cross-run state sits behind a protocol the user can back with a
   persistent store, accessed via `@durable_operation` (an in-memory default is fine, a process-local registry the
   user can't replace is not); I/O goes through a `@durable_operation`, `ctx.workspace`, or an owned
-  `MCPToolset` or `DynamicToolset`, not directly in hooks, function tools, `__init__` or `for_run`; tenant identity comes from `ctx.deps`, not `ctx.conversation_id` alone;
-  model-supplied handles are re-authorized on every call.
+  `MCPToolset` or `DynamicToolset`, not directly in hooks, function tools, `__init__` or `for_run`; tenant
+  identity comes from `ctx.deps`, not `ctx.conversation_id` alone; model-supplied handles are re-authorized on
+  every call.
 - The change states what it emits to OpenTelemetry. A decision point an operator
   needs (a refusal, a budget stop, a rewritten history) carries a span from
   `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
