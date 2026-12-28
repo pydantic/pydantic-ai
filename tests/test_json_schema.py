@@ -2243,7 +2243,10 @@ class _RenamedTagsUnion(BaseModel):
 
 
 def test_inline_defs_keeps_discriminator_mapping() -> None:
-    """The entries stay although their definitions are inlined: each variant of these unions keeps its own `const` tag."""
+    """The entries stay although their definitions are inlined: each variant of these unions keeps its own `const` tag.
+
+    Unit test: the claim is about the walker's output, and a cassette would only pin one provider's copy of it.
+    """
     assert InlineDefsJsonSchemaTransformer(_PlainUnion.model_json_schema()).walk() == snapshot(
         {
             'properties': {
