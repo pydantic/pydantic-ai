@@ -271,6 +271,7 @@ class TestCommands:
         result = await backend.run(['true'])
         assert (result.stdout, result.stderr) == ('out', 'error')
 
+    @posix_only
     async def test_output_read_by_a_real_shell_is_exact(self, fake_daytona: FakeDaytona, tmp_path: Path) -> None:
         fake_daytona.host_root = tmp_path.resolve()
         backend = await started()
