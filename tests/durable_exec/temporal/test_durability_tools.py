@@ -1044,6 +1044,10 @@ async def test_durability_counts_the_usage_of_an_operation_in_flight_with_other_
     assert await _replay_operation_usage(history) == expected_without_patch
 
 
+def _never_counts(durability: TemporalDurability[Any]) -> bool:
+    return False
+
+
 @pytest.mark.parametrize(
     ('prompt', 'expected'),
     [
@@ -1052,12 +1056,25 @@ async def test_durability_counts_the_usage_of_an_operation_in_flight_with_other_
         ('tool retries', 'usage.requests=3 usage.input_tokens=102 usage.tool_calls=1'),
     ],
 )
+@pytest.mark.parametrize(
+    ('hook', 'earlier'),
+    [
+        pytest.param('_records_unit_usage', False, id='recorded by an earlier release'),
+        pytest.param('_counts_unit_usage', _never_counts, id='got past the result without the marker'),
+    ],
+)
 async def test_durability_operation_usage_history_recorded_before_the_patch_replays_with_its_totals(
-    client: Client, monkeypatch: pytest.MonkeyPatch, prompt: str, expected: str
+    client: Client, monkeypatch: pytest.MonkeyPatch, prompt: str, expected: str, hook: str, earlier: object
 ) -> None:
-    """Earlier releases recorded no `usage_is_own`, so their histories replay without the marker and add the same."""
+    """A history without the marker replays adding what it added when recorded.
+
+    Earlier releases recorded no `usage_is_own`. A history can also hold it and no marker: a worker on this release ran
+    the activity, and the workflow got past its result on an earlier one.
+
+    Not a VCR test: a FunctionModel isolates Temporal markers and activities.
+    """
     with monkeypatch.context() as before:
-        before.setattr(TemporalDurability, '_records_unit_usage', False)
+        before.setattr(TemporalDurability, hook, earlier)
         result, history = await _run_operation_usage(client, prompt)
 
     assert result == expected
@@ -1095,6 +1112,8 @@ async def test_temporal_patched_after_deprecate_patch_gives_the_answer_it_settle
 
     A fresh execution gets `True` and records one deprecated marker. A history that got past this point on code that
     didn't ask gets `False`, and records nothing.
+
+    Not a VCR test: no model is involved, only the Temporal SDK's patching.
     """
     _patch_answers.clear()
     async with Worker(

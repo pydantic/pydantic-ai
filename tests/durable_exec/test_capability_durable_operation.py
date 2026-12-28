@@ -62,6 +62,7 @@ from pydantic_ai.durable_exec._capability_operation import (
     base_hook_durable_operation,
     bind_arguments,
     call_declaration,
+    capability_operation_result_type,
     collect_capability_operations,
     recover_capability,
 )
@@ -2373,7 +2374,10 @@ async def test_unmeasured_request_delta_is_applied_once() -> None:
 
 
 async def test_engine_whose_units_record_their_own_usage_counts_parallel_operations() -> None:
-    """The contract an engine opts into with `_records_unit_usage`, on the default `_counts_unit_usage`."""
+    """The contract an engine opts into with `_records_unit_usage`, on the default `_counts_unit_usage`.
+
+    Not a VCR test: the in-process test engine makes no provider request.
+    """
 
     class CopiedUsageDurability(RecordingDurability):
         _records_unit_usage = True
@@ -2406,6 +2410,17 @@ async def test_engine_whose_units_record_their_own_usage_counts_parallel_operati
     )
     result = await agent.run('hi')
     assert result.usage.requests == 3
+
+
+def test_capability_operation_usage_is_own_round_trips_through_the_json_codec() -> None:
+    """A result the container reads back keeps that its usage is the unit's own.
+
+    Not a VCR test: the codec makes no provider request.
+    """
+    result = CapabilityOperationResult(value='spent', usage_delta=RunUsage(requests=1), usage_is_own=True)
+    result_type = capability_operation_result_type(str)
+
+    assert JSON_CODEC.load(result_type, JSON_CODEC.dump(result_type, result)) == result
 
 
 async def test_recorded_usage_delta_is_applied_once_per_replayed_run() -> None:
