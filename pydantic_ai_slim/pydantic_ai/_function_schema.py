@@ -1049,10 +1049,8 @@ def _serializer(
     return SchemaSerializer(core_schema.definitions_schema(schema, definitions) if definitions else schema, core_config)
 
 
-# A tagged union's choices are `(schema, label)` tuples, which this search doesn't descend into: a tuple is
-# neither a list nor a dict of schemas. So a secret in a choice gets no serializer and stays masked, which is
-# deliberate. A durable unit revalidates the arguments from their JSON form, and that validation can select
-# another choice than the caller's value had, so the value can't be matched to its choice on the far side.
+# The choices of a union labelled with `Tag`, without a `Discriminator`, are `(schema, label)` tuples, which this
+# search doesn't descend into. So a secret in such a choice gets no serializer: it's sent masked, without a warning.
 def _contains_schema(
     schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
 ) -> bool:

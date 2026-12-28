@@ -1146,11 +1146,9 @@ class SealedB(TypedDict):
 async def test_dump_json_function_args_sends_a_labelled_union_secret_masked(round_trip: bool):
     """A secret in a `Tag`-labelled union choice is sent masked, with no warning.
 
-    No serializer is built for the parameter: a labelled union's choices are `(schema, label)` tuples, which the
-    schema search behind `_argument_serializers` doesn't descend into. That is deliberate. A durable unit validates
-    the arguments again from their JSON form, and that validation can select another choice than the one the
-    caller's value had, so the value can't be matched to its choice on the far side. The JSON form of the dump
-    therefore holds `'**********'`, which is the secret the tool gets. Not a VCR test: no model request is involved.
+    The choices of such a union aren't searched for secrets, so no serializer is built for the parameter, and the
+    JSON form of the dump holds `'**********'`, which is the secret the tool gets. Not a VCR test: no model request
+    is involved.
     """
 
     def seal(labeled: Annotated[SealedA, Tag('a')] | Annotated[SealedB, Tag('b')]) -> str:
