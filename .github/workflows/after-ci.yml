@@ -9,6 +9,11 @@ on:
 
 permissions: {}
 
+env:
+  # See the `env` block of `ci.yml`: abort a stalled Git fetch so that it is retried.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
 jobs:
   ci-duration-collect:
     runs-on: ubuntu-latest
