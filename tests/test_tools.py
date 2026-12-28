@@ -7,6 +7,7 @@ import linecache
 import logging
 import py_compile
 import re
+import runpy
 import sys
 import threading
 import time
@@ -99,6 +100,7 @@ from pydantic_ai.tools import (
     DeferredToolCallResult,
     DeferredToolRequests,
     DeferredToolResults,
+    DocstringFormat,
     GenerateToolJsonSchema,
     ToolAnnotations,
     ToolApproved,
@@ -112,6 +114,7 @@ from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
 from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+from .lazy_hint_utils import lazy_hint_source
 
 
 @pytest.mark.parametrize(
@@ -520,6 +523,192 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'description_authority': 'operator',
         }
     )
+
+
+def sphinx_style_docstring_closing_on_last_line(foo: int) -> str:  # pragma: no cover
+    """Sphinx style docstring.
+
+    :param foo: The foo thing."""
+    return str(foo)
+
+
+def test_docstring_sphinx_auto_closing_on_last_line():
+    """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(sphinx_style_docstring_closing_on_last_line)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['description'] == 'Sphinx style docstring.'
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {'foo': {'description': 'The foo thing.', 'type': 'integer'}},
+            'required': ['foo'],
+            'type': 'object',
+        }
+    )
+
+
+def sphinx_returns_closing_on_last_line() -> str:  # pragma: no cover
+    """Sphinx style docstring.
+
+    :returns: The foo thing."""
+    return 'foo'
+
+
+def test_docstring_sphinx_auto_returns_closing_on_last_line():
+    """Not a VCR test: the claim is the tool description built locally, before any provider request."""
+    assert Tool(sphinx_returns_closing_on_last_line).description == snapshot("""\
+<summary>Sphinx style docstring.</summary>
+<returns>
+<description>The foo thing.</description>
+</returns>\
+""")
+
+
+def google_docstring_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Args:
+        q: A query, written like
+            :param name: description"""
+    return q
+
+
+def google_example_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Examples:
+        :param name: description"""
+    return q
+
+
+def numpy_docstring_ending_in_field(q: str) -> str:  # pragma: no cover
+    """Search.
+
+    Parameters
+    ----------
+    q : str
+        A query, written like
+        :param name: description"""
+    return q
+
+
+def docstring_with_field_on_first_line(q: str) -> str:  # pragma: no cover
+    """:param q: The query."""
+    return q
+
+
+@pytest.mark.parametrize(
+    'tool,style',
+    [
+        (google_docstring_ending_in_field, 'google'),
+        (google_example_ending_in_field, 'google'),
+        (numpy_docstring_ending_in_field, 'numpy'),
+        (docstring_with_field_on_first_line, 'google'),
+    ],
+)
+def test_docstring_auto_field_line_keeps_other_styles(tool: Callable[..., str], style: DocstringFormat):
+    """Not a VCR test: the claim is which local parser runs, which no provider response can show."""
+    assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
+    assert Tool(tool).tool_def != Tool(tool, docstring_format='sphinx').tool_def
+
+
+def test_docstring_auto_nested_field_line_keeps_google_descriptions():
+    """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            q: A query, written like
+                :param name: description
+        """
+        return q
+
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(tool)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['description'] == 'Search.'
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'q': {'description': 'A query, written like\n:param name: description', 'type': 'string'},
+            },
+            'required': ['q'],
+            'type': 'object',
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'docstring,style,other',
+    [
+        # A field line nested in an example doesn't decide the style.
+        ('S.\n\nArgs:\n    q: A query.\n\nReturns:\n    Text like\n        :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nParameters\n----------\nq : str\n    Like\n        :param name: d\n', 'numpy', 'sphinx'),
+        ('S.\n\n\tArgs:\n\t\tq: Like\n\t\t\t:param name: d\n\t', 'google', 'sphinx'),
+        ('S.\n\n    Args:\n\tq: Like\n\t    :param name: d\n    ', 'google', 'sphinx'),
+        ('S.\n\nArgs:\n    q: A query.\n\n        .. code-block::\n\n            :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d', 'google', 'sphinx'),
+        ('S.\n\nNote:\n    Write\n        :param name: d', 'google', 'sphinx'),
+        ('Args:\n        q: Like\n            :param name: d', 'google', 'sphinx'),
+        ('S.\n\nExamples:\n    :param q: d\n', 'google', 'sphinx'),
+        (
+            'S.\n\nArgs:\n    q: A query.\n\nRaises:\n\n    :raises ValueError: d\n',
+            'google',
+            'sphinx',
+        ),
+        ('S.\n\nArgs:\n    q: Like\n\n        Args:\n            :param name: d\n', 'google', 'sphinx'),
+        # A field line directly under any other Google section header keeps the field's text.
+        ('S.\n\nArgs:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nKeyword Args:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nOther Parameters:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nReturns:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nYields:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nReceives:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nRaises:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nExceptions:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarns:\n    :raises UserWarning: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarnings:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nAttributes:\n    :ivar q: d\n', 'sphinx', 'google'),
+        # Field lines at the docstring's base indentation.
+        ('S.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        ('S.\n\n\t:param q: d', 'sphinx', 'google'),
+        ('\n    :param q: d', 'sphinx', 'google'),
+        ('S.\n\n    Args:\n        q: G.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        # With no section header and nothing else to set the base indentation, the last line is at it.
+        ('S. Write\n\n        :param q: d', 'sphinx', 'google'),
+    ],
+)
+def test_docstring_auto_field_line_indentation(docstring: str, style: DocstringFormat, other: DocstringFormat):
+    """Not a VCR test: the claim is which local parser runs, which no provider response can show."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        return q
+
+    tool.__doc__ = docstring
+    assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
+    assert Tool(tool).tool_def != Tool(tool, docstring_format=other).tool_def
+
+
+def test_docstring_auto_field_under_header_keeps_its_text():
+    """Not a VCR test: the claim is the tool description built locally, before any provider request."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            :param q: The query.
+        """
+        return q
+
+    assert Tool(tool).description == snapshot('Search.\n\nArgs:\n    :param q: The query.')
 
 
 def numpy_style_docstring(*, foo: int, bar: str) -> str:  # pragma: no cover
@@ -6232,16 +6421,42 @@ class _UnionSelfItem(BaseModel):
         raise NotImplementedError  # pragma: no cover
 
 
+class _AnnotatedBareSelfItem(BaseModel):
+    def find(self) -> Annotated[Self, Field(description='x')]:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _BareSelfOrNoneItem(BaseModel):
+    def find(self) -> Self | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _ToolReturnAnnotatedSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Annotated[Self, Field(description='x')]]:
+        raise NotImplementedError  # pragma: no cover
+
+
 @pytest.mark.parametrize(
     'method, expected_annotation',
     [
+        pytest.param(
+            _AnnotatedBareSelfItem().find,
+            Annotated[_AnnotatedBareSelfItem, Field(description='x')],
+            id='annotated-no-tool-return',
+        ),
+        pytest.param(_BareSelfOrNoneItem().find, _BareSelfOrNoneItem | None, id='union-no-tool-return'),
+        pytest.param(
+            _ToolReturnAnnotatedSelfItem().find,
+            Annotated[_ToolReturnAnnotatedSelfItem, Field(description='x')],
+            id='annotated-inside-tool-return',
+        ),
         pytest.param(_BareSelfItem().find, _BareSelfItem, id='bare'),
         pytest.param(_AnnotatedSelfItem().find, _AnnotatedSelfItem, id='annotated'),
         pytest.param(_UnionSelfItem().find, _UnionSelfItem | None, id='union'),
     ],
 )
-def test_return_schema_tool_return_self(method: Callable[[], object], expected_annotation: object):
-    """`ToolReturn[Self]` is described as the class the method is bound to.
+def test_return_schema_nested_self(method: Callable[[], object], expected_annotation: object):
+    """A `Self` behind `Annotated`, a union or `ToolReturn` is described as the class the method is bound to.
 
     Not a VCR test: the return schema is built from the annotation before any model request.
     """
@@ -8131,6 +8346,39 @@ async def test_args_validator_positional_only_tool():
     toolset = FunctionToolset([Tool(mixed, takes_ctx=False, args_validator=validate)])
     assert await _run_validated_call(toolset, 'mixed', {'a': 1, 'b': 5, 'rest': [3, 4], 'c': 10}) == 23
     assert received == [(1, 5, (3, 4), 10)]
+
+
+async def test_args_validator_type_checking_only_hint(tmp_path: Path):
+    """A positional-only tool's validator is bound without evaluating its hints. Not a VCR test: binding the validator call is local, so there is no provider exchange to record."""
+    module = tmp_path / 'lazy_validator.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'received: list[int] = []\n'
+            'def validate(ctx, a: int, unit: Decimal | None = None, /) -> None:\n'
+            '    received.append(a)\n'
+        )
+    )
+    namespace = runpy.run_path(str(module))
+
+    def double(a: int, /) -> int:
+        return a * 2
+
+    def call_double(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('double', {'a': 2})])
+        part = messages[-1].parts[0]
+        assert isinstance(part, ToolReturnPart)
+        return ModelResponse(parts=[TextPart(str(part.content))])
+
+    agent = Agent(
+        FunctionModel(call_double), tools=[Tool(double, takes_ctx=False, args_validator=namespace['validate'])]
+    )
+
+    assert (await agent.run('test')).output == '4'
+    assert namespace['received'] == [2]
 
 
 async def test_args_validator_generic_signature_keeps_keyword_arguments():

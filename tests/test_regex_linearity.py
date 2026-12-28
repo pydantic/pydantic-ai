@@ -40,8 +40,8 @@ from ._regex_steps import Method, Shape, StepCounter, linearity_failure, shape
 
 PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
     '_docstring_style_patterns': {
-        f'{style}:{replacement}': (pattern.format(replacement), re.IGNORECASE | re.MULTILINE)
-        for pattern, replacements, style in _docstring_style_patterns
+        f'{index}:{style}:{replacement}': (pattern.format(replacement), re.IGNORECASE | re.MULTILINE)
+        for index, (pattern, replacements, style) in enumerate(_docstring_style_patterns)
         for replacement in replacements
     },
     '_framing': {

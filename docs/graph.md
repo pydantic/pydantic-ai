@@ -230,6 +230,7 @@ Complete discovery before calling `g.build()`.
 in its return annotation is a node or `End`, so adding that edge by hand runs the target twice. A
 callable instance or a `functools.partial` has no annotation to read, so it needs an explicit outgoing
 edge, unless it carries a wrapped function's annotations, as `functools.update_wrapper` gives it.
+See [returning nodes](graph/builder/steps.md#returning-nodes) for how a union annotation routes.
 
 ### Nodes in separate modules
 

@@ -30,6 +30,7 @@ from ._run_context import RunContext
 from ._utils import (
     await_maybe,
     check_object_json_schema,
+    get_signature,
     is_async_callable,
     is_call_ctx,
     is_list,
@@ -309,7 +310,7 @@ class FunctionSchema:
             return args_validator
         try:
             # The call binds to the outermost callable, so a `functools.wraps` wrapper isn't looked through.
-            sig = signature(args_validator, follow_wrapped=False)
+            sig = get_signature(args_validator, follow_wrapped=False)
         except (TypeError, ValueError):
             return args_validator
 
@@ -1283,22 +1284,35 @@ def _tool_return_schema_type(return_annotation: Any, function: Callable[..., Any
 
 
 def _unwrap_nested_tool_returns(
-    annotation: Any, function: Callable[..., Any], expanding: frozenset[int] = frozenset()
+    annotation: Any,
+    function: Callable[..., Any],
+    expanding: frozenset[int] = frozenset(),
+    *,
+    unwrap_tool_return: bool = True,
 ) -> Any:
-    """Replace each `ToolReturn[T]` with `T`, looking behind `Annotated`, type aliases and unions.
+    """Replace each `ToolReturn[T]` with `T` and each `Self` with its class.
 
-    Returns `annotation` itself when there is none, so that Pydantic reads it as written.
+    Both are looked for behind `Annotated`, type aliases and unions.
+
+    Returns `annotation` itself when there is neither, so that Pydantic reads it as written.
 
     This is for a tool's return schema only: durable operations type their recorded results with
     `extract_return_schema_type` itself, where a `ToolReturn` member of a union has to survive to round-trip.
     """
-    if ToolReturn in (annotation, get_origin(annotation)):
+    if annotation is Self:
+        # `TypeAdapter` rejects a `Self` wherever it is left.
+        return extract_return_schema_type(annotation, function)
+    if unwrap_tool_return and ToolReturn in (annotation, get_origin(annotation)):
+        # A `ToolReturn`'s own `T` is not unwrapped again, only its `Self` resolved.
         inner_type = extract_return_schema_type(annotation, function)
-        # A `Self` taken out of its `ToolReturn` needs resolving too: `TypeAdapter` rejects a bare one.
-        return extract_return_schema_type(inner_type, function) if inner_type is Self else inner_type
+        return _unwrap_nested_tool_returns(inner_type, function, expanding, unwrap_tool_return=False)
 
     if typing_objects.is_annotated(get_origin(annotation)) and (
-        (inner_type := _unwrap_nested_tool_returns(annotation.__origin__, function, expanding))
+        (
+            inner_type := _unwrap_nested_tool_returns(
+                annotation.__origin__, function, expanding, unwrap_tool_return=unwrap_tool_return
+            )
+        )
         is not annotation.__origin__
     ):
         return Annotated[(inner_type, *annotation.__metadata__)]
@@ -1306,18 +1320,19 @@ def _unwrap_nested_tool_returns(
         typing_objects.is_typealiastype(alias := get_origin(annotation) or annotation) and id(alias) not in expanding
     ):  # `expanding` stops a circular alias.
         value = _type_alias_value(annotation)
-        inner_type = _unwrap_nested_tool_returns(value, function, expanding | {id(alias)})
+        inner_type = _unwrap_nested_tool_returns(
+            value, function, expanding | {id(alias)}, unwrap_tool_return=unwrap_tool_return
+        )
         if inner_type is not value:
             return inner_type
     elif is_union_origin(get_origin(annotation)):
         members = get_args(annotation)
-        unwrapped = tuple(_unwrap_nested_tool_returns(member, function, expanding) for member in members)
+        unwrapped = tuple(
+            _unwrap_nested_tool_returns(member, function, expanding, unwrap_tool_return=unwrap_tool_return)
+            for member in members
+        )
         if unwrapped != members:
-            return Union[  # noqa: UP007
-                tuple(
-                    extract_return_schema_type(member, function) if member is Self else member for member in unwrapped
-                )
-            ]
+            return Union[unwrapped]  # noqa: UP007
     return annotation
 
 
