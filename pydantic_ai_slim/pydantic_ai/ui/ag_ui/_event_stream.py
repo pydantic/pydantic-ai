@@ -355,7 +355,7 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
     async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
         self._error = True
         if isinstance(error, ContentFilterError):
-            # Its text can hold the refused response and the provider's own wording, so `message` carries neither.
+            # `str(error)` can hold the refused response and the provider's own wording, so `message` carries neither.
             message = 'The response was stopped by a content filter.'
         else:
             message = str(error)

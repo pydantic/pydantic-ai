@@ -799,7 +799,7 @@ async def test_run_error_for_content_filter_omits_refused_response(
 
 
 async def test_run_error_for_content_filter_omits_its_message() -> None:
-    """A `ContentFilterError` raised by other code can hold provider text in its `message` alone."""
+    """A `ContentFilterError` raised by other code, with provider text in `message`, sends the fixed sentence."""
 
     async def stream(messages: list[ModelMessage], agent_info: AgentInfo) -> AsyncIterator[str]:
         yield 'partial'
