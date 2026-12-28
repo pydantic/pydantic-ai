@@ -1068,7 +1068,9 @@ jobs:
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be the critical-path floor of the all-extras cells --
       # the other install variants skip the suites at module level, for want of the engine packages.
-      # Its `lowest` leg proves the minimum `temporalio`/`dbos`/`prefect` bounds.
+      # Its `lowest` leg tests the lowest versions compatible with the full workspace resolution.
+      # The Harness Kubernetes extra requires protobuf 7, which raises the resolved
+      # `temporalio` version above the minimum declared by pydantic-ai-slim.
       - name: run tests
         shell: bash
         run: |
