@@ -4626,11 +4626,18 @@ async def test_google_aiohttp_error_response(
 
 
 @pytest.mark.parametrize('provider', ['anthropic', 'openai'])
-@pytest.mark.parametrize('api_key', ['abcdefgh 12', 'sk-abcdefgh1234 '], ids=['space-inside', 'trailing-space'])
-async def test_key_with_a_space_is_redacted(
+@pytest.mark.parametrize(
+    'api_key',
+    ['abcdefgh 12', 'sk-abcdefgh1234 ', 'proxy-SECRET\\KEY-1234'],
+    ids=['space-inside', 'trailing-space', 'backslash'],
+)
+async def test_key_with_a_space_or_backslash_is_redacted(
     allow_model_requests: None, provider: Literal['anthropic', 'openai'], api_key: str
 ):
-    """A key is redacted as the provider reads it: with a space inside it, and without one that trails it."""
+    """A key is redacted as the provider reads it: with a space inside it, and without one that trails it.
+
+    A message that renders a `dict` body shows a backslash escaped, and the key is redacted in that form too.
+    """
     client = _mock_client(_json(401, {'error': {'message': f'Incorrect API key: {api_key.strip()}', 'code': 401}}))
     if provider == 'anthropic':
         anthropic_client = AsyncAnthropic(
@@ -4642,5 +4649,5 @@ async def test_key_with_a_space_is_redacted(
     with pytest.raises(ModelAuthenticationError) as exc_info:
         await Agent(model).run('hello')
 
-    assert api_key.strip() not in exc_info.value.message
+    assert repr(api_key.strip())[1:-1] not in exc_info.value.message
     assert '[redacted]' in exc_info.value.message

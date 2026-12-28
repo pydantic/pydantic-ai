@@ -904,7 +904,10 @@ def test_model_errors_pickled_before_categories_unpickle_with_defaults(monkeypat
 
 
 def test_pickle_of_unredacted_error_keeps_message():
-    """An error with nothing redacted rebuilds its message from `body`, from earlier state or a round trip."""
+    """An error with nothing redacted rebuilds its message from `body`, from earlier state or a round trip.
+
+    This is a unit test — not a VCR test — because pickling an exception sends no provider request.
+    """
     error = ModelHTTPError(404, 'my-model', {'message': 'no such model'}, suggested_model_id='other', hint='A hint.')
     from_earlier_state = ModelHTTPError(404, 'my-model', {'message': 'no such model'})
     from_earlier_state.__setstate__(
