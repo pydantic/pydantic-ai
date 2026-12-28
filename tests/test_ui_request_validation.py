@@ -321,10 +321,10 @@ async def test_vercel_ai_part_without_a_type_is_validated_against_one_model(part
     assert {error['loc'][-2] for error in errors} == {'step-start' if 'key0' in part else 'text'}
 
 
-@pytest.mark.parametrize('content', ['hi', TextInputContent(type='text', text='hi')])
-def test_ag_ui_enqueued_messages_accept_message_instances(content: str | TextInputContent) -> None:
+@pytest.mark.parametrize('as_list', [False, True], ids=['text', 'content-list'])
+def test_ag_ui_enqueued_messages_accept_message_instances(as_list: bool) -> None:
     """A history built in Python can hold message instances in the activity."""
-    message = UserMessage(id='u', content=content if isinstance(content, str) else [content])
+    message = UserMessage(id='u', content=[TextInputContent(type='text', text='hi')] if as_list else 'hi')
     activity = ActivityMessage(id='a', activity_type='pydantic_ai_enqueued_messages', content={'messages': [message]})
 
     assert AGUIAdapter.load_messages([activity])
