@@ -168,6 +168,7 @@ def _wire(adapter: str, kwargs: object) -> tuple[object, list[str]]:
     return request.tool_choice, [tool.function.name for tool in request.tools]
 
 
+# Cohere has no 'auto' value: it leaves `tool_choice` out, which shows here as `'Ellipsis'`.
 EXPECTED = snapshot(
     {
         'groq-output_tool-True': ('required', ['final_result']),
@@ -203,6 +204,27 @@ EXPECTED = snapshot(
         'huggingface-output_tool-False': ('auto', ['final_result']),
         'huggingface-tool_or_output-True': ('required', ['a', 'final_result']),
         'huggingface-tool_or_output-False': ('auto', ['a', 'final_result']),
+        'groq-none-True': ({'type': 'function', 'function': {'name': 'final_result'}}, ['a', 'b', 'final_result']),
+        'huggingface-none-True': ({'function': {'name': 'final_result'}}, ['a', 'b', 'final_result']),
+        'mistral-none-True': ({'function': {'name': 'final_result'}, 'type': 'function'}, ['a', 'b', 'final_result']),
+        'cohere-none-True': ('REQUIRED', ['final_result']),
+        'google-none-True': (
+            {'function_calling_config': {'mode': 'ANY', 'allowed_function_names': ['final_result']}},
+            ['a', 'b', 'final_result'],
+        ),
+        'google-interactions-none-True': (
+            {'allowed_tools': {'mode': 'any', 'tools': ['final_result']}},
+            ['a', 'b', 'final_result'],
+        ),
+        'groq-none-False': ('auto', ['final_result']),
+        'huggingface-none-False': ('auto', ['final_result']),
+        'mistral-none-False': ('auto', ['final_result']),
+        'cohere-none-False': ('Ellipsis', ['final_result']),
+        'google-none-False': ({'function_calling_config': {'mode': 'VALIDATED'}}, ['final_result']),
+        'google-interactions-none-False': (
+            {'allowed_tools': {'mode': 'validated', 'tools': ['final_result']}},
+            ['a', 'b', 'final_result'],
+        ),
     }
 )
 
@@ -227,18 +249,23 @@ async def _send(
 @pytest.mark.parametrize('adapter', ADAPTERS, ids=lambda adapter: adapter.id)
 @pytest.mark.parametrize('supports_forcing', [True, False])
 @pytest.mark.parametrize(
-    'choice', ['output_tool', 'tool_or_output'], ids=['output_tool_forcing', 'tool_or_output_forcing']
+    'choice',
+    ['output_tool', 'tool_or_output', 'none'],
+    ids=['output_tool_forcing', 'tool_or_output_forcing', 'single_tool_forcing'],
 )
 async def test_resolved_forcing_follows_profile(
     allow_model_requests: None,
     monkeypatch: pytest.MonkeyPatch,
     adapter: Adapter,
     supports_forcing: bool,
-    choice: Literal['output_tool', 'tool_or_output'],
+    choice: Literal['output_tool', 'tool_or_output', 'none'],
 ):
     """A forced choice Pydantic AI resolved itself is sent unforced, still restricted to the chosen tools."""
     if choice == 'output_tool':
         settings, params = ModelSettings(), OUTPUT_TOOL_ONLY
+    elif choice == 'none':
+        # Disabling function tools leaves the one output tool, which is forced by name.
+        settings, params = ModelSettings(tool_choice='none'), FUNCTION_AND_OUTPUT_TOOLS
     else:
         settings, params = ModelSettings(tool_choice=ToolOrOutput(function_tools=['a'])), FUNCTION_AND_OUTPUT_TOOLS
 
