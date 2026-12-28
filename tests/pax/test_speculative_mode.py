@@ -61,6 +61,7 @@ from pydantic_ai_harness.compaction import ResetNoticePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.timers import Timers
@@ -512,6 +513,7 @@ async def run_pathlib_probe(
     *,
     toolsets: Sequence[AbstractToolset[object]] = (),
     snippet: str = PATHLIB_SNIPPET,
+    workspace: AbstractCapability[object] | None = None,
 ) -> tuple[list[object], list[str | None], str]:
     """Run a `pathlib` snippet in code mode and return `(tool_returns, instructions, file_text)`."""
     secret = tmp_path.resolve() / '.env'
@@ -532,7 +534,7 @@ async def run_pathlib_probe(
 
     await Agent(
         streamed(respond),
-        capabilities=[*capabilities, LocalWorkspace(tmp_path)],
+        capabilities=[*capabilities, workspace or LocalWorkspace(tmp_path)],
         toolsets=toolsets,
     ).run('go')
     return returned, instructions, secret.read_text()
@@ -717,26 +719,26 @@ class TestWorkspaceMount:
         assert secret.read_text() == ('original' if kept else 'overwritten')
 
     async def test_read_only_workspace_is_mounted_read_only(self, tmp_path: Path) -> None:
-        secret = tmp_path.resolve() / '.env'
-        secret.write_text('original')
-        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
-        returned: list[object] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returned.extend(
-                part.content
-                for message in messages
-                for part in message.parts
-                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
-            )
-            return ModelResponse(parts=[next(calls, TextPart('done'))])
-
+        """Not a VCR test: the mount and the guidance are decided locally, whatever a provider answers."""
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
-        workspace = LocalWorkspace(tmp_path, read_only=True)
-        await Agent(streamed(respond), capabilities=[file_system, *sandbox, workspace]).run('go')
-        assert returned == ['original PermissionError']
-        assert secret.read_text() == 'original'
+
+        returned, instructions, text = await run_pathlib_probe(
+            tmp_path, [file_system, *sandbox], workspace=LocalWorkspace(tmp_path, read_only=True)
+        )
+
+        assert (returned, text) == (['original PermissionError'], 'original')
+        assert 'mounted read-only at its real absolute path' in (instructions[0] or '')
+
+    async def test_plan_mode_is_described_as_a_read_only_mount(self, tmp_path: Path) -> None:
+        """Not a VCR test: the mount and the guidance are decided locally, whatever a provider answers."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+
+        returned, instructions, text = await run_pathlib_probe(tmp_path, [file_system, PlanMode[object](), *sandbox])
+
+        assert (returned, text) == (['original PermissionError'], 'original')
+        assert 'mounted read-only at its real absolute path' in (instructions[0] or '')
 
     @pytest.mark.parametrize(('mode', 'seen'), [('read-only', 'original PermissionError'), ('auto', 'original')])
     async def test_read_only_permissions_mount_read_only(self, tmp_path: Path, mode: PermissionMode, seen: str) -> None:
