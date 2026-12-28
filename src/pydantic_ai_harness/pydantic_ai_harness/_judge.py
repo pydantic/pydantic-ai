@@ -26,7 +26,7 @@ from pydantic_ai.messages import CapabilityPart, CompactionPart, ModelMessage, T
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message
-from pydantic_ai_harness._run_capability import recording_context
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._usage import claimed_request
 from pydantic_ai_harness.compaction._shared import describe_harness_data
 
@@ -161,7 +161,7 @@ def judge_span(
         if ctx.trace_include_content
         else None
     )
-    return recording_context(ctx, capability).instrumentation.open_span(
+    return recording_ctx(ctx, capability).instrumentation.open_span(
         name,
         attributes={'gen_ai.tool.name': call.tool_name, 'gen_ai.tool.call.id': call.tool_call_id},
         content=content,

@@ -203,7 +203,6 @@ from opentelemetry import trace
 from opentelemetry.trace import NoOpTracer
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -222,7 +221,7 @@ from pydantic_ai_harness._browser_egress import (
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
-from pydantic_ai_harness._run_capability import unwrap
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
@@ -1012,15 +1011,9 @@ def _traced_calling_ctx() -> tuple[RunContext[Any] | None, bool]:
         return None, ctx.trace_include_content
     if isinstance(tracer, NoOpTracer):
         return None, True
-    if isinstance(ctx, DurableRunContext):
-        return ctx, ctx.trace_include_content  # Records without a capability, as it carries none.
-    tool_def = ctx.tools.get(ctx.tool_name or '')
-    owner = ctx.capabilities.get(tool_def.capability_id or '') if tool_def is not None else None
-    if owner is None or unwrap(owner).telemetry_namespace != 'playwright':
-        # A toolset used directly, or contributed by another capability such as `Toolset`, records for a stand-in
-        # in the `playwright` namespace, as its keys are outside any other capability's.
-        ctx = ctx._attributed_to(_STANDALONE_BROWSER)  # pyright: ignore[reportPrivateUsage]
-    return ctx, ctx.trace_include_content
+    # A toolset used directly, or contributed by another capability such as `Toolset`, records for the stand-in, as
+    # its keys are outside any other capability's namespace.
+    return recording_ctx(ctx, _STANDALONE_BROWSER), ctx.trace_include_content
 
 
 _ABORTED_FAILURE = 'net::ERR_FAILED'

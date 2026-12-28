@@ -1,4 +1,4 @@
-"""Recording the spans of a harness toolset that is registered without its capability."""
+"""Recording spans for a harness capability when the context isn't its own."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ def recording_ctx(ctx: RunContext[AgentDepsT], stand_in: AbstractCapability[Any]
 
     A toolset contributed by its own capability keeps that capability's context. One registered directly in
     `Agent(toolsets=[...])`, through another capability such as `Toolset(...)`, or called outside a run records for
-    `stand_in`, a capability with the same `telemetry_namespace`. A durable unit's context records without a
-    capability already.
+    `stand_in`, a capability with the same `telemetry_namespace`. So does a capability's hook that another capability
+    delegates to with its own context, for which `stand_in` is the capability itself. A durable unit's context
+    records without a capability already.
     """
     if isinstance(ctx, DurableRunContext):
         return ctx
