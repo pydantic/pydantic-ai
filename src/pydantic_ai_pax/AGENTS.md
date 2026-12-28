@@ -698,6 +698,9 @@ double-click (a word) or triple-click (a line) selects painted cells in `PromptS
 and its release copies them through `text_clipboard.copy_text`. Do not drop the drag modes
 (`?1002h`) or copy-out breaks. Words, lines, and copies join rows only where
 `TranscriptView.joins` says a row wraps on; rows Rich wrapped are separate lines.
+Fenced code in an answer stays unwrapped in its `MarkdownBlock`, each line marked `CODE`. On the alternate screen
+a block wider than the panel pans under a scrollbar (`ui/prompt/code_pan.py`); inline, where Pax gets no mouse
+reports, it wraps. Only painting clips a line, so never store or copy the clipped cells.
 
 Resize rebuilds from `TranscriptBuffer`, not guessed row coordinates or cursor
 reports. Never send erase-scrollback (CSI 3 J). Preserve the draft and scroll

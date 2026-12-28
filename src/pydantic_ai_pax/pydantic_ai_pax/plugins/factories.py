@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
+from pydantic_ai._utils import get_signature
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CAPABILITY_EVENT_TYPES, CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES
@@ -258,7 +259,7 @@ def build(module: ModuleType, declaration: PluginSettings, host: PluginHost[Deps
     if isinstance(target, type) and issubclass(target, AbstractCapability):
         capability_type: type[AbstractCapability[DepsT]] = target  # pyright: ignore[reportUnknownVariableType]
         try:
-            inspect.signature(capability_type).bind(**declaration.settings)
+            get_signature(capability_type).bind(**declaration.settings)
         except TypeError as exc:
             raise CapabilitySettingsError(f'{declaration.factory} does not take these settings: {exc}') from None
         except ValueError:  # No signature to check against, so the constructor decides.

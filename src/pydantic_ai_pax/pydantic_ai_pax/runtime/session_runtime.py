@@ -163,6 +163,7 @@ from pydantic_ai_pax.runtime.session import (
     shell_line_workspace,
     shell_line_workspace_name,
     supplies_workspace,
+    unavailable_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
     wrapped_shell_line_workspace,
@@ -2698,10 +2699,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text, batch=batch)
 
-    def shell_workspace_label(self) -> tuple[str, bool]:
-        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing."""
+    def shell_workspace_label(self) -> tuple[str, bool | None]:
+        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing.
+
+        `is_local` is `None` when `_shell_line` would refuse the line.
+        """
         run_level = (*self.plugins, *self.loader.run_capabilities())
         configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        if (ref := unavailable_workspace(configured, self.session.messages)) is not None:
+            return f'the {ref.provider!r} workspace', None
         folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
         if name := shell_line_workspace_name(
             configured,
@@ -2800,6 +2806,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
+            if (ref := unavailable_workspace(configured, session.messages)) is not None:
+                raise UserError(
+                    f"This conversation's commands run in its {ref.provider!r} workspace, which isn't available here. "
+                    'Nothing ran.'
+                )
             if place is None:
                 place = await to_thread.run_sync(
                     partial(
@@ -3744,7 +3755,8 @@ async def _run_prompt(
                     status.context_estimated = False
                     break
             if not renderer.rendered_text or not isinstance(result.output, str):
-                console.print(str(result.output), markup=False)
+                output = str(result.output).replace('\r\n', '\n')
+                console.print(terminal_plain_text(output), markup=False)
                 console.print()
             return TurnEnd(
                 text=turn_text if turn_text is not None else (text or ''), outcome='completed', result=result
@@ -3768,7 +3780,8 @@ async def _run_prompt(
                 )
                 console.print()
                 return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
-            console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            message = terminal_plain_text(error_message(exc).replace('\r\n', '\n'))
+            console.print(f'{type(exc).__name__}: {message}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
                 style=theme.color(theme.MUTED),

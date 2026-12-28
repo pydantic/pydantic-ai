@@ -670,7 +670,7 @@ Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
 of version control.
 
-Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to any Git or `gh` command Pax runs itself (behind `/diffs`, `/commit`, `/push`, and `/pr`, the web Changes panel, `--worktree` and `/worktrees`, sandbox seeding, plugin installs, its GitHub sign-in reads, and its session and file listings), with the repository hooks and filters they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. The filter goes by name, so `GOOGLE_APPLICATION_CREDENTIALS` is withheld too. To set `GH_CONFIG_DIR`, or a `GIT_*` variable that Pax doesn't set itself, for these Git and `gh` commands, export it before starting Pax instead of putting it in a `.env`. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
 
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
@@ -1921,13 +1921,14 @@ marker in the theme's accent colour, and wrapped or multiline text is indented t
 match. Typing `!` at the start switches the composer into shell mode. The marker
 becomes `!` (`!!` for a command that takes the terminal), and the marker and the
 rules around the draft take the theme's shell colour. The rule below the draft
-says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
-cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
-leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
-for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
-lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
-is still submitted and saved in input history. Move the cursor inside a folded
-paste to reveal it for editing; recalled history shows the full text.
+says where the line runs, or that its workspace is not available and nothing
+runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the cursor keys stop at
+the hidden `!`, so only Backspace at the start of the draft leaves shell mode,
+and Enter on a bare `!` or `!!` still sends it as a prompt. It grows for wrapped
+or pasted text, not to fill the terminal. Text pastes of five or more lines, or
+at least 1,000 characters, display as `[paste N lines]`. The full text is still
+submitted and saved in input history. Move the cursor inside a folded paste to
+reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
@@ -1988,6 +1989,10 @@ wrapped counts as one, and its copy has no line break where it wrapped. Dragging
 double- or triple-click extends the selection by words or lines. Releasing the button
 copies the selection to the clipboard and the footer says so. A click on a URL opens it,
 and a double-click on one selects instead of opening it again.
+A code block in an answer that is wider than the panel keeps its lines whole and gets a scrollbar under it.
+Pan it with a sideways wheel or trackpad swipe, or Shift and the wheel, over the block, or click the
+scrollbar's arrows or track or drag its thumb. `…` at an edge marks hidden code. A drag or triple-click that reaches an edge
+of the block copies the code hidden past it too; a double-click copies the rest of the word the edge cuts. Before the session moves to this panel, code wraps.
 Locally Pax copies with `pbcopy` on macOS, PowerShell on Windows, and `wl-copy`,
 `xclip`, or `xsel` on Linux. Over SSH, or without one of those, it asks the
 terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
@@ -2445,7 +2450,10 @@ none of a run's hooks. A line never creates an environment: a sandbox that your 
 `!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
 of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
 capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
-another workspace capability is registered after the function.
+another workspace capability is registered after the function. The exception is a conversation that last worked off
+this machine, in a workspace Pax has no plugin or capability to open it with: a sandbox conversation resumed without
+the `workspace` plugin, say, or one whose workspace only a capability function supplies. It refuses `!` lines and
+saves nothing.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
@@ -3036,7 +3044,8 @@ empty sandbox. A state Monty cannot load starts a fresh sandbox, and a state ove
 
 The sandbox's `pathlib` only reaches what the file tools may reach. `pathlib`
 calls on a mount skip the `FileSystem` checks, so Pax mounts the workspace's
-working directory at its real path only when a mount can enforce the same limits.
+working directory only when a mount can enforce the same limits. The mount is at the directory's real
+path, or at `/workspace` on Windows, where the file and shell tools still take Windows paths.
 A plugin that supplies a sandbox workspace gets no mount: the host directory is
 not the filesystem the file tools act on there.
 
@@ -3196,7 +3205,8 @@ before.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
-picker) in full above it. A call held in a session the terminal does not show waits until the terminal
+picker) in full above it. The card shows unprintable characters as escapes, such as `\x1b`, as do the transcript and
+the Monty panel while the call runs or waits; the call itself is unchanged. A call held in a session the terminal does not show waits until the terminal
 shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
 instead: F2 (configurable in `/input`) focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
@@ -4874,7 +4884,7 @@ included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
 uploads, so the token travels base64-encoded inside a command to the pod. An `agent37` instance's backend likewise
-has no file API, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
+writes files through commands, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
 URL; anyone who can read those requests can read it too.
 On Windows, `/workspace` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
 `kubectl.exe`: move it out, or start Pax from another folder.
@@ -5377,7 +5387,9 @@ and project trust. A server's `authority` setting lowers how much the model trus
 a project file's servers never get more than their folder's trust allows, see
 [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted). `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
-the servers and runs the same form and subcommands in the page.
+the servers and runs the same form and subcommands in the page. Its review of
+project MCP files shows unprintable characters as escapes, such as `\x1b`; the
+files are unchanged.
 
 ### Desktop notifications
 
