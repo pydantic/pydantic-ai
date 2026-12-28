@@ -395,6 +395,40 @@ async def test_evaluate_decorator_default_target_without_name(task: Callable[[in
     assert targets == [expected_target]
 
 
+def _scale(x: int, region: str) -> int:
+    return x * 2
+
+
+@dataclass
+class _Regional:
+    region: str
+
+    def __call__(self, x: int) -> int:
+        return x * 2
+
+
+@needs_logfire
+@pytest.mark.parametrize(
+    'task,expected_span_name',
+    [
+        pytest.param(functools.partial(_scale, region='eu'), 'Calling _scale', id='partial'),
+        pytest.param(_Regional(region='eu'), 'Calling _Regional.__call__', id='callable-dataclass'),
+    ],
+)
+async def test_evaluate_decorator_span_name_from_default_target(
+    capfire: CaptureLogfire, task: Callable[[int], int], expected_span_name: str
+):
+    """Not a VCR test: it checks the telemetry this process emits, and no provider request is made."""
+    config = OnlineEvalConfig(emit_otel_events=False)
+
+    config.evaluate(AlwaysTrue())(task)(21)
+    await wait_for_evaluations()
+
+    span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
+    assert expected_span_name in span_names, span_names
+    assert not any('eu' in name.split("'") for name in span_names), span_names
+
+
 @needs_logfire
 @pytest.mark.parametrize(
     'name_attributes,expected_name,expected_repr_calls',
