@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import pytest
 from pydantic import JsonValue, TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 from pydantic_ai.durable_exec._streamed_response import dump_streamed_response, load_streamed_response
 from pydantic_ai.messages import ModelResponse, ModelResponsePart, TextPart, ThinkingPart, ToolCallPart
@@ -102,6 +103,8 @@ def test_an_older_record_keeps_what_validates():
 def test_a_serializer_warning_raised_as_an_error_keeps_the_rest():
     """With warnings turned into errors, as in this suite, writing the response raises, and it still crosses."""
     response = _response([TextPart('kept')], usage=RequestUsage(input_tokens=1.5))
+    with pytest.raises(PydanticSerializationError):
+        TypeAdapter(ModelResponse).dump_python(response, mode='json')
 
     loaded = load_streamed_response(dump_streamed_response(response))
 
