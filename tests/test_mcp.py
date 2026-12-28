@@ -809,6 +809,10 @@ class _ReturnDefaulted(BaseModel):
     result: int = 0
 
 
+class _ReturnClosed(BaseModel, extra='forbid'):
+    result: int = 0
+
+
 class _ReturnExtra(BaseModel, extra='allow'):
     result: int
 
@@ -2988,6 +2992,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         def defaulted() -> _ReturnDefaulted:
             return _ReturnDefaulted()
 
+        @server.tool()
+        def closed() -> _ReturnClosed:
+            return _ReturnClosed()
+
         toolset = MCPToolset(server)
         async with toolset:
             listed = {tool.name: tool.output_schema for tool in await toolset.list_tools()}
@@ -3000,6 +3008,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
                 'numbers': [1],
                 'pairs': [{'first': {'name': 'a'}, 'second': {'name': 'b'}}],
                 'defaulted': 0,
+                'closed': 0,
             }
         )
         for name, tool in tools.items():

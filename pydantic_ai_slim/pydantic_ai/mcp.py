@@ -2930,7 +2930,8 @@ def _call_return_schema(output_schema: dict[str, Any]) -> dict[str, Any]:
     """The schema of what a call returns, given the tool's `outputSchema`.
 
     The wrapper stays when the result may carry other keys, which the call side doesn't unwrap, and when dropping
-    it would leave a `$ref` pointing into it.
+    it would leave a `$ref` pointing into it. A schema without `additionalProperties` counts as allowing no other
+    keys, as FastMCP and the MCP SDK publish their wrappers that way.
     """
     properties = output_schema.get('properties')
     if not (
