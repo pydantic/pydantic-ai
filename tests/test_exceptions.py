@@ -353,29 +353,64 @@ def test_exceptions_pickle_round_trip(exc_factory: Callable[[], Exception], chec
         assert getattr(restored, attr) == expected
 
 
+def _cached_response() -> ModelResponse:
+    return ModelResponse(parts=[TextPart('cached')], model_name='cache')
+
+
+class _NoArgumentModelSkip(SkipModelRequest):
+    def __init__(self):
+        super().__init__(_cached_response())
+
+
+class _KeywordModelSkip(SkipModelRequest):
+    def __init__(self, *, reason: str = 'default'):
+        self.reason = reason
+        super().__init__(_cached_response())
+
+
+class _NoArgumentValidationSkip(SkipToolValidation):
+    def __init__(self):
+        super().__init__({'query': 'cached'})
+
+
+class _KeywordValidationSkip(SkipToolValidation):
+    def __init__(self, *, reason: str = 'default'):
+        self.reason = reason
+        super().__init__({'query': 'cached'})
+
+
+class _NoArgumentExecutionSkip(SkipToolExecution):
+    def __init__(self):
+        super().__init__('blocked')
+
+
+class _KeywordExecutionSkip(SkipToolExecution):
+    def __init__(self, *, reason: str = 'default'):
+        self.reason = reason
+        super().__init__('blocked')
+
+
 @pytest.mark.parametrize(
-    'make_error,attr',
+    'make_error',
     [
-        pytest.param(
-            lambda: SkipModelRequest(ModelResponse(parts=[TextPart('cached')], model_name='cache')),
-            'response',
-            id='SkipModelRequest',
-        ),
-        pytest.param(
-            lambda: SkipToolValidation({'query': {'terms': ['a', 'b'], 'limit': 2}}),
-            'validated_args',
-            id='SkipToolValidation',
-        ),
+        pytest.param(lambda: SkipModelRequest(_cached_response()), id='SkipModelRequest'),
+        pytest.param(_NoArgumentModelSkip, id='SkipModelRequest-no-argument-subclass'),
+        pytest.param(lambda: _KeywordModelSkip(reason='custom'), id='SkipModelRequest-keyword-subclass'),
+        pytest.param(lambda: SkipToolValidation({'query': {'terms': ['a', 'b'], 'limit': 2}}), id='SkipToolValidation'),
+        pytest.param(_NoArgumentValidationSkip, id='SkipToolValidation-no-argument-subclass'),
+        pytest.param(lambda: _KeywordValidationSkip(reason='custom'), id='SkipToolValidation-keyword-subclass'),
         pytest.param(
             lambda: SkipToolExecution(ToolReturn({'rows': [1, 2]}, metadata={'source': 'cache'})),
-            'result',
             id='SkipToolExecution',
         ),
+        pytest.param(_NoArgumentExecutionSkip, id='SkipToolExecution-no-argument-subclass'),
+        pytest.param(lambda: _KeywordExecutionSkip(reason='custom'), id='SkipToolExecution-keyword-subclass'),
     ],
 )
-def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception], attr: str):
+def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception]):
     """Durable engines pickle what a hook raised, so a recovered run must get the same payload back.
 
+    A subclass may have its own constructor, so it has to be rebuilt without calling one.
     Unlike `test_exceptions_pickle_round_trip`, this also covers `copy` and pins `args` and `__notes__`.
     No model request is involved, so no cassette applies.
     """
@@ -384,10 +419,9 @@ def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception],
 
     for restored in (copy(exc), pickle.loads(pickle.dumps(exc))):
         assert type(restored) is type(exc)
-        assert getattr(restored, attr) == getattr(exc, attr)
+        assert vars(restored) == vars(exc)
         assert restored.args == exc.args
         assert str(restored) == str(exc)
-        assert restored.__notes__ == ['added by a hook']
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,7 @@
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, cast
@@ -228,6 +228,18 @@ class ApprovalRequired(Exception):
         return self.__class__, (self.metadata,)
 
 
+def _new_without_init(cls: type[BaseException], *args: object) -> BaseException:
+    # Pickles refer to this function by name, so renaming or moving it breaks loading them.
+    return cls.__new__(cls, *args)
+
+
+def _reduce_without_init(
+    self: BaseException,
+) -> tuple[Callable[..., BaseException], tuple[object, ...], dict[str, object]]:
+    """Rebuild an exception without calling `__init__`, whose signature a subclass may have changed."""
+    return _new_without_init, (self.__class__, *self.args), self.__dict__
+
+
 class SkipModelRequest(Exception):
     """Exception to raise in before/wrap model request hooks to skip the model call.
 
@@ -244,8 +256,7 @@ class SkipModelRequest(Exception):
         self.response = response
         super().__init__()
 
-    def __reduce__(self) -> tuple[type, tuple[ModelResponse], dict[str, Any]]:
-        return self.__class__, (self.response,), self.__dict__
+    __reduce__ = _reduce_without_init
 
 
 class RetryModelRequest(Exception):
@@ -312,8 +323,7 @@ class SkipToolValidation(Exception):
         self.validated_args = validated_args
         super().__init__()
 
-    def __reduce__(self) -> tuple[type, tuple[dict[str, Any]], dict[str, Any]]:
-        return self.__class__, (self.validated_args,), self.__dict__
+    __reduce__ = _reduce_without_init
 
 
 class SkipToolExecution(Exception):
@@ -328,8 +338,7 @@ class SkipToolExecution(Exception):
         self.result = result
         super().__init__()
 
-    def __reduce__(self) -> tuple[type, tuple[Any], dict[str, Any]]:
-        return self.__class__, (self.result,), self.__dict__
+    __reduce__ = _reduce_without_init
 
 
 class UserError(RuntimeError):
