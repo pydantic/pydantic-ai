@@ -63,7 +63,7 @@ def map_api_errors(
     """
 
     def redact(error: ModelAPIError, headers: Mapping[str, str]) -> ModelAPIError:
-        return _model_errors.redact_credentials(error, headers, client.api_key if client else None)
+        return _model_errors.redact_credentials(error, headers, api_key=client.api_key if client else None)
 
     try:
         yield

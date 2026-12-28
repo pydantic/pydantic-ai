@@ -45,6 +45,15 @@ HTTPErrorCategory = type[
 
 _OVERLOADED_PHRASES = ('overloaded', 'over capacity')
 
+# The headers that can hold the configured API key. `credential_header_names` in `_request_settings.py` answers another
+# question: which `extra_headers` names look like a credential.
+_API_KEY_HEADERS = frozenset(
+    {'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'x-goog-api-key', 'cf-aig-authorization'}
+)
+_SCHEME_HEADERS = frozenset({'authorization', 'proxy-authorization', 'cf-aig-authorization'})
+# Shorter keys are placeholders, like `'ollama'`, which would match ordinary words in a message.
+_MIN_REDACTED_KEY_LENGTH = 8
+
 
 def says_overloaded(*texts: object) -> bool:
     """Whether any of a provider's error code, type or message says it's overloaded, e.g. `'overloaded_error'`."""
@@ -178,7 +187,7 @@ def openai_compatible_category(
 
 
 def redact_credentials(
-    error: _ModelErrorT, request_headers: Mapping[str, str], api_key: str | None = None
+    error: _ModelErrorT, request_headers: Mapping[str, str], *, api_key: str | None = None
 ) -> _ModelErrorT:
     """Replace the request's credentials in `error.message` with `[redacted]`, where the provider echoed them.
 
@@ -187,21 +196,16 @@ def redact_credentials(
     are replaced, so a message holding none of them is unchanged. `body` and the chained exceptions keep the
     provider's response as it was.
     """
-    credential_headers = frozenset(
-        {'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'x-goog-api-key', 'cf-aig-authorization'}
-    )
-    # Shorter keys are placeholders, like `'ollama'`, which would match ordinary words in a message.
-    min_length = 8
     # Each key, with the text it was sent as, which may put an authentication scheme before it.
     credentials = [(api_key.strip(), api_key)] if api_key else []
     for name, value in request_headers.items():
-        if name.lower() in credential_headers:
+        if name.lower() in _API_KEY_HEADERS:
             key = value.strip()
-            if name.lower() in {'authorization', 'proxy-authorization', 'cf-aig-authorization'}:
+            if name.lower() in _SCHEME_HEADERS:
                 scheme, _, token = value.partition(' ')
                 key = token.strip() or scheme
             credentials.append((key, value))
-    secrets = {secret for key, sent in credentials if len(key) >= min_length for secret in (key, sent)}
+    secrets = {secret for key, sent in credentials if len(key) >= _MIN_REDACTED_KEY_LENGTH for secret in (key, sent)}
     # A message that renders a `dict` body holds each value as its `repr`.
     secrets |= {repr(secret)[1:-1] for secret in secrets}
     message = error.message
