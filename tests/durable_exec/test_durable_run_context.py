@@ -2118,6 +2118,11 @@ class TextOrBytesSecret(BaseModel):
     token: Secret[str | bytes]
 
 
+class LabelledTextOrBytesSecret(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    token: Secret[Annotated[str, Tag('a')] | Annotated[bytes, Tag('b')]]
+
+
 class OwnSchema(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: StrippedSecret
@@ -2137,6 +2142,10 @@ def secret_subclass_with_a_text_schema(cfg: TextSubclass) -> str:
 
 
 def secret_of_text_or_bytes(mixed: TextOrBytesSecret) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_secret_of_text_or_bytes(mixed: LabelledTextOrBytesSecret) -> str:
     return 'ok'  # pragma: no cover
 
 
@@ -2219,6 +2228,12 @@ SHARED_KEY = SecretBytes(b'text')
             {'mixed': {'token': Secret(b'text')}},
             {'mixed': {'token': b'text'}},
             id='secret-of-text-or-bytes',
+        ),
+        pytest.param(
+            labelled_secret_of_text_or_bytes,
+            {'mixed': {'token': Secret(b'text')}},
+            {'mixed': {'token': b'text'}},
+            id='labelled-secret-of-text-or-bytes',
         ),
         pytest.param(
             secret_subclass_with_its_own_schema,
@@ -2447,6 +2462,36 @@ async def test_dump_json_function_args_encodes_secret_bytes_of_a_labelled_union(
     assert dumped == {'keys': {'tagged': sent, 'discriminated': sent}}
     shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
     params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class BesideLabelled(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    token: Secret[Annotated[str, Tag('a')] | Annotated[int, Tag('b')]]
+    key: SecretBytes
+
+
+def use_beside_labelled(keys: BesideLabelled) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('token', ['t', 1])
+async def test_dump_json_function_args_encodes_secret_bytes_beside_a_labelled_secret_without_bytes(token: str | int):
+    """A `Secret` over a labelled union without bytes doesn't keep the bytes beside it from getting their mode.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([use_beside_labelled])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['use_beside_labelled']
+    validated = tool.args_validator.validate_python({'keys': {'token': Secret(token), 'key': b'text'}})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'keys': {'token': token, 'key': 'dGV4dA=='}}
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('use_beside_labelled', tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert _revealed(revalidated) == _revealed(validated)
 
