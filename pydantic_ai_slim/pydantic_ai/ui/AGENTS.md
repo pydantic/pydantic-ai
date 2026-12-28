@@ -1,6 +1,6 @@
 # UI Adapters
 
-Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md`, `tests/ui_roundtrip/`, and `test_ui.py`, `test_ag_ui.py`, `test_vercel_ai.py`, `test_ui_web.py` and `test_ui_tool_visibility.py` in `tests/`.
+Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md`, `tests/ui_roundtrip/`, and `test_ui.py`, `test_ag_ui.py`, `test_vercel_ai.py`, `test_ui_web.py`, `test_ui_tool_visibility.py` and `test_ui_request_validation.py` in `tests/`.
 
 Other guides own the neighbouring code. Read the one that matches the change:
 
@@ -230,6 +230,7 @@ Bugs cluster in these classes, and some of those listed are still open. A PR in 
 - Approvals: `test_server_message_history_rejects_an_approval_for_a_call_not_pending` in `tests/test_ag_ui.py` and `tests/test_vercel_ai.py`, `tests/test_ag_ui.py::test_resume_conflicting_answers_for_one_interrupt_fail_the_whole_run`, `tests/test_vercel_ai.py::test_server_history_conflicting_answers_for_one_tool_call_fail_the_request`, `::test_tool_approval_rejects_coercible_approved`.
 - AG-UI versions: `tests/test_ag_ui.py::test_client_protocol_version_decides_1_0_outcomes`, the `test_build_run_input_skips_unknown_*` and `test_retired_binary_part_*` tests, and CI's `test-lowest-versions` job for the 0.1.10 floor.
 - Stream lifecycle: `test_event_stream_*` and `test_run_stream_close_*` in `tests/test_ui.py`, `test_on_complete_run_error_ends_stream` and `test_agent_multiple_responses_use_distinct_parent_message_ids` in `tests/test_ag_ui.py`.
+- Invalid request bodies: `tests/test_ui_request_validation.py`, whose `test_every_list_a_client_sends_fails_fast` walks both request schemas.
 - Tool visibility, both protocols: `tests/test_ui_tool_visibility.py`.
 - Web chat UI: the `test_host_validation_*` tests and `test_chat_rejects_non_json_content_type` in `tests/test_ui_web.py`.
 

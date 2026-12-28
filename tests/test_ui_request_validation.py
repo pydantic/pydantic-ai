@@ -6,6 +6,7 @@ Not VCR tests: request validation makes no model request.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from typing import NotRequired
 
 import pytest
@@ -14,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent
+from pydantic_ai._utils import is_list, is_str_dict
 from pydantic_ai.models.test import TestModel
 
 from .conftest import try_import
@@ -23,7 +25,9 @@ with try_import() as imports_successful:
     from starlette.requests import Request
 
     from pydantic_ai.ui.ag_ui import AGUIAdapter
+    from pydantic_ai.ui.ag_ui._fail_fast import _FailFastRunAgentInput  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+    from pydantic_ai.ui.vercel_ai._adapter import request_data_ta
     from pydantic_ai.ui.vercel_ai.request_types import TextUIPart, UIMessage
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='ag-ui-protocol or starlette not installed')
@@ -79,6 +83,30 @@ async def test_ag_ui_reports_the_first_invalid_item_of_a_list(body: bytes) -> No
 
     assert status == 422
     assert len(errors) == 1
+
+
+def lists(schema: object) -> Iterator[dict[str, object]]:
+    if is_str_dict(schema):
+        if schema.get('type') == 'list':
+            yield schema
+        for value in schema.values():
+            yield from lists(value)
+    elif is_list(schema):
+        for value in schema:
+            yield from lists(value)
+
+
+@pytest.mark.parametrize('adapter', ['ag-ui', 'vercel-ai'])
+def test_every_list_a_client_sends_fails_fast(adapter: str) -> None:
+    """A list without `fail_fast` costs one error per invalid item."""
+    if adapter == 'ag-ui':
+        schema = _FailFastRunAgentInput.__pydantic_core_schema__
+    else:
+        schema = request_data_ta.core_schema
+    found = list(lists(schema))
+
+    assert found
+    assert [item for item in found if not item.get('fail_fast')] == []
 
 
 async def test_ag_ui_reports_the_first_invalid_content_item() -> None:

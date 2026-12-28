@@ -452,7 +452,7 @@ UIMessagePart = (
 """Union of all message part types."""
 
 
-def _implied_tool_state(part: dict[str, Any]) -> str:
+def _implied_tool_state(part: dict[str, object]) -> str:
     """The state of a tool part that leaves `state` out, which its other fields decide."""
     if 'errorText' in part or 'error_text' in part:
         return 'output-error'
