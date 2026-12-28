@@ -7,12 +7,11 @@ and inspect the exact tools and history the agent offers on each step, before pr
 from __future__ import annotations
 
 import pickle
-import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Self, TypeVar
 
-import anyio
 import pydantic
 import pydantic_core
 import pytest
@@ -50,6 +49,8 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
+    AgentStreamEvent,
+    CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     CompactionPart,
     InstructionDeltaPart,
@@ -59,9 +60,11 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    ModelResponseRejectedEvent,
     StatePart,
     SystemPromptPart,
     TextPart,
+    ToolAvailabilityDeltaEvent,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
@@ -70,7 +73,12 @@ from pydantic_ai.messages import (
     _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
-from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
+from pydantic_ai.models import (
+    TOOL_REMOVAL_ANNOUNCEMENT,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import PendingModelResponse
@@ -2099,9 +2107,12 @@ async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed
 async def test_a_retry_after_a_failed_request_applies_an_unload_queued_by_a_timed_out_tool(
     drive: Callable[[Agent[object], list[ModelMessage]], Awaitable[list[ModelMessage]]],
 ) -> None:
-    """An unload that lands while a failed request is being recovered applies to its retry, and to a retry after that."""
+    """An unload that lands while a failed request is being recovered applies to its retry, and to a retry after that.
+
+    The tool hands out its context, which queues the unload from the error hook as a tool that outlived its step would.
+    """
     requests: list[tuple[list[WebSearchTool], float | None]] = []
-    failing, unloaded = threading.Event(), threading.Event()
+    tool_contexts: list[RunContext[object]] = []
 
     def record(info: AgentInfo) -> int:
         requests.append(
@@ -2128,11 +2139,10 @@ async def test_a_retry_after_a_failed_request_applies_an_unload_queued_by_a_time
     hooks = Hooks[object]()
 
     @hooks.on.model_request_error
-    async def wait_for_unload_and_retry(
+    async def unload_and_retry(
         ctx: RunContext[object], *, request_context: ModelRequestContext, error: Exception
     ) -> ModelResponse:
-        failing.set()
-        await anyio.to_thread.run_sync(unloaded.wait)
+        tool_contexts[0].unload_capability('search')
         raise RetryModelRequest()
 
     @hooks.on.after_model_request
@@ -2148,13 +2158,10 @@ async def test_a_retry_after_a_failed_request_applies_an_unload_queued_by_a_time
         capabilities=[_SearchWithSettings(), hooks],
     )
 
-    # The sync tool's thread runs on after the timeout abandons it, so its unload lands during a later request.
-    @agent.tool(timeout=0.01)
+    @agent.tool
     def unload_later(ctx: RunContext[object]) -> str:
-        failing.wait()
-        ctx.unload_capability('search')
-        unloaded.set()
-        return 'unloaded'
+        tool_contexts.append(ctx)
+        return 'queued later'
 
     history: list[ModelMessage] = [
         ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'search'}, tool_call_id='load')]),
@@ -2164,6 +2171,240 @@ async def test_a_retry_after_a_failed_request_applies_an_unload_queued_by_a_time
 
     assert [part.unloaded for part in _records(messages) if part.unloaded] == [['search']]
     assert requests[:4] == snapshot([([WebSearchTool()], 0.5), ([WebSearchTool()], 0.5), ([], None), ([], None)])
+
+
+async def _collect_run(agent: Agent[object, object], history: list[ModelMessage], seen: list[AgentStreamEvent]) -> None:
+    await agent.run('Refund?', message_history=history)
+
+
+async def _collect_stream_events(
+    agent: Agent[object, object], history: list[ModelMessage], seen: list[AgentStreamEvent]
+) -> None:
+    async with agent.run_stream_events('Refund?', message_history=history) as events:
+        async for event in events:
+            if not isinstance(event, AgentRunResultEvent):
+                seen.append(event)
+
+
+async def _collect_iter(
+    agent: Agent[object, object], history: list[ModelMessage], seen: list[AgentStreamEvent]
+) -> None:
+    async with agent.iter('Refund?', message_history=history) as run:
+        async for node in run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    async for event in stream:
+                        seen.append(event)
+
+
+def _other_tool() -> str:  # pragma: no cover
+    return 'other'
+
+
+_REFUNDS_HISTORY: list[ModelMessage] = [
+    ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load')]),
+    ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
+]
+
+
+@dataclass
+class _RejectionListener(AbstractCapability[object]):
+    """A deferred capability that counts the rejected responses its own listener is told of."""
+
+    id: str | None = 'refunds'
+    defer_loading: bool = True
+    description: str | None = 'Refunds.'
+    toolset: FunctionToolset[object] | None = None
+    heard: list[AgentStreamEvent] = field(default_factory=lambda: [])
+
+    def get_toolset(self) -> FunctionToolset[object] | None:
+        return self.toolset
+
+    async def on_event(self, ctx: RunContext[object], *, event: AgentStreamEvent) -> None:
+        if isinstance(event, ModelResponseRejectedEvent):
+            self.heard.append(event)
+
+
+@pytest.mark.parametrize('shape', ['agent tools only', 'a second toolset', "the capability's own toolset"])
+@pytest.mark.parametrize('collect', [_collect_run, _collect_stream_events, _collect_iter])
+async def test_a_rejection_that_unloads_is_reported_with_the_capability_unloaded(
+    collect: Callable[[Agent[object, object], list[ModelMessage], list[AgentStreamEvent]], Awaitable[None]], shape: str
+) -> None:
+    """The unloaded capability's listener doesn't get the event. Other listeners and the consumer get it once."""
+    requests: list[int] = []
+    other_heard: list[AgentStreamEvent] = []
+    hooks = Hooks[object]()
+
+    @hooks.on.event
+    async def listen(ctx: RunContext[object], event: AgentStreamEvent) -> AgentStreamEvent:
+        if isinstance(event, ModelResponseRejectedEvent):
+            other_heard.append(event)
+        return event
+
+    @hooks.on.after_model_request
+    async def unload_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if len(requests) == 1:
+            ctx.unload_capability('refunds')
+            raise RetryModelRequest()
+        return response
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append(1)
+        if len(requests) == 1:
+            return ModelResponse(parts=[ToolCallPart('ping', {})])
+        return make_text_response('done')
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        requests.append(1)
+        if len(requests) == 1:
+            yield {0: DeltaToolCall(name='ping', json_args='{}')}
+        else:
+            yield 'done'
+
+    own_toolset = shape == "the capability's own toolset"
+    refunds = _RejectionListener(toolset=FunctionToolset([_other_tool]) if own_toolset else None)
+    agent = Agent(
+        FunctionModel(model_fn, stream_function=stream_fn),
+        capabilities=[hooks, refunds],
+        toolsets=[FunctionToolset([_other_tool])] if shape == 'a second toolset' else [],
+    )
+
+    # The retry replaces the response that called it.
+    @agent.tool_plain
+    def ping() -> str:  # pragma: no cover
+        return 'pong'
+
+    seen: list[AgentStreamEvent] = []
+    await collect(agent, _REFUNDS_HISTORY.copy(), seen)
+
+    assert len(requests) == 2
+    assert refunds.heard == []
+    assert len(other_heard) == 1
+    if collect is not _collect_run:
+        kinds = [type(event) for event in seen]
+        assert kinds.count(ModelResponseRejectedEvent) == 1
+        after = kinds[kinds.index(ModelResponseRejectedEvent) + 1 :]
+        expected: list[type[AgentStreamEvent]] = [CapabilityLoadDeltaEvent]
+        if own_toolset:
+            expected.append(ToolAvailabilityDeltaEvent)
+        assert after[: len(expected)] == expected
+
+
+class _FailingToolset(FunctionToolset[object]):
+    """A toolset that can be made to fail when its tools are listed."""
+
+    failing = False
+
+    async def get_tools(self, ctx: RunContext[object]) -> dict[str, ToolsetTool[object]]:
+        if self.failing:
+            raise ValueError('get_tools failed')
+        return await super().get_tools(ctx)
+
+
+@pytest.mark.parametrize('collect', [_collect_stream_events, _collect_iter])
+async def test_a_rejection_is_reported_when_applying_its_unload_fails(
+    collect: Callable[[Agent[object, object], list[ModelMessage], list[AgentStreamEvent]], Awaitable[None]],
+) -> None:
+    """The consumer gets the event once, and then the error."""
+    toolset = _FailingToolset([_other_tool])
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def unload_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        ctx.unload_capability('refunds')
+        toolset.failing = True
+        raise RetryModelRequest()
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='_other_tool', json_args='{}')}
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn), capabilities=[_RejectionListener(), hooks], toolsets=[toolset]
+    )
+
+    seen: list[AgentStreamEvent] = []
+    with pytest.raises(ValueError, match='get_tools failed'):
+        await collect(agent, _REFUNDS_HISTORY.copy(), seen)
+
+    assert [type(event) for event in seen].count(ModelResponseRejectedEvent) == 1
+
+
+class _SuspendingStreamModel(FunctionModel):
+    """Calls a tool, then streams a suspended response whose provider-side job it records cancelling."""
+
+    def __init__(self) -> None:
+        super().__init__(stream_function=self._stream)
+        self.cancelled: list[str | None] = []
+        self.calls = 0
+
+    async def _stream(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if self.calls == 1:
+            yield {0: DeltaToolCall(name='keep_context', json_args='{}')}
+        else:
+            yield 'partial'
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        self.calls += 1
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            if self.calls > 1:
+                stream.state = 'suspended'
+                stream.provider_response_id = 'job'
+            yield stream
+
+    def continuation_delay(self, response: ModelResponse) -> float | None:
+        return 0.0 if response.state == 'suspended' else None
+
+    async def cancel_suspended_response(self, response: ModelResponse) -> None:
+        self.cancelled.append(response.provider_response_id)
+
+
+@pytest.mark.parametrize('collect', [_collect_stream_events, _collect_iter])
+async def test_a_rejected_suspended_job_is_cancelled_when_applying_an_unload_fails(
+    collect: Callable[[Agent[object, object], list[ModelMessage], list[AgentStreamEvent]], Awaitable[None]],
+) -> None:
+    toolset = _FailingToolset([_other_tool])
+    tool_contexts: list[RunContext[object]] = []
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def unload_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.state != 'suspended':
+            return response
+        # A hook can't unload on a suspended response, but a tool that outlived its step can.
+        tool_contexts[0].unload_capability('refunds')
+        toolset.failing = True
+        raise RetryModelRequest()
+
+    model = _SuspendingStreamModel()
+    agent = Agent(
+        model,
+        output_type=[str, PendingModelResponse],
+        capabilities=[_RejectionListener(), hooks],
+        toolsets=[toolset],
+    )
+
+    @agent.tool
+    def keep_context(ctx: RunContext[object]) -> str:
+        tool_contexts.append(ctx)
+        return 'kept'
+
+    with pytest.raises(ValueError, match='get_tools failed'):
+        await collect(agent, _REFUNDS_HISTORY.copy(), [])
+
+    assert model.cancelled == ['job']
 
 
 @dataclass

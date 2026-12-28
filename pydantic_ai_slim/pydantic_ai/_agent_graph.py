@@ -5037,19 +5037,26 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             failed.record(request_context, response, start, retry)
             # Asked before `reject()` releases the consumer, whose event handler runs in a durable unit of its own.
             apply_unloads = await self._takes_streamed_retry_unloads(run_context)
-            verdict.reject(
-                _rejected_response_event(ctx, streamed, failed.log.attempts[-1], attempt=request_context.attempt)
-            )
-            if response.state == 'suspended':
-                # Nothing continues a rejected response, so its provider-side job is cancelled, as for one that isn't
-                # streamed.
+            baseline.rewind_suspended()
+            # Nothing continues a rejected response, so its provider-side job is cancelled, as for one that isn't
+            # streamed: before an unload is applied, so that failing to apply it can't leave the job running.
+            suspended = response.state == 'suspended'
+            if suspended and apply_unloads:
+                await _cancel_interrupted_job(request_context, response)
+            try:
+                if apply_unloads:
+                    # Before the rejection is reported, so the event goes out with the capability already unloaded.
+                    baseline = await self._apply_unloads_before_retry(ctx, run_context, request_context, baseline)
+            finally:
+                verdict.reject(
+                    _rejected_response_event(ctx, streamed, failed.log.attempts[-1], attempt=request_context.attempt)
+                )
+            # With no unload to apply, the cancel stays after the report, where a recorded durable run has it.
+            if suspended and not apply_unloads:
                 await _cancel_interrupted_job(request_context, response)
             # The next attempt is wrapped afresh, for whichever model serves it.
             request_context.model = attempt.model
             request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
-            baseline.rewind_suspended()
-            if apply_unloads:
-                baseline = await self._apply_unloads_before_retry(ctx, run_context, request_context, baseline)
             await self._start_next_attempt(ctx, request_context, retry)
             return None, baseline
         except exceptions.FallbackExceptionGroup as unrecovered:
