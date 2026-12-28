@@ -1044,6 +1044,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         [partial mode](https://docs.pydantic.dev/dev/concepts/experimental/#partial-validation)
         on each iteration.
 
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
+        because reading it was cancelled or failed, or the `run_stream()` block was left early.
+
         Args:
             debounce_by: by how much (if at all) to debounce/group the output chunks by. `None` means no debouncing.
                 Debouncing is particularly important for long structured outputs to reduce the overhead of
@@ -1082,6 +1085,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             [`stream_output()`][pydantic_ai.result.StreamedRunResult.stream_output] instead.
             Result validators will NOT be called on the text result if `delta=True`.
 
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
+        because reading it was cancelled or failed, or the `run_stream()` block was left early.
+
         Args:
             delta: if `True`, yield each chunk of text as it is received, if `False` (default), yield the full text
                 up to the current point.
@@ -1118,6 +1124,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         [`cancel()`][pydantic_ai.result.StreamedRunResult.cancel] was called) on the final yield.
         It stays `'incomplete'` on the final yield if the model detected that the stream ended before the
         provider's terminal event.
+
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
+        because reading it was cancelled or failed, or the `run_stream()` block was left early.
 
         Args:
             debounce_by: by how much (if at all) to debounce/group the response chunks by. `None` means no debouncing.
@@ -1441,6 +1450,9 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
         [partial mode](https://docs.pydantic.dev/dev/concepts/experimental/#partial-validation)
         on each iteration.
 
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
+        because reading it was cancelled or failed, or the `run_stream_sync()` block was left early.
+
         Args:
             debounce_by: by how much (if at all) to debounce/group the output chunks by. `None` means no debouncing.
                 Debouncing is particularly important for long structured outputs to reduce the overhead of
@@ -1460,6 +1472,9 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
             [`stream_output()`][pydantic_ai.result.StreamedRunResultSync.stream_output] instead.
             Result validators will NOT be called on the text result if `delta=True`.
 
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
+        because reading it was cancelled or failed, or the `run_stream_sync()` block was left early.
+
         Args:
             delta: if `True`, yield each chunk of text as it is received, if `False` (default), yield the full text
                 up to the current point.
@@ -1478,6 +1493,9 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
         It stays `'incomplete'` on the final yield if the model detected that the stream ended before the
         provider's terminal event.
 
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] when it needs more of a response that was only partly read,
+        because reading it was cancelled or failed, or the `run_stream_sync()` block was left early.
+
         Args:
             debounce_by: by how much (if at all) to debounce/group the response chunks by. `None` means no debouncing.
                 Debouncing is particularly important for long structured responses to reduce the overhead of
@@ -1490,7 +1508,11 @@ class StreamedRunResultSync(Generic[AgentDepsT, OutputDataT]):
         return self._bridge.stream_sync(lambda: result.stream_response(debounce_by=debounce_by))
 
     def get_output(self) -> OutputDataT:
-        """Stream the whole response, validate and return it."""
+        """Stream the whole response, validate and return it.
+
+        Raises [`UserError`][pydantic_ai.exceptions.UserError] if the response was only partly read, because reading it
+        was cancelled or failed, or the `run_stream_sync()` block was left early.
+        """
         return self._bridge.call(self._streamed_run_result.get_output)
 
     @property

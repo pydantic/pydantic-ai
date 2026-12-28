@@ -9218,6 +9218,18 @@ async def test_get_output_after_break_inside_run_stream():
     assert await result.get_output() == 'Hello, world'
 
 
+async def test_get_output_after_debounced_break():
+    """Closing a debounced reader cancels the read it left pending, which cuts the response off."""
+    async with _stalling_agent(asyncio.Event()).run_stream('go') as result:
+        texts = result.stream_text()
+        assert await anext(texts) == 'Hello'
+        assert isinstance(texts, AsyncGenerator)
+        await texts.aclose()
+        with pytest.raises(UserError, match=_NO_OUTPUT):
+            await result.get_output()
+        assert result.response.parts == [TextPart('Hello')]
+
+
 async def test_get_output_after_leaving_unread_short_circuited_run_stream():
     class ShortCircuit(AbstractCapability):
         async def wrap_model_request(
