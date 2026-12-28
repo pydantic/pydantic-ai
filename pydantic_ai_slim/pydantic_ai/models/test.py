@@ -866,17 +866,17 @@ class _JsonSchemaTestData:
 
     def _rename_keys(self, data: dict[str, Any], properties: dict[str, Any], property_names: object) -> dict[str, Any]:
         """`data` with each rejected additional key renamed if it can be, or dropped if no key is allowed."""
+        one_ofs: list[list[_KeyAlternatives]] = []
         try:
-            alternatives = self._key_alternatives(property_names, itertools.count(1))
-        except (KeyError, TypeError, RecursionError, _StepBudgetExceeded):
-            # An unresolvable or cyclic `$ref`, or too large to expand: a partial expansion could reject a valid key.
+            alternatives = self._key_alternatives(property_names, itertools.count(1), one_ofs)
+        except (KeyError, TypeError, _StepBudgetExceeded):
+            # An unresolvable `$ref`, or too large to expand, as a cyclic one is: a partial expansion could reject
+            # a valid key.
             return data
-        keys = self._alternative_keys(alternatives)
+        keys = self._replacement_keys(alternatives, one_ofs, len(data))
         renamed: dict[str, Any] = {}
         for name, value in data.items():
-            if name not in properties and not any(
-                all(self._key_fits(name, schema) for schema in schemas) for schemas in alternatives
-            ):
+            if name not in properties and not self._key_allowed(name, alternatives):
                 if not alternatives:
                     continue
                 # With no allowed key left, the rejected one stays, so the object keeps its size.
@@ -885,10 +885,28 @@ class _JsonSchemaTestData:
             renamed[name] = value
         return renamed
 
-    def _key_alternatives(self, schema: object, visits: Iterator[int]) -> _KeyAlternatives:
+    def _replacement_keys(
+        self, alternatives: _KeyAlternatives, one_ofs: list[list[_KeyAlternatives]], count: int
+    ) -> Iterator[str]:
+        """Candidates to replace `count` rejected keys with, each fitting only one member of every `oneOf`."""
+        keys = self._alternative_keys(alternatives)
+        if not one_ofs:
+            return keys
+        # Overlapping members can rule out every candidate of a huge key space, so only so many are tried.
+        tried = itertools.islice(keys, _MAX_KEY_SUBSCHEMAS + count)
+        return (key for key in tried if all(sum(self._key_allowed(key, m) for m in ms) <= 1 for ms in one_ofs))
+
+    def _key_allowed(self, key: str, alternatives: _KeyAlternatives) -> bool:
+        """Whether `key` satisfies every schema of one of the `alternatives`."""
+        return any(all(self._key_fits(key, schema) for schema in schemas) for schemas in alternatives)
+
+    def _key_alternatives(
+        self, schema: object, visits: Iterator[int], one_ofs: list[list[_KeyAlternatives]]
+    ) -> _KeyAlternatives:
         """`schema` as alternative lists of schemas, where a key has to satisfy every schema of one list.
 
-        `oneOf` is read as `anyOf`, so a key is never rejected for satisfying several members.
+        `oneOf` is read as `anyOf`, so a key is never rejected for satisfying several members. The members of
+        each `oneOf` are added to `one_ofs`, so that a replacement key can be held to only one of them.
         """
         if next(visits) > _MAX_KEY_SUBSCHEMAS:
             raise _StepBudgetExceeded
@@ -896,11 +914,21 @@ class _JsonSchemaTestData:
             return [] if schema is False else [[]]
         alternatives = [[schema]]
         for group in self._key_groups(schema):
-            branches = [branch for member in group for branch in self._key_alternatives(member, visits)]
+            exclusive = group is schema.get('oneOf')
+            branches = self._group_alternatives(group, visits, one_ofs, exclusive=exclusive)
             if len(alternatives) * len(branches) > _MAX_KEY_SUBSCHEMAS:
                 raise _StepBudgetExceeded
             alternatives = [schemas + branch for schemas in alternatives for branch in branches]
         return alternatives
+
+    def _group_alternatives(
+        self, group: list[object], visits: Iterator[int], one_ofs: list[list[_KeyAlternatives]], *, exclusive: bool
+    ) -> _KeyAlternatives:
+        """The alternatives of every member of `group`, which is noted in `one_ofs` if it is `exclusive`."""
+        members = [self._key_alternatives(member, visits, one_ofs) for member in group]
+        if exclusive:
+            one_ofs.append(members)
+        return [branch for member in members for branch in member]
 
     def _key_groups(self, schema: dict[str, Any]) -> list[list[object]]:
         """The subschema groups of `schema`; a key has to satisfy one member of each."""

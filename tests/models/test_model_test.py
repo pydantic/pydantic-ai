@@ -785,6 +785,7 @@ def _mapping_schema(property_names: object, min_properties: int = 0, **defs: obj
         ),
         pytest.param(_mapping_schema({'anyOf': [False, {'maxLength': 5}]}), ['a'], id='anyOf-false-member'),
         pytest.param(_mapping_schema(False), [], id='false'),
+        pytest.param(_mapping_schema({'oneOf': [{'const': 'a'}, {'enum': ['a', 'b']}]}), ['b'], id='oneOf-overlap'),
     ],
 )
 def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, Any], expected: list[str]):
@@ -814,6 +815,11 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
         pytest.param(_mapping_schema({'pattern': '^a', 'maxLength': 5}), ['additionalProperty'], id='pattern'),
         pytest.param(_mapping_schema({'minLength': 5, 'maxLength': 3}), ['additionalProperty'], id='empty-range'),
         pytest.param(_mapping_schema({'minLength': 10**30}), ['additionalProperty'], id='huge-minLength'),
+        pytest.param(
+            _mapping_schema({'oneOf': [{'maxLength': 10}, {'maxLength': 12}]}),
+            ['additionalProperty'],
+            id='oneOf-overlap-not-found',
+        ),
         pytest.param(
             _mapping_schema({'allOf': [{'enum': list[str]()}]}), ['additionalProperty'], id='nested-empty-enum'
         ),
@@ -858,8 +864,8 @@ def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, A
         ),
     ],
 )
-def test_json_schema_test_data_property_names_keeps_key(schema: dict[str, Any], expected: list[str]):
-    """Generator-level: pins the key kept when it is allowed, or when no allowed key can be generated.
+def test_json_schema_test_data_property_names_pins_key_choice(schema: dict[str, Any], expected: list[str]):
+    """Generator-level: pins which key is kept, which one replaces a rejected key, and when a key is dropped.
 
     A VCR test would not assert which key `TestModel` generates, and most of these hand-written schemas
     cannot come from a Pydantic dict type.
