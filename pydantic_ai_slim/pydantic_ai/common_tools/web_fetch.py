@@ -51,9 +51,6 @@ _HTML_TAG_ATTRIBUTE_RE = re.compile(
 )
 _WHITESPACE_RUN_RE = re.compile(r'[\t \r\n]+')
 _LINE_WITH_CONTENT_RE = re.compile(r'^(.*)', flags=re.MULTILINE)
-# Characters `ensure_ascii=False` leaves literal that stay escaped in a JSON body: `DEL`, which is ASCII,
-# and lone surrogates, which no UTF-8 encoding accepts.
-_JSON_KEEP_ESCAPED_RE = re.compile('[\x7f\ud800-\udfff]')
 # `markdownify`'s stub doesn't declare its per-tag `convert_<tag>` methods, which it looks up by name.
 _upstream_convert_li: Callable[[MarkdownConverter, Tag, str, set[str]], str] = getattr(MarkdownConverter, 'convert_li')
 _upstream_convert_td: Callable[[MarkdownConverter, Tag, str, set[str]], str] = getattr(MarkdownConverter, 'convert_td')
@@ -264,7 +261,9 @@ def _format_json(text: str, max_length: int | None) -> str:
         content = io.StringIO()
         content.write('```json\n')
         for chunk in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(parsed):
-            content.write(_JSON_KEEP_ESCAPED_RE.sub(lambda match: f'\\u{ord(match[0]):04x}', chunk))
+            # UTF-8 can't encode a lone surrogate, so `backslashreplace` writes its `\uXXXX` escape. `DEL` is
+            # ASCII, so it needs its own `replace`.
+            content.write(chunk.replace('\x7f', r'\u007f').encode('utf-8', 'backslashreplace').decode())
             if content.tell() > limit and not chunk.endswith((' ', '\n')):
                 return text if max_length is None else content.getvalue()
         content.write('\n```')
