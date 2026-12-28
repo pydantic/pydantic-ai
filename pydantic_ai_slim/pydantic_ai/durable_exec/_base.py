@@ -417,6 +417,14 @@ so its next recorded unit is the tool's. Engines with a patch primitive (Tempora
 set. Probed only when the refusal would apply to a tool that's still defined.
 """
 
+STREAMED_RETRY_UNLOADS_PATCH = 'pydantic_ai:streamed_retry_unloads'
+"""Patch ID marking durable histories in which a streamed request applies queued unloads before it's retried.
+
+A history recorded before retried with the capability still loaded and applied the unload on the next step, so it ran
+the calls the retried response made to the capability's tools. Asked through `replay_patched`, only when an unload is
+queued as a streamed request is retried.
+"""
+
 COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 """Patch ID marking durable histories in which a compaction records the size of the history it left.
 

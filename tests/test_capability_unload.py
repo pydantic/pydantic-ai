@@ -7,10 +7,12 @@ and inspect the exact tools and history the agent offers on each step, before pr
 from __future__ import annotations
 
 import pickle
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Self, TypeVar
 
+import anyio
 import pydantic
 import pydantic_core
 import pytest
@@ -46,7 +48,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.capabilities.hooks import Hooks
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
@@ -2090,6 +2092,78 @@ async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed
     assert requests == snapshot(
         [(['load_capability', 'ping'], [WebSearchTool()], 0.5), (['load_capability', 'ping'], [], None)]
     )
+
+
+@pytest.mark.moves_cache_prefix(reason="the retry after the unload drops the revoked capability's native tools")
+@pytest.mark.parametrize('drive', [_run, _run_stream_events, _stream_each_model_request])
+async def test_a_retry_after_a_failed_request_applies_an_unload_queued_by_a_timed_out_tool(
+    drive: Callable[[Agent[object], list[ModelMessage]], Awaitable[list[ModelMessage]]],
+) -> None:
+    """An unload that lands while a failed request is being recovered applies to its retry, and to a retry after that."""
+    requests: list[tuple[list[WebSearchTool], float | None]] = []
+    failing, unloaded = threading.Event(), threading.Event()
+
+    def record(info: AgentInfo) -> int:
+        requests.append(
+            (
+                [tool for tool in info.model_request_parameters.native_tools if isinstance(tool, WebSearchTool)],
+                (info.model_settings or {}).get('temperature'),
+            )
+        )
+        if len(requests) == 2:
+            raise ModelAPIError('function', 'overloaded')
+        return len(requests)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if record(info) == 1:
+            return ModelResponse(parts=[ToolCallPart('unload_later', {})])
+        return make_text_response('done')
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if record(info) == 1:
+            yield {0: DeltaToolCall(name='unload_later', json_args='{}')}
+        else:
+            yield 'done'
+
+    hooks = Hooks[object]()
+
+    @hooks.on.model_request_error
+    async def wait_for_unload_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        failing.set()
+        await anyio.to_thread.run_sync(unloaded.wait)
+        raise RetryModelRequest()
+
+    @hooks.on.after_model_request
+    async def retry_once_more(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if len(requests) == 3:
+            raise RetryModelRequest()
+        return response
+
+    agent = Agent(
+        FunctionModel(model_fn, stream_function=stream_fn),
+        capabilities=[_SearchWithSettings(), hooks],
+    )
+
+    # The sync tool's thread runs on after the timeout abandons it, so its unload lands during a later request.
+    @agent.tool(timeout=0.01)
+    def unload_later(ctx: RunContext[object]) -> str:
+        failing.wait()
+        ctx.unload_capability('search')
+        unloaded.set()
+        return 'unloaded'
+
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'search'}, tool_call_id='load')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
+    ]
+    messages = await drive(agent, history)
+
+    assert [part.unloaded for part in _records(messages) if part.unloaded] == [['search']]
+    assert requests[:4] == snapshot([([WebSearchTool()], 0.5), ([WebSearchTool()], 0.5), ([], None), ([], None)])
 
 
 @dataclass
