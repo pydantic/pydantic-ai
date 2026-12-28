@@ -6,7 +6,8 @@ Registered by `tests/conftest.py`.
 `SysModulesSnapshot.restore` iterates the live dict to keep the modules it preserves, then empties it and refills it.
 A thread that imports in the empty window loads already-loaded modules again, and changes the dict under the next
 scan: `RuntimeError: dictionary keys changed during iteration`. Such a thread can outlive the test that started it,
-such as Prefect's log worker, which imports when it logs (#19477).
+such as Prefect's log worker, which imports when it logs (#19477). The guard therefore updates `sys.modules` from
+the saved copy, then removes the rest, and never empties it.
 """
 
 from __future__ import annotations as _annotations
@@ -36,8 +37,11 @@ class _InPlaceSnapshot(pytester.SysModulesSnapshot):
         current = sys.modules.copy()
         preserved = {name: module for name, module in current.items() if preserve and preserve(name)}
         restored = self._saved_modules | preserved
+        stale = current.keys() - restored.keys()
+        # Release the copy, so that each module is freed as it's popped, not when `restore` returns.
+        del current
         sys.modules.update(restored)
-        for name in current.keys() - restored.keys():
+        for name in stale:
             sys.modules.pop(name, None)
 
 

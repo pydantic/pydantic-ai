@@ -22,9 +22,9 @@ def test_the_suite_runs_with_the_plugin(request: pytest.FixtureRequest) -> None:
 def test_an_import_in_another_thread_does_not_break_the_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A thread an earlier test left running can import while `pytester` scans `sys.modules` (#19477).
+    """A thread an earlier test left running can import while `restore` picks the modules to preserve (#19477).
 
-    `preserve` runs inside the scan, so importing from it puts the other thread's import there every time.
+    `preserve` runs during that loop, so importing from it puts the other thread's import there every time.
     """
     (tmp_path / 'imported_mid_scan.py').write_text('', encoding='utf-8')
     monkeypatch.syspath_prepend(tmp_path)  # pyright: ignore[reportUnknownMemberType]
@@ -44,12 +44,14 @@ def test_an_import_in_another_thread_does_not_break_the_restore(
 
     assert sys.modules.pop('kept_by_preserve') is kept
     assert 'dropped_by_restore' not in sys.modules
+    # Imported after `restore` took its copy, so it stays loaded.
+    assert sys.modules.pop('imported_mid_scan')
 
 
 def test_restore_never_empties_sys_modules() -> None:
     """A thread that imports during a restore must find the modules that were already loaded (#19477).
 
-    The finalizer runs as the restore drops the module, so it sees what another thread would at that moment.
+    The finalizer runs as the restore removes the module, so it sees what another thread would at that moment.
     """
     snapshot = pytester.SysModulesSnapshot()
     dropped = ModuleType('dropped_by_restore')
