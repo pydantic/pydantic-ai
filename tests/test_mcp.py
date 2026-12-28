@@ -796,6 +796,27 @@ def run_context() -> RunContext:
     )
 
 
+class _ReturnItem(BaseModel):
+    name: str
+
+
+class _ReturnPair(BaseModel):
+    first: _ReturnItem
+    second: _ReturnItem
+
+
+class _ReturnDefaulted(BaseModel):
+    result: int = 0
+
+
+class _ReturnExtra(BaseModel, extra='allow'):
+    result: int
+
+
+class _ReturnNode(BaseModel):
+    children: list[_ReturnNode] = []
+
+
 class TestMCPToolsetIntegration:
     """End-to-end coverage against an in-process FastMCP server."""
 
@@ -2944,6 +2965,126 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             tools = await toolset.get_tools(run_context)
             result = await toolset.call_tool('add', {'a': 2, 'b': 3}, run_context, tools['add'])
         assert result == {'sum': 5}
+
+    @pytest.mark.parametrize('official_sdk', [False, True])
+    async def test_return_schema_describes_unwrapped_result(self, official_sdk: bool, run_context: RunContext):
+        """A `{"result": X}` output schema is unwrapped, as the result of a call is."""
+        # Typed as FastMCP, as the two share the decorator API these tests use.
+        server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
+
+        @server.tool()
+        def text() -> str:
+            return 'hello'
+
+        @server.tool()
+        def numbers() -> list[int]:
+            return [1]
+
+        @server.tool()
+        def pairs() -> list[_ReturnPair]:
+            return [_ReturnPair(first=_ReturnItem(name='a'), second=_ReturnItem(name='b'))]
+
+        @server.tool()
+        def defaulted() -> _ReturnDefaulted:
+            return _ReturnDefaulted()
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            listed = {tool.name: tool.output_schema for tool in await toolset.list_tools()}
+            tools = await toolset.get_tools(run_context)
+            results = {name: await toolset.direct_call_tool(name, {}) for name in tools}
+
+        assert results == snapshot(
+            {
+                'text': 'hello',
+                'numbers': [1],
+                'pairs': [{'first': {'name': 'a'}, 'second': {'name': 'b'}}],
+                'defaulted': 0,
+            }
+        )
+        for name, tool in tools.items():
+            output_schema = listed[name]
+            assert output_schema is not None
+            definitions = {key: value for key, value in output_schema.items() if key == '$defs'}
+            assert tool.tool_def.return_schema == {**output_schema['properties']['result'], **definitions}
+        text_schema = tools['text'].tool_def.return_schema
+        assert text_schema is not None
+        assert text_schema['type'] == 'string'
+
+    @pytest.mark.parametrize('official_sdk', [False, True])
+    async def test_return_schema_of_unwrapped_object_is_untouched(self, official_sdk: bool, run_context: RunContext):
+        """An output schema whose results are never unwrapped is passed on exactly as the server lists it."""
+        # Typed as FastMCP, as the two share the decorator API these tests use.
+        server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
+
+        @server.tool()
+        def fields() -> _ReturnExtra:
+            return _ReturnExtra(result=1)
+
+        @server.tool()
+        def recursive() -> _ReturnNode:
+            return _ReturnNode()
+
+        @server.tool()
+        def mapping() -> dict[str, int]:
+            return {'sum': 1}
+
+        @server.tool()
+        def unannotated():
+            return 'hello'
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            listed = {tool.name: tool.output_schema for tool in await toolset.list_tools()}
+            tools = await toolset.get_tools(run_context)
+
+        assert listed['unannotated'] is None
+        for name, tool in tools.items():
+            assert json.dumps(tool.tool_def.return_schema) == json.dumps(listed[name])
+
+    @pytest.mark.parametrize('ref', ['#', '#/properties/result/properties/name'])
+    async def test_return_schema_with_ref_into_wrapper_is_untouched(self, ref: str, run_context: RunContext):
+        """Unwrapping a schema with a `$ref` that points outside its definitions would leave the `$ref` dangling."""
+        # Without this, FastMCP inlines the `$ref` before listing the tool.
+        server: FastMCP[None] = FastMCP('server', dereference_schemas=False)
+        output_schema = {
+            'type': 'object',
+            'properties': {
+                'result': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'other': {'$ref': ref}}}
+            },
+        }
+
+        @server.tool(output_schema=output_schema)
+        def lookup() -> None: ...
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        assert tools['lookup'].tool_def.return_schema == output_schema
+
+    async def test_include_return_schema_describes_unwrapped_result(self):
+        server: FastMCP[None] = FastMCP('server')
+
+        @server.tool
+        def wrapped() -> str:
+            """Say hello."""
+            return 'hello'
+
+        model = TestModel()
+        agent = Agent(model, toolsets=[MCPToolset(server, include_return_schema=True)])
+        await agent.run('Say hello')
+
+        assert model.last_model_request_parameters is not None
+        assert model.last_model_request_parameters.function_tools[0].description == snapshot("""\
+Say hello.
+
+Return schema:
+
+{
+  "type": "string"
+}\
+""")
 
     async def test_call_tool_returns_text(self, fastmcp_server: FastMCP[None], run_context: RunContext):
         toolset = MCPToolset(fastmcp_server)

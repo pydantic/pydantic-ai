@@ -11,7 +11,7 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -46,6 +46,7 @@ from ._context_size import context_input_tokens
 from ._enqueue import held_part
 from ._genai_prices import fill_response_cost
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
+from ._json_schema_keywords import Subschema, iter_subschemas
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets._capability_owned import CapabilityOwnedToolset, resolve_capability_id
@@ -1827,7 +1828,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         and (task_support == 'required' or (task_support == 'optional' and self.prefer_tasks)),
                     },
                     annotations=_map_tool_annotations(mcp_tool.annotations),
-                    return_schema=output_schema or None,
+                    return_schema=_call_return_schema(output_schema) if output_schema else None,
                     include_return_schema=self.include_return_schema,
                 ),
                 ctx=ctx,
@@ -2920,6 +2921,41 @@ def _partition_mcp_content(
     return assistant_parts, user_parts
 
 
+def _is_result_wrapper(keys: Collection[object]) -> bool:
+    """Whether an object with these keys wraps a return value, which a call result and its schema then both drop."""
+    return len(keys) == 1 and 'result' in keys
+
+
+def _call_return_schema(output_schema: dict[str, Any]) -> dict[str, Any]:
+    """The schema of what a call returns, given the tool's `outputSchema`.
+
+    The wrapper is only dropped when every result it allows is one that `_select_mcp_return_value` unwraps,
+    and when no `$ref` would be left pointing into it.
+    """
+    properties = output_schema.get('properties')
+    if not (
+        output_schema.get('type') == 'object'
+        and _utils.is_str_dict(properties)
+        and _is_result_wrapper(properties)
+        and output_schema.get('additionalProperties', False) is False
+    ):
+        return output_schema
+    result = properties['result']
+    if not _utils.is_str_dict(result):
+        return output_schema
+
+    pending: list[Subschema] = [output_schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if isinstance(ref := node.get('$ref'), str) and not ref.startswith(('#/$defs/', '#/definitions/')):
+                return output_schema
+            pending.extend(iter_subschemas(node))
+
+    definitions = {key: output_schema[key] for key in ('$defs', 'definitions') if key in output_schema}
+    return {**result, **definitions}
+
+
 def _select_mcp_return_value(
     result: CallToolResult,
     assistant_parts: Sequence[mcp_types.ContentBlock],
@@ -2938,7 +2974,7 @@ def _select_mcp_return_value(
     ):
         # The MCP SDK wraps primitives and generic types like list in a `result` key, but we want
         # the raw value returned by the tool function.
-        if isinstance(structured, dict) and len(structured) == 1 and 'result' in structured:
+        if isinstance(structured, dict) and _is_result_wrapper(structured):
             return structured['result']
         return structured
 
