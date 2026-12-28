@@ -1993,6 +1993,86 @@ async def test_a_retry_after_an_unload_does_not_declare_the_capabilitys_native_t
 
 
 @dataclass
+class _SearchWithSettings(_SearchCapability):
+    """A deferred capability with a native tool and model settings."""
+
+    def get_model_settings(self) -> ModelSettings:
+        return ModelSettings(temperature=0.5)
+
+
+@pytest.mark.moves_cache_prefix(reason="the retry after the unload drops the revoked capability's native tools")
+@pytest.mark.parametrize('mode', ['run', 'run_stream_events', 'iter'])
+async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed(mode: str) -> None:
+    """The retried request drops the capability's model settings and native tools, streamed or not.
+
+    Its function tools keep their definitions, as calls to them are refused instead.
+    """
+    requests: list[tuple[list[str], list[WebSearchTool], float | None]] = []
+
+    def record(info: AgentInfo) -> bool:
+        requests.append(
+            (
+                [tool.name for tool in info.function_tools],
+                [tool for tool in info.model_request_parameters.native_tools if isinstance(tool, WebSearchTool)],
+                (info.model_settings or {}).get('temperature'),
+            )
+        )
+        return len(requests) == 1
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # The first attempt makes a tool call, so `after_model_request` can unload before the run's next request.
+        if record(info):
+            return ModelResponse(parts=[ToolCallPart('ping', {})])
+        return make_text_response('done')
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if record(info):
+            yield {0: DeltaToolCall(name='ping', json_args='{}')}
+        else:
+            yield 'done'
+
+    hooks = Hooks[object]()
+
+    @hooks.on.after_model_request
+    async def unload_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if len(requests) == 1:
+            ctx.unload_capability('search')
+            raise RetryModelRequest()
+        return response
+
+    agent = Agent(FunctionModel(model_fn, stream_function=stream_fn), capabilities=[_SearchWithSettings(), hooks])
+
+    # The retry replaces the response that called it.
+    @agent.tool_plain
+    def ping() -> str:  # pragma: no cover
+        return 'pong'
+
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'search'}, tool_call_id='load')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
+    ]
+    if mode == 'run':
+        await agent.run('Search?', message_history=history)
+    elif mode == 'run_stream_events':
+        async with agent.run_stream_events('Search?', message_history=history) as events:
+            async for _ in events:
+                pass
+    else:
+        async with agent.iter('Search?', message_history=history) as run:
+            async for node in run:
+                if Agent.is_model_request_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        async for _ in stream:
+                            pass
+
+    assert requests == snapshot(
+        [(['load_capability', 'ping'], [WebSearchTool()], 0.5), (['load_capability', 'ping'], [], None)]
+    )
+
+
+@dataclass
 class _Credentialed(AbstractCapability[object]):
     """A deferred capability whose model settings carry a credential header."""
 

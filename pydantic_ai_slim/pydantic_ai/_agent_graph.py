@@ -4545,7 +4545,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 agent_stream._response_usage_recorded = True  # pyright: ignore[reportPrivateUsage]
                 accounted_responses.append(response)
                 capture_model_response_span_context(req_ctx, response, time_to_first_chunk)
-                response = await self._judge_streamed(
+                response, baseline = await self._judge_streamed(
                     ctx,
                     run_context,
                     req_ctx,
@@ -5009,13 +5009,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         baseline: _AttemptBaseline,
         failed: _FailedAttempts,
         verdict: _HandlerVerdict,
-    ) -> _messages.ModelResponse | None:
+    ) -> tuple[_messages.ModelResponse | None, _AttemptBaseline]:
         """Run `after_model_request` on `response`, which the consumer streamed as `streamed`, and act on its verdict.
 
         A [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] on a response the consumer read to the end
         rejects it for another attempt, as for a request that isn't streamed: the attempt is recorded as failed, the
-        stream reports the rejection, and `None` is returned for the caller to stream the next attempt after it. Giving
-        up on a fallback chain is reported the same way, before the `FallbackExceptionGroup` ends the request.
+        stream reports the rejection, and `None` is returned for the caller to stream the next attempt after it, from
+        the returned baseline.
+        Giving up on a fallback chain is reported the same way, before the `FallbackExceptionGroup` ends the request.
         """
         start = self._attempt_start
         assert start is not None
@@ -5024,9 +5025,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             verdict.attempt.awaited and verdict.reattempts and response.state != 'interrupted'
         )
         try:
-            return validate_model_response(
+            accepted = validate_model_response(
                 await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
             )
+            return accepted, baseline
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, response, start, retry)
             verdict.reject(
@@ -5040,8 +5042,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             request_context.model = attempt.model
             request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
             baseline.rewind_suspended()
+            baseline = await self._apply_unloads_before_retry(ctx, run_context, request_context, baseline)
             await self._start_next_attempt(ctx, request_context, retry)
-            return None
+            return None, baseline
         except exceptions.FallbackExceptionGroup as unrecovered:
             attempts = len(failed.log.attempts)
             failed.record_exhausted(request_context, response, start, unrecovered)
