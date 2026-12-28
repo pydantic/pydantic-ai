@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,7 +168,7 @@ async def test_sign_in_continues_when_no_browser_opens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh
 ) -> None:
     def no_browser(url: str) -> bool:
-        raise webbrowser.Error('no browser')
+        return False
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.OPEN_BROWSER', no_browser)
     shell = Shell(tmp_path)
@@ -223,6 +222,22 @@ def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyP
     executable.write_text('#!/bin/sh\n')
     executable.chmod(0o755)
     assert gh_command() == [str(executable)]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows finds `gh.exe` through `windows_program`')
+def test_gh_command_skips_relative_path_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `PATH` entry such as `.` would pick up a `gh` the working directory planted (#19766)."""
+    planted, trusted = tmp_path / 'repo', tmp_path / 'bin'
+    for directory in (planted, trusted):
+        directory.mkdir()
+        executable = directory / 'gh'
+        executable.write_text('#!/bin/sh\n')
+        executable.chmod(0o755)
+    monkeypatch.chdir(planted)
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', '']))
+    assert gh_command() is None
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', str(trusted)]))
+    assert gh_command() == [str(trusted / 'gh')]
 
 
 def test_gh_command_finds_only_gh_exe_outside_the_working_directory_on_windows(

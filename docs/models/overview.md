@@ -36,6 +36,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Microsoft Azure / Foundry](azure.md) | Cloud platform | `azure:`, `azure-responses:`; Anthropic client |
 | [Alibaba Cloud / Qwen (DashScope)](compatible-apis.md#alibaba-cloud-model-studio-dashscope) | Cloud platform; model developer | `alibaba:` |
 | [Cerebras](cerebras.md) | Inference platform | `cerebras:` |
+| [Claude Agent](claude-agent.md) | Subscription access | `claude-agent:` |
 | [Cloudflare Workers AI](cloudflare.md) | Inference platform, with separate embedding and image interfaces | `cloudflare:` |
 | [Cloudflare Workers AI decisions](cloudflare.md#decisions) | [Decision model](decision.md) | `cloudflare-decisions:` |
 | [Cohere](cohere.md) | Model developer | `cohere:` |
@@ -351,7 +352,7 @@ these categories, whichever provider it came from:
 | [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] | The provider rejected the credentials, or doesn't allow them to make the request, e.g. an HTTP 401 or 403. A subclass of `ModelRequestRejectedError`. |
 | [`ModelNotFoundError`][pydantic_ai.exceptions.ModelNotFoundError] | The provider couldn't find the model, deployment or other resource the request names, e.g. an HTTP 404. A subclass of `ModelRequestRejectedError`. |
 | [`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError] | The provider couldn't compile the request's strict schemas, like Anthropic's 400 for a [schema that's too complex](anthropic.md#schema-complexity-limits). A subclass of `ModelRequestRejectedError`. |
-| [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] | Not a provider error: Pydantic AI raises it before sending a request the model's [profile](#inspecting-a-models-profile) says it can't serve, like Native Output on a model without JSON schema output. A subclass of `ModelRequestRejectedError`, and also a [`UserError`][pydantic_ai.exceptions.UserError]. |
+| [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] | Pydantic AI raises it before sending a request the model's [profile](#inspecting-a-models-profile) says it can't serve, like Native Output on a model without JSON schema output. `OpenAIChatModel` also raises it, with `feature='tool_choice'` and as a `ModelHTTPError` too, for a 400 that rejects a forced `tool_choice` (see [Tool Choice](../tools-advanced.md#tool-choice)). A subclass of `ModelRequestRejectedError`, and also a [`UserError`][pydantic_ai.exceptions.UserError]. |
 
 A provider's own signal decides between categories that share a status code: a 429 is a rate limit unless the
 provider says the quota is exhausted (the Gemini API names the exceeded quotas in its `RESOURCE_EXHAUSTED` error, so

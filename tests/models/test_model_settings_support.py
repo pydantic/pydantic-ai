@@ -121,6 +121,12 @@ with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
+with try_import() as claude_agent_available:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModel
+    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
+
+    from .claude_code_fake import FakeClaudeCode, FakeResponse
+
 with try_import() as google_available:
     from google.genai.types import HttpRetryOptions
 
@@ -503,6 +509,39 @@ def http_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     return probe
 
 
+async def claude_agent_probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
+    """Probe `ClaudeAgentModel` by what reaches Claude Code: the options its session starts with and the frames it's
+    sent. Its Messages API request never leaves the process, and the transport keeps only what Claude Code takes, so
+    a diff of the HTTP body would credit it with settings it drops."""
+    fake = FakeClaudeCode([FakeResponse(error='invalid_request')])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    observed = await run_probe_request(ClaudeAgentModel('claude-sonnet-4-5', provider=provider), settings, shape)
+    recorder = Recorder()
+    for session in fake.sessions:
+        options = session.options
+        recorder.record(
+            {
+                'model': options.model,
+                # The prompt file's path is random per session: record what Claude Code read from it.
+                'system_prompt': session.system_prompt,
+                'thinking': options.thinking,
+                'effort': options.effort,
+                'env': options.env,
+                # Function and output tools reach Claude Code only as the tools Pydantic AI's MCP server lists, and
+                # native output only as the session's output format. The server and hooks hold callables, whose
+                # `repr` would differ on every probe, so the tool names stand in for them.
+                'tool_names': session.tool_names,
+                'tools': options.tools,
+                'allowed_tools': options.allowed_tools,
+                'disallowed_tools': options.disallowed_tools,
+                'output_format': options.output_format,
+                'frames': session.frames,
+            }
+        )
+    return ProbeResult(recorder.first, observed)
+
+
 def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
     """Probe a model whose SDK still rejects HTTPX2, so its provider takes a legacy `httpx.AsyncClient`.
 
@@ -825,7 +864,11 @@ def _google_decisions(client: httpx2.AsyncClient) -> Model:
 
 
 def _google_interactions(client: httpx2.AsyncClient) -> Model:
-    return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client))
+    # An uncovered model, so the probe exercises the class's full capability: on the covered models
+    # `temperature` and `top_p` are no longer forwarded.
+    return GoogleInteractionsModel(
+        'gemini-3-flash-preview', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client)
+    )
 
 
 def _typesafe(client: httpx2.AsyncClient) -> Model:
@@ -878,6 +921,7 @@ CASES = [
         _needs(openai_available, 'openai'),
         cites_unasked=True,
     ),
+    Case('ClaudeAgentModel', ('Claude Agent',), claude_agent_probe, _needs(claude_agent_available, 'claude-agent-sdk')),
     # `temperature`/`top_p` provoke the reasoning-model sampling warning, which the suite's
     # `filterwarnings = error` would otherwise turn into a request that never sends.
     Case(
@@ -1290,6 +1334,14 @@ def _anthropic_vertex(client: httpx2.AsyncClient) -> Model:
     return AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=vertex))
 
 
+def _claude_agent_with_client(client: httpx2.AsyncClient) -> Model:
+    """`ClaudeAgentModel` retries through its Anthropic client, as Claude Code itself is set not to: count that client's
+    attempts. `test_a_failed_request_is_retried` in `test_claude_agent.py` covers the retry reaching a new session."""
+    provider = ClaudeAgentProvider()
+    provider._client = provider.client.with_options(http_client=client)  # pyright: ignore[reportPrivateUsage]
+    return ClaudeAgentModel('claude-sonnet-4-5', provider=provider)
+
+
 def _no_backoff(response: object, retries: int) -> float:
     return 0
 
@@ -1352,6 +1404,13 @@ RETRY_CASES = [
         marks=_OPENAI,
     ),
     RetryCase('AnthropicModel', ('Anthropic',), _anthropic, (3, 1, 2), marks=_needs(anthropic_available, 'anthropic')),
+    RetryCase(
+        'ClaudeAgentModel',
+        ('Claude Agent',),
+        _claude_agent_with_client,
+        (3, 1, 2),
+        marks=_needs(claude_agent_available, 'claude-agent-sdk'),
+    ),
     # Below anthropic 2.6, a copy of `AsyncAnthropicBedrock` builds its own HTTP client unless handed this one, which
     # would send the retries past the mock transport; `AsyncAnthropicVertex` has to keep its region and project.
     RetryCase(

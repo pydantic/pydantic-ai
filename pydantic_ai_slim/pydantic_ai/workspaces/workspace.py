@@ -27,7 +27,14 @@ from pydantic_ai._telemetry import core_span_records_content, open_core_span, tr
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, BinaryContent
 
-from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
+from ._authority_paths import (
+    AuthorityLayer,
+    is_within,
+    is_within_any_spelling,
+    layer_authority,
+    lowest_authority,
+    merge_path_authority,
+)
 from .protocol import (
     CommandResult,
     FileEntry,
@@ -293,6 +300,7 @@ _SHELL_EXIT_NOT_DIRECTORY = 120
 _SHELL_EXIT_IS_DIRECTORY = 121
 _SHELL_EXIT_NOT_REGULAR = 122
 _SHELL_EXIT_PERMISSION = 113
+_SHELL_EXIT_INCOMPLETE = 105
 
 # Inspect each existing ancestor before `mkdir -p`; shell utilities' diagnostic wording is not portable.
 _SHELL_CHECK_PARENTS = (
@@ -301,6 +309,12 @@ _SHELL_CHECK_PARENTS = (
     f'if test -d "$parent"; then test -w "$parent" || exit {_SHELL_EXIT_PERMISSION}; break; fi; '
     'parent=${parent%/*}; [ -n "$parent" ] || parent=/; done; '
 )
+
+
+def _shell_check_size(path: str, size: int) -> str:
+    """Shell code that fails with `_SHELL_EXIT_INCOMPLETE` unless the file holds exactly `size` bytes."""
+    # A failed `wc` keeps its own status and message. Some `wc`s pad the number, which `test` accepts.
+    return f'size=$(wc -c < {shlex.quote(path)}) && {{ test "$size" -eq {size} || (exit {_SHELL_EXIT_INCOMPLETE}); }}'
 
 
 class _DamagedOutputError(WorkspaceError):
@@ -446,6 +460,8 @@ class _ShellFilesystem(SupportsFilesystem):
                 f'then status={_SHELL_EXIT_PERMISSION}; else '
                 f'if test -f {quoted_destination}; then cp {quoted_destination} {quoted_decoded}; fi && '
                 f'base64 -d < {quoted_temporary} > {quoted_decoded} '
+                # What is left of a staged file that lost a chunk can still decode.
+                f'&& {_shell_check_size(decoded_path, len(data))} '
                 f'&& mv -f {quoted_decoded} {quoted_destination}; '
                 f'status=$?; fi; rm -f {quoted_temporary} {quoted_decoded}; exit $status',
                 shell=True,
@@ -544,7 +560,9 @@ class _ShellFilesystem(SupportsFilesystem):
         root = await cast(WorkspaceBackend, self._backend).working_dir()
         # Refuse an ancestor before invoking `rm -rf`; never let removal of `.` destroy the environment.
         target = posixpath.join(await self.realpath(posixpath.dirname(path)), posixpath.basename(path))
-        if root == target or root.startswith(target.rstrip('/') + '/'):
+        # Case-folded: a filesystem that ignores case (the macOS default) also names the root `<base>/WS` as
+        # `<base>/ws`. On a case-sensitive one this also refuses a distinct directory that differs only in case.
+        if is_within(root.casefold(), target.casefold()):
             raise ValueError('cannot remove the workspace root or its ancestor')
         quoted_path = shlex.quote(path)
         result = await self._backend.run(
@@ -602,6 +620,8 @@ class _ShellFilesystem(SupportsFilesystem):
             raise OSError(f'not a regular file: {path!r}')
         if result.exit_code == _SHELL_EXIT_PERMISSION:
             raise PermissionError(path)
+        if result.exit_code == _SHELL_EXIT_INCOMPLETE:
+            raise WorkspaceError(f'the workspace lost part of the data while writing {path!r}; the file is unchanged')
         if missing and not await self.exists(path):
             raise FileNotFoundError(path)
         message = result.stderr.strip() or f'shell filesystem operation failed for {path!r}'
@@ -647,7 +667,7 @@ class Workspace(WorkspaceBackend):
         """The [authority][pydantic_ai.messages.Authority] of this workspace's files, so capabilities know how to send their text.
 
         `'operator'` unless an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] wrapper lowers it;
-        with several, the lowest wins. Tools work the same either way. A wrapper's `path_authority` can set
+        with several, the lowest wins. Tools work the same either way. A wrapper's `authority` mapping can set
         other levels for some paths: ask [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] for a
         given file's.
 
@@ -680,7 +700,7 @@ class Workspace(WorkspaceBackend):
                     other: other_level for other, other_level in written.items() if other != key
                 }
                 sep = self.paths.sep
-                in_workspace = any(is_within(key, zone, sep=sep) for zone in (root, *others))
+                in_workspace = any(is_within_any_spelling(key, zone, sep=sep) for zone in (root, *others))
                 cap = layer_authority(key, (level, others), sep=sep) if in_workspace else key_level
                 resolved.append((real_key, lowest_authority((key_level, cap))))
         return merge_path_authority(resolved)
@@ -689,9 +709,9 @@ class Workspace(WorkspaceBackend):
         """The [authority][pydantic_ai.messages.Authority] of the file at `path`, so a capability knows how to send its text.
 
         A file in the working directory has [`authority`][pydantic_ai.workspaces.Workspace.authority], unless a
-        wrapper's `path_authority` sets another level for a directory or file containing it: the longest matching
-        path wins, and with several wrappers, the lowest of their levels. A path outside the working directory that no
-        wrapper's `path_authority` contains is outside the workspace, so its level is `'none'`.
+        wrapper's `authority` mapping sets another level for a directory or file containing it: the most specific path
+        wins, and with several wrappers, the lowest of their levels. A path outside the working directory that no
+        wrapper's mapping contains is outside the workspace, so its level is `'none'`.
 
         The path is resolved like file methods resolve it, and the level is the lower of where it's written and
         where it leads: a symlink in the workspace takes the lower of its own level and its target's, so a link
@@ -730,7 +750,8 @@ class Workspace(WorkspaceBackend):
             for part in rest.split(paths.sep)[1:]:
                 location = paths.join(parent, part)
                 parent = await self.realpath(location)
-                if parent != location and any(is_within(location, zone, sep=paths.sep) for zone in zones):
+                # Any spelling of a zone counts, so a link written in another one is still seen.
+                if parent != location and any(is_within_any_spelling(location, zone, sep=paths.sep) for zone in zones):
                     locations.append(location)
         return lowest_authority(
             layer_authority(location, layer, sep=paths.sep) for location in locations for layer in layers
@@ -751,13 +772,13 @@ class Workspace(WorkspaceBackend):
             # leads, so it's at `'operator'`.
             return 'operator'
         resolved_layers = await self._resolved_authority_layers(root)
-        locations = {written.casefold(), target.casefold()}
         levels: list[Authority] = [await self._authority_at(written, target, root, resolved_layers)]
         for _, resolved in resolved_layers:
+            # Any spelling of the directory counts, ignoring case and Unicode normalization as `authority_of` does.
             levels.extend(
                 entry_level
                 for entry, entry_level in resolved.items()
-                if any(is_within(entry.casefold(), location, sep=paths.sep) for location in locations)
+                if any(is_within_any_spelling(entry, location, sep=paths.sep) for location in (written, target))
             )
         return lowest_authority(levels)
 
@@ -1091,8 +1112,11 @@ class Workspace(WorkspaceBackend):
         # Resolve the parents, not the entries, as `remove` does: a symlink at `src` is checked where it is.
         real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
-        # `normcase` folds case on Windows, whose filesystems ignore it, so no other spelling of the root gets past.
-        if is_within(paths.normcase(await self.working_dir()), paths.normcase(real_source), sep=paths.sep):
+        # Case-folded, not only `normcase`d (which folds on Windows alone): the macOS default filesystem ignores case
+        # too, so no other spelling of the root gets past. On a case-sensitive one this also refuses a distinct
+        # directory that differs only in case, as `_is_onto_or_into` accepts.
+        root = paths.normcase(await self.working_dir()).casefold()
+        if is_within(root, paths.normcase(real_source).casefold(), sep=paths.sep):
             raise ValueError(f'cannot {verb} the workspace root or its ancestor')
         if self._is_onto_or_into(real_destination, real_source):
             raise ValueError(f'cannot {verb} {source!r} onto or into itself')
@@ -1344,11 +1368,11 @@ async def lowest_authority_under(workspace: Workspace, directory: str) -> Author
     For a capability that hands a directory to something that reads it with one level, such as a delegate rooted
     there or a check that decides whether to trust the files under it: every file it reads there gets no more than
     `workspace` gives it. It's [`authority_of(directory)`][pydantic_ai.workspaces.Workspace.authority_of], lowered by
-    every wrapper's `path_authority` entry at or under `directory`, both where the entry is written and where it
-    leads, at the level `authority_of` caps a link's target at. Entries match ignoring case, as `authority_of` does,
-    keeping the lower level.
+    every wrapper's `authority` mapping entry at or under `directory`, both where the entry is written and where it
+    leads, at the level `authority_of` caps a link's target at. Entries match ignoring case and Unicode normalization,
+    as `authority_of` does, keeping the lower level.
 
-    A directory outside the working directory that no `path_authority` entry contains is outside the workspace, at
+    A directory outside the working directory that no mapping entry contains is outside the workspace, at
     `'none'`, as `authority_of` puts it. Symlinks under `directory` that no entry names aren't followed: the answer
     comes from the workspace's levels, not from listing the files.
     """

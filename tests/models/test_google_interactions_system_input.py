@@ -132,7 +132,7 @@ async def test_system_input_step_before_a_user_input_step_is_accepted_live(
     )
 
 
-@pytest.mark.parametrize('model_name', ['gemini-4-hydrogen', 'gemini-4-neon'])
+@pytest.mark.parametrize('model_name', ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-helium'])
 def test_system_input_flag_is_off_on_google_cloud(model_name: str):
     """Nothing verifies a `system_input` step on Google Cloud, so the models that set the flag on the Gemini API don't there.
 
@@ -576,6 +576,7 @@ Answer in French from now on.\
         pytest.param('gemini-4-carbon', False, id='carbon: no recording shows it takes the step'),
         pytest.param('gemini-4-neon', True, id='neon'),
         pytest.param('gemini-4-hydrogen', True, id='hydrogen'),
+        pytest.param('gemini-helium', True, id='helium'),
         pytest.param('models/gemini-4-hydrogen', True, id='prefixed'),
         pytest.param('gemini-4-argon', False, id='argon'),
         pytest.param('gemini-4-hydrogen-lite', False, id='other variant'),
@@ -583,7 +584,7 @@ Answer in French from now on.\
     ],
 )
 def test_system_prompts_before_user_turn_flag(model_name: str, expected: bool):
-    """Only the two models with evidence that the Interactions API takes `system_input` set the flag, and `GoogleModel` never does.
+    """Only the models with evidence that the Interactions API takes `system_input` set the flag, and `GoogleModel` never does.
 
     Not recorded: the claim is about profile data, and no request is sent.
     """

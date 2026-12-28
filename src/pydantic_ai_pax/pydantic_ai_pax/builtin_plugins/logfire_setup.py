@@ -11,7 +11,6 @@ and traces go to that project, with session roots tagged with that email.
 import platform
 import re
 import time
-import webbrowser
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
@@ -175,7 +174,7 @@ async def sign_in(http: httpx.AsyncClient, base_url: str, setup: Setup, show: Sh
     # Links can come from a self-hosted server, so terminal controls in them are made inert.
     link = f'Sign in to Logfire (new users can sign up there):\n{terminal_text(device.frontend_auth_url, keep="")}'
     show(link)
-    if not await to_thread.run_sync(lambda: _open(setup.open_browser, device.frontend_auth_url)):
+    if not await to_thread.run_sync(setup.open_browser, device.frontend_auth_url):
         show(f'{link}\n\nNo browser opened; open the link yourself, on any device.')
     deadline = time.monotonic() + SIGN_IN_TIMEOUT
     failures = 0
@@ -253,10 +252,3 @@ def _save(name: str, value: str, *, owned: KeyReference | None) -> str:
             continue
         return candidate
     raise SetupError(f'Too many /keys entries start with {name}; delete some and retry.')
-
-
-def _open(open_browser: OpenBrowser, url: str) -> bool:
-    try:
-        return open_browser(url)
-    except webbrowser.Error:
-        return False

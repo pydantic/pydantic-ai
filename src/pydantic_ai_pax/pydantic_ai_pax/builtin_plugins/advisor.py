@@ -4,8 +4,8 @@ Harness `Advisor` gives the model an `advisor` tool. Pax builds the advisor mode
 session's own resolver, the one `/model` uses, so saved `/keys` entries, `/login` sign-ins, accounts,
 plugin model prefixes, and `chain:` names work for it, and its saved `/model settings` apply to every
 consultation. A name Pax leaves to core stays a name, so an `anthropic:` or `openrouter:` advisor beside
-a conversation model on the same service still gets that service's own advisor tool; harness has no way
-yet to give that name's local consultation saved settings (#18177).
+a conversation model on the same service still gets that service's own advisor tool, which takes no saved
+settings.
 
 It binds its capability eagerly rather than deferred: it is one small tool the user turned on to be
 used, and a deferred one would cost the model a `load_capability` call before every first consultation.
@@ -18,9 +18,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model
-from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.advisor import Advisor
 from pydantic_ai_pax.models.profiles import parse_model
@@ -71,9 +68,7 @@ class AdvisorPlugin(Plugin[AdvisorSettings, DepsT]):
             model = await self.host.resolve_model(name)
         except UserError as exc:
             raise UserError(f'Advisor model {name}: {exc} Choose another with {CONFIGURE}.') from exc
-        if isinstance(model, Model) and (saved := self.host.model_settings(name)):
-            model = _SavedSettingsModel(model, saved=saved)
-        return Advisor[DepsT](model)
+        return Advisor[DepsT](model, model_settings=self.host.model_settings(name))
 
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(source=_Settings(self.host, AdvisorSettings, title='Advisor settings', rows=(_MODEL_ROW,)))
@@ -95,21 +90,6 @@ class _RunAdvisor(AbstractCapability[DepsT]):
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         return await (await self.plugin.advisor()).for_run(ctx)
-
-
-@dataclass(init=False)
-class _SavedSettingsModel(WrapperModel):
-    """`wrapped` with the advisor model's saved `/model settings` over its own, beneath the consultation's `max_tokens`."""
-
-    saved: ModelSettings
-
-    def __init__(self, wrapped: Model, *, saved: ModelSettings) -> None:
-        super().__init__(wrapped)
-        self.saved = saved
-
-    @property
-    def settings(self) -> ModelSettings | None:
-        return merge_model_settings(self.wrapped.settings, self.saved)
 
 
 _MODEL_ROW = FieldRow(

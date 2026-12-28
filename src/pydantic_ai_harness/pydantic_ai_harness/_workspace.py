@@ -26,18 +26,23 @@ from pydantic_ai.workspaces import (
     FileEntry,
     LocalWorkspaceBackend,
     SupportsCommands,
+    SupportsRealpath,
     UnavailableWorkspace,
     Workspace,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspacePaths,
     WorkspaceReadOnlyError,
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
+from pydantic_ai.workspaces._authority_paths import authority_layer, is_within
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
+from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._private_dir import restrict_private_dir
+from pydantic_ai_harness.bubblewrap_sandbox._workspace import BubblewrapWorkspace
 
 READ_ONLY_FAILURE = 'The workspace is read-only; the change was refused.'
 """What the model sees when a tool's mutation reaches a read-only workspace."""
@@ -100,6 +105,15 @@ def innermost_backend(workspace: Workspace) -> WorkspaceBackend:
     return current
 
 
+def confines_commands(workspace: Workspace) -> bool:
+    """Whether a layer of `workspace` runs its commands in a sandbox on the backend's host, like `BubblewrapWorkspace`.
+
+    Such a workspace reports its backend's ref, `local` over this machine, but code the agent process imports
+    runs outside the sandbox.
+    """
+    return any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace))
+
+
 def is_unattached(workspace: Workspace) -> bool:
     """Whether `workspace` is core's placeholder for a run with no workspace.
 
@@ -110,6 +124,9 @@ def is_unattached(workspace: Workspace) -> bool:
 
 _LOCAL_CAPABILITIES = {'local': 'LocalWorkspace', 'windows': 'WindowsWorkspace'}
 """The capability for a host workspace's ref provider, which takes the ref's directory."""
+
+HOST_PROVIDERS = frozenset(_LOCAL_CAPABILITIES)
+"""The workspace providers that name this machine: `LocalWorkspace`'s and `WindowsWorkspace`'s."""
 
 _PROVIDER_CAPABILITIES = {
     'agent37': 'Agent37Sandbox()',
@@ -297,6 +314,32 @@ def in_working_dir(path: str) -> bool:
     return not posixpath.isabs(normalized) and normalized.split('/', 1)[0] != '..'
 
 
+def is_inside_dir(paths: WorkspacePaths, path: str, directory: str) -> bool:
+    """Whether `path` is strictly inside `directory` under `paths` semantics."""
+    norm_path = paths.normcase(paths.normpath(path))
+    norm_dir = paths.normcase(paths.normpath(directory))
+    return norm_path != norm_dir and is_within(norm_path, norm_dir, sep=paths.sep)
+
+
+def resolves_symlinks(workspace: Workspace) -> bool:
+    """Whether `workspace.realpath` follows symlinks, rather than only normalizing the path as text."""
+    return isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands))
+
+
+async def resolve_contained(workspace: Workspace, directory: str, path: str) -> str | None:
+    """Where `path`, relative to `directory`, leads with every symlink followed, or `None` when that is outside it.
+
+    Only a check on a workspace that `resolves_symlinks`.
+    """
+    root = await workspace.realpath(directory)
+    # Joined, not normalized: `link/..` climbs from the link's target, as it would in a shell.
+    target = await workspace.realpath(workspace.paths.join(directory, path))
+    # A resolution that stopped at its symlink limit still holds a link, so resolving it again moves it.
+    if not is_inside_dir(workspace.paths, target, root) or await workspace.realpath(target) != target:
+        return None
+    return target
+
+
 METADATA_DIR = '.pydantic-ai-harness'
 """The directory, below a workspace's working directory, that holds files harness capabilities keep for themselves."""
 
@@ -389,11 +432,11 @@ async def _temp_metadata_dir(workspace: Workspace, real_root: str, name: str, er
     return result.stdout
 
 
-def with_authority(
-    backend: WorkspaceBackend | None, authority: Authority, path_authority: Mapping[str, Authority] | None
+def authority_workspace(
+    backend: WorkspaceBackend | None, authority: Authority | Mapping[str, Authority]
 ) -> WorkspaceBackend | None:
-    """`backend` in an `AuthorityWorkspace` when a workspace capability's `authority` or `path_authority` asks for one."""
-    if backend is None or (authority == 'operator' and not path_authority):
+    """`backend` in an `AuthorityWorkspace` when a workspace capability's `authority` asks for one."""
+    if backend is None or authority_layer(authority) == ('operator', {}):
         return backend
     workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
-    return AuthorityWorkspace(workspace, authority=authority, path_authority=path_authority)
+    return AuthorityWorkspace(workspace, authority=authority)

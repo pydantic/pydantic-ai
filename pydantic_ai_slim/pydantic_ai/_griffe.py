@@ -222,9 +222,16 @@ def _parser_options(docstring_style: DocstringStyle) -> GoogleOptions | NumpyOpt
 
 def _infer_docstring_style(doc: str) -> DocstringStyle:
     """Simplistic docstring style inference."""
+    # Sphinx patterns search the docstring without its common indentation, counted as `inspect.cleandoc` counts it,
+    # so that a field line nested in an example doesn't count. `cleandoc` itself also drops leading and trailing
+    # blank lines, which the patterns need.
+    lines = doc.expandtabs().split('\n')
+    margin = min((len(line) - len(line.lstrip()) for line in lines[1:] if line.strip()), default=0)
+    dedented = '\n'.join([lines[0], *(line[margin:] for line in lines[1:])])
     for pattern, replacements, style in _docstring_style_patterns:
+        text = dedented if style == 'sphinx' else doc
         matches = (
-            re.search(pattern.format(replacement), doc, re.IGNORECASE | re.MULTILINE) for replacement in replacements
+            re.search(pattern.format(replacement), text, re.IGNORECASE | re.MULTILINE) for replacement in replacements
         )
         if any(matches):
             return style
@@ -232,59 +239,70 @@ def _infer_docstring_style(doc: str) -> DocstringStyle:
     return 'google'
 
 
+_sphinx_fields = [
+    'param',
+    'parameter',
+    'arg',
+    'argument',
+    'key',
+    'keyword',
+    'type',
+    'var',
+    'ivar',
+    'cvar',
+    'vartype',
+    'returns',
+    'return',
+    'rtype',
+    'raises',
+    'raise',
+    'except',
+    'exception',
+]
+
+_google_headers = [
+    'args',
+    'arguments',
+    'params',
+    'parameters',
+    'keyword args',
+    'keyword arguments',
+    'other args',
+    'other arguments',
+    'other params',
+    'other parameters',
+    'raises',
+    'exceptions',
+    'returns',
+    'yields',
+    'receives',
+    'examples',
+    'attributes',
+    'functions',
+    'methods',
+    'classes',
+    'modules',
+    'warns',
+    'warnings',
+]
+
 # See https://github.com/mkdocstrings/griffe/issues/329#issuecomment-2425017804
 _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
     (
-        r'\n[ \t]*:{0}([ \t]+\w+)*:([ \t]+.+)?\n',
-        [
-            'param',
-            'parameter',
-            'arg',
-            'argument',
-            'key',
-            'keyword',
-            'type',
-            'var',
-            'ivar',
-            'cvar',
-            'vartype',
-            'returns',
-            'return',
-            'rtype',
-            'raises',
-            'raise',
-            'except',
-            'exception',
-        ],
+        r'\n:{0}([ \t]+\w+)*:([ \t]+.+)?\n',
+        _sphinx_fields,
+        'sphinx',
+    ),
+    # A field line directly under a Google section header at the base indentation is nested, but reading the docstring
+    # as Google would drop the field's text. Not under `Examples:`, where such a line is an example.
+    (
+        r'\n{0}:[ \t]*\n[ \t]*:(' + '|'.join(_sphinx_fields) + r')([ \t]+\w+)*:([ \t]+.+)?\n',
+        [header for header in _google_headers if header != 'examples'],
         'sphinx',
     ),
     (
         r'\n[ \t]*{0}:([ \t]+.+)?\n[ \t]+.+',
-        [
-            'args',
-            'arguments',
-            'params',
-            'parameters',
-            'keyword args',
-            'keyword arguments',
-            'other args',
-            'other arguments',
-            'other params',
-            'other parameters',
-            'raises',
-            'exceptions',
-            'returns',
-            'yields',
-            'receives',
-            'examples',
-            'attributes',
-            'functions',
-            'methods',
-            'classes',
-            'modules',
-            'warns',
-            'warnings',
-        ],
+        _google_headers,
         'google',
     ),
     (
@@ -305,5 +323,12 @@ _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
             'modules',
         ],
         'numpy',
+    ),
+    # A field on the last line, with the closing quotes right after it. Tried last, so that a Google or NumPy
+    # docstring ending in a line like this keeps its style.
+    (
+        r'\n:{0}([ \t]+\w+)*:([ \t]+.+)?$',
+        _sphinx_fields,
+        'sphinx',
     ),
 ]

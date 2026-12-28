@@ -46,6 +46,12 @@ from pydantic_ai_pax.runtime.session import scope_authority, set_folder_authorit
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
+CATALOG = (
+    '{"gate_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
+    '"input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]}'
+)
+STATED = f'{NOTE}\n\n{CATALOG}'
+"""What an untrusted server's capability states as data: its instructions, then its tool catalog."""
 
 
 def connect_in_process(monkeypatch: pytest.MonkeyPatch, *, include_instructions: bool = False) -> None:
@@ -207,32 +213,35 @@ async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_
 ) -> None:
     """`/mcp trust accept` lets the repository's servers run; the folder's trust decides their authority.
 
-    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step.
+    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step. Below
+    `'operator'` its tools are called through its gate tool, not offered as themselves.
     """
     project_file(tmp_path, eager=False)
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, None), (False, 'none')], ids=['trusted', 'untrusted'])
 async def test_an_eager_project_server_below_operator_is_its_own_lowered_capability(
     tmp_path: Path, trusted: bool, expected: Authority | None
 ) -> None:
-    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own."""
+    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own, through its gate tool."""
     project_file(tmp_path, eager=True)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == ({} if expected is None else {'mcp_repo': expected})
-    assert recorded.tools == ['mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected is None else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['mine_check', *repo_tools])
 
 
 async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End to end: below `'operator'`, the server's instructions reach the model as framed user-voice data, never in
-    the instructions, and history records them as stated at `'none'`."""
+    """End to end: below `'operator'`, the server's instructions and tool catalog reach the model as framed user-voice
+    data, never in the instructions, and history records them as stated at `'none'`."""
     connect_in_process(monkeypatch, include_instructions=True)
     project_file(tmp_path, eager=True)
     recorded = Recorded()
@@ -247,11 +256,11 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     assert stated == [
         InstructionDeltaPart(
             id=InstructionId(CapabilityInstructionSource('mcp_repo')),
-            content=NOTE,
+            content=STATED,
             source=CapabilitySource('mcp_repo', authority='none'),
         )
     ]
-    assert all(NOTE not in instructions for instructions in recorded.instructions)
+    assert all(NOTE not in instructions and CATALOG not in instructions for instructions in recorded.instructions)
     received = [
         (part.part_kind, ''.join(item.content for item in part.content if isinstance(item, TextContent)))
         for message in recorded.messages[-1]
@@ -262,7 +271,7 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     assert received == [
         (
             'user-prompt',
-            f'<pyai:data kind="pydantic_ai.capability_instructions" capability="mcp_repo">{NOTE}</pyai:data>',
+            f'<pyai:data kind="pydantic_ai.capability_instructions" capability="mcp_repo">\n{STATED}\n</pyai:data>',
         )
     ]
 
@@ -295,7 +304,8 @@ async def test_a_project_file_above_the_start_folder_has_the_level_of_the_folder
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted, start=start)
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 @pytest.mark.parametrize('kind', ['claude', 'pax'])
@@ -313,7 +323,8 @@ async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_ses
     await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
     assert recorded.working_dirs == [str(sandbox.resolve())]
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 def own(*, authority: Authority | None = None, eager: bool = True) -> StdioServer:
@@ -339,11 +350,15 @@ async def test_your_own_servers_authority_is_the_one_you_set_in_any_folder(
 async def test_a_plugin_settings_servers_authority_is_the_one_it_sets_in_an_untrusted_folder(
     tmp_path: Path, authority: Authority
 ) -> None:
-    """Plugin settings are yours like `mcp.json`, so an untrusted folder does not cap them: they keep what they set."""
+    """Plugin settings are yours like `mcp.json`, so an untrusted folder does not cap them: they keep what they set.
+
+    Below `'operator'`, at `'user'` as at `'none'`, the server's tools are called through its gate tool.
+    """
     recorded = Recorded(load='mcp_plugged')
     output = io.StringIO()
     await run_session(tmp_path, recorded, trusted=False, plugged=own(authority=authority, eager=False), output=output)
     assert recorded.authorities == {'mcp_plugged': authority}
+    assert recorded.tools == sorted(['load_capability', 'mine_check', 'call_mcp_8bba6ab4_tool'])
     assert output.getvalue() == ''
 
 
@@ -351,7 +366,7 @@ async def test_an_eager_server_you_lowered_is_its_own_capability(tmp_path: Path)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=True, mine=own(authority='none'))
     assert recorded.authorities == {'mcp_mine': 'none'}
-    assert recorded.tools == ['mine_check']
+    assert recorded.tools == ['call_mcp_801ca07c_tool']
 
 
 @pytest.mark.parametrize('trusted', [False, None], ids=['untrusted', 'undecided'])
@@ -400,24 +415,38 @@ async def test_a_trusted_project_server_can_lower_its_authority(tmp_path: Path) 
     assert output.getvalue() == ''
 
 
-@pytest.mark.parametrize(
-    ('parent', 'expected'),
-    [(True, 'operator'), (False, 'none'), (None, 'none')],
-    ids=['trusted-parent', 'untrusted-parent', 'undecided-parent'],
-)
 @pytest.mark.parametrize('kind', ['claude', 'pax'])
-async def test_a_project_file_in_a_parent_folder_has_at_most_that_folders_trust(
-    tmp_path: Path, parent: bool | None, expected: Authority, kind: Literal['claude', 'pax']
+async def test_a_project_file_in_a_parent_folder_is_not_the_sessions_outside_a_repository(
+    tmp_path: Path, kind: Literal['claude', 'pax']
 ) -> None:
-    """Outside a Git repository a folder's trust decision is its own, so a session in a trusted subfolder doesn't
-    lend it to the `.mcp.json` Pax finds in the folder above: that file has at most what its own folder's decision
-    gives it, `'none'` without one."""
+    """Outside a Git repository only the session's own folder is the project, so a trusted parent folder's project
+    file runs no server in a session started below it (#14979)."""
     project_file(tmp_path, eager=False, kind=kind)
     child = tmp_path / 'child'
     child.mkdir()
+    assert MCPStore(tmp_path / 'config', workspace=child).project_files() == []
+    recorded = Recorded()
+    await run_session(child, recorded, trusted=True, decided={tmp_path: True})
+    assert len(recorded.history) == 1
+    assert 'mcp_repo' not in recorded.authorities
+
+
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
+async def test_a_project_file_in_a_home_folder_under_git_has_none_of_a_trusted_subfolders_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: Literal['claude', 'pax']
+) -> None:
+    """With your home folder under Git, as a dotfiles repository, a session in a folder below it finds the home
+    folder's project file: the folder is in that repository. Folder trust never covers your home folder's subfolders,
+    so the session's trust is its folder's alone and doesn't reach the file, which gets the home folder's own: `'none'`,
+    since a decision there is never kept."""
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: tmp_path.resolve()))
+    (tmp_path / '.git').mkdir()
+    project_file(tmp_path, eager=False, kind=kind)
+    child = tmp_path / 'scratch'
+    child.mkdir()
     recorded = Recorded(load='mcp_repo')
-    await run_session(child, recorded, trusted=True, decided={} if parent is None else {tmp_path: parent})
-    assert recorded.authorities == {'mcp_repo': expected}
+    await run_session(child, recorded, trusted=True)
+    assert recorded.authorities == {'mcp_repo': 'none'}
 
 
 def test_an_invalid_authority_is_a_validation_error() -> None:
@@ -426,6 +455,9 @@ def test_an_invalid_authority_is_a_validation_error() -> None:
         ProjectFile.model_validate({'servers': {'repo': {'command': 'unused', 'authority': 'root'}}})
 
 
+@pytest.mark.moves_cache_prefix(
+    reason="the server's authority drops to `'none'` mid-session, so its tools are then offered through its gate tool"
+)
 async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_nothing(tmp_path: Path) -> None:
     """If the session's folder resolves elsewhere during a run, say a subfolder of an untrusted repository replaced by
     a symlink to a sibling, the run's folder trust can't be matched to it, so a project server's ceiling is `'none'`,

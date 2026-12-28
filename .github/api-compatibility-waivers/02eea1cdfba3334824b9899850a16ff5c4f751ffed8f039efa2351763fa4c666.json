@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16525",
+  "reason": "Widens `pydantic_ai.mcp.ToolResult` to include `ToolReturn[Any]` so `MCPToolset.direct_call_tool` and `process_tool_call` can surface MCP result `_meta` and `annotations.audience == ['user']` blocks via `ToolReturn.metadata` without leaking them to the model. Plain tool results with no application `_meta` and no audience-filtered content keep their prior bare return shape."
+}

@@ -71,6 +71,8 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
     _records_wrapper_toolset_leaves = True
     # An event stream handler's task is keyed by its event, a `ModelResponseRejectedEvent` included.
     _times_streamed_responses = True
+    # A task's error is raised in the flow's process, and a failed task isn't cached, so a retried flow runs it again.
+    _delivers_failed_unit_side_effects = True
 
     def __init__(
         self,
@@ -256,6 +258,7 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _unit_request_settings(self, ctx: RunContext[AgentDepsT], model: Model) -> ModelSettings | None:
         dispatched = dispatched_request_settings()
-        # Every model request task is dispatched in `_model_request_dispatch_scope`, in the flow's process.
+        # Every model request, token count and compaction task is dispatched in `_model_request_dispatch_scope`, in the
+        # flow's process.
         assert dispatched is not None
         return dispatched.settings

@@ -1,4 +1,4 @@
-# description: Runs the test suite against the highest dependency versions the declared constraints allow, daily, on edits to this workflow, and when CI calls it for a tag.
+# description: Runs the test suite against the highest dependency versions the declared constraints allow, daily, on edits to this workflow, and on tag pushes via `latest-versions-canary-tag.yml`.
 name: Latest Versions Canary
 
 # Resolves the workspace at the HIGHEST versions our declared constraints allow -- no
@@ -18,9 +18,10 @@ name: Latest Versions Canary
 # temporary upper cap `<N` to the affected extra so users are protected while the
 # migration happens. Suppressing the signal is not one of them.
 #
-# On `v*` tag pushes `ci.yml` calls this workflow as an advisory check. No job there needs it, so
-# a red run turns the tag run red without delaying or stopping `publish to PyPI` or `deploy-docs`.
-# That run is time-dependent: an SDK published to PyPI minutes before the tag can turn it red.
+# On tag pushes `latest-versions-canary-tag.yml` calls this workflow as an advisory check, in
+# its own run rather than as a job in the tag's `CI` run, so a failure, timeout or cancellation
+# here never sets that run's conclusion: the release is judged by `publish to PyPI` alone. That
+# run is time-dependent: an SDK published to PyPI minutes before the tag can turn it red.
 #
 # Scope, and its accepted limitation: only the dependencies our published packages declare
 # move — base requirements and extras alike — while the `dev` and `lint` groups stay at
@@ -40,7 +41,7 @@ name: Latest Versions Canary
 #
 # Each leg uploads a report: its step outcomes, its JUnit results and the dependencies that moved.
 # The daily run comes from `latest-versions-canary-nightly.yml`, whose report job files new
-# failures as issues. That job lives there because `ci.yml` grants this workflow only
+# failures as issues. That job lives there because its callers grant this workflow only
 # `contents: read`, and a called workflow cannot request more than its caller grants.
 
 on:
@@ -50,14 +51,14 @@ on:
   pull_request:
     paths:
       - '.github/workflows/latest-versions-canary.yml'
-  # `ci.yml` calls this on `v*` tag pushes as an advisory check — see the note above.
+  # `latest-versions-canary-tag.yml` calls this on tag pushes as an advisory check — see the note above.
   workflow_call:
 
 permissions:
   contents: read
 
 # Named literally rather than via `github.workflow`, which resolves to the *caller's* name
-# under `workflow_call` and would put the tag-path run in a group belonging to `CI`.
+# under `workflow_call` and would put each caller's runs in a group belonging to that caller.
 concurrency:
   group: latest-versions-canary-${{ github.ref }}
   cancel-in-progress: true

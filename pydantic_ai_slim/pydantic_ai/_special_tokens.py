@@ -27,6 +27,7 @@ from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 
 from ._capability_parts import effective_authority
+from ._utils import aclose_if_supported
 from .messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
@@ -41,6 +42,7 @@ from .messages import (
     MultiModalContent,
     PartDeltaEvent,
     PartStartEvent,
+    StatePart,
     TextContent,
     TextPart,
     TextPartDelta,
@@ -471,11 +473,14 @@ def restore_special_tokens_in_stream(
 async def _restored_events(
     events: AsyncIterator[ModelResponseStreamEvent], restorer: StreamRestorer
 ) -> AsyncIterator[ModelResponseStreamEvent]:
-    async for event in events:
-        if isinstance(event, PartStartEvent):
-            for flushed in restorer.flush_text():
-                yield flushed
-        yield restorer.restore(event)
+    try:
+        async for event in events:
+            if isinstance(event, PartStartEvent):
+                for flushed in restorer.flush_text():
+                    yield flushed
+            yield restorer.restore(event)
+    finally:
+        await aclose_if_supported(events)
     for flushed in restorer.flush():
         yield flushed
 
@@ -547,6 +552,11 @@ def _break_framed_capability_part(part: CapabilityPart) -> CapabilityPart:
     content = _break_content(stored)
     if content is not stored:
         new_part = replace(part, content=content)
+    if isinstance(new_part, StatePart) and new_part.change is not None:
+        # A statement can be sent as its change to the earlier value rather than as that value.
+        change = break_special_tokens(new_part.change)
+        if change != new_part.change:
+            new_part = replace(new_part, change=change)
     attributes = {
         name: broken
         for name, value in part._rendered_attributes().items()  # pyright: ignore[reportPrivateUsage]

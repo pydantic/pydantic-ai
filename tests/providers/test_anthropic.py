@@ -106,6 +106,8 @@ def test_anthropic_provider_model_profile_older_model_still_resolves():
         # Sonnet 5 accepts the entry with a 200 and then ignores it, so it is deliberately out.
         ('claude-sonnet-5', False),
         ('claude-sonnet-5-5', False),
+        ('claude-sonnet-5-6', True),
+        ('claude-opus-5-6', True),
         ('claude-haiku-5-5', False),
         ('claude-opus-4-7', False),
         ('claude-sonnet-4-6', False),
@@ -132,6 +134,28 @@ def test_anthropic_provider_model_profile_inline_system_prompts(model_name: str,
     profile = AnthropicProvider.model_profile(model_name)
     assert isinstance(profile, dict)
     assert profile.get('supports_inline_system_prompts', False) is supported
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'request_scoped', 'mid_conversation_effort'),
+    [
+        ('claude-sonnet-5-6', True, True),
+        ('claude-opus-5-6', True, True),
+        ('claude-sonnet-5', False, False),
+    ],
+)
+def test_anthropic_provider_model_profile_request_scoped_and_mid_conversation_effort(
+    model_name: str, request_scoped: bool, mid_conversation_effort: bool
+):
+    """Both flags are set by `AnthropicProvider.model_profile()` from the published prefix lists.
+
+    Sonnet 5 is the negative case worth pinning: it accepts a request-scoped system entry but ignores it,
+    so it stays off both lists.
+    """
+    profile = AnthropicProvider.model_profile(model_name)
+    assert isinstance(profile, dict)
+    assert profile.get('supports_request_scoped_system_prompts', False) is request_scoped
+    assert profile.get('supports_mid_conversation_effort', False) is mid_conversation_effort
 
 
 @pytest.mark.parametrize(

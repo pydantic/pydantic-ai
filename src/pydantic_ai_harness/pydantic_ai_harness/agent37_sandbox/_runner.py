@@ -2,6 +2,9 @@
 
 # Keep the child in its own process group. The local socket lets a second exec ask the
 # supervisor to stop its own child without finding a PID that may already have been reused.
+# A stop can arrive before the supervisor has bound that socket, when the command timed out
+# while its interpreter was still starting: the stop leaves a mark first, and a supervisor
+# that finds the mark once it has bound exits as a killed command would, without starting it.
 # Return after the direct child exits even if a background descendant still holds a pipe.
 RUNNER = """
 import array
@@ -18,16 +21,27 @@ import termios
 
 invocation, *args = sys.argv[1:]
 address = '/tmp/.pyai-agent37-' + invocation
+stopped = address + '.stopped'
 if not args:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as stop:
+    os.close(os.open(stopped, os.O_WRONLY | os.O_CREAT, 0o600))
+    with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as stop:
         stop.sendto(b'stop', address)
     sys.exit(0)
+
+
+def discard(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
 
 cwd, overlay, argv = json.loads(args[0])
 with contextlib.ExitStack() as stack:
     stop = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
     stop.bind(address)
     stack.callback(os.unlink, address)
+    stack.callback(discard, stopped)
+    if os.path.exists(stopped):
+        sys.exit(137)
     events = stack.enter_context(selectors.DefaultSelector())
     events.register(stop, selectors.EVENT_READ)
     try:

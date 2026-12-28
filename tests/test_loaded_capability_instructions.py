@@ -466,10 +466,14 @@ async def test_code_loaded_capability_survives_changed_static_instructions():
 
 
 async def test_compaction_ends_the_load():
-    """After a compaction the capability is no longer loaded: its changes stop applying, and it loads again."""
+    """After a compaction that records no load after it, the capability is no longer loaded: its changes stop applying, and it loads again.
+
+    The summary is in a request, where a `compact_history` hook puts it. After a provider's compaction, which comes
+    back in a response, the next request records the load again instead.
+    """
     received = Received()
     first = await scripted_agent(LOAD, BUMP, received=received).run('Count.', deps=Counter())
-    compacted = [*first.all_messages(), ModelResponse(parts=[CompactionPart(content='Summary.', provider_name='test')])]
+    compacted = [*first.all_messages(), ModelRequest(parts=[CompactionPart(content='Summary.')])]
 
     second = await scripted_agent(BUMP, LOAD, received=received).run(
         'Again.', deps=Counter(1), message_history=compacted
@@ -486,7 +490,7 @@ async def test_compaction_ends_the_load():
 def client_history(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` as a UI client sends them back: without system-voice parts, and marked as untrusted."""
     with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
-        return sanitize_messages(messages, strip_system_prompts=True)
+        return sanitize_messages(messages)
 
 
 async def test_client_round_trip_states_the_instructions_again():
@@ -674,7 +678,7 @@ async def test_client_cannot_unmark_a_load():
         pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'),
         pytest.warns(UserWarning, match='Framework-reserved `__pydantic_ai__` metadata was dropped'),
     ):
-        sanitized = sanitize_messages(forged, strip_system_prompts=True)
+        sanitized = sanitize_messages(forged)
     assert load_request(sanitized).metadata == {'__pydantic_ai__': {'unstated_loads': True}}
 
     second = await scripted_agent(received=received).run('Again.', deps=Counter(), message_history=sanitized)

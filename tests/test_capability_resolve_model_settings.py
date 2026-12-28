@@ -7,7 +7,9 @@ the request goes out with, which `request_capture` reads off the wire, not about
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,8 +17,18 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RunContext,
+    TextPart,
+    ToolCallPart,
+    ToolOutput,
+    UsageLimits,
+)
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, NativeCompaction, WrapperCapability
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -27,10 +39,12 @@ from .conftest import RequestCapture, try_import
 with try_import() as imports_successful:
     from logfire.testing import CaptureLogfire
 
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai or logfire not installed')
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic, openai or logfire not installed')
 
 SECRET = 's3cret-acme'
 _SECRETS = {'acme': f'Bearer {SECRET}'}
@@ -115,6 +129,93 @@ async def test_resolved_headers_reach_the_request_but_not_the_run(
     (headers,) = request_capture.headers
     assert headers.get_list('authorization') == [f'Bearer {SECRET}']
     assert headers['x-request-id'] == 'r1'
+    assert seen == [settings]
+    assert SECRET not in json.dumps(capfire.exporter.exported_spans_as_dict(), default=str)
+
+
+def _openai_responses(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path.endswith('/input_tokens'):
+        return httpx2.Response(200, json={'object': 'response.input_tokens', 'input_tokens': 5})
+    if request.url.path.endswith('/compact'):
+        item: dict[str, object] = {'id': 'cmp_1', 'type': 'compaction', 'encrypted_content': 'opaque'}
+        response: dict[str, object] = {'id': 'c', 'object': 'response.compaction'}
+    else:
+        content: list[dict[str, object]] = [{'type': 'output_text', 'text': 'done', 'annotations': []}]
+        item = {'id': 'm', 'type': 'message', 'role': 'assistant', 'status': 'completed', 'content': content}
+        response = {'id': 'r', 'object': 'response', 'model': 'gpt-5', 'status': 'completed'}
+        response |= {'parallel_tool_calls': True, 'tool_choice': 'auto', 'tools': []}
+    usage = {'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2}
+    usage |= {'input_tokens_details': {'cached_tokens': 0}, 'output_tokens_details': {'reasoning_tokens': 0}}
+    return httpx2.Response(200, json={**response, 'created_at': 0, 'output': [item], 'usage': usage})
+
+
+def _anthropic_messages(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path.endswith('/count_tokens'):
+        return httpx2.Response(200, json={'input_tokens': 5})
+    compacting = 'compaction' in json.loads(request.content)
+    content = (
+        {'type': 'compaction', 'content': 'a summary', 'signature': 's'}
+        if compacting
+        else {'type': 'text', 'text': 'done'}
+    )
+    return httpx2.Response(
+        200,
+        json={
+            'id': 'm',
+            'type': 'message',
+            'role': 'assistant',
+            'model': 'claude-haiku-5-5',
+            'content': [content],
+            'stop_reason': 'compaction' if compacting else 'end_turn',
+            'usage': {'input_tokens': 1, 'output_tokens': 1},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ('provider', 'paths'),
+    [
+        ('openai', ['/v1/responses/compact', '/v1/responses/input_tokens', '/v1/responses']),
+        ('anthropic', ['/v1/messages', '/v1/messages/count_tokens', '/v1/messages']),
+    ],
+)
+async def test_resolved_headers_reach_the_token_count_and_native_compaction(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    capfire: CaptureLogfire,
+    provider: str,
+    paths: list[str],
+) -> None:
+    """The requests that compact the history and count its tokens get the header like the request they come before."""
+    if provider == 'openai':
+        client = request_capture.http_client(transport=httpx2.MockTransport(_openai_responses))
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='key', http_client=client))
+    else:
+        client = request_capture.http_client(transport=httpx2.MockTransport(_anthropic_messages))
+        model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='key', http_client=client))
+    seen: list[object] = []
+    agent = Agent(
+        model,
+        deps_type=str,
+        capabilities=[TenantCredentials(), RecordedSettings(seen), NativeCompaction(), Instrumentation()],
+    )
+    settings: ModelSettings = {'max_tokens': 1000, 'timeout': 7, 'extra_headers': {'X-Request-Id': 'r1'}}
+
+    result = await agent.run(
+        'go',
+        deps='acme',
+        message_history=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+        model_settings=settings,
+        compact=True,
+        usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True),
+    )
+
+    assert result.output == 'done'
+    assert request_capture.paths == paths
+    assert [headers.get_list('authorization') for headers in request_capture.headers] == [[f'Bearer {SECRET}']] * 3
+    assert [headers['x-request-id'] for headers in request_capture.headers] == ['r1'] * 3
+    timeout = {'connect': 7, 'read': 7, 'write': 7, 'pool': 7}
+    assert [extensions['timeout'] for extensions in request_capture.extensions] == [timeout] * 3
     assert seen == [settings]
     assert SECRET not in json.dumps(capfire.exporter.exported_spans_as_dict(), default=str)
 
@@ -295,3 +396,136 @@ async def test_a_sub_agent_run_from_any_toolset_or_output_function_is_not_asked_
 
     assert (await agent.run('go', deps='acme')).output == 'approved'
     assert sub_sent == [{'extra_headers': {'X-Agent': 'sub'}}] * 2
+
+
+async def test_a_run_the_application_starts_in_the_callers_block_is_not_asked_about_by_the_outer_run() -> None:
+    """The caller's block of `iter()` or `run_stream()` is not a step of the run, so its credential stays out.
+
+    That holds for a run started in the block, in a task created there that runs after the outer run ended, and in a
+    later sibling run opened from the same task.
+    """
+    other_sent: list[ModelSettings | None] = []
+    other = _settings_recording_agent('other', other_sent)
+    outer_sent: list[ModelSettings | None] = []
+
+    def outer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        outer_sent.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def outer_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        outer_sent.append(info.model_settings)
+        yield 'done'
+
+    agent = Agent(
+        FunctionModel(outer_reply, stream_function=outer_stream, model_name='outer'),
+        deps_type=str,
+        capabilities=[TenantCredentials()],
+    )
+    expected: ModelSettings = {'extra_headers': {'X-Agent': 'other'}}
+
+    gate = asyncio.Event()
+
+    async def later() -> None:
+        await gate.wait()
+        await other.run('in a task created in the block')
+
+    async with agent.run_stream('go', deps='acme') as result:
+        await other.run('in the block')
+        task = asyncio.create_task(later())
+        await result.get_output()
+    assert other_sent == [expected]
+    gate.set()
+    await task
+    assert other_sent == [expected] * 2
+
+    async with agent.iter('go', deps='acme') as run_a, other.iter('sibling') as run_b:
+        async for _ in run_b:
+            pass
+        async for _ in run_a:
+            pass
+    async with agent.iter('go', deps='acme') as run_c:
+        await other.run('between steps')
+        async for _ in run_c:
+            pass
+    assert other_sent == [expected] * 4
+    assert outer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}'}}] * 3
+
+
+async def test_a_run_started_by_a_hook_of_the_run_is_still_asked_about_by_it_after_the_callers_block_ran() -> None:
+    """A step's hooks are inside the run even while the caller's block, which is not, holds the same run's context."""
+    reviewer_sent: list[ModelSettings | None] = []
+    reviews: list[str] = []
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='outer'),
+        deps_type=str,
+        capabilities=[TenantCredentials(), Reviews(_settings_recording_agent('reviewer', reviewer_sent), reviews)],
+    )
+
+    async with agent.iter('go', deps='acme') as run:
+        async for _ in run:
+            pass
+    assert reviews == ['approved']
+    assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]
+
+
+@dataclass
+class ReviewsOnDeactivate(AbstractCapability[Any]):
+    """Has `reviewer` review the conversation as the run ends, from `on_deactivate`."""
+
+    reviewer: Agent[None, str]
+    reviews: list[str]
+
+    async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+        self.reviews.append((await self.reviewer.run('review this')).output)
+
+
+async def test_a_run_started_as_the_run_ends_is_still_asked_about_by_it() -> None:
+    """The run's own teardown is a step of the run, as its other hooks are, though it holds the run's own context."""
+    reviewer_sent: list[ModelSettings | None] = []
+    reviews: list[str] = []
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='outer'),
+        deps_type=str,
+        capabilities=[
+            TenantCredentials(),
+            ReviewsOnDeactivate(_settings_recording_agent('reviewer', reviewer_sent), reviews),
+        ],
+    )
+
+    await agent.run('go', deps='acme')
+    assert reviews == ['approved']
+    assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]
+
+
+@dataclass
+class ReviewsInABlock(AbstractCapability[Any]):
+    """Has `reviewer` review the conversation from inside the caller's block of a run of `inner`."""
+
+    inner: Agent[None, str]
+    reviewer: Agent[None, str]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        async with self.inner.iter('review') as run:
+            await self.reviewer.run('review this')
+            async for _ in run:
+                pass
+        return request_context
+
+
+async def test_a_run_started_in_the_block_of_a_run_a_hook_started_is_asked_about_by_the_hooks_run() -> None:
+    """The caller's block of a run that a hook started belongs to that hook's run, so the outer run is asked."""
+    reviewer_sent: list[ModelSettings | None] = []
+    inner = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), model_name='inner'))
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='outer'),
+        deps_type=str,
+        capabilities=[
+            TenantCredentials(),
+            ReviewsInABlock(inner, _settings_recording_agent('reviewer', reviewer_sent)),
+        ],
+    )
+
+    await agent.run('go', deps='acme')
+    assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]

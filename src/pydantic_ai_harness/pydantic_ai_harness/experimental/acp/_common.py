@@ -12,6 +12,7 @@ import acp
 from acp import schema
 
 from pydantic_ai import DeferredToolRequests, ToolDenied, UsageLimitExceeded
+from pydantic_ai._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.exceptions import ContentFilterError
 from pydantic_ai.messages import FinishReason, ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
@@ -292,11 +293,13 @@ def needs_pending_downgrade(
     return announced_status.get(call.tool_call_id) == 'in_progress' and call.tool_name not in known_non_approval_names
 
 
-def approval_scope(policy: PermissionPolicy, call: ToolCallPart) -> Hashable:
-    """Compute the canonical remembered-permission scope key for `call`."""
-    return policy(
+def approval_scope(policy: PermissionPolicy, call: ToolCallPart, requests: DeferredToolRequests) -> Hashable:
+    """Keep remembered decisions separate for identical calls offered through different gate tools."""
+    metadata = requests.metadata.get(call.tool_call_id, {})
+    scope = policy(
         ToolCallPermission(tool_name=call.tool_name, tool_call_id=call.tool_call_id, args=call.args_as_dict())
     )
+    return metadata.get(GATE_NAMESPACE_KEY), metadata.get(GATE_TOOL_KEY), scope
 
 
 def cached_approval_decision(

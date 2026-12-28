@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Pax 0.x: `Session.steering_reported` said whether a turn's unread steering was printed when the turn ended, so closing didn't list it again. Steering a turn never read is now held for the next prompt instead of reported (#19673), so the attribute has nothing left to say and is removed; closing lists held steering as dropped input.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19685"
+}

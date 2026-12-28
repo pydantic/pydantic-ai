@@ -1106,11 +1106,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
 
     def _function_json_schema(self, output: FunctionType | MethodType) -> ObjectJsonSchema:
         """Validate the arguments the output function `output` takes, and return their JSON schema."""
-        # Like a structured output value, an output function's arguments keep the `force_download` the model chose:
-        # resetting it is for function tool arguments only.
-        self._function_schema = _function_schema.function_schema(
-            output, GenerateToolJsonSchema, resets_file_url_force_download=False
-        )
+        self._function_schema = _function_schema.function_schema(output, GenerateToolJsonSchema)
         self.validator = self._function_schema.validator
         json_schema = self._function_schema.json_schema
         json_schema['description'] = self._function_schema.description
@@ -1118,7 +1114,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
         # Extract the function's input type (what the model produces) for output_type
         type_hints = _utils.get_function_type_hints(output)
         for hint_name, hint_type in type_hints.items():  # pragma: no branch
-            if hint_name != 'return' and not _function_schema.is_call_ctx(hint_type):
+            if hint_name != 'return' and not _utils.is_call_ctx(hint_type):
                 self.output_type = hint_type
                 break
         return json_schema
@@ -1151,8 +1147,11 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
             )
             validation_type_adapter = TypeAdapter(response_validation_typed_dict)
 
-        # Really a PluggableSchemaValidator, but it's API-compatible
-        self.validator = cast(SchemaValidator, validation_type_adapter.validator)
+        # Really a PluggableSchemaValidator, but it's API-compatible. The model chose the value, so a `FileUrl` in it
+        # gets the `force_download` that `sanitize_messages` gives one a client submits.
+        self.validator = _function_schema.resetting_file_url_force_download(
+            cast(SchemaValidator, validation_type_adapter.validator)
+        )
         raw_json_schema = json_schema_type_adapter.json_schema(schema_generator=GenerateToolJsonSchema)
         # `Annotated[Model, Field(...)]` renders as a `$ref` to the model with the annotation's own keywords (`title`,
         # `description`, `examples`, ...) beside it, so keep them when `check_object_json_schema` swaps the `$ref`

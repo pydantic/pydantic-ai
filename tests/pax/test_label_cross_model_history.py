@@ -20,6 +20,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime import claude_code_sessions
+from pydantic_ai_pax.runtime.prompt_plugins import PROMPT_PLUGINS
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 [DECLARATION] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'label_cross_model_history']
@@ -38,6 +39,8 @@ class Requests:
             for message in dumped:
                 for key in VOLATILE:
                     message.pop(key, None)
+                if message['metadata']:
+                    message['metadata'].pop(PROMPT_PLUGINS, None)
                 for part in message['parts']:
                     part.pop('timestamp', None)
             self.sent.append(json.dumps(dumped))

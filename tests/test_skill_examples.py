@@ -1,14 +1,15 @@
 from __future__ import annotations as _annotations
 
 import os
-from collections.abc import Iterable
+import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from textwrap import indent
 
-import pytest
-from _pytest.mark import ParameterSet
-from pytest_examples import CodeExample, EvalExample, find_examples
+from pytest_examples import CodeExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
+from ruff.__main__ import find_ruff_bin
 
 
 @dataclass
@@ -22,23 +23,18 @@ class ExamplesConfig(BaseExamplesConfig):
         return config
 
 
-def find_skill_examples() -> Iterable[ParameterSet]:
+def _find_skill_examples() -> list[CodeExample]:
     # Skill examples are package assets for agents, not executable docs pages.
     # Lint them to catch stale Python snippets without running model/file-system examples.
     root_dir = Path(__file__).parent.parent
     os.chdir(root_dir)
-
-    for ex in find_examples('pydantic_ai_slim/pydantic_ai/.agents'):
-        try:
-            path = ex.path.relative_to(root_dir)
-        except ValueError:
-            path = ex.path
-        yield pytest.param(ex, id=f'{path}:{ex.start_line}')
+    return list(find_examples('pydantic_ai_slim/pydantic_ai/.agents'))
 
 
-@pytest.mark.parametrize('example', list(find_skill_examples()))
-def test_skill_examples_lint(example: CodeExample, eval_example: EvalExample):
-    eval_example.config = ExamplesConfig(
+def test_skill_examples_lint(tmp_path: Path) -> None:
+    examples = _find_skill_examples()
+    assert examples, 'no skill examples discovered'
+    config = ExamplesConfig(
         ruff_ignore=['D', 'Q001'],
         target_version='py311',
         line_length=120,
@@ -47,4 +43,29 @@ def test_skill_examples_lint(example: CodeExample, eval_example: EvalExample):
         quotes='single',
         known_first_party=['pydantic_ai', 'pydantic_evals', 'pydantic_graph'],
     )
-    eval_example.lint_ruff(example)
+    by_name: dict[str, CodeExample] = {}
+    files: list[str] = []
+    for idx, example in enumerate(examples):
+        file_path = tmp_path / f'skill_{idx:04d}.py'
+        file_path.write_text(example.source, encoding='utf-8')
+        by_name[file_path.name] = example
+        files.append(str(file_path))
+
+    result = subprocess.run(
+        [find_ruff_bin(), 'check', '--output-format=concise', *config.ruff_config(), *files],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode != 0:  # pragma: no cover
+        output = re.sub(
+            r'^([^:\n]+):(\d+)',
+            lambda m: (
+                f'{by_name[Path(m.group(1)).name].path}:{int(m.group(2)) + by_name[Path(m.group(1)).name].start_line}'
+                if Path(m.group(1)).name in by_name
+                else m.group(0)
+            ),
+            result.stdout or result.stderr,
+            flags=re.MULTILINE,
+        )
+        raise AssertionError(f'ruff failed:\n{indent(output, "  ")}')

@@ -97,7 +97,7 @@ Hatchet keeps task inputs and outputs, including prompts, model responses, tool 
 
 ### Secrets in Tool Arguments
 
-A function tool's arguments reach its durable task as JSON. A `SecretStr`, `SecretBytes` or `Secret[T]` argument is sent with its value, so the tool gets the secret and Hatchet keeps it in the task's input; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
+A function tool's arguments reach its durable task as JSON. A `SecretStr`, `SecretBytes` or `Secret[T]` argument whose place in the JSON form can be matched is sent with its value, so the tool gets the secret and Hatchet keeps it in the task's input; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments) for the secrets that stay masked.
 
 ### Model Selection at Runtime
 
@@ -123,12 +123,12 @@ A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-ha
 
 - **The token names the durable task run**: it's `<task run ID>:<key>`, where `key` is random and drawn in a child task the event log records, so a replay hands out the same token, and no token can be worked out from the run's ID or from another wait's token.
 - **`ask` runs in a child task**, as a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) does: the answerer of `AskUser` (with its default `id`) and the handler of a `HandleDeferredToolCalls` given an `id` run inside the capability's own, so the child task's answer is recorded and a replay doesn't call it again. A plain function passed as `ask` to `wait_for_external_event` directly isn't a durable operation and raises a [`UserError`][pydantic_ai.exceptions.UserError]: it would be a closure over the live run, which a child task that can run on another worker can't call.
-- **The answer is a Hatchet event**: [`resolve_external_event(hatchet, token, payload)`][pydantic_ai.durable_exec.hatchet.resolve_external_event] pushes it, scoped to the token, and [`fail_external_event(hatchet, token, reason)`][pydantic_ai.durable_exec.hatchet.fail_external_event] ends the wait without an answer. Both are `async`, and work from any process with a Hatchet client for the tenant, such as the endpoint your approval UI posts to. The durable task only sees events pushed after the time it took just before it called `ask`, so one pushed while `ask` ran still counts, and an event with the wait's key that neither helper pushed ends the wait with an [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError].
+- **The answer is a Hatchet event**: [`resolve_external_event(hatchet, token, payload)`][pydantic_ai.durable_exec.hatchet.resolve_external_event] pushes it, scoped to the token, and [`fail_external_event(hatchet, token, reason)`][pydantic_ai.durable_exec.hatchet.fail_external_event] ends the wait without an answer. Both are `async`, and work from any process with a Hatchet client for the tenant, such as the endpoint your approval UI posts to. The durable task only sees events pushed after the time it took just before it called `ask`, so one pushed while `ask` ran still counts, and an event with the wait's key whose payload matches neither helper's format ends the wait with an [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError].
 - **A `timeout` is a Hatchet sleep the wait races the event against**: when it passes first, the wait raises `ExternalEventError`, and `HandleDeferredToolCalls` denies the pending calls.
 
 Hatchet evicts a durable task that has waited past its eviction policy's idle time, 15 minutes by default, freeing its worker slot, and runs it again from its event log once the event arrives. So the wait doesn't keep the run's other work going: tasks the run has in flight don't survive an eviction, which is why [`keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] is `False`. Set the durable task's `eviction_policy` for how long it holds its slot.
 
-The token isn't a secret: anyone who can push events on the Hatchet tenant can resolve the wait without going through your approval endpoint, so protect the tenant's API as you would the durable tasks themselves, and authorize the approver in your endpoint.
+The token isn't a credential: its key is in the recorded result of the `draw_key` child task. Anyone allowed to push events on the Hatchet tenant can bypass your approval endpoint and resolve the wait by calling [`resolve_external_event`][pydantic_ai.durable_exec.hatchet.resolve_external_event] or by pushing the same event directly. Protect the tenant's API as you would the durable tasks themselves, and authorize the approver in your endpoint.
 
 ### Parallel Tool Calls
 
@@ -147,6 +147,8 @@ A run's `timeout=` counts from the time the durable task first started the run, 
 With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which spawns another model request task. A durable task in flight across the upgrade that streams with such a `ModelFallback` can then fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
 A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. A durable task started before that change, whose provider URL carried user info or a query string, can fail its replay with `NonDeterminismError`, as the model request task's input now holds the redacted URL while Hatchet compares it with the raw one it recorded: let it finish on the previous version before upgrading.
+
+A tool call's child task gets the [secret](overview.md#secrets-in-tool-arguments) bytes of a parameter that reads them as `base64` or `hex`, and holds a `Secret` over a `Tag`-labelled or `Discriminator` union of scalar types that doesn't mix `bytes` with another type, in that encoding, where it got them unencoded before. A durable task started before that change, which had already called such a tool, can fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
 ### Streaming
 

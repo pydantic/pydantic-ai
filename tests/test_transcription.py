@@ -374,7 +374,10 @@ def test_infer_transcription_model_requires_provider_prefix():
         infer_transcription_model('whisper-1')
 
 
-@pytest.mark.parametrize('model', ['anthropic:claude-sonnet-4-5', 'bedrock:claude', 'gateway/azure:whisper'])
+@pytest.mark.parametrize(
+    'model',
+    ['anthropic:claude-sonnet-4-5', 'bedrock:claude', 'gateway/azure:whisper', 'fish-audio:transcribe-2-pro'],
+)
 def test_infer_transcription_model_rejects_provider_without_transcription_support(model: str):
     """Not a VCR test: unsupported providers are rejected before the provider resolves, so no credentials or HTTP requests are needed."""
     provider_factory = MagicMock()
@@ -392,6 +395,10 @@ def test_infer_transcription_model_rejects_mismatched_provider_from_factory():
 
     with pytest.raises(UserError, match='DeepgramProvider'):
         infer_transcription_model('deepgram:nova-3', provider_factory=lambda _: ElevenLabsProvider(api_key='k'))
+    with pytest.raises(UserError, match='FishAudioProvider'):
+        infer_transcription_model(
+            'fishaudio:transcribe-2-pro', provider_factory=lambda _: ElevenLabsProvider(api_key='k')
+        )
 
 
 @requires_openai

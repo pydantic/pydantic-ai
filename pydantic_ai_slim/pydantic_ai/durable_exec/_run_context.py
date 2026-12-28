@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
+from pydantic_ai._deferred_capabilities import CodeUnloadedCache, context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import (
@@ -87,7 +88,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit, and
 # `_dispatched_capability` is the live capability that owned it, which a unit doesn't carry either.
 # `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span, and
-# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`.
+# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`. `_run_error` is set only on the
+# context `on_deactivate` gets when the run ends, which runs in workflow code, never inside a unit.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -102,6 +104,7 @@ _NONE_UNLESS_ATTACHED = (
     '_dispatched_capability',
     '_answered_by',
     '_tool_call',
+    '_run_error',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,
@@ -196,6 +199,13 @@ class DurableRunContext(RunContext[AgentDepsT]):
             self.__dict__.setdefault(name, None)
         for name, default in _DEFAULTED_UNLESS_CARRIED:
             self.__dict__.setdefault(name, default)
+        # A memo of what `messages` records, not run state: each context gets its own. The unit doesn't get `messages`,
+        # so what it records of unloads from code arrives as a snapshot, carried only when there are any. Without one,
+        # a context that carries `messages` reads them as in-process, and any other has none to read.
+        carried: dict[str, bool] | None = self.__dict__.pop('_code_unloaded_capability_ids', None)
+        if carried is None and 'messages' not in self.__dict__:
+            carried = {}
+        self.__dict__['_code_unloaded_cache'] = CodeUnloadedCache(carried=carried)
         for name, wire_type, adapter in _REHYDRATORS:
             if isinstance(value := self.__dict__.get(name), wire_type):
                 self.__dict__[name] = adapter.validate_python(value)
@@ -218,6 +228,18 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # unit. Without one (an older payload, a custom serializer, a unit that isn't for a tool), `attributed_to`
         # fails closed.
         return '_tool_capability_id' not in self.__dict__
+
+    def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
+        # The unit names who's enqueuing only by what it carries: the capability its durable operation runs as, or
+        # the tool's capability. Without either, it can't tell a capability's code from the application's, so it
+        # refuses rather than taking what it enqueues as the application's.
+        if self._own_capability() is None and '_tool_capability_id' not in self.__dict__:
+            raise UserError(
+                'Enqueuing here is not supported: this durable unit was dispatched without the capability or tool '
+                "it runs for, so what it enqueues can't be attributed. Enqueue from a capability hook, a capability "
+                'durable operation or a tool instead.'
+            )
+        return super()._enqueue_attribution()
 
     def _dispatched_tool_capability_id(self) -> str | None:
         # Keyed on presence, not value: `None` names an application tool, which may attribute its context.
@@ -402,6 +424,11 @@ class DurableRunContext(RunContext[AgentDepsT]):
             '_deferred_capability_ids': ctx._deferred_capability_ids,
             'capability_active': ctx.capability_active,
         }
+        # The capabilities unloaded from code, read from history, which the unit doesn't get: a deferred capability's
+        # toolset listed there offers an unloaded capability's tools as the model was last given them. Only when there
+        # are any, so a payload for a run without one is unchanged.
+        if code_unloaded := context_code_unloaded_capability_ids(ctx):
+            serialized['_code_unloaded_capability_ids'] = code_unloaded
         # Only the reference crosses into the unit; the live handle stays in the container, and
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:
