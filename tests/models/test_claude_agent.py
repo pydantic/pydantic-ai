@@ -716,22 +716,28 @@ async def test_changed_instructions_start_a_new_session():
     assert all(session.closed for session in fake.sessions)
 
 
-async def test_image_tool_result_goes_through_mcp():
+async def test_large_image_tool_result_goes_through_mcp():
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
-        FakeResponse([text('A pixel.')]),
+        FakeResponse([text('A screenshot.')]),
     )
     agent = Agent(model)
+    png = b'\x89PNG' + bytes(400 * 1024)
 
     @agent.tool_plain(name='snapshot')
     def take_snapshot() -> ToolReturn:
-        return ToolReturn(return_value=BinaryImage(data=b'\x89PNG', media_type='image/png'))
+        return ToolReturn(return_value=BinaryImage(data=png, media_type='image/png'))
 
     result = await agent.run('Take a snapshot.')
 
-    assert result.output == 'A pixel.'
+    assert result.output == 'A screenshot.'
     [session] = fake.sessions
-    assert [item['type'] for item in session.tool_results[0]['content']] == snapshot(['image'])
+    [image] = session.tool_results[0]['content']
+    assert image['type'] == 'image'
+    assert base64.b64decode(image['data']) == png
+    # The fake bypasses the SDK's line reader. Claude Code sends the base64 data twice in one message.
+    assert session.options.max_buffer_size is not None
+    assert session.options.max_buffer_size > 2 * len(image['data'])
 
 
 async def test_a_document_in_a_tool_return_content_reaches_the_model():
