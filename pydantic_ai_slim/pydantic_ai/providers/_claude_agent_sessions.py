@@ -30,7 +30,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection,
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Literal, NotRequired
+from typing import Annotated, Literal, NotRequired, cast
 
 import anyio
 import httpx2
@@ -49,7 +49,9 @@ from ._claude_agent_mcp import (
 
 try:
     from anthropic.types.beta import (
+        BetaContentBlockParam,
         BetaInputJSONDelta,
+        BetaMessageParam,
         BetaRawContentBlockDelta,
         BetaRawContentBlockDeltaEvent,
         BetaRawContentBlockStartEvent,
@@ -82,6 +84,8 @@ try:
     from claude_agent_sdk.types import EffortLevel, SystemPromptFile
     from mcp.server import Server, ServerRequestContext
     from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, Tool
+
+    from ..models.anthropic._message_passes import drop_unpaired_native_tool_calls
 except ImportError as _import_error:
     raise ImportError(
         'Please install `claude-agent-sdk` to use the Claude Agent provider, '
@@ -756,8 +760,19 @@ class _Session:
 
     async def replay(self, messages: list[_Message]) -> None:
         """Send a new session the request's history, all of it but the last message without querying the model."""
+        # Only the session that made a native call can still deliver its result. `seen` keeps the call, so the
+        # conversation's next request, which has it too, continues this session.
+        history = [
+            BetaMessageParam(role=message.role, content=cast(list[BetaContentBlockParam], message.blocks()))
+            for message in messages
+        ]
+        drop_unpaired_native_tool_calls(history)
         frames = [
-            frame for message in messages for frame in replay_blocks(message.role, message.blocks(), _TOOL_PREFIX)
+            frame
+            for message in history
+            for frame in replay_blocks(
+                message['role'], cast(list[dict[str, JsonValue]], message['content']), _TOOL_PREFIX
+            )
         ]
         for index, (role, blocks) in enumerate(frames):
             frame = _frame(role, blocks)
@@ -1423,8 +1438,7 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
             # The post-tool hook never consumed the pending context (for example, a hook timeout or an older
             # Claude Code binary without `PostToolUseFailure`). Discard this response before streaming it and
             # replay into a fresh session so the instruction is never silently dropped.
-            # (`drop_unpaired_native_tool_calls` strips unpaired external/web-search calls whenever text accompanies
-            # `tool_result`, so `session.pending_results` is empty here.)
+            # Any `session.pending_results` go with it: the replay leaves out the calls they answer.
             session.broken = True
             await self.sessions.release(session, kept=kept)
             return await self._start_turn(conversation_id, body, midturn_system_text_count=0)

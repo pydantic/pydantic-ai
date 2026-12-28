@@ -3441,7 +3441,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 assert_never(m)
         anthropic_messages = map_context.anthropic_messages
 
-        drop_unpaired_native_tool_calls(anthropic_messages)
+        self._drop_unpaired_native_tool_calls(anthropic_messages)
         place_system_messages_before_generation(anthropic_messages)
         anchor_system_messages(anthropic_messages)
         self._add_container_uploads(anthropic_messages, model_request_parameters)
@@ -3455,6 +3455,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             map_context.system_prompt_parts, messages, model_request_parameters, model_settings
         )
         return system_prompt, anthropic_messages
+
+    def _drop_unpaired_native_tool_calls(self, anthropic_messages: list[BetaMessageParam]) -> None:
+        """Drop the native tool calls the API would reject for having no result."""
+        drop_unpaired_native_tool_calls(anthropic_messages)
 
     def _container_upload_file_ids(self, tool: CodeExecutionTool) -> list[str]:
         """The IDs of the Anthropic-hosted files to upload to the code execution container, where the API has one."""

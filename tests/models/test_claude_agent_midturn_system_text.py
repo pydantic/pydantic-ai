@@ -12,8 +12,8 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import ValidationError
 
-from pydantic_ai import Agent, ModelHTTPError, ModelRetry
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai import Agent, ModelHTTPError, ModelRetry, WebSearchTool
+from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelSettingsDeltaPart,
+    NativeToolReturnPart,
     NativeToolSearchReturnPart,
     SystemPromptPart,
     TextPart,
@@ -639,3 +640,64 @@ async def test_system_prompt_part_beside_tool_return_continues_session():
     [session] = fake.sessions
     assert len(session.tool_results) == 1
     assert session.post_tool_context == snapshot([('PostToolUse', '<system verified>Check policy.</system>')])
+
+
+@pytest.mark.parametrize('hook_runs', [True, False])
+async def test_system_text_beside_a_pending_web_search(hook_runs: bool):
+    """Claude Code runs a web search beside one of our calls, so the answer ends before the search has a result.
+
+    The live session still holds the search: system text beside our tool's result continues it, and the search result
+    comes with the next answer. A new session never ran the search, so a replay leaves the call out, and the requests
+    after it continue the new session.
+    """
+    model, fake = claude_agent(
+        FakeResponse(
+            [web_search_use('toolu_1', 'weather'), tool_use('toolu_2', 'get_note', {'key': 'a'})],
+            stop_reason='tool_use',
+        ),
+        *([] if hook_runs else [FakeResponse([text('Stale without delta.')])]),
+        FakeResponse([tool_use('toolu_3', 'get_note', {'key': 'b'})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    fake.skip_post_tool_hooks = not hook_runs
+    called = False
+
+    def status() -> InstructionPart:
+        return InstructionPart('After tools' if called else 'Initial', name='status', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[status], id='status'), NativeTool(WebSearchTool())],
+        model_settings={'framing_announcement': 'always'},
+    )
+
+    @agent.tool_plain
+    def get_note(key: str) -> str:
+        nonlocal called
+        called = True
+        return f'note-{key}'
+
+    result = await agent.run('Check the weather and the notes.')
+
+    assert result.output == 'Done.'
+    returned = [
+        part.tool_call_id
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, NativeToolReturnPart)
+    ]
+    if hook_runs:
+        [session] = fake.sessions
+        assert frame_shape(session) == [('user', ['text'], True)]
+        assert returned == ['toolu_1']
+    else:
+        _, session = fake.sessions
+        assert frame_shape(session) == [
+            ('user', ['text'], False),
+            ('assistant', ['tool_use'], True),
+            ('user', ['tool_result', 'text'], True),
+        ]
+        assert session.frames[1]['message']['content'][0]['id'] == 'toolu_2'
+        assert returned == []
+    assert len(session.tool_results) == (2 if hook_runs else 1)
