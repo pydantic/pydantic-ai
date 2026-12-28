@@ -260,7 +260,7 @@ _sphinx_fields = [
     'exception',
 ]
 
-_google_headers = [
+_google_parameter_headers = [
     'args',
     'arguments',
     'params',
@@ -271,6 +271,10 @@ _google_headers = [
     'other arguments',
     'other params',
     'other parameters',
+]
+
+_google_headers = [
+    *_google_parameter_headers,
     'raises',
     'exceptions',
     'returns',
@@ -298,6 +302,17 @@ _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
     (
         r'\n{0}:[ \t]*\n[ \t]*:(' + '|'.join(_sphinx_fields) + r')([ \t]+\w+)*:([ \t]+.+)?\n',
         [header for header in _google_headers if header != 'examples'],
+        'sphinx',
+    ),
+    # The same, with the field line ending the docstring. Only under a parameter header with no Google header before it:
+    # Google drops the field under these, while an earlier section may hold descriptions that Sphinx would lose.
+    (
+        r'\A(?:(?!(?:'
+        + '|'.join(_google_headers)
+        + r'):).*\n)*{0}:[ \t]*\n[ \t]*:('
+        + '|'.join(_sphinx_fields)
+        + r')([ \t]+\w+)*:([ \t]+.+)?\Z',
+        _google_parameter_headers,
         'sphinx',
     ),
     (

@@ -677,6 +677,11 @@ def test_docstring_auto_nested_field_line_keeps_google_descriptions():
         ('S.\n\nWarns:\n    :raises UserWarning: d\n', 'sphinx', 'google'),
         ('S.\n\nWarnings:\n    :param q: d\n', 'sphinx', 'google'),
         ('S.\n\nAttributes:\n    :ivar q: d\n', 'sphinx', 'google'),
+        # On the last line too, under a parameter header with no Google header before it.
+        ('S.\n\nArgs:\n    :param q: d', 'sphinx', 'google'),
+        ('S.\n\nKeyword Args:\n    :param q: d', 'sphinx', 'google'),
+        ('S.\n\nArgs:\n    q: A query.\n\nRaises:\n    :raises ValueError: d', 'google', 'sphinx'),
+        ('S.\n\nArgs:\n    q: A query.\n\nReturns:\n    :returns: d', 'google', 'sphinx'),
         # Field lines at the docstring's base indentation.
         ('S.\n\n    :param q: d\n    ', 'sphinx', 'google'),
         ('S.\n\n\t:param q: d', 'sphinx', 'google'),
