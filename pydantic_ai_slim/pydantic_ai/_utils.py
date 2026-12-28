@@ -63,6 +63,7 @@ from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph._utils import (
     AbstractSpan,
+    get_signature as get_signature,
     run_until_complete as _graph_run_until_complete,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError
@@ -1451,6 +1452,14 @@ def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
     if not isinstance(value, Mapping):
         return False
     return all(isinstance(key, str) for key in value)  # pyright: ignore[reportUnknownVariableType]
+
+
+def is_body_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    """Whether an `extra_body` value can be merged into a request body: a `dict`, or a string-keyed mapping.
+
+    This is wider than `is_str_mapping` because a `dict` with other keys is sent today, and stays so.
+    """
+    return isinstance(value, dict) or is_str_mapping(value)
 
 
 def is_list(obj: Any) -> TypeGuard[list[Any]]:

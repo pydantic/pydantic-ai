@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
+from unittest.mock import ANY
 
 import pytest
 
@@ -807,6 +808,44 @@ def test_argument_correctness_exact_fail_on_extra_keys():
     assert result.value is False
     assert result.reason is not None
     assert "unexpected key 'limit'" in result.reason
+
+
+@pytest.mark.parametrize(
+    ('args', 'expected_arguments'),
+    [
+        ('{"flag": 1}', {'flag': True}),
+        ('{"flag": 0.0}', {'flag': False}),
+        ('{"flag": true}', {'flag': 1}),
+        ('{"flag": {"items": [0, 1]}}', {'flag': {'items': [0, True]}}),
+    ],
+)
+@pytest.mark.parametrize('match_mode', ['exact', 'subset'])
+def test_argument_correctness_boolean_does_not_match_number(
+    args: str, expected_arguments: dict[str, Any], match_mode: Literal['exact', 'subset']
+):
+    tree = _build_tree([_v3_tool_span(name='notify', span_id=1, args=args, start_offset=0.0)])
+    evaluator = ArgumentCorrectness(tool_name='notify', expected_arguments=expected_arguments, match_mode=match_mode)
+    result = evaluator.evaluate(_ctx(tree=tree))
+    assert result.value is False
+    assert result.reason is not None
+    assert "argument mismatch: key 'flag'" in result.reason
+
+
+@pytest.mark.parametrize(
+    ('args', 'expected_arguments', 'match_mode'),
+    [
+        ('{"flag": {"items": [true, false]}}', {'flag': {'items': [True, False]}}, 'exact'),
+        ('{"count": [1, {"n": 2.0}]}', {'count': [1.0, {'n': 2}]}, 'exact'),
+        ('{"count": 1, "extra": true}', {'count': 1.0}, 'subset'),
+        ('{"flag": true}', {'flag': ANY}, 'exact'),
+    ],
+)
+def test_argument_correctness_equal_values_match(
+    args: str, expected_arguments: dict[str, Any], match_mode: Literal['exact', 'subset']
+):
+    tree = _build_tree([_v3_tool_span(name='notify', span_id=1, args=args, start_offset=0.0)])
+    evaluator = ArgumentCorrectness(tool_name='notify', expected_arguments=expected_arguments, match_mode=match_mode)
+    assert evaluator.evaluate(_ctx(tree=tree)) == EvaluationReason(value=True)
 
 
 def test_argument_correctness_value_mismatch():
