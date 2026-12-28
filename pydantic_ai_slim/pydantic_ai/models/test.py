@@ -503,8 +503,14 @@ def _seed_date(seed: int) -> str:
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
-_KeyAlternatives = list[list[dict[str, Any]]]
 """Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped."""
+
+
+_MAX_KEY_SUBSCHEMAS = 100
+"""Cap on the subschemas visited, and the combinations built, to expand a `propertyNames` schema.
+
+Kept small because every combination is as long as the schema has groups, and every rejected key is checked against all of them."""
+_KeyAlternatives = list[list[dict[str, Any]]]
 
 
 class _StepBudgetExceeded(Exception):
@@ -884,14 +890,14 @@ class _JsonSchemaTestData:
 
         `oneOf` is read as `anyOf`, so a key is never rejected for satisfying several members.
         """
-        if next(visits) > _MAX_GENERATION_STEPS:
+        if next(visits) > _MAX_KEY_SUBSCHEMAS:
             raise _StepBudgetExceeded
         if not _utils.is_str_dict(schema):
             return [] if schema is False else [[]]
         alternatives = [[schema]]
         for group in self._key_groups(schema):
             branches = [branch for member in group for branch in self._key_alternatives(member, visits)]
-            if len(alternatives) * len(branches) > _MAX_GENERATION_STEPS:
+            if len(alternatives) * len(branches) > _MAX_KEY_SUBSCHEMAS:
                 raise _StepBudgetExceeded
             alternatives = [schemas + branch for schemas in alternatives for branch in branches]
         return alternatives

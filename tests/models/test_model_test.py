@@ -860,10 +860,11 @@ def test_json_schema_test_data_property_names_keeps_key(schema: dict[str, Any], 
 
 
 @pytest.mark.parametrize(
-    'schema',
+    'schema,limit',
     [
         pytest.param(
-            _mapping_schema({'allOf': [{'anyOf': [{'const': 'zz'}, {'maxLength': 50}]}] * 3}),
+            _mapping_schema({'allOf': [{'anyOf': [{'const': c} for c in ('w', 'x', 'y', 'z')]}] * 2}),
+            11,
             id='too-many-combinations',
         ),
         pytest.param(
@@ -873,13 +874,16 @@ def test_json_schema_test_data_property_names_keeps_key(schema: dict[str, Any], 
                 **{f'A{i}': {'allOf': [{'$ref': f'#/$defs/A{i + 1}'}] * 2} for i in range(8)},
                 A8={'maxLength': 5},
             ),
+            5,
             id='too-many-subschemas',
         ),
     ],
 )
-def test_json_schema_test_data_property_names_over_budget(schema: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+def test_json_schema_test_data_property_names_over_budget(
+    schema: dict[str, Any], limit: int, monkeypatch: pytest.MonkeyPatch
+):
     """Generator-level: a `propertyNames` too large to expand in full keeps the key, which only the limit shows."""
-    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_KEY_SUBSCHEMAS', limit)
 
     assert list(_JsonSchemaTestData(schema).generate()['v']) == ['additionalProperty']
 
