@@ -187,13 +187,18 @@ class _Server:
         if skill not in ctx.loaded_capability_ids:
             raise exceptions.ModelRetry(f'Load the skill `{skill}` with `load_capability` before reading its files.')
         path = posixpath.normpath(path)
-        # The path is checked as written and at each level of percent-decoding.
-        decoded, previous = path, None
-        while decoded != previous:
+        # The path is checked as written and at each level of percent-decoding, up to 4 levels.
+        refusal = f'`path` must be a file inside the skill, relative to it; got {path!r}.'
+        decoded = path
+        for _ in range(5):
             normalized = posixpath.normpath(decoded)
             if '\\' in normalized or normalized.startswith(('/', '../')) or normalized in ('.', '..'):
-                raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
+                raise exceptions.ModelRetry(refusal)
             previous, decoded = decoded, unquote(decoded)
+            if decoded == previous:
+                break
+        else:
+            raise exceptions.ModelRetry(refusal)
         try:
             return await self.read(skill, path)
         except _Unreadable as e:

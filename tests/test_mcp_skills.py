@@ -270,6 +270,8 @@ async def test_reads_outside_a_loaded_skill_are_refused(
                 read('references/%252E%252E%252F%252E%252E%252Fother/SKILL.md'),
                 read('references%255C..%255Cother'),
                 read('references/100%25.md'),
+                read('references/100%25252525.md'),
+                read('references/100%2525252525.md'),
                 read('SKILL.md', skill='docs/docx'),
                 read('SKILL.md', skill='docs/csv-tools'),
                 read('references/MISSING.md'),
@@ -277,7 +279,7 @@ async def test_reads_outside_a_loaded_skill_are_refused(
             )
         ),
         capabilities=[capability],
-        retries=10,
+        retries=12,
     )
     result = await agent.run('Fill in the form.')
     assert read_results(result.all_messages()) == snapshot(
@@ -289,6 +291,8 @@ async def test_reads_outside_a_loaded_skill_are_refused(
             "`path` must be a file inside the skill, relative to it; got 'references/%252E%252E%252F%252E%252E%252Fother/SKILL.md'.",
             "`path` must be a file inside the skill, relative to it; got 'references%255C..%255Cother'.",
             'All of it.\n',
+            "The skill has no file 'references/100%25252525.md'. Its files are: SKILL.md, logo.png, references/100%25.md, references/FORMS.md.",
+            "`path` must be a file inside the skill, relative to it; got 'references/100%2525252525.md'.",
             'There is no MCP skill `docs/docx`. The skills are: docs/csv-tools, docs/pdf-processing.',
             'Load the skill `docs/csv-tools` with `load_capability` before reading its files.',
             "The skill has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/100%25.md, references/FORMS.md.",
