@@ -405,7 +405,7 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 A step can also return a [`BaseNode`][pydantic_graph.basenode.BaseNode] or [`End`][pydantic_graph.basenode.End], and [`g.add()`](../../graph.md#registering-reachable-nodes) infers its outgoing edges from the return annotation. When that annotation is a union, such as `Finish | End[int]`, the step routes by the type it returns. A returned subclass of a `BaseNode` routes to the nearest class listed in the union.
 
-On an edge inferred from the annotation, a returned [`End`][pydantic_graph.basenode.End] sends its `data` to the graph output. To hand off to a step or a join, return `my_step.as_node(inputs)` or `my_join.as_node(inputs)`, and name the target in the annotation, as in `Annotated[StepNode[State, Deps], my_step]` or `Annotated[JoinNode[State, Deps], my_join]`: the target receives `inputs`. An edge you add yourself passes the returned object on unchanged.
+On an edge inferred from the annotation, a returned [`End`][pydantic_graph.basenode.End] sends its `data` to the graph output. To hand off to a step or a join, return `my_step.as_node(inputs)` or `my_join.as_node(inputs)`, and name the target in the annotation, as in `Annotated[StepNode[State, Deps], my_step]` or `Annotated[JoinNode[State, Deps], my_join]` (see [`StepNode`][pydantic_graph.step.StepNode] and [`JoinNode`][pydantic_graph.join.JoinNode]): the target receives `inputs`. An edge you add yourself passes the returned object on unchanged.
 
 ## Type Safety
 

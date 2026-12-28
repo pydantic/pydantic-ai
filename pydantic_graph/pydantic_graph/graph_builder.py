@@ -1968,7 +1968,9 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
                 source = TypeExpression[End | None] if destination is destinations[0] else End
             else:
-                matches = self._is_none_or_wrapper_for(destination)
+                # The `StepNode` or `JoinNode` for this destination, or a bare `None` returned against the hint.
+                # The default binds this iteration's destination, as the branch matches after the loop ends.
+                matches = lambda value, bound=destination: value is None or GraphBuilder._wraps(value, bound)  # noqa: E731
             branch = self.match(source, matches=matches).transform(self._unwrap_returned(destination))
             decision = decision.branch(branch.to(destination))
         return decision
@@ -1990,10 +1992,6 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 return node_id == destination.id
             case _:
                 return False
-
-    def _is_none_or_wrapper_for(self, destination: AnyDestinationNode) -> Callable[[object], bool]:
-        """Match the `StepNode` or `JoinNode` for `destination`, or a bare `None` returned against the hint."""
-        return lambda value: value is None or self._wraps(value, destination)
 
     def _unwrap_returned(self, destination: AnyDestinationNode) -> TransformFunction[StateT, DepsT, Any, object]:
         """The transform that turns a step's returned `StepNode`, `JoinNode` or `End` into what `destination` takes."""
