@@ -1,6 +1,6 @@
 from __future__ import annotations as _annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -716,4 +716,37 @@ def test_model_with_non_primitive_types():
 <name>John</name>
 <age>123.45</age>
 <uuid>123e4567-e89b-12d3-a456-426614174000</uuid>\
+""")
+
+
+def test_field_info_of_same_named_classes():
+    A = make_dataclass('Record', [('value', int, field(metadata={'description': 'first'}))])
+    B = make_dataclass('Record', [('value', int, field(metadata={'description': 'second'}))])
+
+    assert format_as_xml([A(1), B(2), A(3)], include_field_info='once') == snapshot("""\
+<Record>
+  <value description="first">1</value>
+</Record>
+<Record>
+  <value description="second">2</value>
+</Record>
+<Record>
+  <value>3</value>
+</Record>\
+""")
+
+
+def test_field_info_of_keys_containing_dots():
+    A = make_dataclass('First', [('value', int, field(metadata={'description': 'first'}))])
+    B = make_dataclass('Second', [('value', int, field(metadata={'description': 'second'}))])
+
+    assert format_as_xml({'a.b': A(1), 'a': {'b': B(2)}}, include_field_info=True) == snapshot("""\
+<a.b>
+  <value description="first">1</value>
+</a.b>
+<a>
+  <b>
+    <value description="second">2</value>
+  </b>
+</a>\
 """)

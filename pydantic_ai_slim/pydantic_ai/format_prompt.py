@@ -101,22 +101,24 @@ class _ToXml:
     none_str: str
     include_field_info: Literal['once'] | bool
     # a map of Pydantic and dataclasses Field paths to their metadata:
-    # a field unique string representation and its class
-    _fields_info: dict[str, tuple[str, FieldInfo | ComputedFieldInfo]] = field(
-        default_factory=dict[str, tuple[str, FieldInfo | ComputedFieldInfo]]
+    # the `id()` of the class and the name that identify the field, and its info
+    _fields_info: dict[tuple[str, ...], tuple[tuple[int, str], FieldInfo | ComputedFieldInfo]] = field(
+        default_factory=dict[tuple[str, ...], tuple[tuple[int, str], FieldInfo | ComputedFieldInfo]]
     )
     # keep track of fields we have extracted attributes from
-    _included_fields: set[str] = field(default_factory=set[str])
+    _included_fields: set[tuple[int, str]] = field(default_factory=set[tuple[int, str]])
+    # keeps classes alive while rendering, so that no `id()` is reused
+    _classes: list[type] = field(default_factory=list[type])
     # keep track of class names for dataclasses and Pydantic models, that occur in lists
-    _element_names: dict[str, str] = field(default_factory=dict[str, str])
+    _element_names: dict[tuple[str, ...], str] = field(default_factory=dict[tuple[str, ...], str])
     # flag for parsing dataclasses and Pydantic models once
     _is_info_extracted: bool = False
     _FIELD_ATTRIBUTES = ('title', 'description')
 
     def to_xml(self, tag: str | None = None) -> ElementTree.Element:
-        return self._to_xml(value=self.data, path='', tag=tag)
+        return self._to_xml(value=self.data, path=(), tag=tag)
 
-    def _to_xml(self, value: Any, path: str, tag: str | None = None) -> ElementTree.Element:
+    def _to_xml(self, value: Any, path: tuple[str, ...], tag: str | None = None) -> ElementTree.Element:
         element = self._create_element(self.item_tag if tag is None else tag, path)
         if self._set_scalar_text(element, value):
             return element
@@ -133,19 +135,21 @@ class _ToXml:
             return element
         if isinstance(value, Iterable):
             for n, item in enumerate(value):  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
-                element.append(self._to_xml(value=item, path=self._child_path(path, f'[{n}]')))
+                element.append(self._to_xml(value=item, path=(*path, f'[{n}]')))
             return element
         raise TypeError(f'Unsupported type for XML formatting: {type(value)}')
 
     def _dataclass_to_xml(
-        self, element: ElementTree.Element, value: DataclassInstance, path: str, tag: str | None
+        self, element: ElementTree.Element, value: DataclassInstance, path: tuple[str, ...], tag: str | None
     ) -> None:
         self._init_structure_info()
         if tag is None:
             element.tag = value.__class__.__name__
         self._mapping_to_xml(element, asdict(value), path)
 
-    def _model_to_xml(self, element: ElementTree.Element, value: BaseModel, path: str, tag: str | None) -> None:
+    def _model_to_xml(
+        self, element: ElementTree.Element, value: BaseModel, path: tuple[str, ...], tag: str | None
+    ) -> None:
         self._init_structure_info()
         if tag is None:
             element.tag = value.__class__.__name__
@@ -179,15 +183,15 @@ class _ToXml:
             return False
         return True
 
-    def _create_element(self, tag: str, path: str) -> ElementTree.Element:
+    def _create_element(self, tag: str, path: tuple[str, ...]) -> ElementTree.Element:
         element = ElementTree.Element(tag)
         if path in self._fields_info:
-            field_repr, field_info = self._fields_info[path]
-            if self.include_field_info and self.include_field_info != 'once' or field_repr not in self._included_fields:
+            field_id, field_info = self._fields_info[path]
+            if self.include_field_info and self.include_field_info != 'once' or field_id not in self._included_fields:
                 field_attributes = self._extract_attributes(field_info)
                 for k, v in field_attributes.items():
                     element.set(k, v)
-                self._included_fields.add(field_repr)
+                self._included_fields.add(field_id)
         return element
 
     def _init_structure_info(self):
@@ -200,7 +204,7 @@ class _ToXml:
         self,
         element: ElementTree.Element,
         mapping: Mapping[Any, Any],
-        path: str = '',
+        path: tuple[str, ...] = (),
     ) -> None:
         for key, value in mapping.items():
             if isinstance(key, int):
@@ -208,7 +212,8 @@ class _ToXml:
             elif not isinstance(key, str):
                 raise TypeError(f'Unsupported key type for XML formatting: {type(key)}, only str and int are allowed')
             is_name = _XML_NAME.fullmatch(key) is not None
-            child = self._to_xml(value=value, path=self._child_path(path, key), tag=key if is_name else self.item_tag)
+            # `f'{key}'` matches `_parse_data_structures`, also for `str` subclasses like enums
+            child = self._to_xml(value=value, path=(*path, f'{key}'), tag=key if is_name else self.item_tag)
             if not is_name:
                 child.set('key', key)
             element.append(child)
@@ -216,46 +221,43 @@ class _ToXml:
     def _parse_data_structures(
         self,
         value: Any,
-        path: str = '',
+        path: tuple[str, ...] = (),
     ):
         """Parse data structures as dataclasses or Pydantic models to extract element names and attributes."""
         if value is None or isinstance(value, (str | int | float | date | time | timedelta | bytearray | bytes | bool)):
             return
         elif isinstance(value, Mapping):
             for k, v in value.items():  # pyright: ignore[reportUnknownVariableType]
-                self._parse_data_structures(v, self._child_path(path, f'{k}'))
+                self._parse_data_structures(v, (*path, f'{k}'))
         elif is_dataclass(value) and not isinstance(value, type):
             self._parse_dataclass(value, path)
         elif isinstance(value, BaseModel):
             self._parse_model(value, path)
         elif isinstance(value, Iterable):
             for n, item in enumerate(value):  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
-                self._parse_data_structures(item, self._child_path(path, f'[{n}]'))
+                self._parse_data_structures(item, (*path, f'[{n}]'))
 
-    def _parse_dataclass(self, value: DataclassInstance, path: str) -> None:
+    def _parse_dataclass(self, value: DataclassInstance, path: tuple[str, ...]) -> None:
         self._element_names[path] = value.__class__.__name__
+        self._classes.append(value.__class__)
         for dataclass_field in fields(value):
-            new_path = self._child_path(path, dataclass_field.name)
+            new_path = (*path, dataclass_field.name)
             if self.include_field_info and dataclass_field.metadata:
                 attributes = {k: v for k, v in dataclass_field.metadata.items() if k in self._FIELD_ATTRIBUTES}
                 if attributes:
-                    field_repr = f'{value.__class__.__name__}.{dataclass_field.name}'
-                    self._fields_info[new_path] = (field_repr, FieldInfo(**attributes))
+                    field_id = (id(value.__class__), dataclass_field.name)
+                    self._fields_info[new_path] = (field_id, FieldInfo(**attributes))
             self._parse_data_structures(getattr(value, dataclass_field.name), new_path)
 
-    def _parse_model(self, value: BaseModel, path: str) -> None:
+    def _parse_model(self, value: BaseModel, path: tuple[str, ...]) -> None:
         self._element_names[path] = value.__class__.__name__
+        self._classes.append(value.__class__)
         for model_fields in (value.__class__.model_fields, value.__class__.model_computed_fields):
             for name, info in model_fields.items():
-                new_path = self._child_path(path, name)
+                new_path = (*path, name)
                 if self.include_field_info and (isinstance(info, ComputedFieldInfo) or not info.exclude):
-                    field_repr = f'{value.__class__.__name__}.{name}'
-                    self._fields_info[new_path] = (field_repr, info)
+                    self._fields_info[new_path] = ((id(value.__class__), name), info)
                 self._parse_data_structures(getattr(value, name), new_path)
-
-    @staticmethod
-    def _child_path(path: str, key: str) -> str:
-        return f'{path}.{key}' if path else key
 
     @classmethod
     def _extract_attributes(cls, info: FieldInfo | ComputedFieldInfo) -> dict[str, str]:
