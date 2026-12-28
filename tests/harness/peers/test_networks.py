@@ -942,6 +942,7 @@ def _report_owner(monkeypatch: pytest.MonkeyPatch, directory: Path, uid: int) ->
 async def test_sqlite_refuses_parent_directory_owned_by_another_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: pure storage, with no model request."""
     parent = tmp_path / 'theirs'
     parent.mkdir(mode=0o755)
     _report_owner(monkeypatch, parent, os.geteuid() + 1)
@@ -951,6 +952,7 @@ async def test_sqlite_refuses_parent_directory_owned_by_another_user(
 
 
 async def test_sqlite_accepts_root_owned_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: pure storage, with no model request."""
     parent = tmp_path / 'system'
     parent.mkdir(mode=0o755)
     _report_owner(monkeypatch, parent, 0)
@@ -962,6 +964,7 @@ async def test_sqlite_accepts_root_owned_parent_directory(tmp_path: Path, monkey
 async def test_sqlite_refuses_database_replaced_while_opening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initialized: bool
 ) -> None:
+    """Not a VCR test: pure storage, with no model request."""
     db_path = tmp_path / 'priv' / 'peers.sqlite'
     net = SqlitePeerNetwork(db_path)
     if initialized:
@@ -985,6 +988,7 @@ async def test_sqlite_refuses_database_replaced_while_opening(
 
 
 async def test_sqlite_refuses_database_that_is_not_a_regular_file(tmp_path: Path) -> None:
+    """Not a VCR test: pure storage, with no model request."""
     db_path = tmp_path / 'priv' / 'peers.sqlite'
     net = SqlitePeerNetwork(db_path)
     await net.register('alice')
