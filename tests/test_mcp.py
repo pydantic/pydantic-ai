@@ -3013,7 +3013,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     @pytest.mark.parametrize('official_sdk', [False, True])
     async def test_return_schema_of_unwrapped_object_is_untouched(self, official_sdk: bool, run_context: RunContext):
-        """An output schema whose results are never unwrapped is passed on exactly as the server lists it."""
+        """An output schema that isn't a plain wrapper around a described value is passed on as the server lists it."""
         # Typed as FastMCP, as the two share the decorator API these tests use.
         server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
 
@@ -3033,6 +3033,11 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         def unannotated():
             return 'hello'
 
+        # FastMCP wraps this one around an empty schema.
+        @server.tool()
+        def anything() -> object:
+            return 1
+
         toolset = MCPToolset(server)
         async with toolset:
             listed = {tool.name: tool.output_schema for tool in await toolset.list_tools()}
@@ -3044,7 +3049,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     @pytest.mark.parametrize('ref', ['#', '#/properties/result/properties/name'])
     async def test_return_schema_with_ref_into_wrapper_is_untouched(self, ref: str, run_context: RunContext):
-        """Unwrapping a schema with a `$ref` that points outside its definitions would leave the `$ref` dangling."""
+        """Unwrapping a schema with a `$ref` that points outside its definitions would leave the `$ref` dangling.
+
+        The schema then keeps a wrapper that the call result loses.
+        """
         # Without this, FastMCP inlines the `$ref` before listing the tool.
         server: FastMCP[None] = FastMCP('server', dereference_schemas=False)
         output_schema = {
