@@ -106,6 +106,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.groq import GroqProvider
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
+    from pydantic_ai.providers.litellm import LiteLLMProvider
     from pydantic_ai.providers.mistral import MistralProvider
     from pydantic_ai.providers.moonshotai import MoonshotAIProvider
     from pydantic_ai.providers.ollama import OllamaProvider
@@ -4447,6 +4448,25 @@ async def test_echoed_credential_redacted_in_statusless_stream_error(
     error = exc_info.value
     assert error.message == message
     assert error.args == (error.message,)
+
+
+# The 401 of LiteLLM's proxy, up to at least v1.79.0-stable: https://github.com/BerriAI/litellm/blob/8d495f56a9cc46be4a8b475c76cf122f340aa138/litellm/proxy/auth/user_api_key_auth.py#L808-L812
+async def test_echoed_credential_redacted_from_litellm_proxy(allow_model_requests: None):
+    api_key = 'proxy-SECRET-KEY-1234'
+
+    def body(key: str) -> dict[str, str]:
+        message = f"Authentication Error, LiteLLM Virtual Key expected. Received={key}, expected to start with 'sk-'."
+        return {'message': message, 'type': 'auth_error', 'param': 'None', 'code': '401'}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={'error': body(request.headers['authorization'].removeprefix('Bearer '))})
+
+    provider = LiteLLMProvider(api_key=api_key, api_base='http://localhost/v1', http_client=_mock_client(handler))
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(OpenAIChatModel('gpt-5.2', provider=provider)).run('hello')
+
+    assert exc_info.value.message == f'status_code: 401, model_name: gpt-5.2, body: {body("[redacted]")}'
+    assert exc_info.value.body == body(api_key)
 
 
 async def test_message_without_the_credential_is_unchanged(allow_model_requests: None):
