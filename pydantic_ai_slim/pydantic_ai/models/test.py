@@ -3,7 +3,8 @@ from __future__ import annotations as _annotations
 import itertools
 import math
 import string
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Sequence
+from collections import ChainMap
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Container, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import InitVar, dataclass, field
 from datetime import date, datetime
@@ -786,6 +787,8 @@ class _JsonSchemaTestData:
     def _object_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema object, or the recursive sentinel when a required key is unproductive."""
         property_names = self._usable_property_names(schema.get('propertyNames'))
+        # Names the additional properties of a `propertyNames` schema that isn't usable as written above.
+        choose_key = self._key_chooser(schema.get('propertyNames'))
         required = set(schema.get('required', []))
 
         data: dict[str, Any] = {}
@@ -803,7 +806,7 @@ class _JsonSchemaTestData:
         addition_props = schema.get('additionalProperties')
         max_properties = self._finite_bound(schema, 'maxProperties')
         if addition_props and (max_properties is None or max_properties > len(data)):
-            self._add_initial_additional_property(data, properties, addition_props, property_names)
+            self._add_initial_additional_property(data, properties, addition_props, property_names, choose_key)
 
         if not self._add_min_properties(
             data,
@@ -811,6 +814,7 @@ class _JsonSchemaTestData:
             addition_props,
             self._finite_bound(schema, 'minProperties') or 0,
             property_names,
+            choose_key,
         ):
             # `minProperties` cannot be reached because the only filler left is recursive, so this object is
             # unproductive like one with an unproductive required key.
@@ -823,15 +827,18 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: Any,
         property_names: dict[str, Any] | None,
+        choose_key: Callable[[str, Container[str]], str | None],
     ) -> None:
         """Add the one additional property an object starts with, under a legacy or `propertyNames` key."""
         if property_names is None:
             add_prop_key = 'additionalProperty'
             while add_prop_key in data:
                 add_prop_key += '_'
+            if (key := choose_key(add_prop_key, ChainMap(data, properties))) is None:
+                return
             generated = self._gen_any(addition_props)
             if generated is not _RECURSIVE_REF:
-                data[add_prop_key] = generated
+                data[key] = generated
         else:
             self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
@@ -854,6 +861,100 @@ class _JsonSchemaTestData:
         if 'enum' in property_names or 'const' in property_names or 'format' in property_names:
             return property_names
         return None
+
+    def _key_chooser(self, property_names: object) -> Callable[[str, Container[str]], str | None]:
+        """How to name an additional property that would be called `name` without `propertyNames`.
+
+        `name` is kept when `propertyNames` allows it, or when no other allowed key can be generated. The result is
+        `None` when `propertyNames` allows no key at all.
+        """
+        # A malformed or cyclic schema keeps `name` instead of failing the run.
+        try:
+            alternatives = self._key_alternatives(property_names)
+        except Exception:
+            return lambda name, used: name
+        keys = self._alternative_keys(alternatives)
+
+        def choose_key(name: str, used: Container[str]) -> str | None:
+            try:
+                if any(all(self._key_fits(name, schema) for schema in schemas) for schemas in alternatives):
+                    return name
+                if not alternatives:
+                    return None
+                return next((key for key in keys if key not in used), name)
+            except Exception:
+                return name
+
+        return choose_key
+
+    def _key_alternatives(self, schema: object) -> list[list[dict[str, Any]]]:
+        """`schema` as alternative lists of schemas, where a key has to satisfy every schema of one list.
+
+        `oneOf` is read as `anyOf`, so a key is never rejected for satisfying several members.
+        """
+        if not _utils.is_str_dict(schema):
+            return [] if schema is False else [[]]
+        alternatives = [[schema]]
+        for group in self._key_groups(schema):
+            branches = [branch for member in group for branch in self._key_alternatives(member)]
+            combined = (schemas + branch for schemas in alternatives for branch in branches)
+            alternatives = list(itertools.islice(combined, _MAX_GENERATION_STEPS))
+        return alternatives
+
+    def _key_groups(self, schema: dict[str, Any]) -> list[list[object]]:
+        """The subschema groups of `schema`; a key has to satisfy one member of each."""
+        groups: list[list[object]] = [[member] for member in schema.get('allOf', [])]
+        groups.extend(schema[keyword] for keyword in ('anyOf', 'oneOf') if keyword in schema)
+        if isinstance(ref := schema.get('$ref'), str):
+            groups.append([self._resolve_ref(ref)])
+        return groups
+
+    def _key_fits(self, key: str, schema: dict[str, Any]) -> bool:
+        """Whether `key` satisfies the `const`, `enum` and length bounds of `schema`."""
+        min_length, max_length = self._finite_bound(schema, 'minLength'), self._finite_bound(schema, 'maxLength')
+        return (
+            ('const' not in schema or key == schema['const'])
+            and ('enum' not in schema or key in schema['enum'])
+            and (min_length is None or len(key) >= min_length)
+            and (max_length is None or len(key) <= max_length)
+        )
+
+    def _alternative_keys(self, alternatives: list[list[dict[str, Any]]]) -> Iterator[str]:
+        """Keys satisfying one of the `alternatives`, generated as they are asked for."""
+        for schemas in alternatives:
+            # A generated string can't be made to match a `pattern`.
+            if not any('pattern' in schema for schema in schemas):
+                yield from self._keys_for(schemas)
+
+    def _keys_for(self, schemas: list[dict[str, Any]]) -> Iterator[str]:
+        """Keys satisfying every one of `schemas`."""
+        fixed = [[schema['const']] for schema in schemas if 'const' in schema]
+        fixed += [schema['enum'] for schema in schemas if 'enum' in schema]
+        for key in fixed[0] if fixed else self._bounded_keys(schemas):
+            if isinstance(key, str) and all(self._key_fits(key, schema) for schema in schemas):
+                yield key
+
+    def _bounded_keys(self, schemas: list[dict[str, Any]]) -> Iterator[str]:
+        """Distinct strings within the length bounds of every one of `schemas`, one seed after another."""
+        lower = [bound for s in schemas if (bound := self._finite_bound(s, 'minLength')) is not None]
+        upper = [bound for s in schemas if (bound := self._finite_bound(s, 'maxLength')) is not None]
+        min_length, max_length = max(lower, default=0), min(upper, default=None)
+        if max_length is not None and math.ceil(min_length) > max_length:
+            return
+        # A `minLength` of 1 or less is left out: it would fix the length, leaving fewer distinct keys.
+        lengths = {'minLength': min_length if min_length > 1 else None, 'maxLength': max_length}
+        generated = set[str]()
+        for offset in itertools.count():
+            seed = self.seed
+            self.seed = seed + offset
+            try:
+                key = self._str_gen(lengths)
+            finally:
+                self.seed = seed
+            if key in generated:
+                return
+            generated.add(key)
+            yield key
 
     def _add_generated_property(
         self,
@@ -892,6 +993,7 @@ class _JsonSchemaTestData:
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
         property_names: dict[str, Any] | None,
+        choose_key: Callable[[str, Container[str]], str | None],
     ) -> bool:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
@@ -905,7 +1007,9 @@ class _JsonSchemaTestData:
         # Numbered names keep the time and the names' length linear in `minProperties`.
         numbers = itertools.count(1)
         while len(data) < min_properties:
-            added = self._add_one_min_property(data, properties, addition_props, optional, numbers, property_names)
+            added = self._add_one_min_property(
+                data, properties, addition_props, optional, numbers, property_names, choose_key
+            )
             if added is _RECURSIVE_REF:
                 return False
             if not added:
@@ -920,6 +1024,7 @@ class _JsonSchemaTestData:
         optional: Iterator[str],
         numbers: Iterator[int],
         property_names: dict[str, Any] | None,
+        choose_key: Callable[[str, Container[str]], str | None],
     ) -> bool | object:
         """Add one property toward `minProperties`.
 
@@ -932,7 +1037,7 @@ class _JsonSchemaTestData:
         if addition_props is False:
             return False
         if property_names is None:
-            return self._add_additional_property(data, properties, addition_props, numbers)
+            return self._add_additional_property(data, properties, addition_props, numbers, choose_key)
         return self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
     def _add_additional_property(
@@ -941,17 +1046,20 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         numbers: Iterator[int],
+        choose_key: Callable[[str, Container[str]], str | None],
     ) -> bool | object:
-        """Add one additional property: `True` when added, the sentinel when the value is recursive.
+        """Add one additional property: `True` when added, `False` when no key is allowed, or the recursive sentinel.
 
         Callers check `additionalProperties is False` before calling, so this only runs when additions are allowed.
         """
         while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
             pass
+        if (chosen := choose_key(key, ChainMap(data, properties))) is None:
+            return False
         generated = self._gen_any(addition_props or {})
         if generated is _RECURSIVE_REF:
             return _RECURSIVE_REF
-        data[key] = generated
+        data[chosen] = generated
         return True
 
     def _str_gen(self, schema: dict[str, Any]) -> str:

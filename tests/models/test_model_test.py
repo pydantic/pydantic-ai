@@ -26,6 +26,7 @@ from pydantic import (
     EmailStr,
     Field,
     SecretStr,
+    StringConstraints,
     Tag,
     TypeAdapter,
     ValidationError,
@@ -742,6 +743,133 @@ def test_json_schema_test_data_property_names_const_and_legacy_fallback():
     ]
     for schema in legacy_cases:
         assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': 0}
+
+
+_ENUM_KEY: JsonSchema = {'type': 'string', 'enum': ['a', 'b']}
+
+
+def _mapping_schema(property_names: object, min_properties: int = 0, **defs: object) -> dict[str, Any]:
+    mapping = {'type': 'object', 'propertyNames': property_names, 'additionalProperties': {'type': 'integer'}}
+    if min_properties:
+        mapping['minProperties'] = min_properties
+    return {'type': 'object', 'properties': {'v': mapping}, 'required': ['v'], '$defs': defs}
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(_mapping_schema({'maxLength': 5}), ['a'], id='maxLength'),
+        pytest.param(_mapping_schema({'minLength': 30}), ['a' * 30], id='minLength'),
+        pytest.param(_mapping_schema({'maxLength': 5}, 2), ['a', 'b'], id='maxLength-minProperties'),
+        pytest.param(_mapping_schema({'maxLength': 19}, 2), ['additionalProperty', 'a'], id='first-legacy-key-fits'),
+        pytest.param(_mapping_schema({'maxLength': 0}), [''], id='maxLength-zero'),
+        pytest.param(
+            _mapping_schema({'$ref': '#/$defs/A'}, A={'$ref': '#/$defs/B'}, B=_ENUM_KEY), ['a'], id='ref-chain'
+        ),
+        pytest.param(_mapping_schema({'$ref': '#/$defs/S'}, S={'maxLength': 5}), ['a'], id='ref-to-maxLength'),
+        pytest.param(_mapping_schema({'allOf': [_ENUM_KEY]}), ['a'], id='allOf-enum'),
+        pytest.param(_mapping_schema({'allOf': [{'maxLength': 5}]}), ['a'], id='allOf-maxLength'),
+        pytest.param(_mapping_schema({'anyOf': [_ENUM_KEY, {'const': 'c'}]}), ['a'], id='anyOf'),
+        pytest.param(
+            _mapping_schema({'anyOf': [_ENUM_KEY, {'const': 'a'}]}, 2), ['a', 'b'], id='anyOf-repeated-candidate'
+        ),
+        pytest.param(_mapping_schema({'anyOf': [{'maxLength': 3}, {'maxLength': 5}]}), ['a'], id='anyOf-maxLength'),
+        pytest.param(
+            _mapping_schema({'anyOf': [{'minLength': 0, 'maxLength': 3}, {'const': 'x'}]}, 2),
+            ['a', 'b'],
+            id='anyOf-minLength-zero',
+        ),
+        pytest.param(_mapping_schema({'oneOf': [{'const': 'a'}, {'const': 'b'}]}), ['a'], id='oneOf'),
+        pytest.param(
+            _mapping_schema({'type': 'string', 'oneOf': [{'const': 'a'}, {'const': 'b'}]}), ['a'], id='oneOf-type'
+        ),
+        pytest.param(_mapping_schema({'anyOf': [False, {'maxLength': 5}]}), ['a'], id='anyOf-false-member'),
+        pytest.param(_mapping_schema(False), [], id='false'),
+        pytest.param(_mapping_schema(False, 1), [], id='false-minProperties'),
+    ],
+)
+def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, Any], expected: list[str]):
+    """Generator-level: Pydantic writes few of these `propertyNames` schemas, so no dict type reaches them."""
+    args = _JsonSchemaTestData(schema).generate()
+
+    assert list(args['v']) == expected
+    if 'minProperties' not in schema['properties']['v'] or expected:
+        validator_for(schema)(schema).validate(args)
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            _mapping_schema({'anyOf': [{'const': 'c'}, {'type': 'string'}]}), ['additionalProperty'], id='anyOf'
+        ),
+        pytest.param(
+            _mapping_schema({'maxLength': 20}, 2),
+            ['additionalProperty', 'additionalProperty_1'],
+            id='maxLength-minProperties',
+        ),
+        pytest.param(_mapping_schema(True), ['additionalProperty'], id='true'),
+        pytest.param(_mapping_schema({'pattern': '^a', 'maxLength': 5}), ['additionalProperty'], id='pattern'),
+        pytest.param(_mapping_schema({'minLength': 5, 'maxLength': 3}), ['additionalProperty'], id='empty-range'),
+        pytest.param(
+            _mapping_schema({'allOf': [{'enum': list[str]()}]}), ['additionalProperty'], id='nested-empty-enum'
+        ),
+        pytest.param(
+            _mapping_schema({'$ref': '#/$defs/A'}, A={'$ref': '#/$defs/A'}), ['additionalProperty'], id='cyclic-ref'
+        ),
+        pytest.param(
+            _mapping_schema({'allOf': [{'$ref': '#/nowhere'}]}), ['additionalProperty'], id='unresolvable-ref'
+        ),
+        pytest.param(_mapping_schema({'allOf': [{'enum': 1}]}), ['additionalProperty'], id='malformed-enum'),
+        pytest.param(
+            _mapping_schema({'allOf': [{'const': 'a'}]}, 3),
+            ['a', 'additionalProperty_1', 'additionalProperty_2'],
+            id='keys-exhausted',
+        ),
+    ],
+)
+def test_json_schema_test_data_property_names_keeps_key(schema: dict[str, Any], expected: list[str]):
+    """Generator-level: pins the key kept when it is allowed, or when no allowed key can be generated."""
+    assert list(_JsonSchemaTestData(schema).generate()['v']) == expected
+
+
+@pytest.mark.parametrize(
+    'property_names',
+    [
+        pytest.param({'maxLength': 5}, id='maxLength'),
+        pytest.param({'maxLength': 1, 'minLength': 1}, id='single-characters'),
+        pytest.param({'anyOf': [{'maxLength': 3}, {'maxLength': 5}]}, id='anyOf'),
+    ],
+)
+def test_json_schema_test_data_property_names_many_keys(property_names: JsonSchema, monkeypatch: pytest.MonkeyPatch):
+    """Generator-level: key generation work grows with the number of keys, which only a call count shows."""
+    calls = 0
+    str_gen = _JsonSchemaTestData._str_gen  # pyright: ignore[reportPrivateUsage]
+
+    def counting_str_gen(self: _JsonSchemaTestData, schema: dict[str, Any]) -> str:
+        nonlocal calls
+        calls += 1
+        return str_gen(self, schema)
+
+    monkeypatch.setattr(_JsonSchemaTestData, '_str_gen', counting_str_gen)
+    for count in (10, 60):
+        calls = 0
+        keys = _JsonSchemaTestData(_mapping_schema(property_names, count)).generate()['v']
+        assert len(keys) == count
+        assert calls <= 2 * count
+
+
+@pytest.mark.parametrize(
+    'constraints,expected',
+    [
+        pytest.param(StringConstraints(max_length=5), 'a', id='max_length'),
+        pytest.param(StringConstraints(min_length=30), 'a' * 30, id='min_length'),
+    ],
+)
+def test_testmodel_output_dict_constrained_str_keys(constraints: StringConstraints, expected: str):
+    agent = Agent(TestModel(), output_type=dict[Annotated[str, constraints], int])
+
+    assert agent.run_sync('x').output == {expected: 0}
 
 
 def test_json_schema_test_data_equal_inclusive_bounds():
