@@ -1702,18 +1702,21 @@ def _is_exported(histogram: Histogram) -> bool:
     `False` for an instrument it doesn't recognize: the run then reports the usage too, and usage counted twice is
     easier to notice than usage that goes missing.
     """
+    try:
+        from opentelemetry.sdk.metrics import Histogram as SDKHistogram
+    except ImportError:  # pragma: no cover
+        return False
     instrument: object = histogram
     # OpenTelemetry's and Logfire's proxies hold the instrument of the provider that was set, once there is one, and
     # one can hold the other.
     while attribute := next((name for name in ('_real_instrument', '_instrument') if hasattr(instrument, name)), None):
         instrument = getattr(instrument, attribute)
-    # By module, as neither the SDK nor Logfire is a dependency.
-    return any(cls.__module__.startswith('opentelemetry.sdk.metrics.') for cls in type(instrument).__mro__)
+    return isinstance(instrument, SDKHistogram)
 
 
 def _note_metered(settings: InstrumentationSettings) -> None:
     """Note that a request's usage was recorded as metrics, if they reach a meter provider."""
-    if _is_exported(settings.tokens_histogram):
+    if _usage_attribution.observing_report() and _is_exported(settings.tokens_histogram):
         _usage_attribution.note_reported(metrics=True)
 
 

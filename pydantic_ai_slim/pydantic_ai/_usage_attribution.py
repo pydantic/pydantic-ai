@@ -39,6 +39,7 @@ __all__ = (
     'accumulate',
     'note_reported',
     'observe_report',
+    'observing_report',
     'record_request',
     'record_tool_call',
     'record_usage',
@@ -154,6 +155,11 @@ def observe_report() -> Generator[_ReportObserver]:
         yield observer
     finally:
         _observer.reset(token)
+
+
+def observing_report() -> bool:
+    """Whether an `observe_report` block is active, so whether `note_reported` has any effect."""
+    return _observer.get() is not None
 
 
 def note_reported(*, chat_spans: bool = False, run_span: bool = False, metrics: bool = False) -> None:
