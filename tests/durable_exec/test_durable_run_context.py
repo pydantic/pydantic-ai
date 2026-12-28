@@ -2622,7 +2622,8 @@ class _Priced(BaseModel):
 
 async def test_revalidation_error_after_leaving_out_computed_fields_holds_no_input() -> None:
     """Not a VCR test: no model request is involved. The arguments rejected for a computed field are validated
-    again without it, and that validation fails too."""
+    again without it, and that validation fails too. It calls `revalidate_function_args` as only the Hatchet
+    transport leaves computed fields out, which `revalidate_function_call` never does."""
 
     def note(item: _Priced, count: int) -> str:
         return item.name  # pragma: no cover

@@ -2,6 +2,8 @@ import asyncio
 import json
 import sys
 from collections.abc import Generator
+from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -10,7 +12,17 @@ from typing import Annotated, Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr, computed_field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    JsonValue,
+    SecretStr,
+    ValidationError,
+    computed_field,
+)
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -42,6 +54,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
 from ...conftest import try_import
+from ...durable_exec.revalidation_errors import assert_holds_no_input, upper_once
 from ...workspace_fakes import InMemoryProvider
 
 with try_import() as imports_successful:
@@ -50,6 +63,7 @@ with try_import() as imports_successful:
 
     import pydantic_ai_harness
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability, run_durable
+    from pydantic_ai_harness.azure_durable_task._transports import AzureDurableTaskParameterTransports
 
     from .worker import (
         InMemoryWorker,
@@ -146,6 +160,32 @@ def test_typed_tool_arguments_are_restored_from_json(durable_worker: 'InMemoryWo
         assert run_agent(durable_worker, agent, 'Hi', deps=7).output == 'done'
     assert observed == [42]
     assert validated == [42]
+
+
+async def test_tool_argument_revalidation_error_holds_no_input() -> None:
+    """Not a VCR test: no model request is involved, only the transport's validation of a call's arguments."""
+    from pydantic_ai.durable_exec import ToolsetCallToolParams
+
+    def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    toolsets = ContextVar[AsyncExitStack]('toolsets')
+    transports = AzureDurableTaskParameterTransports(
+        lambda _: pytest.fail('no run context is restored'),
+        toolsets,
+        engine_spec=AzureDurableTaskDurability.engine_spec,
+    )
+    toolset = FunctionToolset[object]([note], id='tools')
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['note']
+
+    async with AsyncExitStack() as stack:
+        toolsets.set(stack)
+        with pytest.raises(ValidationError) as exc_info:
+            await transports.prepare_function_call(
+                toolset, ToolsetCallToolParams('note', tool_args={'text': 'SECRET'}, ctx=ctx, tool=tool)
+            )
+    assert_holds_no_input(exc_info.value)
 
 
 def test_aliased_tool_arguments_are_restored_from_json(durable_worker: 'InMemoryWorker') -> None:

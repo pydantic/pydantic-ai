@@ -101,6 +101,7 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from .revalidation_errors import assert_holds_no_input
 
 with try_import() as imports_successful:
     import grpc
@@ -2049,10 +2050,7 @@ async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
             await transports.prepare_function_call(
                 toolset, ToolsetCallToolParams('place', tool_args=args, ctx=ctx, tool=call_tool)
             )
-        error = exc_info.value
-        assert 'input_value' not in str(error)
-        assert {detail['input'] for detail in error.errors()} == {'[not shown]'}
-        assert (error.__cause__, error.__context__) == (None, None)
+        assert_holds_no_input(exc_info.value)
 
 
 async def test_file_shaped_tool_data_comes_back_as_data(app: App):

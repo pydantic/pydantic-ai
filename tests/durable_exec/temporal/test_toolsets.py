@@ -89,6 +89,7 @@ from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN, TOOLS_CHANG
 
 from ..._inline_snapshot import snapshot
 from ...wrapped_retry_toolsets import call_probe_once, call_while_listed, failing_toolset, snapshot_probe_toolset
+from ..revalidation_errors import assert_holds_no_input, upper_once
 
 try:
     from temporalio import activity, workflow
@@ -1025,17 +1026,10 @@ async def test_temporal_dynamic_toolset_rejects_activity_opt_out():
         await durable.call_tool('boom', {}, ctx, tool)
 
 
-def _upper_once(value: str) -> str:
-    """A validator that rejects its own output, so a value fails the second time it's validated."""
-    if value.isupper():
-        raise ValueError('already normalized')
-    return value.upper()
-
-
 async def test_call_tool_in_activity_argument_error_leaves_out_the_input() -> None:
     """Not a VCR test: the activity's body validates the arguments again without a model request."""
 
-    async def note(text: Annotated[str, AfterValidator(_upper_once)]) -> str:
+    async def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
         return text  # pragma: no cover
 
     toolset = FunctionToolset[None]([note], id='tools')
@@ -1046,10 +1040,7 @@ async def test_call_tool_in_activity_argument_error_leaves_out_the_input() -> No
     with pytest.raises(ValidationError) as exc_info:
         await call_tool_in_activity(toolset, 'note', tool_args, ctx, tool)
 
-    error = exc_info.value
-    assert 'secret' not in str(error).lower()
-    assert [detail['input'] for detail in error.errors()] == ['[not shown]']
-    assert (error.__cause__, error.__context__) == (None, None)
+    assert_holds_no_input(exc_info.value)
 
 
 async def test_temporalize_dynamic_toolset_runs_args_validator_in_activity() -> None:
