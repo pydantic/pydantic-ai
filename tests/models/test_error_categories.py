@@ -4402,8 +4402,7 @@ async def test_echoed_credential_redacted(
     agent = Agent(model(_mock_client(handler)))
     with pytest.raises(ModelHTTPError) as exc_info:
         if stream:
-            async with agent.run_stream('hello') as result:
-                await result.get_output()
+            await agent.run_stream('hello').__aenter__()
         else:
             await agent.run('hello')
 
@@ -4438,8 +4437,7 @@ async def test_echoed_credential_redacted_in_statusless_stream_error(
     """A stream error with a string code carries no HTTP status, and its message is redacted too."""
     agent = Agent(model(_mock_client(handler)))
     with pytest.raises(ModelAuthenticationError) as exc_info:
-        async with agent.run_stream('hello') as result:
-            await result.get_output()
+        await agent.run_stream('hello').__aenter__()
 
     error = exc_info.value
     assert error.message == message
