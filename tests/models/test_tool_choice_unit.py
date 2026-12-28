@@ -100,8 +100,8 @@ skip_if_no_huggingface = pytest.mark.skipif(not huggingface_available(), reason=
 skip_if_no_cohere = pytest.mark.skipif(not cohere_available(), reason='cohere not installed')
 
 
-def make_tool(name: str, *, strict: bool | None = None) -> ToolDefinition:
-    return ToolDefinition(name=name, strict=strict)
+def make_tool(name: str, *, strict: bool | None = None, kind: ToolDefinitionKind = 'function') -> ToolDefinition:
+    return ToolDefinition(name=name, strict=strict, kind=kind)
 
 
 # =============================================================================
@@ -1433,17 +1433,13 @@ ADAPTERS = [
 ]
 
 
-def _tool(name: str, kind: ToolDefinitionKind = 'function') -> ToolDefinition:
-    return ToolDefinition(name=name, parameters_json_schema={'type': 'object', 'properties': {}}, kind=kind)
-
-
 OUTPUT_TOOL_ONLY = ModelRequestParameters(
-    output_mode='tool', output_tools=[_tool('final_result', 'output')], allow_text_output=False
+    output_mode='tool', output_tools=[make_tool('final_result', kind='output')], allow_text_output=False
 )
 FUNCTION_AND_OUTPUT_TOOLS = ModelRequestParameters(
-    function_tools=[_tool('a'), _tool('b')],
+    function_tools=[make_tool('a'), make_tool('b')],
     output_mode='tool',
-    output_tools=[_tool('final_result', 'output')],
+    output_tools=[make_tool('final_result', kind='output')],
     allow_text_output=False,
 )
 
@@ -1620,7 +1616,7 @@ async def test_explicit_forcing_raises(
 ):
     send = AsyncMock(side_effect=_RequestSent)
     model = adapter.build(ModelProfile(supports_forced_tool_choice=False), send, monkeypatch)
-    params = ModelRequestParameters(function_tools=[_tool('a'), _tool('b')])
+    params = ModelRequestParameters(function_tools=[make_tool('a'), make_tool('b')])
 
     with pytest.raises(ModelFeatureUnsupportedError, match='does not support forcing tool use'):
         await model.request([ModelRequest.user_text_prompt('hi')], ModelSettings(tool_choice=tool_choice), params)
