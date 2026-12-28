@@ -18,7 +18,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, NoReturn
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import anyio
 import anyio.to_thread
@@ -3279,10 +3279,14 @@ class TestJobStatusReads:
         assert (exc_info.value, backend.reads) == (error, reads)
 
 
-async def test_a_windows_job_is_not_waited_for_in_the_workspace() -> None:
+async def test_a_windows_job_is_not_waited_for_in_the_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
     """The wait is a `sh` script, so the caller's own pause between reads is all there is on Windows."""
-    job = Job(workspace=Workspace(_WindowsCommandsBackend()), directory='C:\\job', pid=1, pgid=None, combined=True)
+    backend = _WindowsCommandsBackend()
+    run = AsyncMock()
+    monkeypatch.setattr(backend, 'run', run)
+    job = Job(workspace=Workspace(backend), directory='C:\\job', pid=1, pgid=None, combined=True)
     await job.wait_for_change(job.output_path, 0)
+    run.assert_not_awaited()
 
 
 async def test_a_cap_below_the_marker_keeps_the_shell_exit_code_beside_the_truncated_flag(tmp_path: Path) -> None:
