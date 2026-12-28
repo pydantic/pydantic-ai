@@ -130,9 +130,9 @@ existing ones that don't comply yet are tracked in https://github.com/pydantic/p
 
 ## Multi-tenancy and per-run scoping
 
-A capability works on one shared `Agent` serving concurrent users and conversations under durable execution
-(Temporal, DBOS, Prefect), where agents and `@durable_operation` steps register once at startup, or it documents
-and tests that it can't (see the Tests section of `agent_docs/review-checklist.md`).
+A capability works on one shared `Agent` serving concurrent users and conversations under durable execution,
+including on engines that register agents and `@durable_operation` steps once at startup (such as Temporal), or it
+documents and tests that it can't (see the Tests section of `agent_docs/review-checklist.md`).
 
 - Accept `T | Callable[[RunContext[AgentDepsT]], T | Awaitable[T]]` (a sync-only callable where the option is
   read in sync code) on any option that can vary per user, tenant, or conversation (address, namespace, scope,
@@ -146,9 +146,10 @@ and tests that it can't (see the Tests section of `agent_docs/review-checklist.m
   pluggable protocol that the user can back with a persistent store, accessed via `@durable_operation`. An
   in-memory implementation is fine as the default or for tests; a process-local registry the user can't replace
   is not.
-- Do I/O through a `@durable_operation` or `ctx.workspace`, including from `on_activate` and tools. Hooks run in
-  workflow code and again on replay, and DBOS runs function tools there too. Never do I/O in `__init__` or
-  `AbstractCapability.for_run(ctx)`.
+- Do I/O through a `@durable_operation`, `ctx.workspace`, or an owned `MCPToolset` or `DynamicToolset` with a
+  stable `id`, which durable engines run in their own units. This includes I/O from `on_activate` and function
+  tools: hooks run in workflow code and again on replay, and DBOS runs function tools there too. Never do I/O in
+  `__init__` or `AbstractCapability.for_run(ctx)`.
 - Derive tenant identity from authenticated data in `ctx.deps`, never from model tool arguments. A UI client can
   supply `ctx.conversation_id`, so use it only as a key within a scope taken from `ctx.deps`. A callable returning
   `None`, `""`, or an unexpected type must fail closed (raise `UserError` or disable tools), never fall back
