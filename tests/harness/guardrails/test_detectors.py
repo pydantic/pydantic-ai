@@ -402,7 +402,10 @@ class TestPatternOrder:
 
 
 class TestPersonalData:
-    """Personal data is rewritten too, for the same reason."""
+    """Personal data is rewritten too, for the same reason.
+
+    Unit tests, not VCR: the detectors are local text functions with no provider request to record.
+    """
 
     @pytest.mark.parametrize(
         ('name', 'sample', 'expected'),
