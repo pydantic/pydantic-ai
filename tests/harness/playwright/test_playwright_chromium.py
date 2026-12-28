@@ -319,9 +319,17 @@ async def test_page_script_walks_deeply_nested_shadow_roots(server: _Server, mon
 
 
 @pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
+@pytest.mark.parametrize('prediction_off', [pytest.param(True, id='prediction-off'), pytest.param(False, id='control')])
 async def test_a_browser_with_a_window_sends_no_speculative_request(
-    action: str, server: _Server, monkeypatch: pytest.MonkeyPatch
+    prediction_off: bool, action: str, server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if not prediction_off:
+        preferences = toolset_module._ENFORCED_POLICY_PREFERENCES  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(
+            toolset_module,
+            '_ENFORCED_POLICY_PREFERENCES',
+            {key: value for key, value in preferences.items() if key != 'net'},
+        )
     # A display that draws no windows.
     launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(toolset_module, '_ENFORCED_POLICY_ARGS', (*launch_args, '--ozone-platform=headless'))
@@ -335,7 +343,7 @@ async def test_a_browser_with_a_window_sends_no_speculative_request(
         await asyncio.sleep(1.5)
 
     assert [request for request in server.requests if request.startswith('GET /page')]
-    assert 'GET /refused' not in server.requests
+    assert ('GET /refused' not in server.requests) is prediction_off
 
 
 @pytest.mark.parametrize('tool', ['get_text', 'snapshot', 'screenshot'])
