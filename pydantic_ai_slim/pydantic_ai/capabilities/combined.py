@@ -325,7 +325,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return any(c._screens_request_input for c in self._dispatch)
 
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:
-        return any(
+        return self._overrides('on_model_request_error', CombinedCapability) or any(
             capability._handles_model_request_error(cap_ctx, request_context)
             for capability, cap_ctx in self._implementing('on_model_request_error', ctx)
         )
@@ -942,9 +942,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         capabilities implement a few hooks, so asking first saves a context and a call for each of the others.
         """
         for capability in reversed(self._dispatch) if reverse else self._dispatch:
-            active = _capability_active(capability, ctx)
-            if (active or capability.defer_loading is not True) and capability._implements(hook):
-                yield capability, _replace_capability_context(ctx, capability=capability, capability_active=active)
+            if capability._implements(hook) and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                yield capability, cap_ctx
 
     # --- Node run lifecycle hooks ---
 

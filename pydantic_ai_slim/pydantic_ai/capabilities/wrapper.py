@@ -263,7 +263,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _runs_app_callbacks(self, hook: _HeldHook) -> bool:
         # Only a hook the wrapper hands on runs the application's functions: an override of its own is its code, held to
         # its authority, even around `Hooks`.
-        return getattr(type(self), hook) is getattr(WrapperCapability, hook) and self.wrapped._runs_app_callbacks(hook)
+        return not self._overrides(hook, WrapperCapability) and self.wrapped._runs_app_callbacks(hook)
 
     @property
     def _effective_authority(self) -> Authority:

@@ -831,13 +831,28 @@ async def test_hooks_assigned_to_a_wrapper_run() -> None:
     )
 
 
-async def test_assigned_hook_is_held_to_its_authority() -> None:
+async def test_wrapped_combination_recovers_with_its_own_hook() -> None:
+    class Recovers(CombinedCapability):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('recovered')])
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ValueError('failed')
+
+    wrapper = WrapperCapability(Recovers([_NoopCap()]))
+    result = await Agent(FunctionModel(fail), capabilities=[wrapper]).run('go')
+    assert result.output == 'recovered'
+
+
+@pytest.mark.parametrize('capability', [_NoopCap(id='plugin'), WrapperCapability(Hooks[Any](), id='plugin')])
+async def test_assigned_hook_is_held_to_its_authority(capability: AbstractCapability[Any]) -> None:
     async def after_model_request(
         ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         return ModelResponse(parts=[TextPart('replaced')])
 
-    capability = _NoopCap(id='plugin')
     object.__setattr__(capability, 'after_model_request', after_model_request)
     with pytest.raises(UserError, match='return a different response from `after_model_request`'):
         await Agent(TestModel(), capabilities=[capability.with_authority('none')]).run('go')
