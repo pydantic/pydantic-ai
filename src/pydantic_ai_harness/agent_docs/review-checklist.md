@@ -22,13 +22,17 @@ Verify that the PR links an issue.
 - No casts are used to paper over type design.
 - The implementation uses Pydantic AI hooks/toolsets instead of duplicating core
   runtime behavior.
-- Multi-tenancy (`src/pydantic_ai_harness/AGENTS.md`): tenant/session options accept per-run `RunContext`
-  callables and fail closed on `None`/`""`; cross-run state sits behind a protocol the user can back with a
-  persistent store, accessed via `@durable_operation` (an in-memory default is fine, a process-local registry the
-  user can't replace is not); I/O goes through a `@durable_operation`, `ctx.workspace`, or the
-  `get_tools()` and tool calls of an owned `MCPToolset` or `DynamicToolset`, not directly in hooks, function tools,
-  `__init__`, `for_run` or a `DynamicToolset` factory; tenant identity comes from `ctx.deps`, not `ctx.conversation_id` alone; model-supplied handles are re-authorized on
-  every call.
+- Multi-tenancy: one user's run can't see or use another user's data, credentials or state. See "Multi-tenancy and
+  per-run scoping" in `src/pydantic_ai_harness/AGENTS.md` for each rule.
+  - Options that can differ by user, tenant or conversation accept a `RunContext` callable, and a `None`, `""` or
+    unexpected result fails closed.
+  - Tenant identity comes from `ctx.deps`, not from model tool arguments or `ctx.conversation_id` alone.
+  - Handles the model supplies are re-authorized on every call.
+  - Cross-run state sits behind a protocol the user can back with a persistent store, accessed via
+    `@durable_operation`. An in-memory default is fine; a process-local registry the user can't replace is not.
+  - I/O goes through a `@durable_operation`, `ctx.workspace`, or the `get_tools()` and tool calls of an owned
+    `MCPToolset` or `DynamicToolset`. It never happens in `__init__`, `for_run` or a `DynamicToolset` factory, or
+    directly in a hook or a `FunctionToolset` tool.
 - The change states what it emits to OpenTelemetry. A decision point an operator
   needs (a refusal, a budget stop, a rewritten history) carries a span from
   `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
