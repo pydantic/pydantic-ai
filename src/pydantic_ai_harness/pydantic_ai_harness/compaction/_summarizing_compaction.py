@@ -17,6 +17,7 @@ from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._history_data import drop_replaced_context_prompts, render_relabeled_history_as_data
 from pydantic_ai._state_parts import drop_rewritten_state
+from pydantic_ai._usage_attribution import UsageReport, observe_report
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -55,7 +56,7 @@ from pydantic_ai_harness._inherited_settings import (
     nested_run_settings,
 )
 from pydantic_ai_harness._message_text import with_text
-from pydantic_ai_harness._summarizer_instrumentation import reports_usage, summarizer_instrumentation
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
@@ -849,8 +850,8 @@ class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabil
             result = self._insert_receipt(summary_message, to_summarize, result, ctx, protected_tail=len(preserved))
         part = summary_message.parts[0]
         assert isinstance(part, CompactionPart)
-        usage, traced_usage = (None, None) if isinstance(written, str) else (written.usage, written.traced_usage)
-        return handler_result(self.strategy_id, request, result, part, usage=usage, traced_usage=traced_usage)
+        usage, unreported = (None, None) if isinstance(written, str) else (written.usage, written.unreported_usage)
+        return handler_result(self.strategy_id, request, result, part, usage=usage, unreported_usage=unreported)
 
     def _cutoff(self, messages: list[ModelMessage]) -> int | None:
         """Where the messages to summarize end, or `None` when there's nothing to summarize."""
@@ -1107,7 +1108,6 @@ async def write_summary(
         model_settings = summarizer.model_settings
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
-    complete_summary = _CompleteSummary()
     agent: Agent[None, str] = Agent(
         cast('Model[Any] | str', model),
         name='summarizing_compaction',
@@ -1116,7 +1116,7 @@ async def write_summary(
         instructions=_summary_instructions(summarizer),
         model_settings=model_settings,
         # Traced under the run's own instrumentation and content setting, since the prompt is the transcript itself.
-        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, complete_summary],
+        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, _CompleteSummary()],
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(
@@ -1132,6 +1132,7 @@ async def write_summary(
     summary = previous_summary
     start = 0
     calls = 0
+    reported = UsageReport()
     usage = nested_usage(ctx, uncounted=uncounted_usage)
     try:
         while True:
@@ -1146,7 +1147,7 @@ async def write_summary(
             prompt, start = requests.next(start, summary)
             if calls:
                 usage = usage.following(ctx, uncounted=uncounted_usage)
-            with second_model_prompt():
+            with second_model_prompt(), observe_report() as observed:
                 # The summarizer's model can differ from the run's, and may not count tokens ahead of a request.
                 result = await run_with_count_tokens_fallback(
                     lambda limits: agent.run(
@@ -1160,6 +1161,8 @@ async def write_summary(
                     request_step_usage_limits(ctx),
                     usage.usage,
                 )
+            # Usage only some of the requests reported is left to the run being compacted, rather than lost.
+            reported = observed.report if calls == 0 else reported & observed.report
             summary = result.output
             calls += 1
             if start == len(messages):
@@ -1167,9 +1170,7 @@ async def write_summary(
     except BaseException:
         count_failed_nested_usage(ctx, usage)
         raise
-    return WrittenSummary(
-        summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage), traced=complete_summary.traced
-    )
+    return WrittenSummary(summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage), reported=reported)
 
 
 def record_summary_calls(written: WrittenSummary | str) -> None:
@@ -1368,15 +1369,8 @@ class _SummaryRequests(Generic[AgentDepsT]):
         return prompt
 
 
-@dataclass
 class _CompleteSummary(AbstractCapability[None]):
-    """Reject truncated summaries before core accepts their partial text, and note whether the summary run is traced."""
-
-    traced: bool = field(default=False, init=False)
-    """Whether the summary run's own spans report its usage."""
-
-    async def before_run(self, ctx: RunContext[None]) -> None:
-        self.traced = reports_usage(ctx)
+    """Reject truncated summaries before core accepts their partial text."""
 
     async def after_model_request(
         self,

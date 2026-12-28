@@ -28,10 +28,21 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
+from dataclasses import dataclass, replace
 
 from .usage import RequestUsage, RunUsage
 
-__all__ = ('accumulate', 'record_request', 'record_tool_call', 'record_usage')
+__all__ = (
+    'UnreportedUsage',
+    'UsageReport',
+    'accumulate',
+    'note_reported',
+    'observe_report',
+    'record_request',
+    'record_tool_call',
+    'record_usage',
+)
 
 _active: ContextVar[RunUsage | None] = ContextVar['RunUsage | None']('pydantic_ai.usage_attribution', default=None)
 
@@ -76,3 +87,82 @@ def record_usage(usage: RunUsage, recorded: RunUsage | RequestUsage, *, credited
     usage.incr(recorded)
     if (run_usage := _active.get()) is not None:
         run_usage.incr(recorded if credited is None else credited)
+
+
+@dataclass(frozen=True)
+class UsageReport:
+    """Where the telemetry of a nested agent run reported the usage of its requests.
+
+    Each place is recorded on its own: a sampled-out span still has metrics, for example.
+    """
+
+    chat_spans: bool = False
+    run_span: bool = False
+    metrics: bool = False
+
+    def __and__(self, other: UsageReport) -> UsageReport:
+        """What both of two nested runs reported."""
+        return UsageReport(
+            chat_spans=self.chat_spans and other.chat_spans,
+            run_span=self.run_span and other.run_span,
+            metrics=self.metrics and other.metrics,
+        )
+
+
+@dataclass
+class UnreportedUsage:
+    """The part of some usage that no nested agent run reported, so the enclosing run's telemetry has to.
+
+    It's built up from its parts rather than subtracted from the total, which can't tell a part with an unknown
+    cost from a free one.
+    """
+
+    chat_spans: RequestUsage
+    run_span: RequestUsage
+    metrics: RequestUsage
+
+    @classmethod
+    def of(cls, usage: RequestUsage, report: UsageReport) -> UnreportedUsage:
+        """What is left to report of `usage`, all of which was spent by the nested runs `report` is about."""
+        return cls(
+            chat_spans=RequestUsage() if report.chat_spans else copy(usage),
+            run_span=RequestUsage() if report.run_span else copy(usage),
+            metrics=RequestUsage() if report.metrics else copy(usage),
+        )
+
+
+class _ReportObserver:
+    """Collects what the runs started inside an `observe_report` block report."""
+
+    def __init__(self) -> None:
+        self.report = UsageReport()
+
+
+_observer: ContextVar[_ReportObserver | None] = ContextVar('pydantic_ai.usage_report_observer', default=None)
+
+
+@contextmanager
+def observe_report() -> Generator[_ReportObserver]:
+    """Observe where the telemetry of the nested agent run made in this block reports usage.
+
+    This follows what was recorded rather than how the nested run is instrumented, which can't tell whether a span
+    was sampled or a provider was ever set.
+    """
+    observer = _ReportObserver()
+    token = _observer.set(observer)
+    try:
+        yield observer
+    finally:
+        _observer.reset(token)
+
+
+def note_reported(*, chat_spans: bool = False, run_span: bool = False, metrics: bool = False) -> None:
+    """Note that usage was recorded, for the innermost `observe_report` block around it."""
+    if (observer := _observer.get()) is not None:
+        report = observer.report
+        observer.report = replace(
+            report,
+            chat_spans=report.chat_spans or chat_spans,
+            run_span=report.run_span or run_span,
+            metrics=report.metrics or metrics,
+        )

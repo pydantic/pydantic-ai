@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
+from pydantic_ai._usage_attribution import UnreportedUsage, UsageReport
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -364,12 +365,12 @@ def handler_result(
     part: CompactionPart,
     *,
     usage: RequestUsage | None = None,
-    traced_usage: RequestUsage | None = None,
+    unreported_usage: UnreportedUsage | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> CompactionResult:
     """The `CompactionResult` of a handler that replaced `request.messages` with *compacted*, whose part is *part*.
 
-    *traced_usage* is the part of *usage* that the spans of a nested run, such as a summary's, already report.
+    *unreported_usage* is the part of *usage* that a nested run, such as a summary's, didn't report itself; `None` is all.
     """
     return CompactionResult(
         messages=compacted,
@@ -378,7 +379,7 @@ def handler_result(
         kept_from=kept_tail_start(compacted, request.messages, part),
         usage=usage if usage is not None else RequestUsage(),
         metadata=metadata,
-        _traced_usage=traced_usage,
+        _unreported_usage=unreported_usage,
     )
 
 
@@ -622,3 +623,20 @@ def sum_usage(usages: Sequence[RequestUsage]) -> RequestUsage:
     for usage in usages:
         total.incr(usage)
     return total
+
+
+def sum_unreported_usage(
+    usages: Sequence[tuple[RequestUsage, UnreportedUsage | None]],
+) -> UnreportedUsage | None:
+    """The part of several handlers' usage that nested runs didn't report, each given with that part of it.
+
+    `None` is all of the usage, as in `CompactionResult`.
+    """
+    if all(unreported is None for _, unreported in usages):
+        return None
+    parts = [unreported or UnreportedUsage.of(usage, UsageReport()) for usage, unreported in usages]
+    return UnreportedUsage(
+        chat_spans=sum_usage([part.chat_spans for part in parts]),
+        run_span=sum_usage([part.run_span for part in parts]),
+        metrics=sum_usage([part.metrics for part in parts]),
+    )

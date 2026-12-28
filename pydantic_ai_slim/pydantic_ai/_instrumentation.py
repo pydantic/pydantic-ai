@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
 from opentelemetry.baggage import get_baggage, remove_baggage
+from opentelemetry.metrics import Histogram, NoOpHistogram
 from opentelemetry.trace import (
     INVALID_SPAN,
     NoOpTracer,
@@ -32,6 +33,7 @@ from typing_extensions import TypedDict
 
 from pydantic_graph._utils import get_traceparent
 
+from . import _usage_attribution
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -1554,6 +1556,7 @@ class _FinishModelRequestSpan(Protocol):
         time_to_first_chunk: float | None = None,
         *,
         usage_response: ModelResponse | None = None,
+        metrics_response: ModelResponse | None = None,
     ) -> ModelRequestContext: ...
 
 
@@ -1693,6 +1696,16 @@ def set_provider_request_id(span: Span, error: BaseException) -> None:
         span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
 
 
+def _is_exported(histogram: Histogram) -> bool:
+    """Whether a measurement on `histogram` reaches a meter provider, rather than a no-op or a proxy without one."""
+    instrument: object = histogram
+    # OpenTelemetry's and Logfire's proxies hold the instrument of the provider that was set, once there is one, and
+    # one can hold the other.
+    while attribute := next((name for name in ('_real_instrument', '_instrument') if hasattr(instrument, name)), None):
+        instrument = getattr(instrument, attribute)
+    return instrument is not None and not isinstance(instrument, NoOpHistogram)
+
+
 @contextmanager
 def open_model_request_span(
     settings: InstrumentationSettings,
@@ -1779,6 +1792,7 @@ def open_model_request_span(
                 time_to_first_chunk: float | None = None,
                 *,
                 usage_response: ModelResponse | None = None,
+                metrics_response: ModelResponse | None = None,
             ) -> ModelRequestContext:
                 nonlocal prepared_request_context, record_metrics
 
@@ -1795,19 +1809,28 @@ def open_model_request_span(
 
                 accounted_response = usage_response or response
                 response_model = accounted_response.model_name or response.model_name or request_model
+                metered_response = metrics_response or accounted_response
                 price_calculation: PriceCalculation | None = None
+                metered_price_calculation: PriceCalculation | None = None
 
                 def _record_metrics() -> None:
                     metric_attributes = model_metric_attributes(system, request_model, response_model)
                     settings.record_metrics(
-                        accounted_response, price_calculation, metric_attributes, time_to_first_chunk
+                        metered_response, metered_price_calculation, metric_attributes, time_to_first_chunk
                     )
+                    if _is_exported(settings.tokens_histogram):
+                        _usage_attribution.note_reported(metrics=True)
 
                 record_metrics = _record_metrics
 
                 # Compute cost before the `is_recording()` gate so `_record_metrics`
                 # always emits cost data, even when the span is dropped by sampling.
                 price_calculation = response_price_calculation(accounted_response)
+                metered_price_calculation = (
+                    price_calculation
+                    if metered_response is accounted_response
+                    else response_price_calculation(metered_response)
+                )
 
                 if not span.is_recording():
                     return prepared_request_context
@@ -1841,6 +1864,7 @@ def open_model_request_span(
                     # Deprecated: the metric's name, recorded on the span before the conventions named the attribute.
                     attributes_to_set['gen_ai.client.operation.time_to_first_chunk'] = time_to_first_chunk
                 span.set_attributes(attributes_to_set)
+                _usage_attribution.note_reported(chat_spans=True)
                 span.update_name(f'{operation} {request_model}')
                 return prepared_request_context
 

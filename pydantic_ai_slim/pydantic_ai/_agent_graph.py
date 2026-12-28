@@ -240,7 +240,6 @@ from .models._continuation import (
     merge_responses,
     report_continuation_segment,
     resumed_response,
-    usage_beyond,
 )
 from .models._request_timeout import enforce_request_deadline, start_request_deadline, without_carried_deadline
 from .models._tool_choice import is_explicit_forcing, is_forcing, resolve_tool_choice
@@ -3516,15 +3515,14 @@ def _without_described(
 
 
 def _record_billed_usage(
-    usage: _usage.RunUsage, billed: _messages.ModelResponse, *, traced: _usage.RequestUsage | None = None
+    usage: _usage.RunUsage, billed: _messages.ModelResponse, *, credited: _usage.RequestUsage | None = None
 ) -> None:
     """Record a response's billed usage, and that of the attempts that failed before it.
 
-    `traced` is the part of it a nested run's span already reports, so this run's span doesn't.
+    `credited` is the part of its own usage this run's span reports, when a nested run's reports the rest.
     """
     # Attempts that failed before the response, such as responses a `FallbackModel` rejected, were billed too.
     _record_attempts_usage(usage, billed.failed_attempts)
-    credited = usage_beyond(billed.usage, traced) if traced is not None else None
     _usage_attribution.record_usage(usage, billed.usage, credited=credited)
 
 
@@ -6713,7 +6711,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx,
             compaction.billed,
             request_context=request_context,
-            traced=result._traced_usage,  # pyright: ignore[reportPrivateUsage]
+            unreported=result._unreported_usage,  # pyright: ignore[reportPrivateUsage]
         )
         # Before the request is sent, like the check a later attempt gets for an earlier one's rejected response.
         ctx.deps.usage_limits.check_tokens(ctx.state.usage)
@@ -7169,16 +7167,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         *,
         request_context: ModelRequestContext | None = None,
         described: Sequence[_messages.ModelRequestAttempt] = (),
-        traced: _usage.RequestUsage | None = None,
+        unreported: _usage_attribution.UnreportedUsage | None = None,
     ) -> None:
         """Commit billed usage at the provider-response boundary.
 
         A request that resumed a suspended response from history counts only what it billed beyond it,
         and records that in the request's billed-response record too: see `billed_beyond`. `described`
         are failed attempts whose usage was already committed, when they failed, so a response carrying
-        them only describes it. `traced` is the part of the usage a nested agent run's spans already report:
-        it's committed like the rest, but this run's spans leave it out.
+        them only describes it. `unreported` is the part of the usage this run's telemetry reports, when a
+        nested agent run's already reports the rest: all of it is committed either way.
         """
+        if unreported is not None and response.usage.cost is None:
+            # Priced like the whole, before it, so what the nested run reported can't pass its price on to the rest.
+            for usage in (unreported.chat_spans, unreported.run_span, unreported.metrics):
+                fill_response_cost(replace(response, usage=usage))
         fill_response_cost(response)
         billed = _without_described(
             response if request_context is None else _billed_by_request(response, request_context.messages), described
@@ -7186,9 +7188,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if request_context is not None:
             ledger = request_context._usage_response_ledger  # pyright: ignore[reportPrivateUsage]
             ledger.responses.append(billed)
-            if traced is not None:
-                ledger.traced.append((billed, traced))
-        _record_billed_usage(ctx.state.usage, billed, traced=traced)
+            if unreported is not None:
+                ledger.unreported.append((billed, unreported))
+        _record_billed_usage(ctx.state.usage, billed, credited=unreported.run_span if unreported else None)
 
     @staticmethod
     def _enforce_usage_limits(

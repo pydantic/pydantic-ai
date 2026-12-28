@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -249,13 +250,35 @@ async def _instrumented_workflow() -> tuple[int, int]:
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_dbos_summary_usage_is_reported_once(dbos: DBOS, capfire: CaptureLogfire) -> None:
-    """The recorded summary carries that its own spans reported its usage, so the run's spans leave it out."""
-    with SetWorkflowID(str(uuid.uuid4())):
+    """A recorded summary carries where its own run reported its usage, so a replay's spans leave it out too."""
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
         usage = await _instrumented_workflow()
 
-    spans = [span['attributes'] for span in capfire.exporter.exported_spans_as_dict()]
-    assert 'summarizing_compaction' in {span.get('gen_ai.agent.name') for span in spans}
-    for prefix in ('gen_ai.usage', 'gen_ai.aggregated_usage'):
-        assert usage == tuple(
+    def spans() -> list[dict[str, Any]]:
+        return [span['attributes'] for span in capfire.exporter.exported_spans_as_dict()]
+
+    def reported(spans: list[dict[str, Any]], prefix: str) -> tuple[int, int]:
+        input_tokens, output_tokens = (
             sum(span.get(f'{prefix}.{kind}_tokens', 0) for span in spans) for kind in ('input', 'output')
         )
+        return input_tokens, output_tokens
+
+    first = spans()
+    summary = [span for span in first if span.get('gen_ai.agent.name') == 'summarizing_compaction']
+    summary_usage = reported(summary, 'gen_ai.usage')
+    assert summary_usage > (0, 0)
+    for prefix in ('gen_ai.usage', 'gen_ai.aggregated_usage'):
+        assert reported(first, prefix) == usage
+
+    # A fork from the step after the summary reuses the recorded summary without running it again.
+    capfire.exporter.clear()
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    [summarize] = [step['function_id'] for step in steps if step['function_name'].endswith('.summarize')]
+    fork = await dbos.fork_workflow_async(workflow_id, summarize + 1)
+    assert await fork.get_result() == usage
+
+    replayed = spans()
+    assert 'summarizing_compaction' not in {span.get('gen_ai.agent.name') for span in replayed}
+    for prefix in ('gen_ai.usage', 'gen_ai.aggregated_usage'):
+        assert reported(replayed, prefix) == (usage[0] - summary_usage[0], usage[1] - summary_usage[1])

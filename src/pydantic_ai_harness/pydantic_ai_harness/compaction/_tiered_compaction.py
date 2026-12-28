@@ -15,6 +15,7 @@ from pydantic_ai_harness.compaction._handler import (
     kept_tail_start,
     reject_trigger_fields,
     spent_earlier,
+    sum_unreported_usage,
     sum_usage,
     traced_compaction,
 )
@@ -214,8 +215,6 @@ class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
         if not results:
             return None
         last = results[-1]
-        tiers_traced = [result._traced_usage for result in results]  # pyright: ignore[reportPrivateUsage]
-        traced = [usage for usage in tiers_traced if usage is not None]
         return CompactionResult(
             messages=last.messages,
             part=last.part,
@@ -223,7 +222,9 @@ class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
             kept_from=kept_tail_start(last.messages, request.messages, last.part),
             usage=sum_usage([result.usage for result in results]),
             metadata={'tiers': [result.handler for result in results]},
-            _traced_usage=sum_usage(traced) if traced else None,
+            _unreported_usage=sum_unreported_usage(
+                [(result.usage, result._unreported_usage) for result in results]  # pyright: ignore[reportPrivateUsage]
+            ),
         )
 
 

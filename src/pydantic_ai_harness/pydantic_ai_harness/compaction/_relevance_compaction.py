@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai._history_data import drop_replaced_context_prompts
 from pydantic_ai._state_parts import drop_rewritten_state
+from pydantic_ai._usage_attribution import UnreportedUsage
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
@@ -65,6 +66,7 @@ from pydantic_ai_harness.compaction._handler import (
     settle_nested_usage,
     split_note,
     split_standing_prompt,
+    sum_unreported_usage,
     sum_usage,
     traced_compaction,
     with_part,
@@ -581,8 +583,9 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
                 summarized.extend(step_messages)
                 removed.extend(step_messages)
 
-        usages = [judge_usage] if judge_usage is not None else []
-        traced_usage: RequestUsage | None = None
+        usages: list[tuple[RequestUsage, UnreportedUsage | None]] = []
+        if judge_usage is not None:
+            usages.append((judge_usage, None))
         added: list[ModelMessage] = []
         if self.summarizer is not None and summarized:
             # Only the standing system prompt goes ahead of a summary, so the head's requests are summarized too:
@@ -591,12 +594,12 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             # As the judge isn't, the summarizer isn't shown a replaced value of an `on_change='rewrite'` key, or a
             # dynamic system prompt that no longer applies.
             shown = drop_replaced_context_prompts(drop_rewritten_state(summarized, history=messages), history=messages)
-            summary_message, summary_usage, traced_usage = await self._summary_request(
+            summary_message, summary_usage, unreported_usage = await self._summary_request(
                 self.summarizer, messages, ctx, head, shown, request.focus, judge_usage
             )
             head = []
             if summary_usage is not None:
-                usages.append(summary_usage)
+                usages.append((summary_usage, unreported_usage))
             part = summary_message.parts[0]
             assert isinstance(part, CompactionPart)
             if self.receipts:
@@ -620,8 +623,8 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             request,
             compacted,
             part,
-            usage=sum_usage(usages) if usages else None,
-            traced_usage=traced_usage,
+            usage=sum_usage([usage for usage, _ in usages]) if usages else None,
+            unreported_usage=sum_unreported_usage(usages),
         )
 
     def _note(
@@ -682,10 +685,10 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         summarized: list[ModelMessage],
         focus: str | None,
         judge_usage: RequestUsage | None,
-    ) -> tuple[ModelRequest, RequestUsage | None, RequestUsage | None]:
+    ) -> tuple[ModelRequest, RequestUsage | None, UnreportedUsage | None]:
         """The request holding the summary of *summarized*, written as an update of the newest earlier one, if any.
 
-        With it come its usage, and the part of that its own spans report.
+        With it come its usage, and the part of that its own run didn't report, or `None` for all of it.
         """
         previous = extract_previous_summary(messages) if summarizer.incremental else None
         if previous is None and (earlier := _summary_parts(head)):
@@ -703,15 +706,15 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             raise
         record_summary_calls(written)
         # A result recorded before the write time was kept is a bare `str`, and its summary goes without one.
-        text, created_at, usage, traced_usage = (
+        text, created_at, usage, unreported_usage = (
             (written, None, None, None)
             if isinstance(written, str)
-            else (written.text, written.created_at, written.usage, written.traced_usage)
+            else (written.text, written.created_at, written.usage, written.unreported_usage)
         )
         # The summarizer is reused as configured, including its cross-model bridge note.
         summary = bridge_summary(summarizer, text, messages, ctx)
         # Written as `SummarizingCompaction` writes its own: a marked `CompactionPart` in a request of its own.
-        return summary_request(summary, created_at), usage, traced_usage
+        return summary_request(summary, created_at), usage, unreported_usage
 
     def _receipt(
         self, ctx: RunContext[AgentDepsT], removed: Sequence[ModelMessage], *, has_summary: bool

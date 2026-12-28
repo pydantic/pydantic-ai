@@ -71,7 +71,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     tool_return_ta,
 )
-from pydantic_ai.models._continuation import observe_continuation_segments, usage_beyond
+from pydantic_ai.models._continuation import observe_continuation_segments
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -88,25 +88,37 @@ from .abstract import (
 )
 
 
-def _usage_response(request_context: ModelRequestContext) -> ModelResponse | None:
-    """Represent the usage committed at the provider boundary without changing semantic output.
+def _usage_responses(request_context: ModelRequestContext) -> tuple[ModelResponse | None, ModelResponse | None]:
+    """Represent the usage committed at the provider boundary, for the `chat` span and for metrics.
 
-    A response a hook rejected to make another attempt is left out: its failed attempt's span reports it. So is
-    usage a nested agent run's spans already report, like that of a compaction's summarizer.
+    The semantic output is unchanged. A response a hook rejected to make another attempt is left out: its failed
+    attempt's span reports it. So is usage a nested agent run already reported in the same place, like that of a
+    compaction's summarizer. The two are the same object unless a nested run reported some.
     """
-    responses: list[ModelResponse] = []
+    for_span: list[ModelResponse] = []
+    for_metrics: list[ModelResponse] = []
     for response in request_context._unrejected_usage_responses:  # pyright: ignore[reportPrivateUsage]
-        traced = request_context._traced_usage(response)  # pyright: ignore[reportPrivateUsage]
-        if traced is not None:
-            response = replace(response, usage=usage_beyond(response.usage, traced))
-            if not response.usage.has_values():
-                continue
-        responses.append(response)
+        unreported = request_context._unreported_usage(response)  # pyright: ignore[reportPrivateUsage]
+        if unreported is None:
+            for_span.append(response)
+            for_metrics.append(response)
+            continue
+        if unreported.chat_spans.has_values():
+            for_span.append(replace(response, usage=unreported.chat_spans))
+        if unreported.metrics.has_values():
+            for_metrics.append(replace(response, usage=unreported.metrics))
+    span_response = _summed_response(for_span)
+    if for_span == for_metrics:
+        return span_response, span_response
+    return span_response, _summed_response(for_metrics)
+
+
+def _summed_response(responses: list[ModelResponse]) -> ModelResponse | None:
     if not responses:
         return None
     usage = RequestUsage()
     for response in responses:
-        usage.incr(response.usage)  # usage-attribution: a local sum for the `chat` span, not run usage
+        usage.incr(response.usage)  # usage-attribution: a local sum for the request's telemetry, not run usage
     return replace(responses[-1], usage=usage)
 
 
@@ -387,6 +399,8 @@ class Instrumentation(AbstractCapability[Any]):
                 return result
             finally:
                 _otel_detach(token)
+                if span.is_recording() and self._run_usage.has_values():
+                    _usage_attribution.note_reported(run_span=True)
                 if self._finish_run_span(span, ctx, result):
                     warnings.warn(
                         'In-place mutation of messages already in the history was detected during this run: '
@@ -594,10 +608,12 @@ class Instrumentation(AbstractCapability[Any]):
                         # request content only after the request reaches the model-call boundary.
                         track_request(request_context)
                     else:
+                        usage_response, metrics_response = _usage_responses(request_context)
                         prepared_request_context = finish(
                             captured_response,
                             time_to_first_chunk=captured_time_to_first_chunk,
-                            usage_response=_usage_response(request_context),
+                            usage_response=usage_response,
+                            metrics_response=metrics_response,
                         )
                         track_request(prepared_request_context)
                         # The provider served this request even if a later hook rejected the response
@@ -605,10 +621,12 @@ class Instrumentation(AbstractCapability[Any]):
                         self._record_cache_health(request_context, captured_response, segments)
                     raise
 
+                usage_response, metrics_response = _usage_responses(request_context)
                 prepared_request_context = finish(
                     response,
                     time_to_first_chunk=captured_time_to_first_chunk,
-                    usage_response=_usage_response(request_context),
+                    usage_response=usage_response,
+                    metrics_response=metrics_response,
                 )
                 # Use the prepared parameters so prompted-output instructions match the model payload.
                 track_request(prepared_request_context)

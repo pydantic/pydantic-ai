@@ -8,6 +8,7 @@ from typing import Any, Generic, TypeGuard
 
 from typing_extensions import TypeIs
 
+from pydantic_ai._usage_attribution import UnreportedUsage, UsageReport
 from pydantic_ai.capabilities.abstract import _held_to_ceiling  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
     CompactionPart,
@@ -48,13 +49,15 @@ class WrittenSummary:
     """The number of requests the summary was written in; a result recorded before it was kept wrote it in one."""
     usage: RequestUsage | None = None
     """The tokens and cost of writing it; a result recorded before it was kept counted them in the run's usage."""
-    traced: bool = False
-    """Whether the spans of the run that wrote it report `usage`, so the spans of the run it's for leave it out."""
+    reported: UsageReport = UsageReport()
+    """Where the telemetry of the run that wrote it reported `usage`, so that of the run it's for leaves it out."""
 
     @property
-    def traced_usage(self) -> RequestUsage | None:
-        """The usage the summarizer's own spans report, or `None` when they report none."""
-        return self.usage if self.traced else None
+    def unreported_usage(self) -> UnreportedUsage | None:
+        """The usage the telemetry of the run it's for reports, or `None` for all of it."""
+        if self.usage is None or self.reported == UsageReport():
+            return None
+        return UnreportedUsage.of(self.usage, self.reported)
 
 
 def summary_request(summary: str, created_at: datetime | None = None) -> ModelRequest:
