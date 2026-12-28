@@ -262,9 +262,9 @@ than as tool arguments or [dependencies](#dependencies), which are stored in his
 chooses them. To keep a secret the model must pass out of history, pass a value that your tool decrypts. A call that an
 earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a
 secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json`
-value, a set, or a list that a serializer of your own may reorder, the tool gets the mask, usually with a warning: see
+value, a set, or a list that a serializer of your own may reorder, the tool gets the mask; see
 [Secrets in tool
-arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments).
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments) for when a warning is issued.
 
 ## Approvals and deferred calls
 
