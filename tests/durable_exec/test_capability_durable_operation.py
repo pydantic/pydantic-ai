@@ -2381,6 +2381,7 @@ async def test_engine_whose_units_record_their_own_usage_counts_parallel_operati
 
     class CopiedUsageDurability(RecordingDurability):
         _records_unit_usage = True
+        replay_capability_operations = True
 
         # Like an activity, a unit adds to a copy of the run's usage.
         @asynccontextmanager
@@ -2402,6 +2403,14 @@ async def test_engine_whose_units_record_their_own_usage_counts_parallel_operati
             await anyio.lowlevel.checkpoint()
             ctx.usage.requests += 1
 
+        # An operation on the model request context records its result separately from other operations.
+        @durable_operation('before_model_request')
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.usage.requests += 1
+            return request_context
+
     agent = Agent(
         TestModel(call_tools=[]),
         name='parallel_usage',
@@ -2409,7 +2418,10 @@ async def test_engine_whose_units_record_their_own_usage_counts_parallel_operati
         capabilities=[ParallelOperations(), CopiedUsageDurability()],
     )
     result = await agent.run('hi')
-    assert result.usage.requests == 3
+    assert result.usage.requests == 4
+    durability = CopiedUsageDurability.from_agent(agent)
+    assert durability is not None
+    assert [recorded.get('usage_is_own') for recorded in durability.recorded_results.values()] == [True, True]
 
 
 def test_capability_operation_usage_is_own_round_trips_through_the_json_codec() -> None:
