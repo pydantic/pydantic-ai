@@ -577,10 +577,8 @@ These paths stay outside the policy:
   browser reached over `cdp_url`, a `WebSocketStream` too. To block that, enforce
   egress at the network level.
 - **WebTransport in workers.** Chromium gives a dedicated worker `WebTransport` back
-  when its script starts. A browser the session launches under an enforced policy,
-  where no proxy is already set, connects through a local proxy (described below), and
-  Chromium opens no WebTransport connection through one. A browser reached over
-  `cdp_url` gets no local proxy, so its workers can still connect to a refused host.
+  when its script starts. A browser reached over `cdp_url` gets no local proxy
+  (described below), so its workers can still connect to a refused host.
 - **Tabs a page opens.** Setup in such a tab can finish after its first scripts
   run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
@@ -633,16 +631,17 @@ The policies are independent and deny wins: an allowlisted private address is
 still refused until you opt out of `block_private_addresses`.
 
 Under an enforced policy, a browser the session launches, where no proxy is already
-set, connects through a local SOCKS5 proxy. With the private-address block on, the
-proxy resolves each name, reusing the answer the route guard looked up, so Chromium
-does not resolve names itself, and connects only to addresses that pass the block.
-A record that changes between the guard's lookup and the connection (DNS rebinding)
-then cannot reach a private address. The proxy applies the address block alone:
-Chromium shares one connection between requests of different kinds to a host, so the
-domain lists stay with the route guard, which sees each request. It checks every name
-it connects to, whatever `resolved_kinds` holds, and a custom `refuse` that admits a
-private address does not reach it; set `block_private_addresses=False` for that. With
-the block off, the proxy relays every address.
+set, connects through a local SOCKS5 proxy, and Chromium opens no WebTransport
+connection through it. With the private-address block on, the proxy resolves each
+name, reusing the answer the route guard looked up, so Chromium does not resolve
+names itself, and connects only to addresses that pass the block. A record that
+changes between the guard's lookup and the connection (DNS rebinding) then cannot
+reach a private address. The proxy applies the address block alone: Chromium shares
+one connection between requests of different kinds to a host, so the domain lists
+stay with the route guard, which sees each request. It checks every name it connects
+to, whatever `resolved_kinds` holds, and a custom `refuse` that admits a private
+address does not reach it; set `block_private_addresses=False` for that. With the
+block off, the proxy relays every address.
 
 A launched browser gets no local proxy when a proxy is already set: the
 `http_proxy`, `https_proxy` or `all_proxy` environment variable, in either case, or

@@ -500,7 +500,8 @@ _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStr
 """Run in each dedicated script context, nested ones included, under an enforced policy.
 
 A page's init script and socket guard do not reach these contexts. Chromium installs `WebTransport` again when a
-worker's script starts, so deleting it here does not hold: `_launch_proxy` is what stops its connections.
+worker's script starts, so deleting it here does not hold. For a browser the session launches with no proxy already
+set, `_launch_proxy` is what stops its connections.
 """
 
 _MAX_CHILD_DEPTH = 10
