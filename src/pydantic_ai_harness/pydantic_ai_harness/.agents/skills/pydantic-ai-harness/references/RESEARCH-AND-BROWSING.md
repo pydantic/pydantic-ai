@@ -417,7 +417,7 @@ Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
 before attachment kept, and a page loaded before attachment can register a worker until it navigates.
-Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports and desktop app links (`mailto:`) from a browser reached over `cdp_url` stay outside the policy.
+Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket` and `WebSocketStream` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets that setup misses, WebTransport in workers of a browser reached over `cdp_url`, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports and desktop app links (`mailto:`) from a browser reached over `cdp_url` stay outside the policy.
 
 `EgressPolicy` (from `pydantic_ai_harness.playwright`) fields: `allowed_domains=None`,
 `blocked_domains=None`, `block_private_addresses=True`, `include_subdomains=True`,
@@ -449,10 +449,11 @@ Gotchas:
   `resolved_addresses`, as above.
 - `policy` together with `allowed_domains` or `block_private_addresses=False` raises `UserError`; put
   those on the `EgressPolicy` instead. A wildcard entry like `'*.example.com'` raises.
-- With `block_private_addresses=True`, a launched Chromium connects through a local proxy that applies the
-  private-address block to the address it dials, so DNS rebinding cannot reach a private address and a `refuse`
-  override cannot admit one. A browser reached over `cdp_url`, or launched where a proxy is already set (`http_proxy`,
-  `https_proxy`, `all_proxy`, or the macOS or Windows system proxy), gets no local proxy.
+- Under an enforced policy, a launched Chromium connects through a local proxy and opens no WebTransport
+  connection through it. With `block_private_addresses=True`, the proxy applies the private-address block to the
+  address it dials, so DNS rebinding cannot reach a private address and a `refuse` override cannot admit one. A
+  browser reached over `cdp_url`, or launched where a proxy is already set (`http_proxy`, `https_proxy`,
+  `all_proxy`, or the macOS or Windows system proxy), gets no local proxy.
 - Chromium starts lazily on the first browser tool call. At run end a local browser closes and a CDP
   connection disconnects; runs using `cdp_context='default'` on one browser share its pages. A missing
   binary returns an install hint as the tool result and emits `BrowserUnavailableWarning`.
