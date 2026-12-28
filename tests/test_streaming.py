@@ -9328,9 +9328,9 @@ async def _advance_to_end(run: AgentRun[object, str], node: ModelRequestNode[obj
 class _ReplayedModel(TestModel):
     """A model that hands over a response it already holds, as the durable models and batch requests do."""
 
-    def __init__(self, replay: Literal['parts', 'nothing', 'recorded events', 'then failing']) -> None:
+    def __init__(self, replay: Literal['parts', 'nothing', 'recorded events', 'then failing', 'unopened']) -> None:
         super().__init__()
-        self.replay: Literal['parts', 'nothing', 'recorded events', 'then failing'] = replay
+        self.replay: Literal['parts', 'nothing', 'recorded events', 'then failing', 'unopened'] = replay
 
     @asynccontextmanager
     async def request_stream(
@@ -9340,6 +9340,8 @@ class _ReplayedModel(TestModel):
         model_request_parameters: models.ModelRequestParameters,
         run_context: RunContext | None = None,
     ) -> AsyncGenerator[models.StreamedResponse]:
+        if self.replay == 'unopened':
+            raise ConnectionError('provider refused')
         parts = [TextPart('Hello, '), TextPart('world')]
         response = ModelResponse(parts=parts)
         if self.replay == 'then failing':
@@ -9382,6 +9384,59 @@ async def test_get_output_after_caught_replayed_failure():
             await result.get_output()
         with pytest.raises(UserError, match=_NO_OUTPUT):
             await result.get_output()
+
+
+async def test_get_output_after_leaving_fully_read_run_stream():
+    """A response read to its end is whole, even if nothing asked for the output inside the block."""
+    agent = Agent(FunctionModel(stream_function=_two_chunk_stream))
+    async with agent.run_stream('go') as result:
+        assert [text async for text in result.stream_text(debounce_by=None)] == ['Hello', 'Hello, world']
+    assert await result.get_output() == 'Hello, world'
+
+
+async def test_iter_get_output_after_caught_open_failure():
+    agent = Agent(_ReplayedModel('unopened'))
+    # The node raises the failure again as its stream block is left.
+    with pytest.raises(ConnectionError):
+        async with agent.iter('go') as run:
+            user_prompt = run.next_node
+            assert Agent.is_user_prompt_node(user_prompt)
+            node = await run.next(user_prompt)
+            assert Agent.is_model_request_node(node)
+            async with node.stream(run.ctx) as stream:
+                with pytest.raises(ConnectionError) as provider_error:
+                    await stream.get_output()
+                with pytest.raises(UserError, match=_NO_OUTPUT) as exc_info:
+                    await stream.get_output()
+                assert exc_info.value.__cause__ is provider_error.value
+
+
+async def test_iter_get_output_after_leaving_stream_with_a_read_held_by_a_capability():
+    """Leaving `node.stream()` cancels a read still in flight, which is leaving early rather than a cut-off read."""
+    held = asyncio.Event()
+
+    async def hold_after_final_result(
+        _ctx: RunContext, events: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterator[AgentStreamEvent]:
+        iterator = aiter(events)
+        yield await anext(iterator)
+        yield await anext(iterator)
+        held.set()
+        await asyncio.Event().wait()
+
+    agent = Agent(
+        FunctionModel(stream_function=_two_chunk_stream), capabilities=[ProcessEventStream(hold_after_final_result)]
+    )
+    async with agent.iter('go') as run:
+        user_prompt = run.next_node
+        assert Agent.is_user_prompt_node(user_prompt)
+        node = await run.next(user_prompt)
+        assert Agent.is_model_request_node(node)
+        async with node.stream(run.ctx) as stream:
+            reader = asyncio.create_task(_read_catching(stream))
+            await held.wait()
+        await reader
+        assert await stream.get_output() == 'Hello'
 
 
 async def test_iter_advancing_after_debounced_break():

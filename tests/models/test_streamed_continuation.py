@@ -2044,3 +2044,24 @@ async def test_usage_limit_on_a_continuation_is_not_acted_on_when_resumed() -> N
     assert [(part.tool_call_id, part.outcome) for part in closed_out.parts if isinstance(part, ToolReturnPart)] == [
         ('call-1', 'interrupted')
     ]
+
+
+@pytest.mark.parametrize('complete_is_current', [False, True])
+async def test_get_output_after_leaving_replayed_continuation(complete_is_current: bool) -> None:
+    """A replayed segment holds its whole response, but a suspended one is not the whole of the model's."""
+    suspended = _suspended(texts=['Hello'], provider_response_id='r1', input_tokens=1, output_tokens=1)
+    complete = ModelResponse(
+        parts=[TextPart(', world')], model_name='scripted', provider_name='scripted', provider_response_id='r2'
+    )
+    agent = Agent(_ReplayedModel(responses=[suspended, complete]))
+    async with agent.run_stream('go') as result:
+        texts = result.stream_text(debounce_by=None)
+        assert await anext(texts) == 'Hello'
+        if complete_is_current:
+            assert await anext(texts) == 'Hello, world'
+
+    if complete_is_current:
+        assert await result.get_output() == 'Hello, world'
+    else:
+        with pytest.raises(UserError, match="The model's response was only partly read"):
+            await result.get_output()
