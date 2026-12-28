@@ -88,7 +88,8 @@ def test_tabs_carriage_returns_crlf_and_non_sgr_controls() -> None:
     ],
 )
 @pytest.mark.parametrize('split', [False, True])
-def test_transcript_keeps_only_styles_and_hyperlinks(*, written: str, shown: str, split: bool) -> None:
+def test_transcript_drops_other_terminal_controls(*, written: str, shown: str, split: bool) -> None:
+    """Not a VCR test: feeds the transcript buffer directly, with no model request."""
     buffer = TranscriptBuffer()
     for chunk in list(written) if split else [written]:
         buffer.write(chunk)
@@ -98,7 +99,22 @@ def test_transcript_keeps_only_styles_and_hyperlinks(*, written: str, shown: str
     assert not any(control in rows for control in ('\x1bc', '\x1b7', '\x1b8', '\x1b(', '\x1b[2J', '\x9b', '\x9d'))
 
 
+@pytest.mark.parametrize('split', [False, True])
+def test_transcript_keeps_styles_and_hyperlinks_among_dropped_controls(*, split: bool) -> None:
+    """Not a VCR test: feeds the transcript buffer directly, with no model request."""
+    buffer = TranscriptBuffer()
+    value = '\x1bc\x1b[1m\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x1b[0m\x1b7\n'
+    for chunk in list(value) if split else [value]:
+        buffer.write(chunk)
+    text = Text.from_ansi(buffer.frame(width=80, height=24).rows[0])
+    style = text.get_style_at_offset(Console(), 0)
+    assert text.plain == 'link'
+    assert style.bold
+    assert style.link == 'https://example.com'
+
+
 def test_a_malformed_osc_does_not_hide_the_unfinished_line() -> None:
+    """Not a VCR test: feeds the transcript buffer directly, with no model request."""
     buffer = TranscriptBuffer()
     buffer.write('a\x1b]0;t\x1b]0;u\x07b')
     assert plain(buffer) == ['a0;tb']
