@@ -55,25 +55,26 @@ When the run's [`UsageLimits`][pydantic_ai.usage.UsageLimits] leave room for one
 |---|---|---|
 | `prompt` | `DEFAULT_WRAP_UP_PROMPT` | What the model is told on the final request |
 | `timeout_margin` | `0.0` | Seconds to keep in reserve before the run's `timeout=` deadline, on top of the projected time; `None` doesn't wrap up for time |
+| `final_answer_retries` | `0` | Requests to keep after the final one, to retry a final answer that gives no output, such as a response holding only thinking, or fails validation; the final request comes that many requests earlier |
 
 `WrapUpAtLimits` is opt-in: a run without it raises at its limits as before.
 
-Two `WrapUpAtLimits` on one agent combine into one: the later custom `prompt` and the larger `timeout_margin` win, so neither reserve is cut short. A `WrapUpAtLimits` passed to a run replaces the agent's instead of combining with it. Pass a distinct `id` to keep them apart.
+Two `WrapUpAtLimits` on one agent combine into one: the later custom `prompt`, and the larger `timeout_margin` and `final_answer_retries`, win, so neither reserve is cut short. A `WrapUpAtLimits` passed to a run replaces the agent's instead of combining with it. Pass a distinct `id` to keep them apart.
 
 ## When the final request is made
 
 | Limit | The final request |
 |---|---|
-| `request_limit` | The last request the limit allows |
+| `request_limit` | The last request the limit allows, less `final_answer_retries` |
 | `tool_calls_limit` | The first request after which the tool calls left are fewer than the run's largest batch so far, or none are left |
 | `input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit`, `cost_limit` | The first request after which a final request is projected to go over the limit |
 | The run's `timeout=` | The first request after which a final response is projected not to finish before the deadline |
 
 - A batch of tool calls larger than any before it that would go over `tool_calls_limit` still raises `UsageLimitExceeded`, before any of its calls run. Answering such a batch as not executed and wrapping up after it needs core to stop counting denied tool results against the limit ([#8840](https://github.com/pydantic/pydantic-ai/pull/8840)); the request stays open in [#11846](https://github.com/pydantic/pydantic-ai/issues/11846).
-- Token use is projected from this run's responses. Input and total tokens are assumed to grow on each further request by as much as the last response grew over the one before, plus the final prompt; output tokens to be at most the largest response's. Cost is projected the same way as input tokens, from the cost of this run's priced responses, without the final prompt's; a response with no known cost isn't counted. A final request that uses more than projected still raises `UsageLimitExceeded`.
+- Token use is projected from this run's responses. Input and total tokens are assumed to grow on each further request by as much as the last response grew over the one before, plus the final prompt; output tokens to be at most the largest response's. Cost is projected the same way as input tokens, from the cost of this run's priced responses, without the final prompt's; a response with no known cost isn't counted. Each retry `final_answer_retries` keeps is projected as one more request. A final request that uses more than projected still raises `UsageLimitExceeded`.
 - `per_request_input_tokens_limit` isn't projected, and raises as before.
-- If the final answer fails output validation, no request is left for the retry and the run raises `UsageLimitExceeded`.
-- The run's deadline is read with [`RunContext.remaining_time()`][pydantic_ai.tools.RunContext.remaining_time]. The time left has to fit this request's step, from this request to the next with its tool calls, assumed to take as long as the run's longest step so far, and a final response, assumed to take as long as the run's slowest response, since it makes no tool calls. A final request that takes longer than projected still raises [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut]; set `timeout_margin` to keep more time in reserve, such as for a final answer that is longer than the run's other responses. The first request has no step to project from, so it is only made the last when less than `timeout_margin` is left.
+- A final answer that gives no output, such as a response holding only thinking, or that fails output validation, is retried as another final request when `final_answer_retries` kept one for it. Otherwise no request is left for the retry and the run raises `UsageLimitExceeded`. A model that plans another tool call on the final request can leave only its thinking, as `tool_choice='none'` drops the call: set `final_answer_retries=1` for such a model.
+- The run's deadline is read with [`RunContext.remaining_time()`][pydantic_ai.tools.RunContext.remaining_time]. The time left has to fit this request's step, from this request to the next with its tool calls, assumed to take as long as the run's longest step so far, and a final response, and each retry `final_answer_retries` keeps for it, assumed to take as long as the run's slowest response, since they make no tool calls. A final request that takes longer than projected still raises [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut]; set `timeout_margin` to keep more time in reserve, such as for a final answer that is longer than the run's other responses. The first request has no step to project from, so it is only made the last when less than `timeout_margin` is left.
 - A run given no `usage_limits` gets the default [`UsageLimits`](../agent.md#usage-limits), whose `request_limit` is 50, so it wraps up on its 50th request instead of raising.
 - A model that still calls tools on the final request, as a provider that doesn't enforce `tool_choice='none'` allows, has them run as usual, unless `tool_calls_limit` is used up, in which case they raise `UsageLimitExceeded`. After calls that ran, the next request is made the last again, or raises when no request is left.
 

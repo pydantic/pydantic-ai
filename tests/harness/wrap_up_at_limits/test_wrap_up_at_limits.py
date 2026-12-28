@@ -13,7 +13,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext, ToolOutput, capture_run_messages
+from pydantic_ai import Agent, ModelRetry, NativeOutput, PromptedOutput, RunContext, ToolOutput, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -36,7 +37,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import SubAgent, SubAgents, WrapUpAtLimits
 from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, wrapped_up_by
-from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness.compaction._compact import CompactPastMessages
 
 from ._messages import wrap_ups
@@ -543,6 +544,119 @@ class TestWrapUpAtLimits:
         assert tool_choices == ['none']
         assert wrapped_up_by(messages) == 'request_limit'
         assert looked_up == []
+
+    @staticmethod
+    def _thinker(tool_choices: list[ToolChoice], final_answers: list[ModelResponse]) -> FunctionModel:
+        """A model that looks up once, then gives `final_answers` in turn on the requests that disallow tools."""
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tool_choice = info.model_settings.get('tool_choice') if info.model_settings else None
+            tool_choices.append(tool_choice)
+            if tool_choice == 'none':
+                return final_answers.pop(0)
+            return ModelResponse(parts=[ToolCallPart('look_up', {'topic': 'a'})])
+
+        return FunctionModel(model)
+
+    async def test_final_answer_holding_only_thinking_raises_with_no_retry_kept(self) -> None:
+        tool_choices: list[ToolChoice] = []
+        # The model plans another tool call, which `tool_choice='none'` leaves out, so only its thinking is left.
+        final_answers = [ModelResponse(parts=[ThinkingPart('I will look up b now.')])]
+        agent = Agent(self._thinker(tool_choices, final_answers), capabilities=[WrapUpAtLimits()])
+
+        @agent.tool_plain
+        def look_up(topic: str) -> str:
+            return topic
+
+        with pytest.raises(UsageLimitExceeded, match='request_limit'):
+            await agent.run('Research', usage_limits=UsageLimits(request_limit=2))
+        assert tool_choices == [None, 'none']
+
+    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+    async def test_final_answer_retries_retry_a_final_answer_holding_only_thinking(self) -> None:
+        tool_choices: list[ToolChoice] = []
+        final_answers = [
+            ModelResponse(parts=[ThinkingPart('I will look up b now.')]),
+            ModelResponse(parts=[TextPart('what I found so far')]),
+        ]
+        agent = Agent(self._thinker(tool_choices, final_answers), capabilities=[WrapUpAtLimits(final_answer_retries=1)])
+
+        @agent.tool_plain
+        def look_up(topic: str) -> str:
+            return topic
+
+        result = await agent.run('Research', usage_limits=UsageLimits(request_limit=3))
+
+        assert result.output == 'what I found so far'
+        assert result.usage.requests == 3
+        # The final request comes one request earlier, and the retry is a final request too.
+        assert tool_choices == [None, 'none', 'none']
+        assert wrap_ups(result.new_messages()) == [
+            (DEFAULT_WRAP_UP_PROMPT, 'request_limit'),
+            (DEFAULT_WRAP_UP_PROMPT, 'request_limit'),
+        ]
+
+    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+    async def test_final_answer_retries_retry_a_final_answer_failing_validation(self) -> None:
+        tool_choices: list[ToolChoice] = []
+        final_answers = [
+            ModelResponse(parts=[TextPart('too short')]),
+            ModelResponse(parts=[TextPart('what I found so far')]),
+        ]
+        agent = Agent(self._thinker(tool_choices, final_answers), capabilities=[WrapUpAtLimits(final_answer_retries=1)])
+
+        @agent.tool_plain
+        def look_up(topic: str) -> str:
+            return topic
+
+        @agent.output_validator
+        def long_enough(output: str) -> str:
+            if output == 'too short':
+                raise ModelRetry('Say more.')
+            return output
+
+        result = await agent.run('Research', usage_limits=UsageLimits(request_limit=3))
+
+        assert result.output == 'what I found so far'
+        assert tool_choices == [None, 'none', 'none']
+
+    async def test_final_answer_retries_are_projected_onto_the_cost_limit(self) -> None:
+        model = _Researcher()
+        looked_up: list[str] = []
+
+        def priced(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return replace(model(messages, info), usage=_PRICED)
+
+        agent = Agent(FunctionModel(priced), capabilities=[WrapUpAtLimits(final_answer_retries=1)])
+
+        @agent.tool_plain
+        def look_up(topic: str) -> str:
+            looked_up.append(topic)
+            return topic
+
+        # As in `test_cost_limit_wraps_up_before_it_is_exceeded`, with three requests projected instead of two:
+        # after one response, 0.01 and three more of 0.01 reach 0.04, so the second request is the final one.
+        result = await agent.run('Research', usage_limits=UsageLimits(cost_limit=Decimal('0.035')))
+
+        assert result.output == 'what I found so far'
+        assert sorted(looked_up) == ['a1', 'b1']
+        assert wrap_ups(result.new_messages()) == [(DEFAULT_WRAP_UP_PROMPT, 'cost_limit')]
+
+    async def test_two_on_one_agent_keep_the_larger_final_answer_retries(self) -> None:
+        looked_up: list[str] = []
+        capabilities = [WrapUpAtLimits[None](final_answer_retries=1), WrapUpAtLimits[None]()]
+
+        result = await _agent(_Researcher(), looked_up, *capabilities).run(
+            'Research', usage_limits=UsageLimits(request_limit=3)
+        )
+
+        # One retry kept: the second request is the final one, after a single step of tool calls.
+        assert sorted(looked_up) == ['a1', 'b1']
+        assert result.usage.requests == 2
+
+    def test_negative_final_answer_retries_are_refused(self) -> None:
+        with pytest.raises(UserError, match='must not be negative'):
+            WrapUpAtLimits(final_answer_retries=-1)
 
     async def test_resumed_provider_turn_is_left_alone(self) -> None:
         """Calls the hook directly: no `FunctionModel` leaves a suspended response for a run to resume."""
