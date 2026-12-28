@@ -18,11 +18,19 @@ from pydantic_ai.usage import RequestUsage
 TIMESTAMP = datetime(2026, 1, 2, tzinfo=UTC)
 
 
-def _response(parts: list[ModelResponsePart], **kwargs: object) -> ModelResponse:
-    response = ModelResponse(parts=parts, model_name='broken', timestamp=TIMESTAMP)
-    for name, value in kwargs.items():
-        setattr(response, name, value)
-    return response
+def _response(
+    parts: list[ModelResponsePart],
+    *,
+    usage: RequestUsage | None = None,
+    metadata: dict[str, object] | None = None,
+) -> ModelResponse:
+    return ModelResponse(
+        parts=parts,
+        usage=usage or RequestUsage(),
+        model_name='broken',
+        timestamp=TIMESTAMP,
+        metadata=metadata,
+    )
 
 
 def test_a_readable_response_is_written_unchanged():
