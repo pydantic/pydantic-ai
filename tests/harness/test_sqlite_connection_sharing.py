@@ -2,6 +2,8 @@
 
 No test here depends on timing. The first call stops at its first statement and stays there until the second
 call has either ended or started waiting for the lock.
+
+Not VCR tests: they exercise local SQLite state, with no provider request to record.
 """
 
 from __future__ import annotations
