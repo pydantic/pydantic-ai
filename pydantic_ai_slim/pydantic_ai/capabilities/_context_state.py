@@ -203,7 +203,7 @@ def add_state_function(
         )
     # Told apart by signature, as instructions functions are: the types alone can't narrow the union.
     value: Callable[[RunContext[AgentDepsT]], Any]
-    if _utils.signature_parameters(func):
+    if _utils.get_signature(func).parameters:
         value = cast(Callable[[RunContext[AgentDepsT]], Any], func)
     else:
         without_ctx = cast(Callable[[], Any], func)

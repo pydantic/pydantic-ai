@@ -5,7 +5,7 @@ import inspect
 import sys
 import types
 import warnings
-from collections.abc import Awaitable, Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, get_args, get_origin
 
@@ -303,8 +303,3 @@ def get_signature(func: Callable[..., object], *, follow_wrapped: bool = True) -
                 func, follow_wrapped=follow_wrapped, annotation_format=annotationlib.Format.FORWARDREF
             )
     return inspect.signature(func, follow_wrapped=follow_wrapped)
-
-
-def signature_parameters(func: Callable[..., object]) -> Mapping[str, inspect.Parameter]:
-    """The parameters of `func`, read with `get_signature`."""
-    return get_signature(func).parameters

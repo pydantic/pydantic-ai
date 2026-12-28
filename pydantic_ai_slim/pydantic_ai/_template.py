@@ -21,7 +21,7 @@ from pydantic import (
 from typing_extensions import is_typeddict
 
 from pydantic_ai._spec import _spec_annotation_hints  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai._utils import signature_parameters
+from pydantic_ai._utils import get_signature
 from pydantic_ai.template import TemplateStr
 
 _VALIDATED_LEAVES: tuple[type, ...] = (bool, int, float, str, type(None))
@@ -85,7 +85,7 @@ def validate_from_spec_args(
     # A `from_spec` a superclass overrides is the one the loader calls, so its parameters are the ones checked.
     overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
     target = cls.from_spec if overridden else _capability_schema_target(cls)
-    parameters = list(signature_parameters(target).values())
+    parameters = list(get_signature(target).parameters.values())
     # `__init__` takes the instance first, whatever the parameter's name.
     receiver = parameters.pop(0).name if target is cls.__init__ else None
     try:

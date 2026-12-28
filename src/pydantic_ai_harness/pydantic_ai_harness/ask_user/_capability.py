@@ -13,7 +13,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 from pydantic_ai._run_context import set_current_run_context
-from pydantic_ai._utils import signature_parameters
+from pydantic_ai._utils import get_signature
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -312,7 +312,7 @@ def _takes_context(answerer: AnyAnswerer[AgentDepsT]) -> TypeIs[ContextAnswerer[
 def _parameters(answerer: AnyAnswerer[AgentDepsT]) -> tuple[inspect.Parameter, ...]:
     """The answerer's parameters, or none for a callable without a signature."""
     try:
-        return tuple(signature_parameters(answerer).values())
+        return tuple(get_signature(answerer).parameters.values())
     except ValueError:
         return ()
 

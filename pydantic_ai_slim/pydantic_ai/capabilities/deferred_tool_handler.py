@@ -13,7 +13,7 @@ from pydantic import JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
 from pydantic_ai._deferred import wrap_plain_call_values
-from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor, signature_parameters
+from pydantic_ai._utils import await_maybe, get_signature, is_async_callable, run_in_executor
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
@@ -220,7 +220,7 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
     ) -> TypeIs[_TokenHandler[AgentDepsT]]:
         """Whether `handler` has a third required positional parameter, for the resume token."""
         try:
-            parameters = signature_parameters(handler).values()
+            parameters = get_signature(handler).parameters.values()
         except ValueError:
             return False
         positional = [

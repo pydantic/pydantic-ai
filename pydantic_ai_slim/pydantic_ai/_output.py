@@ -616,7 +616,7 @@ class OutputValidator(Generic[AgentDepsT, OutputDataT_inv]):
     _is_async: bool = field(init=False)
 
     def __post_init__(self):
-        self._takes_ctx = len(_utils.signature_parameters(self.function)) > 1
+        self._takes_ctx = len(_utils.get_signature(self.function).parameters) > 1
         self._is_async = _utils.is_async_callable(self.function)
 
     async def validate(

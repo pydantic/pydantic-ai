@@ -563,7 +563,7 @@ def _requires_arguments(value: Any) -> bool:
     if not callable(value):
         return False
     try:
-        parameters = _utils.signature_parameters(value).values()
+        parameters = _utils.get_signature(value).parameters.values()
     except (TypeError, ValueError):
         # Some C callables have no introspectable signature; assume the best and let the call speak for itself.
         return False

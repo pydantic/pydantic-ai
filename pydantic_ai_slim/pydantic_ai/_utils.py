@@ -65,7 +65,6 @@ from pydantic_graph._utils import (
     AbstractSpan,
     get_signature as get_signature,
     run_until_complete as _graph_run_until_complete,
-    signature_parameters as signature_parameters,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError
 from pydantic_graph.util import get_callable_name

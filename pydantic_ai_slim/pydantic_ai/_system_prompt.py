@@ -32,7 +32,7 @@ class SystemPromptRunner(Generic[AgentDepsT, PromptT]):
     _is_async: bool = field(init=False)
 
     def __post_init__(self):
-        self._takes_ctx = len(_utils.signature_parameters(self.function)) > 0
+        self._takes_ctx = len(_utils.get_signature(self.function).parameters) > 0
         self._is_async = _utils.is_async_callable(self.function)
 
     async def run(self, run_context: RunContext[AgentDepsT]) -> PromptT | None:
