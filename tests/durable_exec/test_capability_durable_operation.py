@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import gc
 import inspect
@@ -25,6 +26,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
@@ -2368,6 +2370,42 @@ async def test_unmeasured_request_delta_is_applied_once() -> None:
     )
     result = await agent.run('hi')
     assert result.usage.unmeasured_requests == 1
+
+
+async def test_engine_whose_units_record_their_own_usage_counts_parallel_operations() -> None:
+    """The contract an engine opts into with `_records_unit_usage`, on the default `_counts_unit_usage`."""
+
+    class CopiedUsageDurability(RecordingDurability):
+        _records_unit_usage = True
+
+        # Like an activity, a unit adds to a copy of the run's usage.
+        @asynccontextmanager
+        async def _durable_model_scope(
+            self, model_id: str | None, run_context: RunContext[Any], *, serving: bool = False
+        ) -> AsyncGenerator[tuple[Model, RunContext[Any]]]:
+            async with super()._durable_model_scope(model_id, run_context, serving=serving) as (model, ctx):
+                yield model, replace(ctx, usage=copy.deepcopy(ctx.usage))
+
+    class ParallelOperations(AbstractCapability[None]):
+        id = 'parallel'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await asyncio.gather(self.spend(ctx), self.spend(ctx))
+
+        @durable_operation('spend')
+        async def spend(self, ctx: RunContext[None]) -> None:
+            # Both operations are in flight before either returns.
+            await anyio.lowlevel.checkpoint()
+            ctx.usage.requests += 1
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='parallel_usage',
+        deps_type=type(None),
+        capabilities=[ParallelOperations(), CopiedUsageDurability()],
+    )
+    result = await agent.run('hi')
+    assert result.usage.requests == 3
 
 
 async def test_recorded_usage_delta_is_applied_once_per_replayed_run() -> None:
