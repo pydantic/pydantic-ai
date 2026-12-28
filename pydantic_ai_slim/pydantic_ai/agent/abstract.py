@@ -2569,7 +2569,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             mode: The execution mode for tool calls:
                 - 'parallel': Run tool calls in parallel, yielding events as they complete (default).
                 - 'sequential': Run tool calls one at a time in order.
-                - 'parallel_ordered_events': Run tool calls in parallel, but events are emitted in order, after all calls complete.
+                - 'parallel_ordered_events': Run tool calls in parallel, but emit function-tool result events in
+                  call order, after all calls complete. Events a tool emits with `ctx.emit` still stream as emitted.
         """
         with ToolManager.parallel_execution_mode(mode):
             yield
