@@ -2117,7 +2117,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         try:
             return await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
         except ModelHTTPError as error:
-            # A 400 is the only status observed for a response the API won't continue from.
+            # A 400 is the only status observed for a response the API won't continue from, see
+            # https://github.com/pydantic/pydantic-ai/issues/15816.
             if error.status_code != 400 or not self._continued_from_cut_off_response(
                 messages, given_settings, create_params
             ):
