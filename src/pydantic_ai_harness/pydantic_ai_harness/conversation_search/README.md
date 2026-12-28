@@ -31,15 +31,13 @@ from pydantic_ai_harness.conversation_search import ConversationStoreHistorySour
 from pydantic_ai_harness.conversation_store import SqliteConversationStore
 
 store = SqliteConversationStore(database='chats.db')
-agent = Agent('openai:gpt-5')
+source = ConversationStoreHistorySource[str](store, conversation_scope=lambda ctx: ctx.deps)
+agent = Agent('openai:gpt-5', deps_type=str, capabilities=[ConversationSearch(source, scope='all')])
 
 
 async def ask(question: str, user_id: str, chat_id: str) -> str:
     conversation = await store.load(chat_id, scope=user_id) or Conversation(conversation_id=chat_id)
-    source = ConversationStoreHistorySource(store, conversation_scope=user_id)
-    result = await agent.run(
-        question, conversation=conversation, capabilities=[ConversationSearch(source, scope='all')]
-    )
+    result = await agent.run(question, deps=user_id, conversation=conversation)
     await store.save(result, scope=user_id)
     return result.output
 ```
@@ -114,10 +112,10 @@ These stay out of the record:
 
 `ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](../conversation_store/): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema. [Usage](#usage) shows it in use.
 
-- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
+- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value: derive it from the authenticated user, never from an ID the client sends. Pass a fixed scope string, or a sync or async callable `(ctx) -> str` to resolve the owner per run on a shared `Agent` (the source implements `RunScopedHistorySource`, runs the resolver inside the `search` durable operation, and fails closed with `UserError` if a callable returns `None`, a blank string, or a non-string). `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
 - **Current history only.** The search covers the history `store.load` returns, not the [branches](../conversation_store/) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
 - **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
-- **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
+- **Cost.** Under `scope='all'`, each search loads conversations in scope from the most recently saved (breaking equal-timestamp ties by conversation id) and stops once it has loaded `max_scanned_messages` (2,000 by default) unclaimed messages (when `run_id` is given, only messages from that run count toward the stop, so a narrow `run_id` can still inspect older conversations), then ranks the newest `max_scanned_messages` with the same BM25 as the search over a `HistorySource`. Set it on the source, not on `ConversationSearch`. When older messages or conversations were left out, the tool result says so. Deleted conversations are not searched.
 - **Run ids.** A match names the run that added its message, and `run_id` searches only that run's messages.
 
 ## Indexed search
