@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from anyio import to_thread
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.processes import absolute_program, windows_program
 
 INSTALL = 'Install the GitHub CLI from https://cli.github.com, or use a token saved in /keys.'
@@ -74,7 +75,7 @@ def gh_token(hostname: str) -> str | None:
             capture_output=True,
             text=True,
             encoding='utf-8',
-            env=gh_environment(),
+            env=without_api_keys(gh_environment()),
             stdin=subprocess.DEVNULL,
             check=False,
             timeout=TOKEN_TIMEOUT,
@@ -93,7 +94,7 @@ def gh_user(hostname: str) -> str | None:
             capture_output=True,
             text=True,
             encoding='utf-8',
-            env=gh_environment(),
+            env=without_api_keys(gh_environment()),
             stdin=subprocess.DEVNULL,
             check=False,
             timeout=TOKEN_TIMEOUT,
@@ -154,7 +155,7 @@ def start_login(hostname: str, *, stopping: Callable[[], bool] = lambda: False) 
         stderr=subprocess.STDOUT,
         text=True,
         encoding='utf-8',
-        env=gh_environment(),
+        env=without_api_keys(gh_environment()),
     )
     try:
         output: queue.Queue[str | None] = queue.Queue()
