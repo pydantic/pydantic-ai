@@ -356,9 +356,14 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
     # Keyword form: needed for keyword-only or multiple parameters, a sole parameter the short form can't set, or one
     # accepting an object. When the schema may not describe every parameter, it's published for any parameter, so a
     # keyword can set each one.
-    unbound = len(short_type_hints) == 1 and not binds
     if _needs_keyword_form(
-        type_hints, keyword_only_params, per_parameter, unbound, accepts_object=object_rejecting_type is not None
+        target,
+        type_hints,
+        short_type_hints,
+        keyword_only_params,
+        per_parameter,
+        binds=binds,
+        accepts_object=object_rejecting_type is not None,
     ):
         params_td = _make_typed_dict('spec_params', name, type_hints)
         schema_types.append(_make_typed_dict('spec', name, {name: params_td}))
@@ -367,17 +372,22 @@ def _target_schema_types(name: str, cls: type[Any], target: Callable[..., object
 
 
 def _needs_keyword_form(
+    target: Callable[..., object],
     type_hints: Mapping[str, Any],
+    short_type_hints: Mapping[str, Any],
     keyword_only_params: set[str],
     per_parameter: bool,
-    unbound: bool,
     *,
+    binds: bool,
     accepts_object: bool,
 ) -> bool:
     """Whether the other spec forms leave a parameter, or a value of it, without a way to set it.
 
     Separate from `_target_schema_types` to keep that function within the cognitive complexity limit.
     """
+    positional_only = {name for name, p in inspect.signature(target).parameters.items() if p.kind == p.POSITIONAL_ONLY}
+    # A lone parameter the short form can't set needs a keyword, which can't set a positional-only one either.
+    unbound = not binds and len(short_type_hints) == 1 and not short_type_hints.keys() <= positional_only
     return bool(
         (per_parameter and type_hints) or len(type_hints) > 1 or keyword_only_params or unbound or accepts_object
     )

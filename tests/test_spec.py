@@ -688,6 +688,17 @@ class TestBuildSchemaTypes:
         capabilities = Agent.from_spec(keyword_form, custom_capability_types=[Hooked]).root_capability.capabilities
         assert [c.n for c in capabilities if isinstance(c, Hooked)] == [5]
 
+        @dataclass(init=False)
+        class PositionalOnly(AbstractCapability[None]):
+            def __init__(self, hook: Callable[[], int] = int, n: int = 0, /) -> None:
+                self.hook, self.n = hook, n  # pragma: no cover
+
+        # A keyword can't set a positional-only parameter, so only the name is published.
+        schema = AgentSpec.model_json_schema_with_capabilities([PositionalOnly])
+        validator = validator_for(schema)(schema)
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'PositionalOnly': {'n': 5}}]}))
+        assert list(validator.iter_errors({'model': 'test', 'capabilities': ['PositionalOnly']})) == []
+
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_non_self_receiver_capability_schema(self):
         """The receiver of an `__init__` isn't a spec parameter, whatever its name.
