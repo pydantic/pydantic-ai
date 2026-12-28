@@ -25,12 +25,14 @@ from typing import Any
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
 from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
@@ -40,6 +42,7 @@ from pydantic_ai_harness.planning import (
     PlanStatusChangedEvent,
 )
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
@@ -337,6 +340,52 @@ async def test_dbos_recovers_a_docs_read_recorded_before_it_was_confined(
     for after in (None, 3, 2):
         recovered = await engine.recover(recorded, after=after)
         assert (recovered.output, recovered.units) == ('done', recorded.units)
+
+
+@pytest.fixture
+def repo_agent(tmp_path: Path) -> Agent[None, str]:
+    """Loads a repository's `AGENTS.md` as it starts. Not async, since it writes the file."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'AGENTS.md').write_text('Root rules.', encoding='utf-8')
+    return Agent(
+        TestModel(custom_output_text='done'),
+        name='repo_agent',
+        deps_type=type(None),
+        capabilities=[LocalWorkspace[None](repo), RepoContext[None](), DBOSDurability[None]()],
+    )
+
+
+async def test_dbos_recovers_a_repo_context_load_recorded_before_it_looked_up_each_path_once(
+    dbos: DBOS, repo_agent: Agent[None, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before `RepoContext` looked up each path once recovers with the repeated calls it recorded.
+
+    Answering `False` for the patch stands in for the code before the upgrade, which never asked it. Not a VCR test:
+    it pins the steps DBOS records as a run starts, not a model's behavior.
+    """
+    engine = DBOSEngine()
+    marker = 'pydantic_ai_harness:repo_context_load_once'
+    patch = DBOS.patch_async
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return patch_name != marker and await patch(patch_name)
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
+        recorded = await engine.run(repo_agent, 'go')
+    assert recorded.output == 'done'
+    assert recorded.units.count('capability__workspace.call') == snapshot(12)
+
+    # After every step, before the model request, and in the middle of the load.
+    last = len(recorded.units)
+    for after in (None, last - 1, last - 4):
+        recovered = await engine.recover(recorded, after=after)
+        assert (recovered.output, recovered.units) == ('done', recorded.units)
+
+    upgraded = await engine.run(repo_agent, 'go')
+    assert upgraded.output == 'done'
+    assert upgraded.units.count('capability__workspace.call') == snapshot(7)
 
 
 class _SlowReadPlanStore(InMemoryPlanStore):
