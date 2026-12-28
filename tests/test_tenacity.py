@@ -950,7 +950,10 @@ class TestWaitRetryAfter:
         ],
     )
     def test_max_wait_caps_fallback(self, fallback_seconds: float | None, max_wait: float, expected: float):
-        """`max_wait` also bounds the wait the fallback strategy returns."""
+        """`max_wait` also bounds the wait the fallback strategy returns.
+
+        A unit test rather than a VCR test: the wait calculation sends no request for a cassette to record.
+        """
         fallback = None if fallback_seconds is None else wait_fixed(fallback_seconds)
         wait_func = wait_retry_after(fallback_strategy=fallback, max_wait=max_wait)
 
