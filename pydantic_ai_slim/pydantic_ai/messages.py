@@ -7965,7 +7965,7 @@ _parts_of: Callable[[ModelMessage], list[ModelRequestPart] | list[ModelResponseP
 
 
 def _holds_part(  # pyright: ignore[reportUnusedFunction]
-    messages: Sequence[ModelMessage], part_type: type[Any] | UnionType
+    messages: Sequence[ModelMessage], part_type: type | UnionType
 ) -> bool:
     """Whether any request or response in `messages` holds a part of `part_type`, a part class or a union of them.
 
