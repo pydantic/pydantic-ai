@@ -550,9 +550,9 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
                     self._iterator_instance.iter_stream_receiver.close()
                     await self._iterator.aclose()
                     # `aclose()` does nothing once the iterator has raised, and the task group would wait on its tasks.
-                    # After a cancellation left the iterator (the caller's own, a reducer's `CancelledError`, or a step's that a
-                    # further `next()` raised again), that wait is deliberate: cancelling here would interrupt steps that otherwise run to completion, and
-                    # some durable engines' recorded histories rely on them.
+                    # After a cancellation left the iterator, that wait is deliberate: the caller's own, a reducer's
+                    # `CancelledError`, or a step's that a further `next()` raised again. Cancelling here would interrupt
+                    # steps that otherwise run to completion.
                     if self._iterator_instance.failed:
                         self._iterator_instance.cancel_remaining_tasks()
 
