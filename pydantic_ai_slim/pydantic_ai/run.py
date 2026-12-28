@@ -539,7 +539,14 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 with self.ctx.deps.cancellation.running_work():
                     task = await self._graph_run.next(task)
             except StopAsyncIteration:
-                pass
+                # An `ErrorMarker` means the node itself raised `StopAsyncIteration`, so it can be run again. Otherwise
+                # the graph run's iterator has closed, and handing the node back would loop the caller forever.
+                if not isinstance(self._graph_run.next_task, ErrorMarker):
+                    raise exceptions.UserError(
+                        "This `AgentRun` can't be advanced: an earlier step was interrupted by a timeout or "
+                        'cancellation that was caught inside `agent.iter()`, or the `agent.iter()` block has exited. '
+                        'Start a new run.'
+                    ) from None
             return self._task_to_node(task)
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
@@ -813,6 +820,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         Returns:
             The next node returned by the graph logic, or an [`End`][pydantic_graph.basenode.End] node if
             the run has completed.
+
+        Raises:
+            UserError: If the run can't be advanced, because a timeout or cancellation that you caught inside
+                [`agent.iter()`][pydantic_ai.agent.Agent.iter] interrupted an earlier step, or because the
+                `agent.iter()` block has exited.
         """
         # Note: It might be nice to expose a synchronous interface for iteration, but we shouldn't do it
         # on this class, or else IDEs won't warn you if you accidentally use `for` instead of `async for` to iterate.
