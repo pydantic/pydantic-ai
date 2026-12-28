@@ -322,6 +322,30 @@ UI adapter endpoints aren't authentication boundaries. Both the AG-UI and Vercel
 
 Authenticating the endpoint settles *who* may call it, not *what caused the call*. Where that authentication is a cookie or any other credential the browser attaches on its own, a page your user has open elsewhere can post to your route on their behalf: the run starts and its tools execute, and the attacker never needs to read the response. To keep a request a browser can forge without a preflight from reaching the agent, the adapters accept only `application/json` request bodies, answering anything else with a `415` before the body is read. Both protocols' SDK transports send that content type, so a frontend on another origin is preflighted and admitted by your own CORS policy exactly as before. Widen the set, or skip the check on a route that carries CSRF protection of its own, with the `allowed_content_types` argument to [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request] and [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request]. It's one control rather than a CSRF strategy: on a route that carries ambient credentials, pair it with whatever your framework offers.
 
+An app served on loopback without authentication should also check the `Host` header, because a page on another site can reach it through DNS rebinding: that site points a hostname it controls at `127.0.0.1`, so the browser treats the site and your app as the same origin and sends `application/json` to it without a preflight. The request still names the site's hostname in `Host`, so turn away any name you don't serve, for example with Starlette's [`TrustedHostMiddleware`](https://www.starlette.io/middleware/#trustedhostmiddleware):
+
+```py {title="trusted_host.py" run_agent="agent"}
+from fastapi import FastAPI
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+
+from pydantic_ai import Agent
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+
+agent = Agent('{{ openai:medium }}')
+
+app = FastAPI()
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=['localhost', '127.0.0.1'])
+
+
+@app.post('/chat')
+async def chat(request: Request) -> Response:
+    return await VercelAIAdapter.dispatch_request(request, agent=agent)
+```
+
+This app answers a request whose `Host` names `localhost` or `127.0.0.1`, on any port, and returns a `400` for any other.
+
 The adapters apply a few defaults so that the authoritative state stays on your side:
 
 - **System prompts** — client-submitted [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s are lowered to the user's authority by default: they reach the model as framed user-level text, which the client could have typed anyway, never as a system message, and the agent's configured prompt is reinjected as the one in the application's voice. It also replaces the system prompt that server-side history opens with, any other copy or dynamic rendering of the agent's prompt in it, and the copies of it a client sent back, so they aren't repeated. Each adapter's `dump_messages` keeps a system prompt's [`dynamic_ref`][pydantic_ai.messages.SystemPromptPart.dynamic_ref] and [`context_id`][pydantic_ai.messages.SystemPromptPart.context_id], so a copy of one of the agent's [dynamic system prompts](../agent.md#appending-system-prompt-changes) that a client sent back keeps its identity, and is replaced by the prompt's current rendering, even after its value changed, rather than reaching the model as framed user text. The server-side history's other system prompts are kept. [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s are stripped too, and request-level [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions] are reset to `None`. [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still sees why it corrected itself, but the metadata marker that reloads one is echoed by the client, so a client can forge one and pick its cause. Pydantic AI's own [retry feedback](../retries.md#feedback-that-belongs-to-no-tool-call) reaches the model in the user voice, fenced, for a validation error or a `ModelRetry`, and in the system voice only for `'no_output'`, so a returned `'no_output'` part is demoted to the same fenced user text: the client can't earn the system voice by forging one. Control with [`UIAdapter.manage_system_prompt`][pydantic_ai.ui.UIAdapter.manage_system_prompt]; `'client'` makes the frontend's system prompt the one the model gets, as the frontend wrote it, since you chose to trust it with the prompt (`max_authority='operator'`). In that mode a frontend can also set a `context_id` on a system message it sends, so the model gets it as a `<pyai:context>` element that a later one with the same id replaces — see each adapter's docs for details. [Request-scoped](../message-history.md#request-scoped-system-prompts) ones are left out of `dump_messages` altogether, with either setting, since they're only for the model's current request, so a history that round-trips through the frontend loses them; keep it server-side, as described below, where that matters. Persist [append-on-change instruction history](../agent.md#appending-instruction-changes) server-side as well; UI message dumps omit its operator records.
