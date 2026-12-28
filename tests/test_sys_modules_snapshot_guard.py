@@ -5,7 +5,9 @@ from __future__ import annotations as _annotations
 import importlib
 import sys
 import threading
+import weakref
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from _pytest import pytester
@@ -42,3 +44,20 @@ def test_an_import_in_another_thread_does_not_break_the_restore(
 
     assert sys.modules.pop('kept_by_preserve') is kept
     assert 'dropped_by_restore' not in sys.modules
+
+
+def test_restore_never_empties_sys_modules() -> None:
+    """A thread that imports during a restore must find the modules that were already loaded (#19477).
+
+    The finalizer runs as the restore drops the module, so it sees what another thread would at that moment.
+    """
+    snapshot = pytester.SysModulesSnapshot()
+    dropped = ModuleType('dropped_by_restore')
+    found: list[bool] = []
+    weakref.finalize(dropped, lambda: found.append('_io' in sys.modules))
+    sys.modules['dropped_by_restore'] = dropped
+    del dropped
+
+    snapshot.restore()
+
+    assert found == [True]
