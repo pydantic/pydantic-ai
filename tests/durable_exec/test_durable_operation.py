@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import re
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -15,15 +14,10 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import (
     AfterValidator,
-    BaseModel,
-    ConfigDict,
-    Field,
     TypeAdapter,
     ValidationError,
-    computed_field,
-    model_validator,
 )
-from pydantic_core import PydanticCustomError, to_json
+from pydantic_core import to_json
 
 from pydantic_ai import (
     Agent,
@@ -58,15 +52,12 @@ from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
-    ToolsetCallToolParams,
-    revalidate_function_call,
 )
 from pydantic_ai.durable_exec._base import (
     BaseDurabilityCapability,
     _await_pending_event_dispatch,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.durable_exec._codec import JSON_CODEC
-from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -153,7 +144,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import WrapperToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
@@ -164,6 +154,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
+from .revalidation_errors import assert_holds_no_input, text_without_url_version, upper_once
 from .test_durable_unit_side_effects import JournalDurability as ReplayingJournalDurability
 
 JOURNAL_OPERATION_NAMES = {
@@ -3858,270 +3849,11 @@ def test_journal_with_a_record_keeps_its_files():
     assert type(loaded.result['rows'][0]) is dict
 
 
-def _text_without_url_version(error: ValidationError) -> str:
-    """`str(error)`, whose documentation links name the installed Pydantic version."""
-    return re.sub(r'(errors\.pydantic\.dev)/[\d.]+/', r'\1/VERSION/', str(error))
-
-
-def _upper_once(value: str) -> str:
-    """A validator that rejects its own output, so a value fails the second time it's validated."""
-    if value.isupper():
-        raise ValueError('already normalized')
-    return value.upper()
-
-
-def _custom_once(value: str) -> str:
-    if value.isupper():
-        raise PydanticCustomError('not_{kind}', 'already {state}', {'state': 'normalized'})
-    return value.upper()
-
-
-def _known_type_once(value: str) -> str:
-    """A custom error that takes the type name of one of Pydantic's own."""
-    if value.isupper():
-        raise PydanticCustomError('value_error', 'already normalized')
-    return value.upper()
-
-
-def _raise_type_error(value: str) -> str:
-    raise TypeError('already normalized')
-
-
-def _mismatched_type_once(value: str) -> str:
-    """A custom error that takes the type name of a Pydantic one with another message."""
-    if value.isupper():
-        raise PydanticCustomError('missing', 'already normalized')
-    return value.upper()
-
-
-def _template_once(value: str) -> str:
-    """A custom error whose message quotes a value that holds its own placeholder."""
-    if value.startswith('checked: '):
-        raise PydanticCustomError('bad_template', 'Bad template: {value}', {'value': value})
-    return f'checked: {value}'
-
-
-class _Patient(BaseModel):
-    name: Annotated[str, AfterValidator(_upper_once)]
-
-
-async def _revalidation_error(function: Callable[..., str], model_args: dict[str, Any]) -> ValidationError:
-    """The error from validating again what the tool's first validation of `model_args` produced."""
-    toolset = FunctionToolset[None]([function])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))[function.__name__]
-    validated = tool.args_validator.validate_python(model_args)
-    wire = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], validated))
-    with pytest.raises(ValidationError) as exc_info:
-        await revalidate_function_call(
-            toolset,
-            ToolsetCallToolParams(function.__name__, tool_args=wire, ctx=ctx, tool=None),
-            engine_spec=_REVALIDATING_ENGINE,
-        )
-    return exc_info.value
-
-
-_REVALIDATING_ENGINE = DurabilityEngineSpec(
-    engine_name='Revalidating', durable_unit_noun='unit', durable_container_noun='container'
-)
-
-
-def _assert_holds_no_input(error: ValidationError) -> None:
-    assert 'input_value' not in str(error)
-    assert 'secret' not in str(error).lower().replace('secret_key', '')
-    assert [detail['input'] for detail in error.errors()] == ['[not shown]'] * error.error_count()
-    assert (error.__cause__, error.__context__) == (None, None)
-
-
-async def test_revalidation_error_leaves_out_every_input() -> None:
-    """Not a VCR test: the arguments are validated again without a model request.
-
-    The location and message of each error stay as Pydantic wrote them, dict keys included.
-    """
-
-    def note(
-        text: Annotated[str, AfterValidator(_upper_once)],
-        patients: dict[str, _Patient],
-        custom: Annotated[str, AfterValidator(_custom_once)],
-        known: Annotated[str, AfterValidator(_known_type_once)],
-        mismatched: Annotated[str, AfterValidator(_mismatched_type_once)],
-    ) -> str:
-        return text  # pragma: no cover
-
-    error = await _revalidation_error(
-        note,
-        {
-            'text': 'secret one',
-            'patients': {'secret_key': {'name': 'secret two'}},
-            'custom': 'secret three',
-            'known': 'secret four',
-            'mismatched': 'secret five',
-        },
-    )
-
-    _assert_holds_no_input(error)
-    assert _text_without_url_version(error) == snapshot("""\
-5 validation errors for note
-text
-  Value error, already normalized [type=value_error]
-    For further information visit https://errors.pydantic.dev/VERSION/v/value_error
-patients.secret_key.name
-  Value error, already normalized [type=value_error]
-    For further information visit https://errors.pydantic.dev/VERSION/v/value_error
-custom
-  already normalized [type=not_{kind}]
-known
-  already normalized [type=value_error]
-mismatched
-  already normalized [type=missing]\
-""")
-    assert [(d['type'], d['loc'], sorted(d.get('ctx', {}))) for d in error.errors()] == snapshot(
-        [
-            ('value_error', ('text',), ['error']),
-            ('value_error', ('patients', 'secret_key', 'name'), ['error']),
-            ('not_{kind}', ('custom',), ['message']),
-            ('value_error', ('known',), ['message']),
-            ('missing', ('mismatched',), ['message']),
-        ]
-    )
-
-
-async def test_revalidation_error_read_by_name_leaves_out_every_input() -> None:
-    """Not a VCR test: no model request is involved. The arguments cross by Python name, so the alias reading fails
-    and they're read by name."""
-
-    def book(guest: Annotated[str, Field(alias='guestName')], text: Annotated[str, AfterValidator(_upper_once)]) -> str:
-        return text  # pragma: no cover
-
-    error = await _revalidation_error(book, {'guestName': 'secret guest', 'text': 'secret words'})
-
-    _assert_holds_no_input(error)
-    assert [(d['loc'], d['msg']) for d in error.errors()] == snapshot([(('text',), 'Value error, already normalized')])
-
-
-async def test_error_read_by_name_does_not_chain_the_alias_reading() -> None:
-    """Not a VCR test: no model request is involved. An error Pydantic doesn't turn into a `ValidationError` must not
-    chain the alias reading's, which quotes the arguments."""
-
-    def book(
-        guest: Annotated[str, Field(alias='guestName')],
-        text: Annotated[str, Field(alias='textName'), AfterValidator(_raise_type_error)],
-    ) -> str:
-        return text  # pragma: no cover
-
-    toolset = FunctionToolset[None]([book])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    with pytest.raises(TypeError) as exc_info:
-        await revalidate_function_call(
-            toolset,
-            ToolsetCallToolParams('book', tool_args={'guest': 'secret', 'text': 'SECRET'}, ctx=ctx, tool=None),
-            engine_spec=_REVALIDATING_ENGINE,
-        )
-    assert exc_info.value.__context__ is None
-
-
-async def test_revalidation_error_does_not_fill_in_a_custom_message_again() -> None:
-    """Not a VCR test: the arguments are validated again without a model request. A message is kept as it was, even
-    when a value it quotes reads like one of its placeholders."""
-
-    def note(text: Annotated[str, AfterValidator(_template_once)]) -> str:
-        return text  # pragma: no cover
-
-    error = await _revalidation_error(note, {'text': 'Dear {value}, hi'})
-
-    message = 'Bad template: checked: Dear {value}, hi'
-    assert [(detail['type'], detail['msg'], detail.get('ctx')) for detail in error.errors()] == [
-        ('bad_template', message, {'message': message})
-    ]
-
-
-class _Revalidating(WrapperToolset[object]):
-    """Validates each call's arguments again, as a durable unit does, with the error reaching the run directly."""
-
-    async def call_tool(
-        self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
-    ) -> object:
-        assert isinstance(self.wrapped, FunctionToolset)
-        params = await revalidate_function_call(
-            self.wrapped,
-            ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=None),
-            engine_spec=_REVALIDATING_ENGINE,
-        )
-        return await super().call_tool(name, params.tool_args, ctx, tool)  # pragma: no cover
-
-
-async def test_revalidation_error_retry_message_does_not_show_a_null_input() -> None:
-    """Not a VCR test: a `FunctionModel` calls the tool. The retry message the model gets back must not read as if it
-    had sent `null`."""
-
-    def note(text: Annotated[str, AfterValidator(_upper_once)]) -> str:
-        return text  # pragma: no cover
-
-    retries: list[ToolReturnPart] = []
-
-    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        retries.extend(part for part in messages[-1].parts if isinstance(part, ToolReturnPart))
-        if retries:
-            return ModelResponse(parts=[TextPart('gave up')])
-        return ModelResponse(parts=[ToolCallPart('note', {'text': 'secret'})])
-
-    agent = Agent(FunctionModel(model), toolsets=[_Revalidating(FunctionToolset[object]([note]))])
-    await agent.run('go')
-
-    [retry] = retries
-    assert retry.outcome == 'retried'
-    text = retry.model_response_str()
-    assert '"input":"[not shown]"' in text
-    assert 'secret' not in text.lower()
-
-
-class _Priced(BaseModel):
-    """A model that rejects its computed field as an extra input, and a name it already normalized."""
-
-    model_config = ConfigDict(extra='forbid')
-
-    name: str
-
-    @computed_field
-    @property
-    def label(self) -> str:
-        return self.name  # pragma: no cover
-
-    @model_validator(mode='after')
-    def normalize(self) -> _Priced:
-        if self.name.isupper():
-            raise ValueError('already normalized')
-        return self  # pragma: no cover
-
-
-async def test_revalidation_error_after_leaving_out_computed_fields_holds_no_input() -> None:
-    """Not a VCR test: no model request is involved. The arguments rejected for a computed field are validated
-    again without it, and that validation fails too."""
-
-    def note(item: _Priced, count: int) -> str:
-        return item.name  # pragma: no cover
-
-    toolset = FunctionToolset[None]([note])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['note']
-
-    with pytest.raises(ValidationError) as exc_info:
-        revalidate_function_args(
-            toolset,
-            tool,
-            {'item': {'name': 'SECRET', 'label': 'secret'}, 'count': 1},
-            drop_rejected_computed_fields=True,
-        )
-
-    _assert_holds_no_input(exc_info.value)
-    assert [(detail['type'], detail['loc']) for detail in exc_info.value.errors()] == [('value_error', ('item',))]
-
-
 class _Shout(AbstractCapability[object]):
     id = 'shout'
 
     @durable_operation('shout')
-    async def shout(self, ctx: RunContext[object], text: Annotated[str, AfterValidator(_upper_once)]) -> str:
+    async def shout(self, ctx: RunContext[object], text: Annotated[str, AfterValidator(upper_once)]) -> str:
         return text  # pragma: no cover
 
     async def before_run(self, ctx: RunContext[object]) -> None:
@@ -4135,8 +3867,8 @@ async def test_durable_operation_argument_error_leaves_out_the_input() -> None:
     with pytest.raises(ValidationError) as exc_info:
         await agent.run('go')
 
-    _assert_holds_no_input(exc_info.value)
-    assert _text_without_url_version(exc_info.value) == snapshot("""\
+    assert_holds_no_input(exc_info.value)
+    assert text_without_url_version(exc_info.value) == snapshot("""\
 1 validation error for shout
 text
   Value error, already normalized [type=value_error]
