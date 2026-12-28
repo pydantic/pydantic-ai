@@ -168,7 +168,7 @@ class ConversationConflict(UserError):
     A `conversation_id` is unique across the whole store, not per `scope=`, so a save also raises this
     when the ID already belongs to another conversation, including one saved with another scope.
     Loading again with the other scope finds nothing: save the new conversation under an ID the store
-    doesn't have, or load the stored one with its own scope and continue that. It subclasses
+    doesn't have, or, if the stored one is the caller's own, load it with the scope it was saved with and continue that. It subclasses
     [`UserError`][pydantic_ai.exceptions.UserError], so a broad `except UserError` catches it too.
     """
 
@@ -181,7 +181,7 @@ class ConversationConflict(UserError):
             message
             or f'Conversation {conversation_id!r} was saved or deleted since it was loaded, '
             'or its ID already belongs to another conversation, possibly in another scope. '
-            'Load it again if it was loaded from the store, or save it under a new ID.'
+            'Load it again with the scope it was saved with if it was loaded from the store, or save it under a new ID.'
         )
 
 

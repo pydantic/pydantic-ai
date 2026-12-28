@@ -242,6 +242,8 @@ store takes the same connection arguments as the matching step store and can sha
 - `save` raises `ConversationConflict` when the conversation was saved by someone else since it was loaded
   (it checks `Conversation.revision`, which `load` sets and a run carries through). Load it again, and run the
   turn again only if repeating its tool calls is safe.
+  An ID is unique across the store, not per `scope=`, so a new conversation reusing a stored ID also raises it;
+  reloading doesn't help there, so give it an ID the store doesn't have.
   `save` advances that revision on the conversation it's given, so keep that object to save again.
 - With `connection=` (a caller-owned `sqlite3.Connection` or asyncpg-compatible connection), every call joins the
   transaction open on it, so a save commits or rolls back with the application's own writes. A save runs in a
