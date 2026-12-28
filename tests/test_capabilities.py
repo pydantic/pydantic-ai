@@ -757,7 +757,7 @@ async def test_combined_capability_skips_unloaded_deferred_forward_hooks() -> No
 
 
 async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
-    """A capability is given a hook when it, what it wraps or a member of the group implements it."""
+    """A capability is given a hook when its class, an assigned or registered function or what it wraps implements it."""
     called: list[str] = []
 
     @dataclass
@@ -779,12 +779,68 @@ async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
         [_NoopCap(), WrapperCapability(_NoopCap()), Hooks[Any](), direct, wraps, assigned, registered]
     )
 
-    assert combined._implementing('before_node_run') == [direct, wraps, assigned, registered]  # pyright: ignore[reportPrivateUsage]
+    ctx = _build_run_context()
+    dispatched = [capability for capability, _ in combined._implementing('before_node_run', ctx)]  # pyright: ignore[reportPrivateUsage]
+    assert dispatched == [direct, wraps, assigned, registered]
     assert combined._implements('before_node_run')  # pyright: ignore[reportPrivateUsage]
     assert not combined._implements('after_node_run')  # pyright: ignore[reportPrivateUsage]
     node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
-    assert await combined.before_node_run(_build_run_context(), node=node) is node
+    assert await combined.before_node_run(ctx, node=node) is node
     assert called == ['direct', 'wrapped', 'assigned', 'assigned']
+
+
+async def test_hook_registered_by_an_earlier_capability_runs_in_the_same_dispatch() -> None:
+    later = Hooks[Any]()
+    called: list[str] = []
+
+    async def late_hook(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        called.append('late')
+        return node
+
+    @dataclass
+    class Registers(AbstractCapability):
+        async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+            later.on.before_node_run(late_hook)
+            return node
+
+    node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
+    await CombinedCapability([Registers(), later]).before_node_run(_build_run_context(), node=node)
+    assert called == ['late']
+
+
+async def test_hooks_assigned_to_a_wrapper_run() -> None:
+    """An assigned hook that a wrapper is dispatched for isn't then passed over for the wrapped capability's."""
+
+    async def process_history(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [*messages, ModelRequest(parts=[UserPromptPart('added')])]
+
+    async def recover(ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('recovered')])
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ValueError('failed')
+
+    wrapper = WrapperCapability(_NoopCap())
+    object.__setattr__(wrapper, 'process_history', process_history)
+    object.__setattr__(wrapper, 'on_model_request_error', recover)
+
+    result = await Agent(FunctionModel(fail), capabilities=[wrapper]).run('go')
+    assert result.output == 'recovered'
+    assert any(
+        isinstance(part, UserPromptPart) and part.content == 'added' for m in result.all_messages() for part in m.parts
+    )
+
+
+async def test_assigned_hook_is_held_to_its_authority() -> None:
+    async def after_model_request(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('replaced')])
+
+    capability = _NoopCap(id='plugin')
+    object.__setattr__(capability, 'after_model_request', after_model_request)
+    with pytest.raises(UserError, match='return a different response from `after_model_request`'):
+        await Agent(TestModel(), capabilities=[capability.with_authority('none')]).run('go')
 
 
 async def test_combined_capability_skips_unloaded_deferred_reverse_hooks() -> None:

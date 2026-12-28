@@ -201,7 +201,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         return self._overrides(hook, WrapperCapability) or self.wrapped._implements(hook)
 
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:
-        if type(self).on_model_request_error is not WrapperCapability.on_model_request_error:
+        if self._overrides('on_model_request_error', WrapperCapability):
             return True
         return self.wrapped._handles_model_request_error(ctx, request_context)
 
@@ -631,7 +631,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def _process_history_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if type(self).process_history is WrapperCapability.process_history:
+        if not self._overrides('process_history', WrapperCapability):
             # The wrapped capability's step runs here, so a wrapper that overrides only `before_model_request`
             # leaves its history processing where it is.
             return await self.wrapped._process_history_step(ctx, request_context)
