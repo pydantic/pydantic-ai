@@ -1404,11 +1404,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
-        if result.usage_is_own and self._counts_unit_usage():
-            adds_usage = not run_here
-        else:
-            adds_usage = not has_usage(ctx.usage - usage_before)
-        if adds_usage:
+        own_usage = result.usage_is_own and self._counts_unit_usage()
+        if own_usage or not has_usage(ctx.usage - usage_before):
             # Recorded, not incremented: the operation accumulated this delta across the durable
             # boundary, where the activity's context can't reach the spans open back here.
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
@@ -2390,7 +2387,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         return True
 
     _records_unit_usage: ClassVar[bool] = False
-    """Whether this engine's units record exactly the usage their own body added, whatever ran alongside them."""
+    """Whether this engine's units record exactly the usage their own body added, whatever ran alongside them.
+
+    Set it only where a unit's body works on its own copy of the run's usage, since the run adds what such a unit
+    recorded to its own.
+    """
 
     def _counts_unit_usage(self) -> bool:
         """Whether the run adds the usage a unit recorded as its own, asked only when a result carries some.

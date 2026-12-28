@@ -121,8 +121,8 @@ class CapabilityOperationResult(Generic[ResultT]):
     usage_is_own: Annotated[bool, Field(exclude_if=lambda own: not own)] = False
     """Whether `usage_delta` is exactly what the operation's body added, whatever ran alongside it.
 
-    The container then adds it unless the body ran on the run's own usage. Otherwise it was recorded by an engine or
-    release that can't tell, and the container adds it only if the run's usage didn't change during the operation.
+    The container then adds it. Otherwise it was recorded by an engine or release that can't tell, and the container
+    adds it only if the run's usage didn't change during the operation.
     """
 
 

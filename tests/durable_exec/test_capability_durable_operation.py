@@ -2402,6 +2402,8 @@ async def test_engine_whose_units_record_their_own_usage_counts_parallel_operati
             # Both operations are in flight before either returns.
             await anyio.lowlevel.checkpoint()
             ctx.usage.requests += 1
+            # A body that delivers events from here still added to its own copy of the usage.
+            await ctx.emit(OperationCheckpointEvent(label='spent'))
 
         # An operation on the model request context records its result separately from other operations.
         @durable_operation('before_model_request')
@@ -2527,37 +2529,6 @@ class EmittingOperation(AbstractCapability[Any]):
     async def checkpoint(self, ctx: RunContext[Any]) -> None:
         self.calls += 1
         await ctx.emit(OperationCheckpointEvent(label='one'))
-
-
-async def test_engine_whose_units_record_their_own_usage_counts_an_in_place_body_once() -> None:
-    """A body that ran on the run's own usage already counted it, so the recorded usage isn't added again.
-
-    Not a VCR test: the in-process test engine makes no provider request.
-    """
-
-    class InPlaceUsageDurability(RecordingDurability):
-        _records_unit_usage = True
-
-    class EmittingOperation(AbstractCapability[None]):
-        id = 'emitting'
-
-        async def before_run(self, ctx: RunContext[None]) -> None:
-            await self.spend(ctx)
-
-        @durable_operation('spend')
-        async def spend(self, ctx: RunContext[None]) -> None:
-            ctx.usage.requests += 1
-            # Delivering an event from the body is what tells the container that the body ran here.
-            await ctx.emit(OperationCheckpointEvent(label='spent'))
-
-    agent = Agent(
-        TestModel(call_tools=[]),
-        name='in_place_usage',
-        deps_type=type(None),
-        capabilities=[EmittingOperation(), InPlaceUsageDurability()],
-    )
-    result = await agent.run('hi')
-    assert result.usage.requests == 2
 
 
 async def test_operations_that_add_no_usage_record_no_unit_usage() -> None:
