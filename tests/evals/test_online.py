@@ -407,6 +407,18 @@ class _Regional:
         return x * 2
 
 
+class _SelfWrapped:
+    """A callable whose `__wrapped__` chain loops, so unwrapping it raises `ValueError`."""
+
+    def __init__(self) -> None:
+        self.__wrapped__ = self
+        # Without its own signature, `inspect.signature` would follow the loop too.
+        self.__signature__ = inspect.Signature([inspect.Parameter('x', inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+
+    def __call__(self, x: int) -> int:
+        return x * 2
+
+
 @needs_logfire
 @pytest.mark.parametrize('target', [None, 'custom-target'], ids=['default-target', 'explicit-target'])
 @pytest.mark.parametrize(
@@ -418,6 +430,7 @@ class _Regional:
         ),
         pytest.param(_Doubler(), 'Calling _Doubler.__call__', id='callable-instance'),
         pytest.param(_Regional(region='eu'), 'Calling _Regional.__call__', id='callable-dataclass'),
+        pytest.param(_SelfWrapped(), 'Calling _SelfWrapped', id='wrapper-loop'),
     ],
 )
 async def test_evaluate_decorator_span_name_from_default_target(
@@ -2540,6 +2553,17 @@ def test_extract_args_unknown_parameter_without_qualname(task: Callable[[int], i
     with pytest.raises(ValueError) as exc_info:
         evaluate(AlwaysTrue(), extract_args=['nonexistent'])(task)
     assert str(exc_info.value) == f"extract_args references parameters not in {expected_name}: ['nonexistent']"
+
+
+@needs_logfire
+def test_extract_args_unknown_parameter_does_not_unwrap_a_callable_with_qualname():
+    """Not a VCR test: decorating a local callable makes no provider request."""
+    task = _SelfWrapped()
+    task.__dict__['__qualname__'] = 'Outer.task'
+
+    with pytest.raises(ValueError) as exc_info:
+        evaluate(AlwaysTrue(), extract_args=['nonexistent'])(task)
+    assert str(exc_info.value) == "extract_args references parameters not in Outer.task: ['nonexistent']"
 
 
 @needs_logfire

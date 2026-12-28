@@ -367,7 +367,7 @@ def _resolve_extract_args(
         return False
     unknown = [name for name in names if name not in sig.parameters]
     if unknown:
-        func_name = getattr(func, '__qualname__', _default_target(func))
+        func_name = func.__qualname__ if hasattr(func, '__qualname__') else _default_target(func)
         raise ValueError(f'extract_args references parameters not in {func_name}: {sorted(unknown)}')
     return names
 
@@ -412,8 +412,8 @@ def _default_target(func: Callable[..., Any]) -> str:
         return _default_target(func.func)
     try:
         return get_unwrapped_task_name(func)
-    except AttributeError:
-        # Callables like `operator.attrgetter(...)` have no `__name__`.
+    except (AttributeError, ValueError):
+        # Callables like `operator.attrgetter(...)` have no `__name__`, and unwrapping a looping `__wrapped__` chain raises.
         return type(func).__name__
 
 
