@@ -367,7 +367,8 @@ def _resolve_extract_args(
         return False
     unknown = [name for name in names if name not in sig.parameters]
     if unknown:
-        raise ValueError(f'extract_args references parameters not in {func.__qualname__}: {sorted(unknown)}')
+        func_name = getattr(func, '__qualname__', _default_target(func))
+        raise ValueError(f'extract_args references parameters not in {func_name}: {sorted(unknown)}')
     return names
 
 
@@ -386,15 +387,16 @@ def _select_recorded_inputs(
 def _default_call_span_name(func: Callable[..., Any], target: str | None) -> str:
     """Build a default span name/msg_template following `@logfire.instrument`'s convention.
 
-    A callable without `__name__` is named after its default target, unless it has a `__qualname__` and is
-    decorated with `target`.
+    A callable without `__name__` decorated without `target`, or with neither `__qualname__` nor `__name__`,
+    is named after its default target.
     """
-    qualname = getattr(func, '__qualname__', None)
-    name = getattr(func, '__name__', None)
-    if name is None and (target is None or qualname is None):
+    if target is None and not hasattr(func, '__name__'):
         return f'Calling {_default_target(func)}'
+    qualname = getattr(func, '__qualname__', None)
     if qualname is None:
-        qualname = name
+        qualname = getattr(func, '__name__', None)
+    if qualname is None:
+        return f'Calling {_default_target(func)}'
     module = inspect.getmodule(func)
     module_name = getattr(module, '__name__', None)
     if module_name:

@@ -2525,6 +2525,21 @@ def test_extract_args_unknown_parameter_raises():
             return x
 
 
+@pytest.mark.parametrize(
+    'task,expected_name',
+    [
+        pytest.param(functools.partial(_double), '_double', id='partial'),
+        pytest.param(_Doubler(), '_Doubler.__call__', id='callable-instance'),
+        pytest.param(functools.partial(_Doubler()), '_Doubler.__call__', id='partial-callable-instance'),
+    ],
+)
+def test_extract_args_unknown_parameter_without_qualname(task: Callable[[int], int], expected_name: str):
+    """Not a VCR test: decorating a local callable makes no provider request."""
+    with pytest.raises(ValueError) as exc_info:
+        evaluate(AlwaysTrue(), extract_args=['nonexistent'])(task)
+    assert str(exc_info.value) == f"extract_args references parameters not in {expected_name}: ['nonexistent']"
+
+
 @needs_logfire
 async def test_extract_args_accepts_single_string(capfire: CaptureLogfire):
     """A bare string is treated as a one-element list of arg names."""
