@@ -457,15 +457,17 @@ class _DaytonaProcess:
                 cleanup.start_soon(self._remove_output_files)
                 await _delete_session(self._sandbox, self._session_id)
             return
-        await _delete_session(self._sandbox, self._session_id)
-        with anyio.move_on_after(_REQUEST_TIMEOUT):
-            try:
-                self.stdout, self.stderr = await self._excerpts('tail', _PARTIAL_OUTPUT_LIMIT)
-            except Exception:
-                self.stdout, self.stderr = '', ''
-        # Shielded, since deleting the session and reading the output can use up the `stop_shielded` bound.
-        with anyio.CancelScope(shield=True):
-            await self._remove_output_files()
+        try:
+            await _delete_session(self._sandbox, self._session_id)
+            with anyio.move_on_after(_REQUEST_TIMEOUT):
+                try:
+                    self.stdout, self.stderr = await self._excerpts('tail', _PARTIAL_OUTPUT_LIMIT)
+                except Exception:
+                    self.stdout, self.stderr = '', ''
+        finally:
+            # The `stop_shielded` bound can expire in either step above.
+            with anyio.CancelScope(shield=True):
+                await self._remove_output_files()
 
 
 class DaytonaSandboxBackend(

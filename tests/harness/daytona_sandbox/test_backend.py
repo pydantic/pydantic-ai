@@ -42,7 +42,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness._workspace_provider import stop_shielded
+from pydantic_ai_harness._workspace_provider import command_deadline, stop_shielded
 from pydantic_ai_harness.daytona_sandbox import (
     DaytonaSandbox,
     DaytonaSandboxBackend,
@@ -310,6 +310,28 @@ class TestCommands:
         assert (await backend.run(['true'])).stdout == 'out'
         assert removals == ['started', 'ended']
         assert sandbox.process_sessions == set()
+
+    async def test_a_timeout_removes_the_output_files_when_reading_them_stalls(
+        self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A command cut off by its timeout can have written the most, in a sandbox that goes on being used."""
+        backend = await started()
+        sandbox = fake_daytona.sandboxes[0]
+        original = sandbox.process.exec
+
+        async def stalled_excerpts(command: str, **kwargs: Any) -> Any:
+            if command.startswith('tail -c '):
+                await anyio.sleep_forever()
+            return await original(command, **kwargs)
+
+        monkeypatch.setattr(sandbox.process, 'exec', stalled_excerpts)
+        monkeypatch.setattr(
+            'pydantic_ai_harness.daytona_sandbox._backend.command_deadline', partial(command_deadline, grace=0.01)
+        )
+        sandbox.process_hangs = True
+        with pytest.raises(WorkspaceTimeoutError):
+            await backend.run(['true'], timeout=0.01)
+        assert not [path for path in sandbox.files if path.startswith('/tmp/pydantic-ai-end-')]
 
     async def test_status_is_polled_until_the_command_exits(
         self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
