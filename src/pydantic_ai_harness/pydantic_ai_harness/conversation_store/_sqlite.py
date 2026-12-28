@@ -26,8 +26,11 @@ from pydantic_ai_harness._conversation_search_index import (
     SEARCH_INDEX_VERSION,
     IndexedEntryCandidate,
     IndexedSearchResult,
+    LiveStateRow,
     fts5_or_query,
     idf_weights,
+    merge_state_into_search_result,
+    resolve_live_state_rows,
 )
 from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
@@ -104,6 +107,17 @@ _SEARCH_SCHEMA = (
     'doc_len INTEGER NOT NULL, '
     'tokens TEXT NOT NULL, '
     'version INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS conversation_entry_search_state ('
+    'entry_id TEXT NOT NULL, '
+    'ordinal INTEGER NOT NULL, '
+    'record_id TEXT NOT NULL, '
+    'state_kind TEXT NOT NULL, '
+    'state_key TEXT NOT NULL, '
+    'on_change TEXT NOT NULL, '
+    'withdrawn INTEGER NOT NULL, '
+    'doc_len INTEGER NOT NULL, '
+    'tokens TEXT NOT NULL, '
+    'PRIMARY KEY (entry_id, ordinal))',
     'CREATE VIRTUAL TABLE IF NOT EXISTS conversation_entry_search_fts USING fts5('
     "tokens, content='conversation_entry_search', content_rowid='rowid', "
     'tokenize="unicode61 remove_diacritics 0 tokenchars \'_\'")',
@@ -122,6 +136,7 @@ _SEARCH_SCHEMA = (
     # Runs even when a `search_index=False` store deletes from a database another store indexed.
     'CREATE TRIGGER IF NOT EXISTS conversation_entries_search_delete '
     'AFTER DELETE ON conversation_entries BEGIN '
+    'DELETE FROM conversation_entry_search_state WHERE entry_id = OLD.id; '
     'DELETE FROM conversation_entry_search WHERE entry_id = OLD.id; END',
 )
 
@@ -130,6 +145,15 @@ _UPSERT_SEARCH_ROW = (
     'VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (entry_id) DO UPDATE SET '
     'created_at = excluded.created_at, run_id = excluded.run_id, doc_len = excluded.doc_len, '
     'tokens = excluded.tokens, version = excluded.version'
+)
+
+_UPSERT_STATE_ROW = (
+    'INSERT INTO conversation_entry_search_state '
+    '(entry_id, ordinal, record_id, state_kind, state_key, on_change, withdrawn, doc_len, tokens) '
+    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (entry_id, ordinal) DO UPDATE SET '
+    'record_id = excluded.record_id, state_kind = excluded.state_kind, state_key = excluded.state_key, '
+    'on_change = excluded.on_change, withdrawn = excluded.withdrawn, '
+    'doc_len = excluded.doc_len, tokens = excluded.tokens'
 )
 
 _REINDEX_UPSERT_ROW = (
@@ -352,20 +376,7 @@ class SqliteConversationStore(ConversationStore):
                     ],
                 )
                 if indexed:
-                    conn.executemany(
-                        _UPSERT_SEARCH_ROW,
-                        [
-                            (
-                                item.entry_id,
-                                None if item.created_at is None else item.created_at.timestamp(),
-                                item.run_id,
-                                item.doc_len,
-                                item.tokens,
-                                SEARCH_INDEX_VERSION,
-                            )
-                            for item in indexed
-                        ],
-                    )
+                    _sqlite_upsert_search_rows(conn, indexed)
                 conn.execute(
                     'INSERT INTO conversation_records '
                     '(conversation_id, revision, head_id, scope, updated_at, record, title, metadata) '
@@ -554,6 +565,7 @@ class SqliteConversationStore(ConversationStore):
                     ),
                 ).fetchone()
                 if inserted is not None:
+                    _sqlite_replace_state_rows(conn, item)
                     written += 1
         return written
 
@@ -582,6 +594,11 @@ class SqliteConversationStore(ConversationStore):
             indexed_live, total_live, searchable_live, sum_doc_len = _sqlite_index_stats(
                 conn, cte_sql, cte_args, run_id
             )
+            surviving_state, extra_searchable, extra_doc_len = _sqlite_live_state(
+                conn, cte_sql, cte_args, scope=scope, conversation_id=conversation_id, run_id=run_id
+            )
+            searchable_live += extra_searchable
+            sum_doc_len += extra_doc_len
             if not query_terms or searchable_live == 0:
                 return IndexedSearchResult(
                     candidates=[],
@@ -592,24 +609,30 @@ class SqliteConversationStore(ConversationStore):
                 )
             term_dfs = _sqlite_term_dfs(conn, cte_sql, cte_args, run_id, multi_terms)
             weighted_terms = idf_weights(multi_terms, term_dfs, searchable_live)
-            if multi_terms and not weighted_terms:
-                return IndexedSearchResult(
-                    candidates=[],
-                    indexed_live=indexed_live,
-                    total_live=total_live,
-                    searchable_live=searchable_live,
-                    sum_doc_len=sum_doc_len,
-                )
-            rows = _sqlite_index_candidates(conn, cte_sql, cte_args, query_terms, run_id, weighted_terms)
+            rows = (
+                []
+                if multi_terms and not weighted_terms
+                else _sqlite_index_candidates(conn, cte_sql, cte_args, query_terms, run_id, weighted_terms)
+            )
         truncated = len(rows) > MAX_INDEX_CANDIDATES
         rows = rows[:MAX_INDEX_CANDIDATES]
+        base_candidates = [
+            IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows
+        ]
+        base_term_dfs = dict(zip(multi_terms, term_dfs, strict=True)) if multi_terms else None
+        candidates, merged_term_dfs = merge_state_into_search_result(
+            base_candidates,
+            query_terms=query_terms,
+            surviving_state=surviving_state,
+            base_term_dfs=base_term_dfs,
+        )
         return IndexedSearchResult(
-            candidates=[IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows],
+            candidates=candidates,
             indexed_live=indexed_live,
             total_live=total_live,
             searchable_live=searchable_live,
             sum_doc_len=sum_doc_len,
-            term_dfs=dict(zip(multi_terms, term_dfs, strict=True)) if multi_terms else None,
+            term_dfs=merged_term_dfs,
             candidates_truncated=truncated,
         )
 
@@ -643,6 +666,124 @@ class SqliteConversationStore(ConversationStore):
         for target_id, conversation_id in rows:
             owners.setdefault(str(target_id), []).append(str(conversation_id))
         return owners
+
+
+def _sqlite_upsert_search_rows(conn: sqlite3.Connection, indexed: Sequence[IndexedEntryRow]) -> None:
+    conn.executemany(
+        _UPSERT_SEARCH_ROW,
+        [
+            (
+                item.entry_id,
+                None if item.created_at is None else item.created_at.timestamp(),
+                item.run_id,
+                item.doc_len,
+                item.tokens,
+                SEARCH_INDEX_VERSION,
+            )
+            for item in indexed
+        ],
+    )
+    state_params = [
+        (
+            stmt.entry_id,
+            stmt.ordinal,
+            stmt.record_id,
+            stmt.state_kind,
+            stmt.state_key,
+            stmt.on_change,
+            int(stmt.withdrawn),
+            stmt.doc_len,
+            stmt.tokens,
+        )
+        for item in indexed
+        for stmt in item.statements
+    ]
+    if state_params:
+        conn.executemany(_UPSERT_STATE_ROW, state_params)
+
+
+def _sqlite_replace_state_rows(conn: sqlite3.Connection, item: IndexedEntryRow) -> None:
+    conn.execute('DELETE FROM conversation_entry_search_state WHERE entry_id = ?', (item.entry_id,))
+    if item.statements:
+        conn.executemany(
+            _UPSERT_STATE_ROW,
+            [
+                (
+                    stmt.entry_id,
+                    stmt.ordinal,
+                    stmt.record_id,
+                    stmt.state_kind,
+                    stmt.state_key,
+                    stmt.on_change,
+                    int(stmt.withdrawn),
+                    stmt.doc_len,
+                    stmt.tokens,
+                )
+                for stmt in item.statements
+            ],
+        )
+
+
+def _sqlite_live_state(
+    conn: sqlite3.Connection,
+    cte_sql: str,
+    cte_args: Sequence[object],
+    *,
+    scope: str | None,
+    conversation_id: str | None,
+    run_id: str | None,
+) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
+    raw_rows = conn.execute(
+        f'{cte_sql} '
+        'SELECT st.entry_id, st.ordinal, st.record_id, st.state_kind, st.state_key, '
+        'st.on_change, st.withdrawn, st.doc_len, st.tokens, s.doc_len, s.tokens, s.run_id '
+        'FROM conversation_entry_search_state st '
+        'JOIN conversation_entry_search s ON s.entry_id = st.entry_id '
+        'JOIN live ON live.id = st.entry_id '
+        'WHERE s.version = ?',
+        (*cte_args, SEARCH_INDEX_VERSION),
+    ).fetchall()
+    if not raw_rows:
+        return {}, 0, 0
+    state_rows = [
+        LiveStateRow(
+            entry_id=str(r[0]),
+            ordinal=int(r[1]),
+            record_id=str(r[2]),
+            state_kind=str(r[3]),
+            state_key=str(r[4]),
+            on_change='rewrite' if str(r[5]) == 'rewrite' else 'append',
+            withdrawn=bool(r[6]),
+            doc_len=int(r[7]),
+            tokens=str(r[8]),
+            base_doc_len=int(r[9]),
+            base_tokens=str(r[10]),
+            run_id=None if r[11] is None else str(r[11]),
+        )
+        for r in raw_rows
+    ]
+    entry_ids = list(dict.fromkeys(row.entry_id for row in state_rows))
+    filters: list[str] = []
+    owner_args: list[object] = [json.dumps(entry_ids)]
+    if scope is not None:
+        filters.append('r.scope = ?')
+        owner_args.append(scope)
+    if conversation_id is not None:
+        filters.append('r.conversation_id = ?')
+        owner_args.append(conversation_id)
+    where = f' WHERE {" AND ".join(filters)}' if filters else ''
+    owner_rows = conn.execute(
+        'WITH RECURSIVE down (target_id, id, depth) AS ('
+        'SELECT value, value, 0 FROM json_each(?) '
+        'UNION ALL '
+        'SELECT d.target_id, e.id, d.depth + 1 FROM conversation_entries e JOIN down d ON e.parent_id = d.id) '
+        'SELECT d.target_id, r.conversation_id, d.depth '
+        f'FROM down d JOIN conversation_records r ON r.head_id = d.id{where} '
+        'ORDER BY r.updated_at DESC, r.conversation_id DESC',
+        owner_args,
+    ).fetchall()
+    entry_owners = [(str(tid), str(cid), int(depth)) for tid, cid, depth in owner_rows]
+    return resolve_live_state_rows(state_rows, entry_owners, run_id=run_id)
 
 
 def _sqlite_index_stats(

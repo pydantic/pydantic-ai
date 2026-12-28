@@ -13,14 +13,10 @@ from pydantic_ai_harness.conversation_search._source import (
     SnapshotHistorySource,
     SnapshotStore,
 )
-from pydantic_ai_harness.conversation_search._store_source import (
-    ConversationScopeFunc,
-    ConversationStoreHistorySource,
-)
+from pydantic_ai_harness.conversation_search._store_source import ConversationStoreHistorySource
 from pydantic_ai_harness.conversation_search._toolset import ConversationSearchToolset, SearchScope, SearchWhen
 
 __all__ = [
-    'ConversationScopeFunc',
     'ConversationSearch',
     'ConversationSearchToolset',
     'ConversationStoreHistorySource',

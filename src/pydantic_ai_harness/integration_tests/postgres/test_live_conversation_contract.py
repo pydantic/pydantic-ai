@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from pydantic_ai import Conversation, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai import Conversation, ModelRequest, ModelResponse, StatePart, TextPart, UserPromptPart, UserSource
 from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
 from pydantic_ai_harness.conversation_store import PostgresConversationStore
 from pydantic_ai_harness.media import PostgresPool
@@ -90,7 +90,15 @@ async def test_live_postgres_search_index() -> None:
                 conversation_id='ada-live',
                 messages=[
                     ModelRequest(
-                        parts=[UserPromptPart('postgres_cluster AND alpha\x00beta ' + ('x' * 300) + ' clean_term')]
+                        parts=[
+                            UserPromptPart('postgres_cluster AND alpha\x00beta ' + ('x' * 300) + ' clean_term'),
+                            StatePart(
+                                key='plan', content='superseded_pg_state', source=UserSource(), on_change='rewrite'
+                            ),
+                        ]
+                    ),
+                    ModelRequest(
+                        parts=[StatePart(key='plan', content='live_pg_state', source=UserSource(), on_change='rewrite')]
                     ),
                     ModelResponse(parts=[TextPart('ok')]),
                 ],
@@ -116,9 +124,19 @@ async def test_live_postgres_search_index() -> None:
             'postgres_cluster alpha beta', conversation_id=None, run_id=None, limit=5, context_lines=0
         )
         assert [m.conversation_id for m in hits] == ['ada-live']
-        assert hits.searched_messages == hits.total_messages == 4
-        # NUL bytes separate adjacent tokens rather than concatenating them.
+        assert hits.searched_messages == hits.total_messages == 5
+        # NUL bytes separate adjacent tokens rather than concatenating them; rewritten StatePart is excluded.
         assert await ada_source.search('alphabeta', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+        assert (
+            await ada_source.search('superseded_pg_state', conversation_id=None, run_id=None, limit=5, context_lines=0)
+            == []
+        )
+        assert [
+            m.conversation_id
+            for m in await ada_source.search(
+                'live_pg_state', conversation_id=None, run_id=None, limit=5, context_lines=0
+            )
+        ] == ['ada-live']
 
         legacy_hits = await ada_source.search(
             'legacy_pg_narwhal', conversation_id=None, run_id=None, limit=5, context_lines=0

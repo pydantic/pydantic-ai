@@ -22,8 +22,11 @@ from pydantic_ai_harness._conversation_search_index import (
     SEARCH_INDEX_VERSION,
     IndexedEntryCandidate,
     IndexedSearchResult,
+    LiveStateRow,
     idf_weights,
+    merge_state_into_search_result,
     postgres_or_tsquery,
+    resolve_live_state_rows,
 )
 from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
@@ -34,7 +37,7 @@ from pydantic_ai_harness.conversation_store._codec import (
     load_record,
     missing_entries_error,
 )
-from pydantic_ai_harness.conversation_store._search_index import IndexedEntryRow, index_entries
+from pydantic_ai_harness.conversation_store._search_index import IndexedEntryRow, IndexedStateRow, index_entries
 from pydantic_ai_harness.media import MediaStore, PostgresConnection, PostgresMediaStore, PostgresPool
 from pydantic_ai_harness.step_persistence._postgres import (
     _MESSAGES_PER_INSERT,  # pyright: ignore[reportPrivateUsage]
@@ -118,6 +121,7 @@ class PostgresConversationStore(ConversationStore):
         self._messages = f'{table}_conv_messages'
         self._branches = f'{table}_conv_branches'
         self._search_entries = f'{table}_conv_entry_search'
+        self._search_state = f'{table}_conv_entry_state'
         self._search_index = search_index
         if media_store == 'auto':
             media_store = media_store_type(pool, table=f'{table}_media')
@@ -143,7 +147,7 @@ class PostgresConversationStore(ConversationStore):
                 self._entries,
                 self._records,
                 self._branches,
-                *((self._search_entries,) if self._search_index else ()),
+                *((self._search_entries, self._search_state) if self._search_index else ()),
             )
             async with self._pool.acquire() as connection:
                 exists = ' AND '.join(f'to_regclass(${i}) IS NOT NULL' for i in range(1, len(tables) + 1))
@@ -216,6 +220,19 @@ class PostgresConversationStore(ConversationStore):
                     await connection.execute(
                         f'CREATE INDEX IF NOT EXISTS {self._search_entries}_tsv '
                         f'ON {self._search_entries} USING GIN (tsv)'
+                    )
+                    await connection.execute(
+                        f'CREATE TABLE IF NOT EXISTS {self._search_state} ('
+                        f'entry_id TEXT NOT NULL REFERENCES {self._entries} (id) ON DELETE CASCADE, '
+                        'ordinal INTEGER NOT NULL, '
+                        'record_id TEXT NOT NULL, '
+                        'state_kind TEXT NOT NULL, '
+                        'state_key TEXT NOT NULL, '
+                        'on_change TEXT NOT NULL, '
+                        'withdrawn BOOLEAN NOT NULL, '
+                        'doc_len INTEGER NOT NULL, '
+                        'tokens TEXT NOT NULL, '
+                        'PRIMARY KEY (entry_id, ordinal))'
                     )
             self._schema_ready = not self._on_caller_connection
 
@@ -573,6 +590,44 @@ class PostgresConversationStore(ConversationStore):
                 'tsv = EXCLUDED.tsv, version = EXCLUDED.version',
                 *args,
             )
+            await self._insert_search_states(connection, [stmt for item in batch for stmt in item.statements])
+
+    async def _insert_search_states(
+        self, connection: PostgresConnection, statements: Sequence[IndexedStateRow]
+    ) -> None:
+        if not statements:
+            return
+        for start in range(0, len(statements), _SEARCH_ROWS_PER_INSERT):
+            batch = statements[start : start + _SEARCH_ROWS_PER_INSERT]
+            values = ', '.join(
+                f'(${9 * i + 1}, ${9 * i + 2}, ${9 * i + 3}, ${9 * i + 4}, ${9 * i + 5}, '
+                f'${9 * i + 6}, ${9 * i + 7}, ${9 * i + 8}, ${9 * i + 9})'
+                for i in range(len(batch))
+            )
+            args: list[object] = []
+            for stmt in batch:
+                args.extend(
+                    (
+                        stmt.entry_id,
+                        stmt.ordinal,
+                        stmt.record_id,
+                        stmt.state_kind,
+                        stmt.state_key,
+                        stmt.on_change,
+                        stmt.withdrawn,
+                        stmt.doc_len,
+                        stmt.tokens,
+                    )
+                )
+            await connection.execute(
+                f'INSERT INTO {self._search_state} '
+                '(entry_id, ordinal, record_id, state_kind, state_key, on_change, withdrawn, doc_len, tokens) '
+                f'VALUES {values} ON CONFLICT (entry_id, ordinal) DO UPDATE SET '
+                'record_id = EXCLUDED.record_id, state_kind = EXCLUDED.state_kind, '
+                'state_key = EXCLUDED.state_key, on_change = EXCLUDED.on_change, '
+                'withdrawn = EXCLUDED.withdrawn, doc_len = EXCLUDED.doc_len, tokens = EXCLUDED.tokens',
+                *args,
+            )
 
     async def reindex_search(self) -> int:
         """Backfill or refresh search-index rows for stored entries missing from the current index version.
@@ -667,6 +722,8 @@ class PostgresConversationStore(ConversationStore):
                     SEARCH_INDEX_VERSION,
                 )
                 if inserted is not None:
+                    await connection.execute(f'DELETE FROM {self._search_state} WHERE entry_id = $1', item.entry_id)
+                    await self._insert_search_states(connection, item.statements)
                     written += 1
         return written
 
@@ -703,6 +760,11 @@ class PostgresConversationStore(ConversationStore):
             indexed_live, total_live, searchable_live, sum_doc_len = await self._fetch_index_stats(
                 connection, cte_sql, cte_args, run_id
             )
+            surviving_state, extra_searchable, extra_doc_len = await self._fetch_live_state(
+                connection, cte_sql, cte_args, scope=scope, conversation_id=conversation_id, run_id=run_id
+            )
+            searchable_live += extra_searchable
+            sum_doc_len += extra_doc_len
             if not query_terms or searchable_live == 0:
                 return IndexedSearchResult(
                     candidates=[],
@@ -713,28 +775,98 @@ class PostgresConversationStore(ConversationStore):
                 )
             term_dfs = await self._fetch_term_dfs(connection, cte_sql, cte_args, run_id, term_tsqueries)
             weighted_terms = idf_weights(term_tsqueries, term_dfs, searchable_live)
-            if term_tsqueries and not weighted_terms:
-                return IndexedSearchResult(
-                    candidates=[],
-                    indexed_live=indexed_live,
-                    total_live=total_live,
-                    searchable_live=searchable_live,
-                    sum_doc_len=sum_doc_len,
+            rows: Sequence[Sequence[object]] = (
+                ()
+                if term_tsqueries and not weighted_terms
+                else await self._fetch_index_candidates(
+                    connection, cte_sql, cte_args, query_terms, run_id, weighted_terms
                 )
-            rows = await self._fetch_index_candidates(
-                connection, cte_sql, cte_args, query_terms, run_id, weighted_terms
             )
         truncated = len(rows) > MAX_INDEX_CANDIDATES
         rows = rows[:MAX_INDEX_CANDIDATES]
+        base_candidates = [
+            IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows
+        ]
+        base_term_dfs = dict(zip(query_terms, term_dfs, strict=True)) if term_tsqueries else None
+        candidates, merged_term_dfs = merge_state_into_search_result(
+            base_candidates,
+            query_terms=query_terms,
+            surviving_state=surviving_state,
+            base_term_dfs=base_term_dfs,
+        )
         return IndexedSearchResult(
-            candidates=[IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows],
+            candidates=candidates,
             indexed_live=indexed_live,
             total_live=total_live,
             searchable_live=searchable_live,
             sum_doc_len=sum_doc_len,
-            term_dfs=dict(zip(query_terms, term_dfs, strict=True)) if term_tsqueries else None,
+            term_dfs=merged_term_dfs,
             candidates_truncated=truncated,
         )
+
+    async def _fetch_live_state(
+        self,
+        connection: PostgresConnection,
+        cte_sql: str,
+        cte_args: Sequence[object],
+        *,
+        scope: str | None,
+        conversation_id: str | None,
+        run_id: str | None,
+    ) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
+        v_pos = len(cte_args) + 1
+        raw_rows = await connection.fetch(
+            f'{cte_sql} '
+            'SELECT st.entry_id, st.ordinal, st.record_id, st.state_kind, st.state_key, '
+            'st.on_change, st.withdrawn, st.doc_len, st.tokens, s.doc_len, s.tokens, s.run_id '
+            f'FROM {self._search_state} st '
+            f'JOIN {self._search_entries} s ON s.entry_id = st.entry_id '
+            'JOIN live ON live.id = st.entry_id '
+            f'WHERE s.version = ${v_pos}',
+            *cte_args,
+            SEARCH_INDEX_VERSION,
+        )
+        if not raw_rows:
+            return {}, 0, 0
+        state_rows = [
+            LiveStateRow(
+                entry_id=str(r[0]),
+                ordinal=_as_int(r[1]),
+                record_id=str(r[2]),
+                state_kind=str(r[3]),
+                state_key=str(r[4]),
+                on_change='rewrite' if str(r[5]) == 'rewrite' else 'append',
+                withdrawn=bool(r[6]),
+                doc_len=_as_int(r[7]),
+                tokens=str(r[8]),
+                base_doc_len=_as_int(r[9]),
+                base_tokens=str(r[10]),
+                run_id=None if r[11] is None else str(r[11]),
+            )
+            for r in raw_rows
+        ]
+        entry_ids = list(dict.fromkeys(row.entry_id for row in state_rows))
+        owner_args: list[object] = [entry_ids]
+        filters: list[str] = []
+        if scope is not None:
+            owner_args.append(scope)
+            filters.append(f'r.scope = ${len(owner_args)}')
+        if conversation_id is not None:
+            owner_args.append(conversation_id)
+            filters.append(f'r.conversation_id = ${len(owner_args)}')
+        where = f' WHERE {" AND ".join(filters)}' if filters else ''
+        owner_rows = await connection.fetch(
+            'WITH RECURSIVE down (target_id, id, depth) AS ('
+            f'SELECT id, id, 0 FROM {self._entries} WHERE id = ANY($1::text[]) '
+            'UNION ALL '
+            f'SELECT d.target_id, e.id, d.depth + 1 FROM {self._entries} e JOIN down d ON e.parent_id = d.id) '
+            'SELECT d.target_id, r.conversation_id, d.depth '
+            f'FROM down d JOIN {self._records} r ON r.head_id = d.id{where} '
+            'ORDER BY r.updated_at DESC, r.conversation_id DESC',
+            *owner_args,
+        )
+        entry_owners = [(str(tid), str(cid), _as_int(depth)) for tid, cid, depth in owner_rows]
+        return resolve_live_state_rows(state_rows, entry_owners, run_id=run_id)
 
     async def _fetch_index_stats(
         self,

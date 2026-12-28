@@ -46,7 +46,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
 _Loaded = list[tuple[str, list[ModelMessage], int]]
 """`(conversation_id, messages, first_index)` of each conversation's own searchable messages, oldest first."""
 
-ConversationScopeFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], str | Awaitable[str]]
+_ConversationScopeResolver: TypeAlias = Callable[[RunContext[AgentDepsT]], str | Awaitable[str]]
 """Resolves the `ConversationStore` scope for one run from its `RunContext`."""
 
 _MAX_STAGE2_CONVERSATIONS = 50
@@ -161,7 +161,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         self,
         store: ConversationStore,
         *,
-        conversation_scope: str | None | ConversationScopeFunc[AgentDepsT],
+        conversation_scope: str | None | _ConversationScopeResolver[AgentDepsT],
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
     ) -> None:
         """Search the conversations in `store` that belong to one owner, or to every owner.
@@ -179,7 +179,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         if max_scanned_messages < 1:
             raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
         self._store = store
-        self._conversation_scope: str | None | ConversationScopeFunc[AgentDepsT] = conversation_scope
+        self._conversation_scope: str | None | _ConversationScopeResolver[AgentDepsT] = conversation_scope
         self._max_scanned_messages = max_scanned_messages
         # Shared one-element flag so `for_run()` shallow copies still warn only once per source.
         self._partial_index_warned: list[bool] = [False]
@@ -245,16 +245,19 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         result = await indexed_store._query_search_index(  # pyright: ignore[reportPrivateUsage]
             q_terms, scope=scope, conversation_id=conversation_id, run_id=run_id
         )
-        if (result.total_live is None or result.indexed_live < result.total_live) and not self._partial_index_warned[0]:
-            self._partial_index_warned[0] = True
-            total_desc = 'all' if result.total_live is None else str(result.total_live)
-            warnings.warn(
-                f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
-                'call `await store.reindex_search()` to backfill unindexed entries '
-                '(entries with corrupt or missing media cannot be backfilled).',
-                UserWarning,
-                stacklevel=2,
-            )
+        if result.total_live is None or result.indexed_live < result.total_live:
+            if not self._partial_index_warned[0]:
+                self._partial_index_warned[0] = True
+                total_desc = 'all' if result.total_live is None else str(result.total_live)
+                warnings.warn(
+                    f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
+                    'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries '
+                    '(entries with corrupt or missing media cannot be backfilled).',
+                    UserWarning,
+                    stacklevel=2,
+                )
+            loaded, stopped_early = await self._load(scope, conversation_id, run_id)
+            return await anyio.to_thread.run_sync(self._rank, query, loaded, stopped_early, limit, context_lines)
         total_messages = None if result.candidates_truncated else result.total_live
         if limit == 0 or not result.candidates:
             return HistoryMatches((), searched_messages=result.indexed_live, total_messages=total_messages)
@@ -377,7 +380,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         max_stage2: int,
     ) -> tuple[HistoryMatch | None, bool]:
         hit_cap = False
-        for conv_id in owner_ids:
+        # Match the scan path's Forks rule: each shared entry belongs only to the newest in-scope conversation holding it.
+        for conv_id in owner_ids[:1]:
             if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
                 hit_cap = True
                 continue

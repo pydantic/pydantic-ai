@@ -316,7 +316,11 @@ async def test_indexed_save_search_scoping_and_forks(indexed_fixture: _IndexedFi
     assert run_hits[0].first_index == 0
     assert run_hits.searched_messages == run_hits.total_messages == 2
 
-    # Missing run_id returns empty with exact total when fully indexed.
+    # Multi-term query with run_id exercises per-term DF run filtering.
+    run_multi = await ada_source.search(
+        'pelican postgres_cluster', conversation_id=None, run_id='r1', limit=10, context_lines=0
+    )
+    assert len(run_multi) == 1 and run_multi[0].run_id == 'r1'
     missing_run = await ada_source.search(
         'pelican', conversation_id=None, run_id='no-such-run', limit=10, context_lines=0
     )
@@ -478,8 +482,9 @@ async def test_indexed_state_part_rewrite_and_fork_supersession(indexed_fixture:
     ]
     await _save(store, 'only-self', only_self, scope='ada')
 
-    # 2. Fork supersession: older fork keeps 'original_fork_plan', newer fork rewrites it to 'updated_fork_plan'
-    # and ALSO has an adjacent matching message so a `context_lines=1` window in fork_new covers the rewritten entry.
+    # 2. Fork parity: older fork keeps 'original_fork_plan', newer fork rewrites it to 'updated_fork_plan'.
+    # Under `scope='all'` (matching the scan path's Forks rule), the shared entry belongs to the newest fork
+    # where it was rewritten, so it is excluded under `scope='all'` — and still found under `conversation_id='fork-old'`.
     base_messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
@@ -504,23 +509,115 @@ async def test_indexed_state_part_rewrite_and_fork_supersession(indexed_fixture:
     )
     await store.save(fork_new, scope='ada')
 
-    source = ConversationStoreHistorySource(store, conversation_scope='ada')
-    assert await source.search('stale_single_secret', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
-    assert await source.search('vanished_token', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    # 3. Superseded `StatePart` words must NOT distort BM25 rank order or leak via tie-breaking.
+    ts = datetime(2026, 8, 4, tzinfo=UTC)
+    await _save(store, 'rank-a', _turn('rank_alpha filler', 'ok', timestamp=ts), scope='ada')
+    await _save(store, 'rank-b', _turn('rank_beta filler', 'ok', timestamp=ts), scope='ada')
+    await _save(store, 'rank-b-extra', _turn('rank_beta extra', 'ok', timestamp=ts), scope='ada')
+    indexed_source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    scan_source = ConversationStoreHistorySource(indexed_fixture.unindexed_store, conversation_scope='ada')
 
-    # Must skip fork_new (where StatePart was rewritten) and fall back to fork-old (where it is still live)!
-    survived = await source.search('original_fork_plan', conversation_id=None, run_id=None, limit=5, context_lines=0)
-    assert [m.conversation_id for m in survived] == ['fork-old']
-
-    # Even when fork_new matches an adjacent message with `context_lines=2` covering the rewritten entry,
-    # the older fork's still-live copy of `original_fork_plan` must not be suppressed.
-    combined = await source.search(
-        'adjacent_cue original_fork_plan', conversation_id=None, run_id=None, limit=5, context_lines=2
+    # Save a superseded StatePart stuffed with `rank_alpha`: if its stale words counted toward DF,
+    # `rank_alpha` would stop being rarer than `rank_beta` and `rank-a` would lose #1.
+    await _save(
+        store,
+        'rank-superseded',
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart('neutral'),
+                    StatePart(
+                        key='secret_rank',
+                        content='rank_alpha rank_alpha rank_alpha',
+                        source=UserSource(),
+                        on_change='rewrite',
+                    ),
+                ],
+                timestamp=ts,
+            ),
+            ModelRequest(
+                parts=[StatePart(key='secret_rank', content='cleaned_out', source=UserSource(), on_change='rewrite')],
+                timestamp=ts,
+            ),
+            ModelResponse(parts=[TextPart('ok')], timestamp=ts),
+        ],
+        scope='ada',
     )
-    assert {m.conversation_id for m in combined} == {fork_new.conversation_id, 'fork-old'}
 
-    updated = await source.search('updated_fork_plan', conversation_id=None, run_id=None, limit=5, context_lines=0)
-    assert [m.conversation_id for m in updated] == [fork_new.conversation_id]
+    for query in (
+        'stale_single_secret',
+        'vanished_token',
+        'fresh_single_plan',
+        'original_fork_plan',
+        'updated_fork_plan',
+        'cleaned_out',
+    ):
+        idx_hits = await indexed_source.search(query, conversation_id=None, run_id=None, limit=5, context_lines=0)
+        scn_hits = await scan_source.search(query, conversation_id=None, run_id=None, limit=5, context_lines=0)
+        assert [m.conversation_id for m in idx_hits] == [m.conversation_id for m in scn_hits]
+
+    # Strict rank-order check: `rank-a` (live df=1) MUST outrank `rank-b` / `rank-b-extra` (live df=2) in BOTH paths,
+    # proving superseded `rank_alpha` in `rank-superseded` never inflated DF or leaked into ranking.
+    idx_ranked = await indexed_source.search(
+        'rank_alpha rank_beta', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    scn_ranked = await scan_source.search(
+        'rank_alpha rank_beta', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert idx_ranked[0].conversation_id == 'rank-a'
+    assert scn_ranked[0].conversation_id == 'rank-a'
+    assert {m.conversation_id for m in idx_ranked} == {m.conversation_id for m in scn_ranked}
+
+    assert (
+        await indexed_source.search('stale_single_secret', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    assert (
+        await indexed_source.search('vanished_token', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    )
+    assert (
+        await indexed_source.search('original_fork_plan', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    # Searching `fork-old` specifically still finds its live `original_fork_plan` (matching scan).
+    in_old_fork = await indexed_source.search(
+        'original_fork_plan', conversation_id='fork-old', run_id=None, limit=5, context_lines=0
+    )
+    assert [m.conversation_id for m in in_old_fork] == ['fork-old']
+    # Withdrawn state part replaces an earlier rewrite statement.
+    await _save(
+        store,
+        'withdrawn-chat',
+        [
+            ModelRequest(
+                parts=[StatePart(key='ephemeral', content='ephemeral_lemur', source=UserSource(), on_change='rewrite')],
+                run_id='r-keep',
+            ),
+            ModelRequest(
+                parts=[StatePart(key='ephemeral', content='', source=UserSource(), on_change='rewrite', withdrawn=True)]
+            ),
+            ModelResponse(parts=[TextPart('done')]),
+        ],
+        scope='ada',
+    )
+    assert (
+        await indexed_source.search('ephemeral_lemur', conversation_id=None, run_id='r-keep', limit=5, context_lines=0)
+        == []
+    )
+    # State-only query and multi-term query hitting a surviving StatePart (plus scope=None with StatePart rows).
+    only_state = await indexed_source.search('cleaned_out', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in only_state] == ['rank-superseded']
+    multi_state = await indexed_source.search(
+        'cleaned_out rank_beta', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert 'rank-superseded' in {m.conversation_id for m in multi_state}
+    all_scope_state = ConversationStoreHistorySource(store, conversation_scope=None)
+    assert [
+        m.conversation_id
+        for m in await all_scope_state.search(
+            'cleaned_out', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+    ] == ['rank-superseded']
 
 
 async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
@@ -540,17 +637,17 @@ async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
     await _save(store, 'fresh', _turn('fresh_lynx', 'ok', run_id='r-fresh'), scope='ada')
     source = ConversationStoreHistorySource(store, conversation_scope='ada')
 
-    # First search on a partially indexed store emits one UserWarning naming `reindex_search()`.
+    # First search on a partially indexed store emits one UserWarning and falls back to the scan path so unindexed
+    # history (like `legacy-big`) stays searchable until `reindex_search()` runs.
     with pytest.warns(UserWarning, match=r'reindex_search\(\)'):
-        partial = await source.search('fresh_lynx', conversation_id=None, run_id=None, limit=5, context_lines=0)
-    assert partial.searched_messages == 2
-    assert partial.total_messages == 214
-    assert [m.conversation_id for m in partial] == ['fresh']
+        partial = await source.search('legacy_mammoth', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in partial] == ['legacy-big']
+    assert partial.searched_messages == partial.total_messages == 214
 
-    # Second search on the same source does not warn again; with run_id, total_messages is None.
+    # Second search on the same source does not warn again and still falls back cleanly for `run_id`.
     partial_run = await source.search('fresh_lynx', conversation_id=None, run_id='r-fresh', limit=5, context_lines=0)
+    assert [m.conversation_id for m in partial_run] == ['fresh']
     assert partial_run.searched_messages == 2
-    assert partial_run.total_messages is None
 
     # Backfill everything via reindex_search(); verify pagination (>200 rows) and idempotency.
     backfilled = await store.reindex_search()
@@ -561,10 +658,29 @@ async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
     assert [m.conversation_id for m in full] == ['legacy-big']
     assert full.searched_messages == full.total_messages == 214
 
-    # Stale index version rows are refreshed by reindex_search().
+    # Stale index version rows are refreshed by reindex_search() (including any StatePart rows).
+    await _save(
+        unindexed,
+        'legacy-state',
+        [
+            ModelRequest(
+                parts=[StatePart(key='k', content='backfilled_state_term', source=UserSource(), on_change='rewrite')]
+            ),
+            ModelResponse(parts=[TextPart('ok')]),
+        ],
+        scope='ada',
+    )
+    assert await store.reindex_search() == 2
+    assert [
+        m.conversation_id
+        for m in await source.search(
+            'backfilled_state_term', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+    ] == ['legacy-state']
+
     await indexed_fixture.mark_version_stale()
     refreshed = await store.reindex_search()
-    assert refreshed == 214
+    assert refreshed == 216
 
     # Racing delete during reindex_search(): deleting an externalized entry while MediaStore restores it must not resurrect it or fail.
     [e1, _] = await _save(unindexed, 'race-chat', _turn('racing_otter ' + ('r' * 70_000), 'ok'), scope='ada')
@@ -592,9 +708,12 @@ async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
     assert await store.reindex_search() == 1
     # Re-running when only the unreadable entry remains skips the empty batch cleanly and returns 0.
     assert await store.reindex_search() == 0
+    # The valid conversation was indexed despite the corrupt sibling and is searchable under its own conversation_id.
     assert [
         m.conversation_id
-        for m in await source.search('still_valid_ibis', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        for m in await source.search(
+            'still_valid_ibis', conversation_id='good-chat', run_id=None, limit=5, context_lines=0
+        )
     ] == ['good-chat']
 
 
@@ -788,31 +907,19 @@ async def test_indexed_candidate_and_stage2_caps(
     stage2_scaled = await source.search('common_term', conversation_id=None, run_id=None, limit=10, context_lines=0)
     assert len(stage2_scaled) == 5
     assert stage2_scaled.total_messages == stage2_scaled.searched_messages
-    # When limit=2 and first 2 loaded conversations contain rewritten-away hits, Stage 2 caps at 2 loaded conversations
-    # and reports total_messages=None.
-    await _save(
-        store,
-        'rewritten-a',
-        [
-            ModelRequest(
-                parts=[StatePart(key='k', content='ghost_cap_term', source=UserSource(), on_change='rewrite')]
-            ),
-            ModelRequest(parts=[StatePart(key='k', content='clean_a', source=UserSource(), on_change='rewrite')]),
-        ],
-        scope='ada',
-    )
-    await _save(
-        store,
-        'rewritten-b',
-        [
-            ModelRequest(
-                parts=[StatePart(key='k', content='ghost_cap_term', source=UserSource(), on_change='rewrite')]
-            ),
-            ModelRequest(parts=[StatePart(key='k', content='clean_b', source=UserSource(), on_change='rewrite')]),
-        ],
-        scope='ada',
-    )
+    # When limit=2 and first 2 loaded conversations contain entries deleted between Stage 1 and Stage 2,
+    # Stage 2 caps at 2 loaded conversations and reports total_messages=None.
+    await _save(store, 'vanished-a', _turn('ghost_cap_term live_a', 'ok'), scope='ada')
+    await _save(store, 'vanished-b', _turn('ghost_cap_term live_b', 'ok'), scope='ada')
     await _save(store, 'real-c', _turn('ghost_cap_term live_c', 'ok'), scope='ada')
+
+    async def drop_vanished(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:
+        loaded_ids.append(conversation_id)
+        if conversation_id.startswith('vanished-'):
+            return None
+        return await real_load(conversation_id, scope=scope)
+
+    monkeypatch.setattr(store, 'load_entries', drop_vanished)
     loaded_ids.clear()
     ghost_capped = await source.search('ghost_cap_term', conversation_id=None, run_id=None, limit=2, context_lines=0)
     assert len(loaded_ids) == 2

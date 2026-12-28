@@ -10,8 +10,9 @@ import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
+from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
 
 SEARCH_INDEX_VERSION = 1
@@ -33,6 +34,24 @@ class IndexedEntryCandidate:
 
     entry_id: str
     tokens: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class LiveStateRow:
+    """One stored `StatePart` statement belonging to a live in-scope entry."""
+
+    entry_id: str
+    ordinal: int
+    record_id: str
+    state_kind: str
+    state_key: str
+    on_change: Literal['append', 'rewrite']
+    withdrawn: bool
+    doc_len: int
+    tokens: str
+    base_doc_len: int
+    base_tokens: str
+    run_id: str | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -122,6 +141,122 @@ def idf_weights(keys: Sequence[str], term_dfs: Sequence[int], searchable_live: i
             n = max(searchable_live, df)
             weighted.append((key, math.log((n - df + 0.5) / (df + 0.5) + 1.0)))
     return weighted
+
+
+def _replaced_records_by_conversation(
+    conv_entries: Mapping[str, list[tuple[int, str]]],
+    by_entry: Mapping[str, list[LiveStateRow]],
+) -> dict[str, set[str]]:
+    replaced_by_conv: dict[str, set[str]] = {}
+    for conv_id, positioned in conv_entries.items():
+        # Larger `depth` means closer to the root (older in history); sort oldest first, then by part ordinal.
+        records = [
+            StatementRecord(
+                key=(row.state_kind, row.state_key),
+                on_change=row.on_change,
+                withdrawn=row.withdrawn,
+                record_id=row.record_id,
+            )
+            for _, eid in sorted(positioned, key=lambda item: -item[0])
+            for row in sorted(by_entry.get(eid, ()), key=lambda r: r.ordinal)
+        ]
+        replaced_by_conv[conv_id] = rewritten_record_ids(records)
+    return replaced_by_conv
+
+
+def _group_state_owners(
+    state_rows: Sequence[LiveStateRow],
+    entry_owners: Sequence[tuple[str, str, int]],
+) -> tuple[dict[str, str], dict[str, list[tuple[int, str]]], dict[str, list[LiveStateRow]]]:
+    canonical_owner: dict[str, str] = {}
+    conv_entries: dict[str, list[tuple[int, str]]] = {}
+    for entry_id, conv_id, depth in entry_owners:
+        canonical_owner.setdefault(entry_id, conv_id)
+        conv_entries.setdefault(conv_id, []).append((depth, entry_id))
+    by_entry: dict[str, list[LiveStateRow]] = {}
+    for row in state_rows:
+        by_entry.setdefault(row.entry_id, []).append(row)
+    return canonical_owner, conv_entries, by_entry
+
+
+def resolve_live_state_rows(
+    state_rows: Sequence[LiveStateRow],
+    entry_owners: Sequence[tuple[str, str, int]],
+    *,
+    run_id: str | None,
+) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
+    """Resolve which `StatePart` rows survive `on_change='rewrite'` in each entry's canonical owner conversation.
+
+    `entry_owners` lists `(entry_id, conversation_id, depth_from_head)` ordered newest conversation first.
+    Returns `(surviving_by_entry, extra_searchable_live, extra_sum_doc_len)` where `surviving_by_entry` maps each
+    in-scope `entry_id` with surviving state text to `(base_doc_len, base_tokens, state_doc_len, state_tokens)`.
+    """
+    canonical_owner, conv_entries, by_entry = _group_state_owners(state_rows, entry_owners)
+    replaced_by_conv = _replaced_records_by_conversation(conv_entries, by_entry)
+    surviving: dict[str, tuple[int, str, int, str]] = {}
+    extra_searchable = 0
+    extra_doc_len = 0
+    for entry_id, rows in by_entry.items():
+        owner = canonical_owner.get(entry_id)
+        if owner is None or (run_id is not None and rows[0].run_id != run_id):
+            continue
+        replaced = replaced_by_conv[owner]
+        kept = [
+            row for row in sorted(rows, key=lambda r: r.ordinal) if row.record_id not in replaced and row.doc_len > 0
+        ]
+        if not kept:
+            continue
+        kept_len = sum(row.doc_len for row in kept)
+        base_doc_len = rows[0].base_doc_len
+        extra_searchable += int(base_doc_len == 0)
+        extra_doc_len += kept_len
+        surviving[entry_id] = (base_doc_len, rows[0].base_tokens, kept_len, ' '.join(row.tokens for row in kept))
+    return surviving, extra_searchable, extra_doc_len
+
+
+def _merge_state_term_dfs(
+    base_term_dfs: Mapping[str, int] | None,
+    surviving_state: Mapping[str, tuple[int, str, int, str]],
+    term_set: set[str],
+) -> dict[str, int] | None:
+    if base_term_dfs is None:
+        return None
+    merged = dict(base_term_dfs)
+    for _, base_tokens, _, state_tokens in surviving_state.values():
+        base_set: set[str] = set(base_tokens.split())
+        for term in (set(state_tokens.split()) & term_set) - base_set:
+            merged[term] = merged.get(term, 0) + 1
+    return merged
+
+
+def merge_state_into_search_result(
+    candidates: list[IndexedEntryCandidate],
+    *,
+    query_terms: Sequence[str],
+    surviving_state: Mapping[str, tuple[int, str, int, str]],
+    base_term_dfs: Mapping[str, int] | None,
+) -> tuple[list[IndexedEntryCandidate], dict[str, int] | None]:
+    """Merge surviving `StatePart` tokens into Stage-1 candidates and full-corpus `term_dfs`."""
+    if not surviving_state:
+        return candidates, dict(base_term_dfs) if base_term_dfs is not None else None
+    term_set = set(query_terms)
+    merged_dfs = _merge_state_term_dfs(base_term_dfs, surviving_state, term_set)
+    seen_ids = {cand.entry_id for cand in candidates}
+    merged_candidates = [
+        IndexedEntryCandidate(
+            entry_id=cand.entry_id,
+            tokens=f'{cand.tokens} {extra[3]}'.strip()
+            if (extra := surviving_state.get(cand.entry_id))
+            else cand.tokens,
+        )
+        for cand in candidates
+    ]
+    for entry_id, (_, base_tokens, _, state_tokens) in surviving_state.items():
+        if entry_id not in seen_ids and (set(state_tokens.split()) & term_set):
+            merged_candidates.append(
+                IndexedEntryCandidate(entry_id=entry_id, tokens=f'{base_tokens} {state_tokens}'.strip())
+            )
+    return merged_candidates, merged_dfs
 
 
 def rank_indexed_candidates(
