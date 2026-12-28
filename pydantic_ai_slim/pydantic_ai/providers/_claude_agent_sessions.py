@@ -769,10 +769,8 @@ class _Session:
         drop_unpaired_native_tool_calls(history)
         frames = [
             frame
-            for message in history
-            for frame in replay_blocks(
-                message['role'], cast(list[dict[str, JsonValue]], message['content']), _TOOL_PREFIX
-            )
+            for message in map(_Message.model_validate, history)
+            for frame in replay_blocks(message.role, message.content, _TOOL_PREFIX)
         ]
         for index, (role, blocks) in enumerate(frames):
             frame = _frame(role, blocks)
