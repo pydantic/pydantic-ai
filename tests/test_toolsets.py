@@ -3559,3 +3559,20 @@ async def test_dynamic_toolset_delegates_get_tool_for_tool_def():
     tool = await resolved.get_tool_for_tool_def(tool_def, ctx)
     assert rebuilt == ['echo']
     assert await resolved.call_tool('echo', {'text': 'hi'}, ctx, tool) == 'hi'
+
+
+@pytest.mark.parametrize('timeout', [0, -1.5])
+def test_function_toolset_rejects_non_positive_timeout(timeout: float):
+    with pytest.raises(UserError, match=re.escape(f'timeout must be > 0, got {timeout}')):
+        FunctionToolset(timeout=timeout)
+
+
+def test_function_toolset_rejects_negative_max_retries():
+    with pytest.raises(UserError, match=re.escape('max_retries must be >= 0, got -1')):
+        FunctionToolset(max_retries=-1)
+
+
+@pytest.mark.parametrize(('timeout', 'max_retries'), [(None, None), (0.5, 0), (5, 2)])
+def test_function_toolset_accepts_valid_limits(timeout: float | None, max_retries: int | None):
+    toolset = FunctionToolset(timeout=timeout, max_retries=max_retries)
+    assert (toolset.timeout, toolset.max_retries) == (timeout, max_retries)
