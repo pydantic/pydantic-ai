@@ -130,6 +130,7 @@ from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWork
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from pydantic_ai_pax.ui import telemetry
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
@@ -2855,7 +2856,6 @@ class TestAgent37:
 
         OTel's header capture variable adds a second attribute for the header, its name spelled with underscores.
         """
-        from pydantic_ai_pax.ui import telemetry
         from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
 
         save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
