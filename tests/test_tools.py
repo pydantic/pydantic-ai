@@ -615,6 +615,102 @@ def test_docstring_auto_field_line_keeps_other_styles(tool: Callable[..., str], 
     assert Tool(tool).tool_def != Tool(tool, docstring_format='sphinx').tool_def
 
 
+def test_docstring_auto_nested_field_line_keeps_google_descriptions():
+    """Not a VCR test: style inference runs locally, and a replayed recording would not catch a lost description."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            q: A query, written like
+                :param name: description
+        """
+        return q
+
+    agent = Agent(FunctionModel(get_json_schema))
+    agent.tool_plain(require_parameter_descriptions=True)(tool)
+
+    result = agent.run_sync('Hello')
+    json_schema = json.loads(result.output)
+    assert json_schema['description'] == 'Search.'
+    assert json_schema['parameters_json_schema'] == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'q': {'description': 'A query, written like\n:param name: description', 'type': 'string'},
+            },
+            'required': ['q'],
+            'type': 'object',
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'docstring,style,other',
+    [
+        # A field line nested in an example doesn't decide the style.
+        ('S.\n\nArgs:\n    q: A query.\n\nReturns:\n    Text like\n        :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nParameters\n----------\nq : str\n    Like\n        :param name: d\n', 'numpy', 'sphinx'),
+        ('S.\n\n\tArgs:\n\t\tq: Like\n\t\t\t:param name: d\n\t', 'google', 'sphinx'),
+        ('S.\n\n    Args:\n\tq: Like\n\t    :param name: d\n    ', 'google', 'sphinx'),
+        ('S.\n\nArgs:\n    q: A query.\n\n        .. code-block::\n\n            :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d\n', 'google', 'sphinx'),
+        ('S.\n\nExample:\n    :param name: d', 'google', 'sphinx'),
+        ('S.\n\nNote:\n    Write\n        :param name: d', 'google', 'sphinx'),
+        ('Args:\n        q: Like\n            :param name: d', 'google', 'sphinx'),
+        ('S.\n\nExamples:\n    :param q: d\n', 'google', 'sphinx'),
+        (
+            'S.\n\nArgs:\n    q: A query.\n\nRaises:\n\n    :raises ValueError: d\n',
+            'google',
+            'sphinx',
+        ),
+        ('S.\n\nArgs:\n    q: Like\n\n        Args:\n            :param name: d\n', 'google', 'sphinx'),
+        # A field line directly under any other Google section header keeps the field's text.
+        ('S.\n\nArgs:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nKeyword Args:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nOther Parameters:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nReturns:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nYields:\n    :returns: d\n', 'sphinx', 'google'),
+        ('S.\n\nReceives:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nRaises:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nExceptions:\n    :raises ValueError: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarns:\n    :raises UserWarning: d\n', 'sphinx', 'google'),
+        ('S.\n\nWarnings:\n    :param q: d\n', 'sphinx', 'google'),
+        ('S.\n\nAttributes:\n    :ivar q: d\n', 'sphinx', 'google'),
+        # Field lines at the docstring's base indentation.
+        ('S.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        ('S.\n\n\t:param q: d', 'sphinx', 'google'),
+        ('\n    :param q: d', 'sphinx', 'google'),
+        ('S.\n\n    Args:\n        q: G.\n\n    :param q: d\n    ', 'sphinx', 'google'),
+        # With no section header and nothing else to set the base indentation, the last line is at it.
+        ('S. Write\n\n        :param q: d', 'sphinx', 'google'),
+    ],
+)
+def test_docstring_auto_field_line_indentation(docstring: str, style: DocstringFormat, other: DocstringFormat):
+    """Not a VCR test: the claim is which local parser runs, which no provider response can show."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        return q
+
+    tool.__doc__ = docstring
+    assert Tool(tool).tool_def == Tool(tool, docstring_format=style).tool_def
+    assert Tool(tool).tool_def != Tool(tool, docstring_format=other).tool_def
+
+
+def test_docstring_auto_field_under_header_keeps_its_text():
+    """Not a VCR test: the claim is the tool description built locally, before any provider request."""
+
+    def tool(q: str) -> str:  # pragma: no cover
+        """Search.
+
+        Args:
+            :param q: The query.
+        """
+        return q
+
+    assert Tool(tool).description == snapshot('Search.\n\nArgs:\n    :param q: The query.')
+
+
 def numpy_style_docstring(*, foo: int, bar: str) -> str:  # pragma: no cover
     """Numpy style docstring.
 
@@ -6325,16 +6421,42 @@ class _UnionSelfItem(BaseModel):
         raise NotImplementedError  # pragma: no cover
 
 
+class _AnnotatedBareSelfItem(BaseModel):
+    def find(self) -> Annotated[Self, Field(description='x')]:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _BareSelfOrNoneItem(BaseModel):
+    def find(self) -> Self | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+class _ToolReturnAnnotatedSelfItem(BaseModel):
+    def find(self) -> ToolReturn[Annotated[Self, Field(description='x')]]:
+        raise NotImplementedError  # pragma: no cover
+
+
 @pytest.mark.parametrize(
     'method, expected_annotation',
     [
+        pytest.param(
+            _AnnotatedBareSelfItem().find,
+            Annotated[_AnnotatedBareSelfItem, Field(description='x')],
+            id='annotated-no-tool-return',
+        ),
+        pytest.param(_BareSelfOrNoneItem().find, _BareSelfOrNoneItem | None, id='union-no-tool-return'),
+        pytest.param(
+            _ToolReturnAnnotatedSelfItem().find,
+            Annotated[_ToolReturnAnnotatedSelfItem, Field(description='x')],
+            id='annotated-inside-tool-return',
+        ),
         pytest.param(_BareSelfItem().find, _BareSelfItem, id='bare'),
         pytest.param(_AnnotatedSelfItem().find, _AnnotatedSelfItem, id='annotated'),
         pytest.param(_UnionSelfItem().find, _UnionSelfItem | None, id='union'),
     ],
 )
-def test_return_schema_tool_return_self(method: Callable[[], object], expected_annotation: object):
-    """`ToolReturn[Self]` is described as the class the method is bound to.
+def test_return_schema_nested_self(method: Callable[[], object], expected_annotation: object):
+    """A `Self` behind `Annotated`, a union or `ToolReturn` is described as the class the method is bound to.
 
     Not a VCR test: the return schema is built from the annotation before any model request.
     """

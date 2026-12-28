@@ -343,6 +343,76 @@ async def test_span_tree_add_spans_places_reparented_span_in_start_order():
     assert [node.name for node in tree.roots[0].children] == snapshot(['p', 'moved', 'later'])
 
 
+async def test_span_tree_add_spans_removes_span_from_old_parent():
+    tree = SpanTree()
+    child = _span('c', 3, 1)
+    tree.add_spans([_span('p', 1, None), _span('q', 2, None), child])
+    child.parent_span_id = 2
+    tree.add_spans([child])
+    p, q = tree.roots
+
+    assert [node.name for node in p.children] == snapshot([])
+    assert [node.name for node in q.children] == snapshot(['c'])
+    assert child.parent is q
+
+
+async def test_span_tree_add_spans_removes_re_added_span_from_old_parent():
+    """The same trace and span id, added again as a new node under another parent."""
+    tree = SpanTree()
+    tree.add_spans([_span('p', 1, None), _span('q', 2, None), _span('c', 3, 1)])
+    tree.add_spans([_span('c', 3, 2)])
+    p, q = tree.roots
+
+    assert not p.any_descendant({'name_equals': 'c'})
+    assert [node.name for node in q.descendants] == snapshot(['c'])
+
+
+async def test_span_tree_add_spans_root_gains_then_loses_parent():
+    tree = SpanTree()
+    child = _span('c', 2, None)
+    tree.add_spans([_span('p', 1, None), child])
+    child.parent_span_id = 1
+    tree.add_spans([child])
+    assert [node.name for node in tree.roots] == snapshot(['p'])
+
+    child.parent_span_id = None
+    tree.add_spans([child])
+    assert [node.name for node in tree.roots] == snapshot(['p', 'c'])
+    assert tree.roots[0].children == []
+    assert child.parent is None
+
+
+@pytest.mark.parametrize('new_parent_span_id', [None, 99])
+async def test_span_tree_add_spans_child_that_loses_its_parent_becomes_root(new_parent_span_id: int | None):
+    """A span becomes a root both with no parent id and with a parent id that is not in the tree."""
+    tree = SpanTree()
+    child = _span('c', 2, 1)
+    tree.add_spans([_span('p', 1, None), child, _span('grandchild', 3, 2)])
+    child.parent_span_id = new_parent_span_id
+    tree.add_spans([child])
+    p, root_child = tree.roots
+
+    assert p.descendants == []
+    assert root_child is child
+    assert child.ancestors == []
+    assert [node.name for node in child.descendants] == snapshot(['grandchild'])
+
+
+@pytest.mark.parametrize('new_parent_span_id', [None, 99])
+async def test_span_tree_add_spans_clears_link_to_replaced_parent(new_parent_span_id: int | None):
+    """The parent is added again as a new node in the same call in which its child leaves it."""
+    tree = SpanTree()
+    child = _span('c', 2, 1)
+    tree.add_spans([_span('p', 1, None), child])
+    child.parent_span_id = new_parent_span_id
+    tree.add_spans([_span('p', 1, None), child])
+    p, root_child = tree.roots
+
+    assert p.children == []
+    assert root_child is child
+    assert child.parent is None
+
+
 async def test_span_node_matches(span_tree: SpanTree):
     """Test the matches method of SpanNode."""
     root_node = span_tree.roots[0]

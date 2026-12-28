@@ -199,6 +199,30 @@ async def test_failed_pieces_leave_the_target_alone(
 
 
 @pytest.mark.usefixtures('small_pieces')
+@pytest.mark.parametrize('keep', [None, 0, 1000], ids=['removed', 'emptied', 'cut'])
+async def test_lost_piece_leaves_the_target_alone(instance: Instance, workspace: Workspace, keep: int | None) -> None:
+    target = instance.root / 'large.bin'
+    target.write_text('old')
+
+    async def lose_one(command: str) -> httpx2.Response:
+        response = await instance.run(command)
+        if command == instance.pieces[3]:
+            (piece,) = [path async for path in anyio.Path(instance.root).glob('.pydantic-ai-*.tmp/00000003')]
+            if keep is None:
+                await piece.unlink()
+            else:
+                await anyio.to_thread.run_sync(os.truncate, piece, keep)
+        return response
+
+    instance.on_piece = lose_one
+    with pytest.raises(WorkspaceError, match='lost part of the data'):
+        await workspace.write_bytes('large.bin', DATA)
+    assert len(instance.pieces) == PIECES
+    assert target.read_text() == 'old'
+    assert instance.files() == ['large.bin']
+
+
+@pytest.mark.usefixtures('small_pieces')
 @pytest.mark.parametrize('status', [409, 503])
 @pytest.mark.parametrize('refusals', [7, 8])
 async def test_refused_piece_is_sent_again(

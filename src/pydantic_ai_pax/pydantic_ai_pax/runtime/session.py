@@ -1408,7 +1408,9 @@ def _submodule_paths(working_dir: Path) -> list[str]:
             '--get-regexp',
             r'^submodule\..*\.path$',
         ]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=without_api_keys(os.environ)
+        ) as process:
             timer = threading.Timer(10, process.kill)
             timer.start()
             try:

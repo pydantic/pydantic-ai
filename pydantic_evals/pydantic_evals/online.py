@@ -385,7 +385,11 @@ def _select_recorded_inputs(
 
 def _default_call_span_name(func: Callable[..., Any]) -> str:
     """Build a default span name/msg_template following `@logfire.instrument`'s convention."""
-    qualname = getattr(func, '__qualname__', getattr(func, '__name__', repr(func)))
+    qualname = getattr(func, '__qualname__', None)
+    if qualname is None:
+        qualname = getattr(func, '__name__', None)
+    if qualname is None:
+        qualname = repr(func)
     module = inspect.getmodule(func)
     module_name = getattr(module, '__name__', None)
     if module_name:

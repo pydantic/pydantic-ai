@@ -800,3 +800,86 @@ async def test_decorated_callable_step_infers_edge() -> None:
     g.add(g.node(CallableStepFinish), g.edge_from(g.start_node).to(step))
 
     assert await g.build().run() == 7
+
+
+@dataclass
+class UnionFinish(BaseNode[None, None, str]):
+    value: int
+
+    async def run(self, ctx: GraphRunContext[None, None]) -> End[str]:
+        return End(f'finish {self.value}')
+
+
+@dataclass
+class UnionSubFinish(UnionFinish):
+    async def run(self, ctx: GraphRunContext[None, None]) -> End[str]:
+        return End(f'sub finish {self.value}')
+
+
+async def create_union(ctx: StepContext[None, None, int]) -> UnionFinish | UnionSubFinish | End[str]:
+    if ctx.inputs == 0:
+        return End('end')
+    return UnionFinish(ctx.inputs) if ctx.inputs > 0 else UnionSubFinish(ctx.inputs)
+
+
+@pytest.mark.parametrize('wrap', [False, True], ids=['function', 'callable_instance'])
+async def test_union_returning_step_routes_by_returned_type(wrap: bool) -> None:
+    g = GraphBuilder(input_type=int, output_type=object)
+    step: Step[None, None, int, object] = g.step(
+        Decorated(create_union) if wrap else create_union,  # pyright: ignore[reportArgumentType]
+        node_id='create',
+    )
+    g.add(g.node(UnionFinish), g.node(UnionSubFinish), g.edge_from(g.start_node).to(step))
+    graph = g.build()
+
+    assert await graph.run(inputs=1) == 'finish 1'
+    assert await graph.run(inputs=-1) == 'sub finish -1'
+    # Like a step annotated `-> End[str]`, the step's output is the graph's output as is.
+    assert await graph.run(inputs=0) == End('end')
+
+
+async def test_union_step_routes_unlisted_subclass_to_nearest_member() -> None:
+    @dataclass
+    class Unlisted(UnionSubFinish):
+        pass
+
+    async def create(ctx: StepContext[None, None, None]) -> UnionFinish | UnionSubFinish:
+        return Unlisted(1)
+
+    g = GraphBuilder(output_type=str)
+    step = g.step(create)
+    g.add(g.node(UnionFinish), g.node(UnionSubFinish), g.edge_from(g.start_node).to(step))
+
+    async with g.build().iter() as run:
+        node_ids = [task.node_id async for event in run if isinstance(event, list) for task in event]
+    assert node_ids == snapshot(['create', 'decision', 'UnionSubFinish'])
+    assert run.output == 'sub finish 1'
+
+
+async def test_union_step_with_step_node_member() -> None:
+    g = GraphBuilder(output_type=str)
+
+    @g.step
+    async def other(ctx: StepContext[None, None, object]) -> str:
+        return 'other'  # pragma: no cover
+
+    async def create(ctx: StepContext[None, None, None]) -> UnionFinish | Annotated[StepNode[None, None], other]:
+        return UnionFinish(1)
+
+    g.add(
+        g.node(UnionFinish),
+        g.edge_from(g.start_node).to(g.step(create)),
+        g.edge_from(other).to(g.end_node),
+    )
+
+    assert await g.build().run() == 'finish 1'
+
+
+async def test_union_step_returning_none_ends_run_when_end_is_listed_first() -> None:
+    async def create(ctx: StepContext[None, None, None]) -> End[int] | UnionFinish:
+        return None  # pyright: ignore[reportReturnType]
+
+    g = GraphBuilder(output_type=object)
+    g.add(g.node(UnionFinish), g.edge_from(g.start_node).to(g.step(create)))
+
+    assert await g.build().run() is None
