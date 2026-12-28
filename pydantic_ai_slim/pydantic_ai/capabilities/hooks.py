@@ -56,6 +56,7 @@ from .abstract import (
     WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
+    _Hook,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -1013,7 +1014,7 @@ class Hooks(AbstractCapability[AgentDepsT]):
 
     # The has-checks must not mask a subclass's overrides or marked listeners: registered hook
     # functions are this class's own contribution, on top of the base capability surface.
-    def _implements(self, hook: str) -> bool:
+    def _implements(self, hook: _Hook) -> bool:
         return self._overrides(hook, Hooks) or bool(self._get(hook))
 
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:

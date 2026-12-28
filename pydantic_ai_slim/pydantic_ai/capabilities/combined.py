@@ -83,6 +83,7 @@ from .abstract import (
     _compact_history_held,  # pyright: ignore[reportPrivateUsage]
     _held_inside,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
+    _Hook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _OutputHook,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
@@ -317,7 +318,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             return None
         return self._rebound(new_caps, replacements)
 
-    def _implements(self, hook: str) -> bool:
+    def _implements(self, hook: _Hook) -> bool:
         return self._overrides(hook, CombinedCapability) or any(c._implements(hook) for c in self._dispatch)
 
     @property
@@ -934,7 +935,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         raise error
 
     def _implementing(
-        self, hook: str, ctx: RunContext[AgentDepsT], *, reverse: bool = False
+        self, hook: _Hook, ctx: RunContext[AgentDepsT], *, reverse: bool = False
     ) -> Iterator[tuple[AbstractCapability[AgentDepsT], RunContext[AgentDepsT]]]:
         """The capabilities to run `hook` of, each with its own context: the active ones that implement it.
 

@@ -50,6 +50,7 @@ from .abstract import (
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
     _HeldHook,  # pyright: ignore[reportPrivateUsage]
+    _Hook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
@@ -197,7 +198,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def get_description(self) -> CapabilityDescription[AgentDepsT] | None:
         return self.description if self.description is not None else self.wrapped.get_description()
 
-    def _implements(self, hook: str) -> bool:
+    def _implements(self, hook: _Hook) -> bool:
         return self._overrides(hook, WrapperCapability) or self.wrapped._implements(hook)
 
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:

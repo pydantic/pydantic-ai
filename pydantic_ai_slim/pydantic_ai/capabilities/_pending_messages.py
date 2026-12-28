@@ -22,7 +22,11 @@ from pydantic_ai._enqueue import (
 )
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._utils import now_utc
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    CapabilityOrdering,
+    _Hook,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityLoadDeltaPart, EnqueuedMessagesEvent, ModelRequest, ToolAvailabilityDeltaPart
 from pydantic_ai.output import PendingModelResponse
@@ -66,7 +70,7 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
         # Measured against this class, so a subclass that adds its own hooks still warns.
         return self._realtime_uncalled_hooks_overriding(PendingMessageDrainCapability)
 
-    def _implements(self, hook: str) -> bool:
+    def _implements(self, hook: _Hook) -> bool:
         # `_process_history_step` drains the queue ahead of every processor.
         return hook == 'process_history' or super()._implements(hook)
 

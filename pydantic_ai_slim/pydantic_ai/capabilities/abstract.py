@@ -401,6 +401,18 @@ _DeferredCallHook: TypeAlias = Literal[
 _HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook
 """A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
 its authority."""
+_ToolHook: TypeAlias = Literal[
+    'before_tool_validate',
+    'after_tool_validate',
+    'wrap_tool_validate',
+    'on_tool_validate_error',
+    'before_tool_execute',
+    'after_tool_execute',
+    'wrap_tool_execute',
+    'on_tool_execute_error',
+]
+_Hook: TypeAlias = _HeldHook | _ToolHook | Literal['wrap_run_event_stream']
+"""A hook that can be asked for by name: whether a capability implements it."""
 
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
@@ -805,14 +817,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._implements('wrap_node_run')
 
-    def _implements(self, hook: str) -> bool:
+    def _implements(self, hook: _Hook) -> bool:
         """Whether this capability does anything in `hook`, so that running it isn't just handing its input on.
 
         A capability that holds others, or registers functions for its hooks, answers for those too.
         """
         return self._overrides(hook, AbstractCapability)
 
-    def _overrides(self, hook: str, base: type[AbstractCapability[Any]]) -> bool:
+    def _overrides(self, hook: _Hook, base: type[AbstractCapability[Any]]) -> bool:
         """Whether `hook` is other than `base`'s: overridden by a subclass, or assigned to this instance."""
         return hook in vars(self) or getattr(type(self), hook) is not getattr(base, hook)
 
