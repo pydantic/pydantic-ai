@@ -7,9 +7,10 @@ and connects only to the addresses the policy checked.
 
 A listener applying `PRIVATE_ADDRESS_BLOCK` carries the traffic the request guards also see. A connection names
 only its host and port, and Chromium shares one across requests of different kinds to the same host, so the domain
-rules, which depend on the kind, stay with the guards. With the address block off, `CDPBrowser` still runs that
-listener for an enforced policy, allowing every address, since Chrome opens no WebTransport through a proxy. It also
-sends its WebSockets, which CDP `Fetch` never pauses, through a listener applying the run's whole policy.
+rules, which depend on the kind, stay with the guards. With the address block off, both browser capabilities still
+run a listener for an enforced policy, applying `ALLOW_EVERYTHING`, since Chromium opens no WebTransport through a
+proxy. `CDPBrowser` also sends its WebSockets, which CDP `Fetch` never pauses, through a listener applying the run's
+whole policy.
 """
 
 from __future__ import annotations
@@ -43,6 +44,9 @@ REPLY_NOT_ALLOWED = b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00'
 
 PRIVATE_ADDRESS_BLOCK = EgressPolicy()
 """The policy a listener for traffic the request guards see applies: the private-address block alone, on every name."""
+ALLOW_EVERYTHING = EgressPolicy(block_private_addresses=False)
+"""The policy of a listener that relays every address: it runs only so Chromium has a proxy for `https` and opens no
+WebTransport."""
 
 
 @asynccontextmanager

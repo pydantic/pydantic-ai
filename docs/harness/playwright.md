@@ -566,10 +566,10 @@ enforced policy (which `block_private_addresses=True` makes the default), the
 session disables these APIs in every page it uses. Under an enforced policy, pages
 lose `SharedWorker` and speculation rules, both `<script type="speculationrules">`
 elements and the `Speculation-Rules` response header. Dedicated workers also lose
-`WebSocket`, `WebSocketStream` and `WebTransport`, except in the cases listed under
-**Workers** below, so a WebSocket that a worker opens can fail even to a permitted
-host. Open it from the page instead, where the policy's guard checks it. A session
-with nothing to enforce keeps them all.
+`WebSocket` and `WebSocketStream`, except in the cases listed under **Workers**
+below, so a WebSocket that a worker opens can fail even to a permitted host. Open it
+from the page instead, where the policy's guard checks it. A session with nothing to
+enforce keeps them all.
 
 These paths stay outside the policy:
 
@@ -577,9 +577,14 @@ These paths stay outside the policy:
   the worker's own script runs before the removal; the worker is nested more than
   ten levels deep, counting any cross-site frames above it; a setup message to the
   worker fails; or, with `cdp_context='default'`, the worker started before the
-  session attached. Such a worker can open a WebSocket or a WebTransport
-  connection to a refused host, and in a browser reached over `cdp_url`, a
-  `WebSocketStream` too. To block that, enforce egress at the network level.
+  session attached. Such a worker can open a WebSocket to a refused host, and in a
+  browser reached over `cdp_url`, a `WebSocketStream` too. To block that, enforce
+  egress at the network level.
+- **WebTransport in workers.** Chromium gives a dedicated worker `WebTransport` back
+  when its script starts. A browser the session launches under an enforced policy,
+  where no proxy is already set, connects through a local proxy (described below), and
+  Chromium opens no WebTransport connection through one. A browser reached over
+  `cdp_url` gets no local proxy, so its workers can still connect to a refused host.
 - **Tabs a page opens.** Setup in such a tab can finish after its first scripts
   run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
@@ -631,16 +636,17 @@ looked up.
 The policies are independent and deny wins: an allowlisted private address is
 still refused until you opt out of `block_private_addresses`.
 
-With the private-address block on, a browser the session launches, where no proxy is
-already set, connects through a local SOCKS5 proxy, so Chromium does not resolve
-names itself. The proxy resolves each name, reusing the answer the route guard
-looked up, and connects only to addresses that pass the block, so a record that
-changes between the guard's lookup and the connection (DNS rebinding) cannot reach a
-private address. The proxy applies the address block alone: Chromium shares one
-connection between requests of different kinds to a host, so the domain lists stay
-with the route guard, which sees each request. It checks every name it connects to,
-whatever `resolved_kinds` holds, and a custom `refuse` that admits a private address
-does not reach it; set `block_private_addresses=False` for that.
+Under an enforced policy, a browser the session launches, where no proxy is already
+set, connects through a local SOCKS5 proxy. With the private-address block on, the
+proxy resolves each name, reusing the answer the route guard looked up, so Chromium
+does not resolve names itself, and connects only to addresses that pass the block.
+A record that changes between the guard's lookup and the connection (DNS rebinding)
+then cannot reach a private address. The proxy applies the address block alone:
+Chromium shares one connection between requests of different kinds to a host, so the
+domain lists stay with the route guard, which sees each request. It checks every name
+it connects to, whatever `resolved_kinds` holds, and a custom `refuse` that admits a
+private address does not reach it; set `block_private_addresses=False` for that. With
+the block off, the proxy relays every address.
 
 A launched browser gets no local proxy when a proxy is already set: the
 `http_proxy`, `https_proxy` or `all_proxy` environment variable, in either case, or

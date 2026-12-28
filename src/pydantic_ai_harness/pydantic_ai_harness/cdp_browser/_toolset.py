@@ -32,7 +32,7 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
-from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
+from pydantic_ai_harness._browser_proxy import ALLOW_EVERYTHING, PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness._windows_drive import LOCAL_DRIVE
 from pydantic_ai_harness.cdp_browser._client import (
@@ -176,9 +176,6 @@ GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}
 
 `chrome-headless-shell` does not read them.
 """
-
-
-ALLOW_EVERYTHING = EgressPolicy(block_private_addresses=False)
 
 
 def proxy_args(socket_port: int, http_port: int | None) -> list[str]:

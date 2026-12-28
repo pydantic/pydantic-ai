@@ -149,13 +149,12 @@ async def _browser(
         '_ENFORCED_POLICY_ARGS',
         (*launch_args, '--host-resolver-rules=MAP *.test 127.0.0.1'),
     )
-    # Under the default policy Chromium sends `.test` names to the launch proxy, which skips that rule and dials what
-    # the `no_real_dns` stub answers. The proxy's policy check keeps the stub's public address, and only the dial
-    # goes to loopback, as the rule does for the other policies.
+    # Chromium sends `.test` names to the launch proxy, which skips that rule. With the address block on, it dials what
+    # the `no_real_dns` stub answers, and without it, the name. Either dial goes to loopback, as the rule does.
     dialed = dial_public_on_loopback(monkeypatch)
     async with PlaywrightBrowserSession(policy=policy, headless=headless, chromium_sandbox=False) as session:
         yield PlaywrightBrowserToolset[None](session=session)
-    # Chromium took the launch proxy: only the address block launches one, and only the stub's address is dialed.
+    # With the address block, the proxy dials only the stub's address.
     if policy.block_private_addresses:
         assert dialed and set(dialed) == {PUBLIC_ADDRESS}
 

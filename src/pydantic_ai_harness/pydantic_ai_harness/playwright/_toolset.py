@@ -216,7 +216,7 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
-from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
+from pydantic_ai_harness._browser_proxy import ALLOW_EVERYTHING, PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
@@ -499,7 +499,8 @@ async def _enforced_policy_launch_args() -> tuple[str, ...]:
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
 """Run in each dedicated script context, nested ones included, under an enforced policy.
 
-A page's init script and socket guard do not reach these contexts.
+A page's init script and socket guard do not reach these contexts. Chromium installs `WebTransport` again when a
+worker's script starts, so deleting it here does not hold: `_launch_proxy` is what stops its connections.
 """
 
 _MAX_CHILD_DEPTH = 10
@@ -2022,7 +2023,7 @@ class PlaywrightBrowserSession:
     async def _launch_proxy(self) -> ProxySettings | None:
         """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
 
-        `None` without the address block, and when a proxy is already set: replacing it would cut off a host that
+        `None` when the policy enforces nothing, and when a proxy is already set: replacing it would cut off a host that
         reaches the web only through it. A proxy is set when the `http_proxy`, `https_proxy` or `all_proxy` variable
         is, or on macOS and Windows when the system settings hold an HTTP, HTTPS or SOCKS proxy. A `socks_proxy`
         variable does not count, since Chromium ignores it. The system settings are read directly because
@@ -2032,12 +2033,14 @@ class PlaywrightBrowserSession:
         macOS system setting under Python 3.11, isn't detected: the browser still connects through the local proxy,
         so a host it can reach only through that proxy fails.
 
-        The proxy applies the private-address block to every address it dials, so a name that resolved to a public
-        address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
+        Chromium opens no WebTransport through a proxy, so one runs for any enforced policy. With the address block
+        on, the proxy applies it to every address it dials, so a name that resolved to a public address for the route
+        guard cannot reach a private one when Chromium connects. Without it, the proxy relays every address, and the
+        domain rules stay with the route guard. `<-loopback>` is passed
         explicitly, so loopback and link-local hosts go through the proxy whatever
         `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` says.
         """
-        if not self.policy.block_private_addresses:
+        if not self.policy.enforced():
             return None
         proxies = set(getproxies_environment()) & {'http', 'https', 'all'}
         if sys.platform == 'darwin':
@@ -2051,7 +2054,8 @@ class PlaywrightBrowserSession:
         if proxies:
             return None
         if self._proxy is None:
-            port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+            policy = PRIVATE_ADDRESS_BLOCK if self.policy.block_private_addresses else ALLOW_EVERYTHING
+            port = await self._proxy_stack.enter_async_context(socks_proxy(policy))
             self._proxy = {'server': f'socks5://127.0.0.1:{port}', 'bypass': '<-loopback>'}
         return self._proxy
 

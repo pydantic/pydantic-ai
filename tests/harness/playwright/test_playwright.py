@@ -5245,7 +5245,7 @@ class _AdmitsEverything(EgressPolicy):
 
 
 class TestConnectionProxy:
-    """With the private-address block on, a launched Chromium connects through a proxy that checks what it dials."""
+    """Under an enforced policy, a launched Chromium connects through a local proxy."""
 
     @pytest.mark.parametrize('variable', ['http_proxy', 'HTTPS_PROXY', 'all_proxy'])
     async def test_a_launched_browser_keeps_a_proxy_that_is_already_set(
@@ -5300,18 +5300,31 @@ class TestConnectionProxy:
             {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
         ]
 
-    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['block', 'no-block'])
-    async def test_a_launched_browser_gets_the_proxy_with_the_address_block(
-        self, monkeypatch: pytest.MonkeyPatch, block_private_addresses: bool
+    @pytest.mark.parametrize(
+        ('allowed_domains', 'block_private_addresses', 'proxied'),
+        [
+            pytest.param(None, True, True, id='address-block'),
+            pytest.param(['example.com'], False, True, id='domains'),
+            pytest.param(None, False, False, id='nothing-enforced'),
+        ],
+    )
+    async def test_a_launched_browser_gets_the_proxy_under_an_enforced_policy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        allowed_domains: list[str] | None,
+        block_private_addresses: bool,
+        proxied: bool,
     ) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage())
         agent = Agent(
             TestModel(call_tools=['screenshot']),
-            capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
+            capabilities=[
+                PlaywrightBrowser(allowed_domains=allowed_domains, block_private_addresses=block_private_addresses)
+            ],
         )
         await agent.run('screenshot the page')
         proxy = {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
-        assert cm.driver.chromium.proxies == ([proxy] if block_private_addresses else [None])
+        assert cm.driver.chromium.proxies == ([proxy] if proxied else [None])
 
     async def test_a_retried_launch_reuses_the_proxy(self, monkeypatch: pytest.MonkeyPatch) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage(), launch_error=PlaywrightError('no display'))
