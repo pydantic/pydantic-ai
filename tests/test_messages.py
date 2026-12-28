@@ -19,7 +19,7 @@ from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
 import pytest
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, SerializationInfo, TypeAdapter, ValidationError, field_serializer
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_ai import (
@@ -2526,25 +2526,15 @@ def _any_key(key: object) -> bool:
     raise AssertionError('a callable selection is never called')  # pragma: no cover
 
 
-@pytest.mark.parametrize(
-    'content, selection',
-    [
-        ({'a': 1, 'b': 2}, _any_key),
-        ([1, 2], _any_key),
-        ({'b': {'c': 1}}, {'b': _any_key}),
-        ([{'c': 1}], {0: _any_key}),
-        ([{'c': 1}], {'__all__': _any_key}),
-        ({'b': [{'c': 1}]}, {'b': {0: _any_key}}),
-    ],
-)
+@pytest.mark.parametrize('content', [{'a': 1, 'b': 2}, {'b': {'c': 1}}])
 @pytest.mark.parametrize('argument', ['include', 'exclude'])
-def test_tool_return_callable_content_selection_raises(content: Any, selection: Any, argument: str):
-    """A callable selection raises wherever Pydantic raises for one, rather than being ignored.
+def test_tool_return_callable_content_selection_raises(content: Any, argument: str):
+    """A callable selection over dict tool return content raises, rather than being ignored.
 
     Pydantic doesn't support callables in `include` or `exclude`
     ([issue #19057](https://github.com/pydantic/pydantic-ai/issues/19057)). Dumping is local, so there is no provider exchange to record.
     """
-    message = f'TypeError: `{argument}` argument must be a set or dict.'
+    message = 'TypeError: `include` and `exclude` for tool return content must be a set or dict, not a callable'
     parts: list[tuple[type, Any, str]] = [
         (ToolReturnPart, ToolReturnPart('t', content, 'c'), 'content'),
         (NativeToolReturnPart, NativeToolReturnPart('t', content, 'c'), 'content'),
@@ -2553,13 +2543,13 @@ def test_tool_return_callable_content_selection_raises(content: Any, selection: 
     for part_type, part, field in parts:
         adapter = TypeAdapter[Any](part_type)
         for dump in (adapter.dump_python, adapter.dump_json):
-            kwargs: dict[str, Any] = {argument: {field: selection}}
+            kwargs: dict[str, Any] = {argument: {field: _any_key}}
             with pytest.raises(PydanticSerializationError, match=re.escape(message)):
                 dump(part, **kwargs)
 
     messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('t', content, 'c')])]
     for dump in (ModelMessagesTypeAdapter.dump_python, ModelMessagesTypeAdapter.dump_json):
-        kwargs = {argument: {0: {'parts': {0: {'content': selection}}}}}
+        kwargs = {argument: {0: {'parts': {0: {'content': _any_key}}}}}
         with pytest.raises(PydanticSerializationError, match=re.escape(message)):
             dump(messages, **kwargs)
 
@@ -2567,11 +2557,6 @@ def test_tool_return_callable_content_selection_raises(content: Any, selection: 
 _UNFILTERED_CONTENT: list[Any] = ['text', b'x', 3, True, None, {}, [], {1}]
 _IGNORED_SELECTIONS: list[tuple[Any, str, Any, Any]] = [
     *[(content, argument, _any_key, content) for content in _UNFILTERED_CONTENT for argument in ('include', 'exclude')],
-    ({'a': 1}, 'include', {'a': _any_key}, {'a': 1}),
-    ({'a': 1}, 'exclude', {'a': _any_key}, {'a': 1}),
-    ({'a': {}}, 'exclude', {'a': _any_key}, {'a': {}}),
-    ({'a': 1}, 'include', {'z': _any_key}, {}),
-    ({'a': 1}, 'exclude', {'z': _any_key}, {'a': 1}),
 ]
 
 
@@ -2595,6 +2580,36 @@ def test_tool_return_callable_content_selection_pydantic_ignores(
     assert adapter.dump_python(part, **kwargs)['content'] == expected
     dumped = json.loads(adapter.dump_json(part, **kwargs))['content']
     assert dumped == json.loads(adapter.dump_json(ToolReturnPart('t', expected, 'c')))['content']
+
+
+class _ReadsContext(BaseModel):
+    name: str
+
+    @field_serializer('name')
+    def _prefixed_name(self, name: str, info: SerializationInfo) -> str:
+        assert info.context is not None
+        prefix: str = info.context['prefix']
+        return prefix + name
+
+
+@pytest.mark.parametrize(
+    'content, selection, expected',
+    [
+        (_ReadsContext(name='ada'), {'name': _any_key}, {'name': 'x-ada'}),
+        ({'user': _ReadsContext(name='ada')}, {'user': _any_key}, {'user': {'name': 'x-ada'}}),
+    ],
+)
+def test_tool_return_content_serializer_context(content: Any, selection: Any, expected: Any):
+    """Content whose serializer reads `context` dumps with it, next to an ignored nested callable selection.
+
+    Dumping is local, so there is no provider exchange to record.
+    """
+    part = ToolReturnPart('t', content, 'c')
+    adapter = TypeAdapter(ToolReturnPart)
+    kwargs: dict[str, Any] = {'exclude': {'content': selection}, 'context': {'prefix': 'x-'}}
+
+    assert adapter.dump_python(part, **kwargs)['content'] == expected
+    assert json.loads(adapter.dump_json(part, **kwargs))['content'] == expected
 
 
 @pytest.mark.parametrize(

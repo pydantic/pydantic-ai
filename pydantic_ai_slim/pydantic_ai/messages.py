@@ -1386,13 +1386,6 @@ def _record_file(serialized: Any) -> None:
             digests.append(digest)
 
 
-def _holds_callable(selection: object) -> bool:
-    """Whether an `include` or `exclude` selection holds a callable at any depth."""
-    if isinstance(selection, dict):
-        return any(_holds_callable(nested) for nested in cast(dict[object, object], selection).values())
-    return callable(selection)
-
-
 class _OwnSerializer:
     """A class's own pydantic serializer, built on first use, so serializing an instance by inference uses it.
 
@@ -1459,20 +1452,16 @@ class _RecordsContentFiles:
         self, value: Any, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.FieldSerializationInfo
     ):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
+        if (
+            info.field_name == self._content_field
+            and isinstance(value, dict)
+            and value
+            and (callable(info.include) or callable(info.exclude))
+        ):
+            raise TypeError('`include` and `exclude` for tool return content must be a set or dict, not a callable')
         record = _content_file_record.get()
         if record is None or info.field_name != self._content_field:
             return handler(value)
-        if _holds_callable(info.include) or _holds_callable(info.exclude):
-            # Pydantic rejects a callable selection, but serializing the content's recursive union swallows the
-            # error and ignores the selection. Dumping the content as `Any` raises it wherever Pydantic would.
-            tool_return_ta.dump_python(
-                value,
-                include=info.include,  # pyright: ignore[reportArgumentType]  # callables are passed on to be rejected
-                exclude=info.exclude,  # pyright: ignore[reportArgumentType]  # callables are passed on to be rejected
-                exclude_unset=info.exclude_unset,
-                exclude_defaults=info.exclude_defaults,
-                exclude_none=info.exclude_none,
-            )
         record.needed = not isinstance(value, str | int | float | bool | None)
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
