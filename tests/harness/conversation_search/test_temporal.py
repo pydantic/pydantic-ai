@@ -1,4 +1,4 @@
-"""`ConversationSearch` under `TemporalDurability` beside capabilities that make the run re-collect toolsets."""
+"""`ConversationSearch` under `TemporalDurability`: toolset recollection and per-run tenant scoping."""
 
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ class ScopedStoreSearchWorkflow(PydanticAIWorkflow):
         return (await scoped_store_agent.run('find zebra', deps=tenant)).output
 
 
-async def test_search_runs_beside_capabilities_that_recollect_toolsets() -> None:
+async def test_search_under_temporal() -> None:
     await _scoped_store.save(
         Conversation(
             conversation_id='ada-chat',
