@@ -10,10 +10,13 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
+from typing import Any
 
+import anyio
 import pytest
 from azure.containerapps.sandbox import endpoint_for_region
-from azure.containerapps.sandbox.aio import SandboxGroupClient
+from azure.containerapps.sandbox.aio import SandboxClient, SandboxGroupClient
+from azure.core.exceptions import ServiceResponseError
 from azure.identity.aio import DefaultAzureCredential
 
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -74,6 +77,10 @@ class TestLiveAzureContainerAppsSandboxBackend(WorkspaceBackendSuite):  # pragma
                 sandbox_group=os.environ['AZURE_CONTAINERAPPS_SANDBOX_GROUP'],
             ) as client,
         ):
+            # Sign in here, where the client caches the token: `AzureCliCredential` makes a blocking call, which the
+            # suite refuses inside a test.
+            async for _ in client.list_sandboxes():
+                break
             yield client
 
     @pytest.fixture(scope='class')
@@ -114,3 +121,63 @@ class TestLiveAzureContainerAppsSandboxBackend(WorkspaceBackendSuite):  # pragma
             await AzureContainerAppsSandbox[None](client=live_client).destroy(backend.ref)
 
         return destroy
+
+    # What the shared rules cannot reach: how the service itself refuses, resumes and looks up a sandbox.
+
+    async def test_a_sandbox_azure_stopped_resumes_on_the_next_operation(
+        self, fresh_backend: Callable[[], WorkspaceBackend]
+    ) -> None:
+        backend = fresh_backend()
+        assert isinstance(backend, AzureContainerAppsSandboxBackend)
+        sandbox = await backend.get_sandbox()
+
+        async def stop() -> None:
+            await (await sandbox.begin_stop()).result()  # pyright: ignore[reportUnknownMemberType]
+
+        # Each stop falls inside the idle window, so only the service's refusal can tell the backend to resume.
+        await stop()
+        await backend.write_bytes('/tmp/note', b'kept')
+        await stop()
+        assert await backend.read_bytes('/tmp/note') == b'kept'
+        await stop()
+        assert (await backend.run(['cat', '/tmp/note'])).stdout == 'kept'
+
+        # The default `Memory` suspend keeps processes, so a command carries on where it was.
+        async with anyio.create_task_group() as tasks:
+
+            async def stop_mid_command() -> None:
+                with anyio.fail_after(30):
+                    while not await backend.exists('/tmp/started'):
+                        await anyio.sleep(0.2)
+                await stop()
+
+            tasks.start_soon(stop_mid_command)
+            result = await backend.run('touch /tmp/started; sleep 8; echo finished', shell=True, timeout=90)
+            assert (result.exit_code, result.stdout) == (0, 'finished\n')
+
+    async def test_a_create_whose_response_is_lost_is_found_by_its_label(
+        self,
+        live_client: SandboxGroupClient,
+        fresh_backend: Callable[[], WorkspaceBackend],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        create_sandbox = live_client.create_sandbox
+        created: list[str] = []
+
+        async def lose_the_response(**kwargs: Any) -> SandboxClient:
+            created.append((await create_sandbox(**kwargs)).sandbox_id)
+            raise ServiceResponseError('response lost')
+
+        backend = fresh_backend()
+        assert isinstance(backend, AzureContainerAppsSandboxBackend)
+        monkeypatch.setattr(live_client, 'create_sandbox', lose_the_response)
+        try:
+            with pytest.raises(ServiceResponseError):
+                await backend.exists('/')
+            assert await backend.exists('/')
+            assert backend.ref is not None and [backend.ref.id] == created
+        finally:
+            for sandbox_id in created:
+                await AzureContainerAppsSandbox[None](client=live_client).destroy(
+                    WorkspaceRef(provider='azure-container-apps', id=sandbox_id)
+                )
