@@ -46,7 +46,7 @@ Stage 2 lists, Stage 2 wins.
   PR's scope or a follow-up's, two PRs from one author on one issue.
 - A call the repo's stated philosophy leaves ambiguous, including a bot's debatable reasoning. Give
   the bot's claim and your evidence.
-- Provisioning a PR agent cannot do itself, such as credentials or a live recording. Park only the
+- Provisioning you cannot do yourself, such as credentials or a live recording. Park only the
   blocked step.
 - Wording of instruction text (docs, tracked skills, `AGENTS.md`): get the maintainer's sign-off
   before the PR opens.
@@ -55,7 +55,7 @@ Stage 2 lists, Stage 2 wins.
 
 ## Scope: fold, split or stop
 
-These rules bound what joins a PR after it opens and, under the bundle step in [bundle.md](../pushing-commits-to-the-repo/bundle.md), before its first push. PR size is not the measure: a PR grows only along
+These rules bound what joins a PR after it opens and, under the bundle step in [bundle.md](bundle.md), before its first push. PR size is not the measure: a PR grows only along
 its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-commits-to-the-repo`
 → "After you push — the loop" instead.
 
@@ -122,7 +122,7 @@ Never hold a ready PR to wait for an item.
 Never add another author's open PR.
 
 Title the PR with one imperative sentence that names the shared topic or root cause.
-A PR in a cluster also keeps the `[<name>] ` prefix from [PR clusters](../pushing-commits-to-the-repo/SKILL.md#pr-clusters).
+A PR in a cluster also keeps the `[<name>] ` prefix from [PR clusters](open-the-pr.md#pr-clusters).
 Write one `Closes #<issue>` line per issue.
 Give each item one short paragraph in the opening explanation.
 

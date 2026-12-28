@@ -3,7 +3,9 @@
 Not VCR tests: providers don't return rate limits, overloads, dropped connections, or context window overflows on
 demand, so each case replays the error's wire shape (taken from a real response where one was recorded) through the
 provider SDK, using a mock transport where the SDK has an HTTP one and a stub where it doesn't (Bedrock, xAI).
-Mock transports use `localhost` base URLs, which VCR ignores.
+Mock transports use `localhost` base URLs, which VCR ignores. Exception: the `invalid_tool_name_hint` unit tests below pin matcher
+negatives and its five-tool cap, which are not responses a provider can be made to return; the four positive wordings are recorded
+live in the provider tests.
 """
 
 from __future__ import annotations as _annotations
@@ -37,14 +39,16 @@ from pydantic_ai import (
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    Tool,
 )
-from pydantic_ai._model_errors import aws_credential_retrieval_errors
+from pydantic_ai._model_errors import aws_credential_retrieval_errors, invalid_tool_name_hint
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.batch import Batch, BatchRequest
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 
 from ..conftest import gave_up_on, retrying_client, try_import
@@ -3976,3 +3980,328 @@ async def test_huggingface_status_category(
     assert {cls for cls in _CATEGORIES if isinstance(exc_info.value, cls)} == categories
     assert isinstance(exc_info.value, ModelHTTPError)
     assert exc_info.value.status_code == status_code
+
+
+_TOOL_NAME_HINT = (
+    'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+    "'admin.tools.list' (toolset 'admin'). "
+    'Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, or change the prefix '
+    'that adds the characters'
+)
+"""The hint for a request whose only offending tool is `admin.tools.list` from the `admin` toolset."""
+
+_INVALID_NAME_TOOL_DEFS: dict[str, ToolDefinition] = {
+    'ok_tool': ToolDefinition(name='ok_tool'),
+    'admin.tools.list': ToolDefinition(name='admin.tools.list', toolset_id='admin'),
+}
+
+
+@pytest.mark.parametrize(
+    'message',
+    [
+        pytest.param(
+            "Invalid 'tools[0].function.name': string does not match pattern. "
+            "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+            id='openai-chat',
+        ),
+        pytest.param(
+            "Invalid 'tools[0].name': string does not match pattern. "
+            "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+            id='openai-responses',
+        ),
+        pytest.param("tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'", id='anthropic'),
+        pytest.param(
+            "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.1.member.toolSpec.name' "
+            'failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+',
+            id='bedrock-converse',
+        ),
+    ],
+)
+def test_invalid_tool_name_hint_wordings(message: str):
+    """A 400 naming a tool definition's `name` field gets a hint naming the request's offending tools.
+
+    Not a VCR test: the four providers' recorded wordings are pinned against the helper together, which no single recording covers.
+    """
+    assert invalid_tool_name_hint(400, message, _INVALID_NAME_TOOL_DEFS) == _TOOL_NAME_HINT
+
+
+@pytest.mark.parametrize(
+    ('status_code', 'message', 'tool_defs'),
+    [
+        pytest.param(
+            422, "Invalid 'tools[0].name': string does not match pattern.", _INVALID_NAME_TOOL_DEFS, id='not-400'
+        ),
+        pytest.param(400, None, _INVALID_NAME_TOOL_DEFS, id='no-message'),
+        pytest.param(
+            400,
+            "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+            _INVALID_NAME_TOOL_DEFS,
+            id='history-tool-call-id',
+        ),
+        pytest.param(
+            400,
+            "Invalid 'messages[1].tool_calls[0].function.name': string does not match pattern.",
+            _INVALID_NAME_TOOL_DEFS,
+            id='history-tool-name',
+        ),
+        pytest.param(
+            400,
+            "Invalid schema for function 'x': In context=(), 'tools[0].function.parameters' is bad",
+            _INVALID_NAME_TOOL_DEFS,
+            id='tool-schema',
+        ),
+        pytest.param(
+            400,
+            "Invalid 'tools[0].function.parameters.properties.name': string does not match pattern.",
+            _INVALID_NAME_TOOL_DEFS,
+            id='tool-schema-property-name',
+        ),
+        pytest.param(
+            400,
+            "tools.0.input_schema.properties.name: String should match pattern '^[a-zA-Z0-9_-]+$'",
+            _INVALID_NAME_TOOL_DEFS,
+            id='anthropic-schema-property-name',
+        ),
+        pytest.param(
+            400,
+            "1 validation error detected: Value 'name' at "
+            "'toolConfig.tools.1.member.toolSpec.inputSchema.json.properties.name' failed to satisfy constraint",
+            _INVALID_NAME_TOOL_DEFS,
+            id='bedrock-schema-property-name',
+        ),
+        pytest.param(400, "Invalid 'tool_choice.function.name'", _INVALID_NAME_TOOL_DEFS, id='tool-choice'),
+        pytest.param(
+            400,
+            "Invalid 'tools[0].name': string does not match pattern.",
+            {'ok_tool': ToolDefinition(name='ok_tool')},
+            id='no-offending-tool',
+        ),
+    ],
+)
+def test_invalid_tool_name_hint_none(status_code: int, message: object, tool_defs: dict[str, ToolDefinition]):
+    """Anything but a 400 naming a tool definition's `name` while an offending tool was sent gets no hint.
+
+    Not a VCR test: the matcher negatives (history, schema-property and `tool_choice` paths) are messages no provider returns for these requests.
+    """
+    assert invalid_tool_name_hint(status_code, message, tool_defs) is None
+
+
+def test_invalid_tool_name_hint_names_and_caps_tools():
+    """The hint names up to five offending tools, counts the rest, names a toolset only when the user chose its id.
+
+    Not a VCR test: the five-tool cap is library behaviour no provider response distinguishes.
+    """
+    tool_defs: dict[str, ToolDefinition] = {
+        'a.b': ToolDefinition(name='a.b', toolset_id='<agent>'),
+        **{f'tool.{i}': ToolDefinition(name=f'tool.{i}') for i in range(6)},
+    }
+    hint = invalid_tool_name_hint(400, "Invalid 'tools[0].name': string does not match pattern.", tool_defs)
+    assert hint is not None
+    # `<agent>` is the framework's own id, so no toolset is named for that tool.
+    assert "'a.b', 'tool.0', 'tool.1', 'tool.2', 'tool.3' and 2 more." in hint
+
+
+def test_invalid_tool_name_hint_never_names_url_derived_toolset_ids():
+    """An MCP toolset id derived from its server URL identifies a private endpoint, so the hint omits it.
+
+    Not a VCR test: the URL-derived id is request state a recording does not carry.
+    """
+    hint = invalid_tool_name_hint(
+        400,
+        "Invalid 'tools[0].name': string does not match pattern.",
+        _INVALID_NAME_TOOL_DEFS,
+        url_derived_toolset_ids={'admin'},
+    )
+    assert hint is not None
+    assert "'admin.tools.list'" in hint
+    assert '(toolset' not in hint
+
+
+@pytest.mark.parametrize(
+    ('make_model', 'body'),
+    [
+        pytest.param(
+            _openai,
+            {
+                'error': {
+                    'message': "Invalid 'tools[0].function.name': string does not match pattern. "
+                    "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+                    'type': 'invalid_request_error',
+                    'code': 'invalid_value',
+                    'param': 'tools[0].function.name',
+                }
+            },
+            id='openai-chat',
+        ),
+        pytest.param(
+            _openai_responses,
+            {
+                'error': {
+                    'message': "Invalid 'tools[0].name': string does not match pattern. "
+                    "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+                    'type': 'invalid_request_error',
+                    'code': 'invalid_value',
+                    'param': 'tools[0].name',
+                }
+            },
+            id='openai-responses',
+        ),
+        pytest.param(
+            _anthropic,
+            {
+                'type': 'error',
+                'error': {
+                    'type': 'invalid_request_error',
+                    'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
+                },
+            },
+            id='anthropic',
+        ),
+    ],
+)
+async def test_tool_name_hint_omits_url_derived_toolset_id_from_request(
+    allow_model_requests: None, make_model: Callable[[Handler], Model], body: dict[str, Any]
+):
+    """With the request's URL-derived ids populated, the hint from a real 400 omits the toolset id."""
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[ToolDefinition(name='admin.tools.list', toolset_id='admin')],
+        _telemetry_mcp_url_toolset_ids={'admin'},
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await make_model(_json(400, body)).request(
+            [ModelRequest(parts=[UserPromptPart('hello')])], model_request_parameters=params, model_settings=None
+        )
+
+    assert exc_info.value.hint is not None
+    assert "'admin.tools.list'" in exc_info.value.hint
+    assert '(toolset' not in exc_info.value.hint
+
+
+async def test_tool_name_hint_omits_url_derived_toolset_id_bedrock(allow_model_requests: None):
+    """Bedrock Converse threads the request's URL-derived ids into the hint the same way."""
+    error = _bedrock_error(
+        'ValidationException',
+        "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.1.member.toolSpec.name' "
+        'failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+',
+        400,
+    )
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[ToolDefinition(name='admin.tools.list', toolset_id='admin')],
+        _telemetry_mcp_url_toolset_ids={'admin'},
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await _bedrock_model_with_error(error).request(
+            [ModelRequest(parts=[UserPromptPart('hello')])], model_request_parameters=params, model_settings=None
+        )
+
+    assert exc_info.value.hint is not None
+    assert "'admin.tools.list'" in exc_info.value.hint
+    assert '(toolset' not in exc_info.value.hint
+
+
+@pytest.mark.parametrize(
+    ('make_model', 'body'),
+    [
+        pytest.param(
+            _openai,
+            {
+                'error': {
+                    'message': "Invalid 'tools[0].function.name': string does not match pattern. "
+                    "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+                    'type': 'invalid_request_error',
+                    'code': 'invalid_value',
+                    'param': 'tools[0].function.name',
+                }
+            },
+            id='openai-chat',
+        ),
+        pytest.param(
+            _openai_responses,
+            {
+                'error': {
+                    'message': "Invalid 'tools[0].name': string does not match pattern. "
+                    "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+                    'type': 'invalid_request_error',
+                    'code': 'invalid_value',
+                    'param': 'tools[0].name',
+                }
+            },
+            id='openai-responses',
+        ),
+        pytest.param(
+            _anthropic,
+            {
+                'type': 'error',
+                'error': {
+                    'type': 'invalid_request_error',
+                    'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
+                },
+            },
+            id='anthropic',
+        ),
+    ],
+)
+async def test_tool_name_rejection_hint(
+    allow_model_requests: None, make_model: Callable[[Handler], Model], body: dict[str, Any]
+):
+    """A tool name a provider rejects gets a hint naming the tool; the error is otherwise unchanged."""
+    agent = Agent(make_model(_json(400, body)), tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('hello')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. "
+        'Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, or change the prefix '
+        'that adds the characters'
+    )
+
+
+async def test_tool_name_rejection_no_hint_without_offending_tool(allow_model_requests: None):
+    """The same 400 with only valid tool names gets no hint: nothing in the request explains it."""
+    body: dict[str, Any] = {
+        'error': {
+            'message': "Invalid 'tools[0].function.name': string does not match pattern.",
+            'type': 'invalid_request_error',
+            'code': 'invalid_value',
+            'param': 'tools[0].function.name',
+        }
+    }
+    agent = Agent(_openai(_json(400, body)), tools=[Tool(lambda: 'ok', name='admin_list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('hello')
+
+    assert exc_info.value.hint is None
+
+
+async def test_anthropic_tool_name_hint_may_name_tool_choice_filtered_tool(allow_model_requests: None):
+    """The hint set is every definition in the request, so it may name a tool `tool_choice` left out."""
+    body: dict[str, Any] = {
+        'type': 'error',
+        'error': {
+            'type': 'invalid_request_error',
+            'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
+        },
+    }
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[
+            ToolDefinition(name='sent.dotted.tool'),
+            ToolDefinition(name='other.dotted.tool'),
+            ToolDefinition(name='ok_tool'),
+        ],
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await _anthropic(_json(400, body)).request(
+            [ModelRequest(parts=[UserPromptPart('hello')])],
+            model_request_parameters=params,
+            model_settings={'tool_choice': ['sent.dotted.tool', 'ok_tool']},
+        )
+
+    assert exc_info.value.hint is not None
+    assert "'sent.dotted.tool'" in exc_info.value.hint
+    assert 'other.dotted.tool' in exc_info.value.hint

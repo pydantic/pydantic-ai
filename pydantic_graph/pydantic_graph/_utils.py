@@ -286,8 +286,8 @@ def infer_obj_name(obj: Any, *, depth: int) -> str | None:
     return None
 
 
-def signature_parameters(func: Callable[..., Any]) -> Mapping[str, inspect.Parameter]:
-    """The parameters of `func`, for callers that don't use their annotations.
+def get_signature(func: Callable[..., object], *, follow_wrapped: bool = True) -> inspect.Signature:
+    """`inspect.signature(func)`, for callers that don't use the annotations.
 
     On Python 3.14+ `inspect.signature` evaluates annotations, so a hint naming a `TYPE_CHECKING`-only
     import raises `NameError`. Only then are the hints read as `ForwardRef`s: `Format.FORWARDREF` also
@@ -297,7 +297,14 @@ def signature_parameters(func: Callable[..., Any]) -> Mapping[str, inspect.Param
         import annotationlib
 
         try:
-            return inspect.signature(func).parameters
+            return inspect.signature(func, follow_wrapped=follow_wrapped)
         except NameError:
-            return inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF).parameters
-    return inspect.signature(func).parameters
+            return inspect.signature(
+                func, follow_wrapped=follow_wrapped, annotation_format=annotationlib.Format.FORWARDREF
+            )
+    return inspect.signature(func, follow_wrapped=follow_wrapped)
+
+
+def signature_parameters(func: Callable[..., object]) -> Mapping[str, inspect.Parameter]:
+    """The parameters of `func`, read with `get_signature`."""
+    return get_signature(func).parameters
