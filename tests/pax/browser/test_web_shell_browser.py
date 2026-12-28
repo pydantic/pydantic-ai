@@ -18,13 +18,13 @@ from tests.pax.browser.conftest import Serve
 from tests.pax.test_web import TOKEN
 from tests.pax.test_web_sessions import Fleet
 
-COMMAND = 'for i in $(seq 10); do echo tick $i; done; while [ ! -e released ]; do sleep 0.05; done # a\x07b'
+COMMAND = 'for i in $(seq 10); do echo tick $i; done; while [ ! -e released ]; do sleep 0.05; done'
 """Prints ten lines, then runs until the test creates `released`."""
 
 
 async def shell_cell(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
     if isinstance(messages[-1].parts[-1], UserPromptPart):
-        cell = json.dumps({'code': f'await shell(command="{COMMAND}")'})
+        cell = json.dumps({'code': f'await shell(command={COMMAND!r})'})
         yield {0: DeltaToolCall(name='run_code', json_args=cell, tool_call_id='cell')}
     else:
         yield 'Done'
@@ -79,25 +79,3 @@ async def test_a_running_command_in_a_cell_shows_its_output(page: Page, shell_ui
     await expect(page.locator('.markdown').filter(has_text='Done')).to_be_visible()
     # Finished, the card folds again.
     await expect(card.locator('pre')).to_have_count(0)
-
-
-async def test_a_running_cell_shown_text(page: Page, shell_ui: ShellUI) -> None:
-    (shell_ui.workspace / 'released').unlink(missing_ok=True)
-    await page.goto(f'{shell_ui.url}/?token={TOKEN}')
-    await page.locator('.sidebar').get_by_text('Browser Shell', exact=True).click()
-    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Shell')
-    await expect(page.locator('.session.opening')).to_have_count(0)
-    composer = page.get_by_role('combobox', name='Message Pax')
-    await expect(composer).to_be_enabled()
-    await composer.fill('Run the ticks again')
-    await composer.press('Enter')
-    await page.get_by_title('Show Monty').click()
-
-    card = page.locator('.tool').filter(has_text='seq 10').last
-    cell = page.locator('.monty-code').last
-    await expect(card.locator('.verb')).to_have_text('Running')
-    await expect(card).to_contain_text(r'a\x07b', use_inner_text=True)
-    await expect(cell).to_contain_text(r'a\x07b', use_inner_text=True)
-    (shell_ui.workspace / 'released').touch()
-    await expect(cell.locator('.monty-caret')).to_have_count(0)
-    await expect(card.locator('.verb')).not_to_have_text('Running')

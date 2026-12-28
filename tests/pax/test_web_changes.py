@@ -134,6 +134,7 @@ async def test_a_change_to_the_final_newline_alone_shows(tmp_path: Path) -> None
     [
         pytest.param('x = 1\x0cy = 2\n', 'x = 1\x0cy = 3\n', ['-x = 1\x0cy = 2', '+x = 1\x0cy = 3'], id='changed'),
         pytest.param('a\x0cb\n', 'a\nb\n', ['-a\x0cb', '+a', '+b'], id='split'),
+        pytest.param('a\x0c-b\n', 'a\x0c-c\n', ['-a\x0c-b', '+a\x0c-c'], id='signs'),
     ],
 )
 async def test_a_file_diff_splits_at_line_feeds(tmp_path: Path, old: str, new: str, rows: list[str]) -> None:
