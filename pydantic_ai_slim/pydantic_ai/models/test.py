@@ -846,11 +846,12 @@ class _JsonSchemaTestData:
             self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
     def _usable_property_names(self, property_names: object) -> dict[str, Any] | None:
-        """`propertyNames` to generate keys from, or `None` to keep the legacy key.
+        """`propertyNames` to generate keys from, or `None` to start from the legacy key.
 
         Only schemas generation can honour generate keys: an `enum`, a `const`, or a `format`, directly or
-        through one `$ref` (as Pydantic renders an enum key type). Anything else keeps the legacy key, exactly
-        as before this support existed, so a run that passed with it does not newly crash on a generated key.
+        through one `$ref` (as Pydantic renders an enum key type). `None` means no key is generated up front:
+        `_object_gen` then writes the legacy keys and passes them to `_rename_keys`, which replaces or drops
+        the ones `propertyNames` rejects.
         """
         if not _utils.is_str_dict(property_names):
             return None
