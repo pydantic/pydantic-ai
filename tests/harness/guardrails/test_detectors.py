@@ -456,6 +456,11 @@ class TestPersonalData:
                 id='two-ibans',
             ),
             pytest.param('7 BE68 5390 0754 7034 42', '7 [redacted:iban]', id='overlapping-card-digits'),
+            pytest.param(
+                'card 4111 1111 1111 1111 12, again 4111 1111 1111 1111 12',
+                'card [redacted:credit_card] 12, again [redacted:credit_card] 12',
+                id='same-match-twice',
+            ),
         ],
     )
     def test_a_number_beside_other_text_is_redacted(self, text: str, expected: str):
