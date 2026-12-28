@@ -117,6 +117,7 @@ def _without_input(detail: ErrorDetails) -> InitErrorDetails:
         if check['msg'] == detail['msg']:
             return rebuilt
     # A custom error's template is gone, so its message is the template.
+    # `PydanticCustomError` asks for literal strings, and the ones of an error at hand are only known at runtime.
     custom = PydanticCustomError(
         detail['type'],  # pyright: ignore[reportArgumentType]
         detail['msg'],  # pyright: ignore[reportArgumentType]

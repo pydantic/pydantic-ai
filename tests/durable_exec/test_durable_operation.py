@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -3846,6 +3847,11 @@ def test_journal_with_a_record_keeps_its_files():
     assert type(loaded.result['rows'][0]) is dict
 
 
+def _text_without_url_version(error: ValidationError) -> str:
+    """`str(error)`, whose documentation links name the installed Pydantic version."""
+    return re.sub(r'(errors\.pydantic\.dev)/[\d.]+/', r'\1/VERSION/', str(error))
+
+
 def _upper_once(value: str) -> str:
     """A validator that rejects its own output, so a value fails the second time it's validated."""
     if value.isupper():
@@ -3938,14 +3944,14 @@ async def test_revalidation_error_leaves_out_every_input() -> None:
     )
 
     _assert_holds_no_input(error)
-    assert str(error) == snapshot("""\
+    assert _text_without_url_version(error) == snapshot("""\
 5 validation errors for note
 text
   Value error, already normalized [type=value_error]
-    For further information visit https://errors.pydantic.dev/2.14/v/value_error
+    For further information visit https://errors.pydantic.dev/VERSION/v/value_error
 patients.secret_key.name
   Value error, already normalized [type=value_error]
-    For further information visit https://errors.pydantic.dev/2.14/v/value_error
+    For further information visit https://errors.pydantic.dev/VERSION/v/value_error
 custom
   already normalized [type=not_{kind}]
 known
@@ -4016,9 +4022,9 @@ async def test_durable_operation_argument_error_leaves_out_the_input() -> None:
         await agent.run('go')
 
     _assert_holds_no_input(exc_info.value)
-    assert str(exc_info.value) == snapshot("""\
+    assert _text_without_url_version(exc_info.value) == snapshot("""\
 1 validation error for shout
 text
   Value error, already normalized [type=value_error]
-    For further information visit https://errors.pydantic.dev/2.14/v/value_error\
+    For further information visit https://errors.pydantic.dev/VERSION/v/value_error\
 """)
