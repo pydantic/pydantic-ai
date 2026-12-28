@@ -10,6 +10,7 @@ import sqlite3
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, Generic, TypeVar
@@ -1029,3 +1030,25 @@ async def test_cancelled_loop_lets_forks_finish_their_cleanup(
         assert ended == ['error']
     finally:
         await shell.close('exit')
+
+
+@dataclass
+class Unprintable:
+    def __str__(self) -> str:
+        return 'first\x1bc\x9b\r\nsecond'
+
+
+async def test_structured_output_escapes_control_characters() -> None:
+    output = io.StringIO()
+
+    def finish() -> Unprintable:
+        return Unprintable()
+
+    async def spawn(_: str | None, history: Sequence[ModelMessage]) -> Session[None, Unprintable]:
+        return Session(Agent(TestModel(), output_type=finish), deps=None)
+
+    forks = Forks(console=Console(file=output, width=200), history=lambda: [], spawn=spawn)
+    await forks.fork_command(['finish'])
+    (record,) = forks.records
+    await record.task
+    assert '\nfirst\\x1bc\\x9b\nsecond\n' in output.getvalue()

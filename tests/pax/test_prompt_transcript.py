@@ -70,6 +70,40 @@ def test_tabs_carriage_returns_crlf_and_non_sgr_controls() -> None:
     assert '\x1b[2J' not in ''.join(buffer.frame(width=80, height=24).rows)
 
 
+@pytest.mark.parametrize(
+    ('written', 'shown'),
+    [
+        ('a\x1bcb', 'ab'),
+        ('a\x1b7b\x1b8c', 'abc'),
+        ('a\x1b(Bb', 'ab'),
+        ('a\x1b[?25l\x1b[2Jb', 'ab'),
+        ('a\x9b2Jb', 'a2Jb'),
+        ('a\x9d0;t\x9cb', 'a0;tb'),
+        ('a\x1b\x1bcb', 'ab'),
+        ('a\x1b\x9bcb', 'ab'),
+        ('a\x1b[\x1bc2Jb', 'a2Jb'),
+        ('a\x1b]\x1bc0;t\x07b', 'a0;t\x07b'),
+        ('a\x1b]0;t\x1b]0;u\x07b', 'a0;tb'),
+        ('a\x1b\nb', 'a\nb'),
+    ],
+)
+@pytest.mark.parametrize('split', [False, True])
+def test_transcript_keeps_only_styles_and_hyperlinks(*, written: str, shown: str, split: bool) -> None:
+    buffer = TranscriptBuffer()
+    for chunk in list(written) if split else [written]:
+        buffer.write(chunk)
+    buffer.write('\n')
+    assert '\n'.join(plain(buffer)).rstrip('\n') == shown.replace('\x07', '')
+    rows = ''.join(buffer.frame(width=80, height=24).rows)
+    assert not any(control in rows for control in ('\x1bc', '\x1b7', '\x1b8', '\x1b(', '\x1b[2J', '\x9b', '\x9d'))
+
+
+def test_a_malformed_osc_does_not_hide_the_unfinished_line() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('a\x1b]0;t\x1b]0;u\x07b')
+    assert plain(buffer) == ['a0;tb']
+
+
 def test_clear_forgets_lines_partial_tail_and_style() -> None:
     buffer = TranscriptBuffer()
     buffer.write('\x1b[1mold\npartial')
