@@ -5015,8 +5015,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         A [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] on a response the consumer read to the end
         rejects it for another attempt, as for a request that isn't streamed: the attempt is recorded as failed, the
         stream reports the rejection, and `None` is returned for the caller to stream the next attempt after it, from
-        the returned baseline.
-        Giving up on a fallback chain is reported the same way, before the `FallbackExceptionGroup` ends the request.
+        the returned baseline. Giving up on a fallback chain is reported the same way, before the
+        `FallbackExceptionGroup` ends the request.
         """
         start = self._attempt_start
         assert start is not None

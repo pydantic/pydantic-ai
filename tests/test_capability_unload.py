@@ -7,7 +7,7 @@ and inspect the exact tools and history the agent offers on each step, before pr
 from __future__ import annotations
 
 import pickle
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Self, TypeVar
 
@@ -19,6 +19,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import (
     Agent,
     AgentRunResult,
+    AgentRunResultEvent,
     CapabilityInstructionSource,
     InstructionId,
     RetryModelRequest,
@@ -2000,9 +2001,32 @@ class _SearchWithSettings(_SearchCapability):
         return ModelSettings(temperature=0.5)
 
 
+async def _run(agent: Agent[object], history: list[ModelMessage]) -> list[ModelMessage]:
+    return (await agent.run('Search?', message_history=history)).all_messages()
+
+
+async def _run_stream_events(agent: Agent[object], history: list[ModelMessage]) -> list[ModelMessage]:
+    async with agent.run_stream_events('Search?', message_history=history) as events:
+        results = [event.result async for event in events if isinstance(event, AgentRunResultEvent)]
+    return results[0].all_messages()
+
+
+async def _stream_each_model_request(agent: Agent[object], history: list[ModelMessage]) -> list[ModelMessage]:
+    async with agent.iter('Search?', message_history=history) as run:
+        async for node in run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    async for _ in stream:
+                        pass
+    assert run.result is not None
+    return run.result.all_messages()
+
+
 @pytest.mark.moves_cache_prefix(reason="the retry after the unload drops the revoked capability's native tools")
-@pytest.mark.parametrize('mode', ['run', 'run_stream_events', 'iter'])
-async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed(mode: str) -> None:
+@pytest.mark.parametrize('drive', [_run, _run_stream_events, _stream_each_model_request])
+async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed(
+    drive: Callable[[Agent[object], list[ModelMessage]], Awaitable[list[ModelMessage]]],
+) -> None:
     """The retried request drops the capability's model settings and native tools, streamed or not.
 
     Its function tools keep their definitions, as calls to them are refused instead.
@@ -2053,20 +2077,11 @@ async def test_a_streamed_retry_after_an_unload_matches_one_that_is_not_streamed
         ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'search'}, tool_call_id='load')]),
         ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
     ]
-    if mode == 'run':
-        await agent.run('Search?', message_history=history)
-    elif mode == 'run_stream_events':
-        async with agent.run_stream_events('Search?', message_history=history) as events:
-            async for _ in events:
-                pass
-    else:
-        async with agent.iter('Search?', message_history=history) as run:
-            async for node in run:
-                if Agent.is_model_request_node(node):
-                    async with node.stream(run.ctx) as stream:
-                        async for _ in stream:
-                            pass
+    messages = await drive(agent, history)
 
+    assert [part.unloaded for part in _records(messages) if part.unloaded] == [['search']]
+    assert code_unloaded_capability_ids(messages) == {'search': True}
+    assert parse_loaded_capabilities(messages) == set()
     assert requests == snapshot(
         [(['load_capability', 'ping'], [WebSearchTool()], 0.5), (['load_capability', 'ping'], [], None)]
     )
