@@ -2651,6 +2651,10 @@ async def test_a_scope_keeps_a_conversation_to_its_owner() -> None:
     assert (await store.fork(conversation_id, scope='bob', source_scope=None)).messages == conversation.messages
     with pytest.raises(ConversationConflict):
         await store.save(conversation, scope='bob')
+    loaded = await store.load(conversation_id, scope='alice')
+    assert loaded is not None
+    with pytest.raises(ConversationConflict):
+        await store.save(loaded, scope='bob')
     await store.delete(conversation_id, scope='bob')
     assert await store.load(conversation_id) is not None
     await store.delete(conversation_id, scope='alice')

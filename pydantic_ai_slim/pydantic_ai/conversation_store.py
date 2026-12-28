@@ -158,7 +158,7 @@ class ConversationRecord:
 
 
 class ConversationConflict(UserError):
-    """Raised when a conversation can't be written without overwriting another one.
+    """Raised when a write is refused because it doesn't match what the store holds.
 
     It's an expected outcome when more than one writer changes the same conversation. Load it again
     and decide what to do: after a save, run the turn again only if repeating its tool calls is safe;
@@ -167,8 +167,8 @@ class ConversationConflict(UserError):
 
     A `conversation_id` is unique across the whole store, not per `scope=`, so a save also raises this
     when the ID already belongs to another conversation, including one saved with another scope.
-    Loading again doesn't help there: save the new conversation under an ID the store doesn't have, or
-    keep using the conversation it loaded with the scope it was saved with. It subclasses
+    Loading again with the other scope finds nothing: save the new conversation under an ID the store
+    doesn't have, or load the stored one with its own scope and continue that. It subclasses
     [`UserError`][pydantic_ai.exceptions.UserError], so a broad `except UserError` catches it too.
     """
 
@@ -341,10 +341,10 @@ class ConversationStore(ABC):
             messages, say with a billing row or a rating. Empty when there was nothing new.
 
         Raises:
-            ConversationConflict: If the conversation was saved or deleted since it was loaded, its
-                `conversation_id` already belongs to a conversation in the store, possibly one saved
-                with another `scope`, as IDs are unique across the store rather than per scope, or
-                it was saved with another `scope`.
+            ConversationConflict: If the conversation was saved or deleted since it was loaded, or is saved
+                with a `scope` other than the one it was saved with. Also if it wasn't loaded from the store
+                and its `conversation_id` already belongs to a stored conversation, saved with any scope, as
+                IDs are unique across the store rather than per scope.
         """
         result: AgentRunResult[Any] | None
         if isinstance(conversation, AgentRunResult):
