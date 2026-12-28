@@ -91,7 +91,7 @@ from pydantic_ai_pax.config import (
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.errors import error_message
-from pydantic_ai_pax.models import login_names
+from pydantic_ai_pax.models import claude_code, login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
@@ -2111,8 +2111,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     self.tasks.wake_if_waiting()
                     # The first window lookup imports the model's provider SDK, a fifth of a second for OpenAI's.
                     # Done here on a worker thread, keys typed at the new prompt echo meanwhile.
-                    if (profiled := self._window_model()) is not None:
-                        await to_thread.run_sync(infer_model_profile, profiled)
+                    if (profiled := self._window_model()) is not None and (
+                        missing := await to_thread.run_sync(_missing_sdk, profiled)
+                    ):
+                        self.console.print(
+                            terminal_text(missing, keep=''), style=theme.color(theme.WARNING), markup=False
+                        )
                     reason = await self._read_loop()
                     return reason
         finally:
@@ -2504,7 +2508,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
             saved = saved_context_window(self.context.store, chain_settings_model(self.context.chains(), model))
-            self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
+            self.status.model_window = saved or _profile_window(profiled)
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"
             self.status.model_window = agent_model.context_window
@@ -3455,6 +3459,32 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._measured_model = session_model
         await self._save_shell_parts()
         return ended
+
+
+def _missing_sdk(model: str) -> str | None:
+    """Import `model`'s provider SDK, as its profile lookup does; what to install when it is missing."""
+    if provider_of(model) == claude_code.ACCOUNT:
+        claude_code.add_sdk_path()
+    try:
+        infer_model_profile(model)
+    except ImportError as exc:
+        from pydantic_ai_pax.models.model_catalog import check_installed
+
+        missing = str(exc)
+        try:
+            check_installed(model)
+        except ValueError as checked:
+            missing = str(checked)
+        return missing
+    return None
+
+
+def _profile_window(model: str) -> int | None:
+    """`model`'s window from its profile; none while its provider's SDK is missing, which a turn reports."""
+    try:
+        return infer_model_profile(model).get('context_window')
+    except ImportError:
+        return None
 
 
 def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:
