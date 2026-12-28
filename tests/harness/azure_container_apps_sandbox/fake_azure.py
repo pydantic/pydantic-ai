@@ -250,7 +250,13 @@ class FakeSandboxClient(SandboxClient):
         self._fake.raise_queued(method)
         if self._state().state != 'Running':
             self._fake.not_running_rejections += 1
-            raise http_error(409, f'sandbox {self._sandbox_id} is not running')
+            # The service words the refusal differently for `exec` and for file calls; only the code is the same.
+            detail = (
+                f"Sandbox '{self._sandbox_id}' is not in Running state"
+                if method == 'exec'
+                else 'Sandbox is not running'
+            )
+            raise http_error(409, f'(SandboxNotRunning) {detail}\nCode: SandboxNotRunning\nMessage: {detail}')
 
     async def get(self, **kwargs: Any) -> Sandbox:
         await anyio.lowlevel.checkpoint()

@@ -236,7 +236,8 @@ def _error_detail_text(error: HttpResponseError) -> str:
     return ' '.join(parts)
 
 
-_NOT_RUNNING_PHRASES = ('not running', 'is suspended', 'is stopped', 'is idle')
+# The service's error code comes first: its prose differs by call (`exec` says "is not in Running state").
+_NOT_RUNNING_PHRASES = ('sandboxnotrunning', 'not running', 'is suspended', 'is stopped', 'is idle')
 
 
 def is_not_running_error(error: HttpResponseError) -> bool:
