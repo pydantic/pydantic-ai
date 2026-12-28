@@ -698,7 +698,7 @@ class TestAttachedLaunch:
 class WaitsForOutput(LocalWorkspaceBackend):
     """Records the waits for a quiet command's output, and creates `waiting` in the working directory as each starts."""
 
-    def __init__(self, working_dir: Path, outcome: Literal['ends', 'fails', 'hangs']) -> None:
+    def __init__(self, working_dir: Path, outcome: Literal['ends', 'hangs'] | Exception) -> None:
         super().__init__(working_dir)
         self.waiting = working_dir / 'waiting'
         self.outcome = outcome
@@ -718,8 +718,8 @@ class WaitsForOutput(LocalWorkspaceBackend):
         self.waiting.touch()
         end = 'stopped'
         try:
-            if self.outcome == 'fails':
-                raise WorkspaceError('no wait')
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
             if self.outcome == 'hangs':
                 await anyio.sleep_forever()
             result = await super().run(command, shell=shell, env=env, timeout=timeout)
@@ -771,8 +771,11 @@ class TestQuietCommand:
         assert recorder.output == 'late\n'
         assert workspace.ends == ['stopped']
 
-    async def test_a_failed_wait_does_not_fail_the_call(self, tmp_path: Path) -> None:
-        workspace = WaitsForOutput(tmp_path, 'fails')
+    @pytest.mark.parametrize(
+        'error', [WorkspaceError('no wait'), RuntimeError("a provider's own error, such as a rate limit")]
+    )
+    async def test_a_failed_wait_does_not_fail_the_call(self, tmp_path: Path, error: Exception) -> None:
+        workspace = WaitsForOutput(tmp_path, error)
         output, recorder = await self.call(workspace, f'{bounded_until("[ -e waiting ]")}; echo late')
         assert '"exit_code": 0' in output
         assert recorder.output == 'late\n'

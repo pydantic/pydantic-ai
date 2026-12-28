@@ -700,8 +700,9 @@ class Job:
         """Return once `path` no longer holds `size` bytes, the job has exited, or a bounded wait is over."""
         if self.workspace.platform == 'windows':
             return
-        # The caller reads the log next, which reports a workspace that is failing.
-        with suppress(WorkspaceError, OSError):
+        # A provider's own errors (as a rate limit) included: the caller reads the log next, which reports a workspace
+        # that keeps failing, and no wait is worth ending a healthy command for.
+        with suppress(Exception):
             await self.workspace.run(
                 ['sh', '-c', _WAIT_SCRIPT, 'sh', path, self.status_path, str(size)], timeout=CONTROL_TIMEOUT
             )
