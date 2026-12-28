@@ -179,6 +179,7 @@ from ._toolset import (
     failed_unit_side_effects,
     get_dynamic_tools,
     guard_run_context,
+    has_usage,
     load_failed_unit_side_effects,
     opts_out_of_durable_unit,
     record_tool_call_result,
@@ -390,6 +391,9 @@ class _RestrictedRunContext(Protocol):
 
 
 MODEL_RESPONSE_STREAM_EVENT_TYPES = get_union_args(ModelResponseStreamEvent)
+
+UNIT_USAGE_PATCH = 'pydantic_ai:unit_usage'
+"""Patch marker ID of the executions in which a run adds the usage a unit recorded as its own to the run's."""
 
 CHILD_WORKFLOW_USAGE_PATCH = 'pydantic_ai:child_workflow_usage'
 """Patch marker ID of the executions in which a run adds its tool calls' child workflow usage to its own."""
@@ -1257,10 +1261,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                     model_request_context=request_context,
                                 )
                             operation_result = self._model_request_hook_result(result, model, history_watch)
+                            usage_delta = durable_ctx.usage - usage_before
                         return CapabilityOperationResult(
                             value=operation_result,
-                            usage_delta=durable_ctx.usage - usage_before,
+                            usage_delta=usage_delta,
                             side_effects=effects or None,
+                            usage_is_own=self._records_unit_usage and has_usage(usage_delta),
                         )
                     async with self._durable_model_scope(params.model_id, params.run_context) as (_, durable_ctx):
                         semantic_params = CapabilityOperationParams(
@@ -1271,8 +1277,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         usage_before = copy.copy(durable_ctx.usage)
                         with carrying_unit_side_effects() as effects:
                             result = await call_declaration(declaration, recovered, params=semantic_params)
+                        usage_delta = durable_ctx.usage - usage_before
                     return CapabilityOperationResult(
-                        value=result, usage_delta=durable_ctx.usage - usage_before, side_effects=effects or None
+                        value=result,
+                        usage_delta=usage_delta,
+                        side_effects=effects or None,
+                        usage_is_own=self._records_unit_usage and has_usage(usage_delta),
                     )
 
                 operation = DurableOperation(
@@ -1394,8 +1404,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
-        usage_delta = ctx.usage - usage_before
-        if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
+        if result.usage_is_own and self._counts_unit_usage():
+            adds_usage = not run_here
+        else:
+            adds_usage = not has_usage(ctx.usage - usage_before)
+        if adds_usage:
             # Recorded, not incremented: the operation accumulated this delta across the durable
             # boundary, where the activity's context can't reach the spans open back here.
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
@@ -2373,6 +2386,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         look up a recorded marker asynchronously from workflow code.
 
         Engines with no deterministic way to tell a run recorded before the change apart answer `True`.
+        """
+        return True
+
+    _records_unit_usage: ClassVar[bool] = False
+    """Whether this engine's units record exactly the usage their own body added, whatever ran alongside them."""
+
+    def _counts_unit_usage(self) -> bool:
+        """Whether the run adds the usage a unit recorded as its own, asked only when a result carries some.
+
+        An engine whose container can be replayed by, or handed over from, a release that ignores such usage overrides
+        this to answer `False` for an execution that already got past a result without adding it.
         """
         return True
 

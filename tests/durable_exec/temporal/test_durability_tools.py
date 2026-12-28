@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 import uuid
@@ -34,6 +35,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelRetry,
     PendingModelResponse,
     PromptedOutput,
     RequestUsage,
@@ -902,6 +904,205 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
             task_queue=TASK_QUEUE,
         )
     assert output == 'agent__operation_from_tool__toolset__operation_from_tool__call_tool'
+
+
+# --- The usage of capability operations that are in flight together with other work ---
+
+
+def _operation_usage_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    parts = [part for message in messages for part in message.parts]
+    prompt = next(part.content for part in parts if isinstance(part, UserPromptPart))
+    if any(isinstance(part, ToolReturnPart) for part in parts):
+        response = [TextPart('done')]
+    elif prompt == 'two operations':
+        response = [ToolCallPart('spend'), ToolCallPart('spend')]
+    else:
+        response = [ToolCallPart('spend'), ToolCallPart('quick', {'retry': prompt == 'tool retries'})]
+    return ModelResponse(parts=response, usage=RequestUsage(input_tokens=1, output_tokens=1))
+
+
+class _OperationUsage(AbstractCapability[None]):
+    id = 'operation_usage'
+
+    @durable_operation('spend')
+    async def spend_operation(self, ctx: RunContext[None]) -> str:
+        ctx.usage.incr(RunUsage(requests=1, input_tokens=100))
+        return 'spent'
+
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id=self.id)
+
+        # Both tools run in workflow code, so `quick` always finishes while the operation's activity is in flight.
+        @toolset.tool(metadata={'temporal': False})
+        async def spend(ctx: RunContext[None]) -> str:
+            return await self.spend_operation(ctx)
+
+        @toolset.tool(metadata={'temporal': False})
+        async def quick(ctx: RunContext[None], retry: bool) -> str:
+            if retry:
+                raise ModelRetry('try again')
+            return 'ok'
+
+        return toolset
+
+
+_operation_usage_agent = Agent(
+    FunctionModel(_operation_usage_model_fn),
+    name='operation_usage',
+    deps_type=type(None),
+    capabilities=[_OperationUsage(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+_operation_usage_seen: list[str] = []
+"""The totals each execution of `OperationUsageWorkflow` ended with, replays included."""
+
+
+@workflow.defn
+class OperationUsageWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        usage = (await _operation_usage_agent.run(prompt)).usage
+        totals = f'{usage.requests=} {usage.input_tokens=} {usage.tool_calls=}'
+        _operation_usage_seen.append(totals)
+        return totals
+
+
+async def _run_operation_usage(client: Client, prompt: str) -> tuple[str, WorkflowHistory]:
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[OperationUsageWorkflow],
+        plugins=[AgentPlugin(_operation_usage_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            OperationUsageWorkflow.run,
+            args=[prompt],
+            id=f'{OperationUsageWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        return await handle.result(), await handle.fetch_history()
+
+
+async def _replay_operation_usage(history: WorkflowHistory) -> str:
+    _operation_usage_seen.clear()
+    await Replayer(
+        workflows=[OperationUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    [totals] = _operation_usage_seen
+    return totals
+
+
+def _patch_markers(history: WorkflowHistory) -> list[Any]:
+    return [
+        json.loads(payload.data)
+        for event in history.events
+        if event.HasField('marker_recorded_event_attributes')
+        for payloads in event.marker_recorded_event_attributes.details.values()
+        for payload in payloads.payloads
+    ]
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'expected'),
+    [
+        ('two operations', 'usage.requests=4 usage.input_tokens=202 usage.tool_calls=2'),
+        ('tool succeeds', 'usage.requests=3 usage.input_tokens=102 usage.tool_calls=2'),
+        ('tool retries', 'usage.requests=3 usage.input_tokens=102 usage.tool_calls=1'),
+    ],
+)
+async def test_durability_counts_the_usage_of_an_operation_in_flight_with_other_work(
+    client: Client, monkeypatch: pytest.MonkeyPatch, prompt: str, expected: str
+) -> None:
+    """Also replayed by a worker without the patch, which drops the usage it can't tell apart but doesn't fail.
+
+    Not a VCR test: a FunctionModel isolates Temporal markers and activities.
+    """
+    result, history = await _run_operation_usage(client, prompt)
+
+    assert result == expected
+    assert {'id': 'pydantic_ai:unit_usage', 'deprecated': True} in _patch_markers(history)
+    assert await _replay_operation_usage(history) == expected
+
+    # A release without the patch never asks about it.
+    def never_asks(self: TemporalDurability[None]) -> bool:
+        return False
+
+    monkeypatch.setattr(TemporalDurability, '_counts_unit_usage', never_asks)
+    await _replay_operation_usage(history)
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'expected'),
+    [
+        ('two operations', 'usage.requests=3 usage.input_tokens=102 usage.tool_calls=2'),
+        ('tool succeeds', 'usage.requests=2 usage.input_tokens=2 usage.tool_calls=2'),
+        ('tool retries', 'usage.requests=3 usage.input_tokens=102 usage.tool_calls=1'),
+    ],
+)
+async def test_durability_operation_usage_history_recorded_before_the_patch_replays_with_its_totals(
+    client: Client, monkeypatch: pytest.MonkeyPatch, prompt: str, expected: str
+) -> None:
+    """Earlier releases recorded no `usage_is_own`, so their histories replay without the marker and add the same."""
+    with monkeypatch.context() as before:
+        before.setattr(TemporalDurability, '_records_unit_usage', False)
+        result, history = await _run_operation_usage(client, prompt)
+
+    assert result == expected
+    assert 'pydantic_ai:unit_usage' not in [marker['id'] for marker in _patch_markers(history)]
+    assert await _replay_operation_usage(history) == expected
+
+
+_patch_answers: list[tuple[bool, bool]] = []
+
+
+@workflow.defn
+class DeprecatedPatchWorkflow:
+    @workflow.run
+    async def run(self, asks: bool) -> None:
+        if asks:
+            answers: list[bool] = []
+            for _ in range(2):
+                workflow.deprecate_patch('example')
+                answers.append(workflow.patched('example'))
+            _patch_answers.append((answers[0], answers[1]))
+
+
+@workflow.defn(name='DeprecatedPatchWorkflow')
+class AsksForADeprecatedPatch:
+    @workflow.run
+    async def run(self, asks: bool) -> None:
+        await DeprecatedPatchWorkflow().run(True)
+
+
+@pytest.mark.parametrize(('recorded_asking', 'answer'), [(True, True), (False, False)])
+async def test_temporal_patched_after_deprecate_patch_gives_the_answer_it_settled(
+    client: Client, recorded_asking: bool, answer: bool
+) -> None:
+    """Pins the SDK behavior the unit usage marker rests on.
+
+    A fresh execution gets `True` and records one deprecated marker. A history that got past this point on code that
+    didn't ask gets `False`, and records nothing.
+    """
+    _patch_answers.clear()
+    async with Worker(
+        client, task_queue=TASK_QUEUE, workflows=[DeprecatedPatchWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+    ):
+        handle = await client.start_workflow(
+            DeprecatedPatchWorkflow.run,
+            args=[recorded_asking],
+            id=f'{DeprecatedPatchWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+
+    assert _patch_markers(history) == ([{'id': 'example', 'deprecated': True}] if recorded_asking else [])
+    _patch_answers.clear()
+    await Replayer(workflows=[AsksForADeprecatedPatch], workflow_runner=UnsandboxedWorkflowRunner()).replay_workflow(
+        history
+    )
+    assert _patch_answers == [(answer, answer)]
 
 
 def test_durability_image_output_rejected():

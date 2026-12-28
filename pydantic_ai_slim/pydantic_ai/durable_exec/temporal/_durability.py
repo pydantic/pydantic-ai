@@ -30,6 +30,7 @@ from pydantic_ai.durable_exec._base import (
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
+    UNIT_USAGE_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -707,6 +708,16 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _rolls_up_child_workflow_usage(self) -> bool:
         return workflow.patched(CHILD_WORKFLOW_USAGE_PATCH)
+
+    # An activity gets its own copy of the run's usage, so what it adds is its own.
+    _records_unit_usage = True
+
+    def _counts_unit_usage(self) -> bool:
+        # `deprecate_patch` writes the marker as deprecated, which a worker without this patch replays, so rolling back
+        # doesn't fail the workflow: it drops the usage, as that release does. `patched` then returns the answer
+        # `deprecate_patch` settled, without a second marker: `False` for a history that got past here without one.
+        workflow.deprecate_patch(UNIT_USAGE_PATCH)
+        return workflow.patched(UNIT_USAGE_PATCH)
 
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(RUN_STREAM_DEFERRED_HANDLERS_PATCH)

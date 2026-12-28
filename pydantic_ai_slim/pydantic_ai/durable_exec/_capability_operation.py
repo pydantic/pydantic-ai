@@ -7,8 +7,10 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
 from weakref import WeakKeyDictionary
+
+from pydantic import Field
 
 from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
@@ -115,6 +117,13 @@ class CapabilityOperationResult(Generic[ResultT]):
     _: KW_ONLY
     usage_delta: RunUsage
     side_effects: RecordedSideEffects = field(default=None, compare=False)
+    # Left out of the payload unless set, so results without usage record as they did before it existed.
+    usage_is_own: Annotated[bool, Field(exclude_if=lambda own: not own)] = False
+    """Whether `usage_delta` is exactly what the operation's body added, whatever ran alongside it.
+
+    The container then adds it unless the body ran on the run's own usage. Otherwise it was recorded by an engine or
+    release that can't tell, and the container adds it only if the run's usage didn't change during the operation.
+    """
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:
