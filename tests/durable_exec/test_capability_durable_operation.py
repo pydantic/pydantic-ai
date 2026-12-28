@@ -2529,6 +2529,76 @@ class EmittingOperation(AbstractCapability[Any]):
         await ctx.emit(OperationCheckpointEvent(label='one'))
 
 
+async def test_engine_whose_units_record_their_own_usage_counts_an_in_place_body_once() -> None:
+    """A body that ran on the run's own usage already counted it, so the recorded usage isn't added again.
+
+    Not a VCR test: the in-process test engine makes no provider request.
+    """
+
+    class InPlaceUsageDurability(RecordingDurability):
+        _records_unit_usage = True
+
+    class EmittingOperation(AbstractCapability[None]):
+        id = 'emitting'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await self.spend(ctx)
+
+        @durable_operation('spend')
+        async def spend(self, ctx: RunContext[None]) -> None:
+            ctx.usage.requests += 1
+            # Delivering an event from the body is what tells the container that the body ran here.
+            await ctx.emit(OperationCheckpointEvent(label='spent'))
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='in_place_usage',
+        deps_type=type(None),
+        capabilities=[EmittingOperation(), InPlaceUsageDurability()],
+    )
+    result = await agent.run('hi')
+    assert result.usage.requests == 2
+
+
+async def test_operations_that_add_no_usage_record_no_unit_usage() -> None:
+    """Their results record as they did before results could mark usage as the unit's own.
+
+    Not a VCR test: the in-process test engine makes no provider request.
+    """
+
+    class OwnUsageDurability(RecordingDurability):
+        _records_unit_usage = True
+        replay_capability_operations = True
+
+    class SilentOperations(AbstractCapability[None]):
+        id = 'silent'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await self.look(ctx)
+
+        @durable_operation('look')
+        async def look(self, ctx: RunContext[None]) -> None:
+            pass
+
+        @durable_operation('before_model_request')
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='silent_usage',
+        deps_type=type(None),
+        capabilities=[SilentOperations(), OwnUsageDurability()],
+    )
+    await agent.run('hi')
+
+    durability = OwnUsageDurability.from_agent(agent)
+    assert durability is not None
+    assert ['usage_is_own' in recorded for recorded in durability.recorded_results.values()] == [False, False]
+
+
 async def test_emit_from_capability_durable_operation_is_replayed() -> None:
     """An event emitted inside a `@durable_operation` is carried in the operation's recorded result.
 
