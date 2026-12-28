@@ -2068,6 +2068,87 @@ def test_strict_bedrock_inlining_keeps_the_root_definition_a_ref_under_not_leads
     assert not validator.is_valid({'n': 1, 'child': {'n': 1}})
 
 
+# needs provider-imports skipif
+@pytest.mark.parametrize('model_name', ['us.zai.glm-5.3', 'minimax.minimax-m2'])
+def test_strict_bedrock_inlining_keeps_what_a_ref_under_not_to_a_recursive_definition_rejects(model_name: str):
+    """A recursive definition the walk keeps and transforms stays as written for a `$ref` to it under `not`.
+
+    Unit test: Bedrock validates the arguments the model produces, not the schema, so a recording wouldn't show the
+    constraint changing.
+    """
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    transformer_cls = profile.get('json_schema_transformer')
+    assert transformer_cls is not None
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'root': {'$ref': '#/$defs/Node'}},
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'properties': {
+                    'n': {'type': 'integer', 'minimum': 0},
+                    'next': {'$ref': '#/$defs/Node'},
+                    'child': {'not': {'$ref': '#/$defs/Node'}},
+                },
+                'required': ['n'],
+            }
+        },
+    }
+
+    walked = transformer_cls(schema, strict=True).walk()
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'root': {'n': 1, 'child': {'n': -1}}})
+    assert not validator.is_valid({'root': {'n': 1, 'child': {'n': 1}}})
+
+
+def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transformed_one():
+    """A definition `transform()` left alone is kept as written too when it `$ref`s one `transform()` changed.
+
+    `Outer` reads the same transformed, but its `$ref` to `Inner` must lead to `Inner` as written under `not`. A name
+    the schema already uses is skipped, and `Plain`, which nothing changes, keeps its one copy. Unit test: a cassette
+    matches on method and URI, not on the schema in the request body.
+    """
+
+    class DropMinimum(InlineDefsJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema.pop('minimum', None)
+            return schema
+
+    def node(**properties: JsonSchema) -> JsonSchema:
+        return {'type': 'object', 'properties': properties}
+
+    schema = node(
+        inner={'$ref': '#/$defs/Inner'},
+        outer={'$ref': '#/$defs/Outer'},
+        plain={'$ref': '#/$defs/Plain'},
+        taken={'$ref': '#/$defs/Inner_as_written'},
+        guard={'not': {'$ref': '#/$defs/Outer'}},
+        other={'not': {'$ref': '#/$defs/Plain'}},
+    ) | {
+        '$defs': {
+            'Inner': node(n={'type': 'integer', 'minimum': 0}, next={'$ref': '#/$defs/Inner'}),
+            'Outer': node(inner={'$ref': '#/$defs/Inner'}, next={'$ref': '#/$defs/Outer'}),
+            'Plain': node(next={'$ref': '#/$defs/Plain'}),
+            'Inner_as_written': {'type': 'string'},
+        }
+    }
+
+    walked = DropMinimum(schema).walk()
+
+    assert set(walked['$defs']) == {
+        'Inner',
+        'Inner_as_written_as_written',
+        'Outer',
+        'Outer_as_written',
+        'Plain',
+        'root',
+    }
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'guard': {'inner': {'n': -1}}})
+    assert not validator.is_valid({'guard': {'inner': {'n': 1}}})
+
+
 @pytest.mark.parametrize(('type_', 'keyword'), [('object', 'propertyNames'), ('array', 'contains')])
 @pytest.mark.parametrize('value', [True, False])
 def test_boolean_extra_subschemas_round_trip(type_: str, keyword: str, value: bool):

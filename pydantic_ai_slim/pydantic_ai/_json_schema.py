@@ -322,6 +322,28 @@ class UnwalkedRefWriter:
     kept: list[str] = field(default_factory=list[str])
     """The definitions a `$ref` that stays points at, in the order they're found."""
     wrote_out: bool = False
+    aliased: bool = False
+    """Whether a definition is also kept as written under a name of its own, beside the walk's transformed copy."""
+
+    @classmethod
+    def map_refs(cls, node: JsonSchema, func: Callable[[str], str], *, unwalked: bool) -> JsonSchema:
+        """`node` with `func` applied to each `$defs` `$ref` under a keyword the walk doesn't enter.
+
+        `unwalked` says whether `node` itself is under one.
+        """
+        mapped = map_subschemas(
+            node,
+            lambda keyword, member: (
+                member
+                if isinstance(member, bool)
+                else cls.map_refs(
+                    member, func, unwalked=unwalked or (keyword != '$defs' and keyword not in cls.WALKED_KEYWORDS)
+                )
+            ),
+        )
+        if unwalked and isinstance(ref := mapped.get('$ref'), str) and ref.startswith('#/$defs/'):
+            return {**mapped, '$ref': func(ref)}
+        return mapped
 
     def write_out(self, node: JsonSchema, *, unwalked: bool, stack: tuple[str, ...] = ()) -> JsonSchema:
         """`node` with each `$defs` `$ref` under a keyword the walk doesn't enter written out.
@@ -448,7 +470,9 @@ class JsonSchemaTransformer(ABC):
         self.defs: dict[str, _JsonSchemaNode] = deepcopy(self.schema.get('$defs', {}))
         self.refs_stack: list[str] = []
         self.recursive_refs = set[str]()
-        self._walked_defs: dict[str, tuple[JsonSchema, int]] = {}
+        self._walked_defs: dict[str, tuple[JsonSchema, int, int]] = {}
+        self._transform_changes = 0
+        """How many nodes `transform()` changed, counted during `walk()`'s second pass."""
         self._inlined = InlinedValues('JSON schema')
         self._unwalked_ref_writer: UnwalkedRefWriter | None = None
         """Set during `walk()`'s second pass, which writes out each definition the walk reaches as it reaches it."""
@@ -462,8 +486,11 @@ class JsonSchemaTransformer(ABC):
         self._inlined.count = 0
         walked = self._walk_schema()
         if self.prefer_inlined_defs:
-            if any(resolve_json_pointer(walked, ref, as_written=True) is None for ref in definition_refs(walked)):
-                walked = self._walk_with_unwalked_refs_written_out(walked)
+            dangling = any(
+                resolve_json_pointer(walked, ref, as_written=True) is None for ref in definition_refs(walked)
+            )
+            if dangling or self._has_unwalked_ref_to_recursive_definition(walked):
+                walked = self._walk_with_unwalked_refs_written_out(walked, dangling=dangling)
             self._add_percent_spelled_definitions(walked)
         return walked
 
@@ -485,14 +512,7 @@ class JsonSchemaTransformer(ABC):
 
         defs = {key: self._copy_walked_def(key) for key in self.recursive_refs}
         if (writer := self._unwalked_ref_writer) is not None and writer.kept:
-            # Each kept definition, written out the same way, keeping the `$ref`s that lead back into it.
-            kept: dict[str, JsonSchema] = {}
-            # `write_out` adds each definition it keeps to `writer.kept`, and the loop reaches those too.
-            for name in writer.kept:
-                definition = merge_definition(writer.defs[name], {})
-                writer.inlined.add_copy(definition)
-                kept[name] = writer.write_out(definition, unwalked=True, stack=(name,))
-            self._add_referenced_definitions(defs, handled, kept)
+            handled = self._add_kept_definitions(writer, defs, handled)
         if not defs:
             return handled
 
@@ -500,6 +520,85 @@ class JsonSchemaTransformer(ABC):
         root_ref, root_key = self._root_ref_and_key(defs, handled)
         defs[root_key] = handled
         return {'$defs': defs, '$ref': root_ref or f'#/$defs/{root_key}'}
+
+    def _add_kept_definitions(
+        self, writer: UnwalkedRefWriter, defs: dict[str, JsonSchema], handled: JsonSchema
+    ) -> JsonSchema:
+        """Add to `defs` each definition `writer` kept that's referred to, and return the walked root, `handled`.
+
+        Where one needs a name of its own, the `$ref`s under keywords the walk doesn't enter are pointed at it, in
+        `defs` and `handled` too.
+        """
+        # Each kept definition, written out the same way, keeping the `$ref`s that lead back into it.
+        kept: dict[str, JsonSchema] = {}
+        # `write_out` adds each definition it keeps to `writer.kept`, and the loop reaches those too.
+        for name in writer.kept:
+            definition = merge_definition(writer.defs[name], {})
+            writer.inlined.add_copy(definition)
+            kept[name] = writer.write_out(definition, unwalked=True, stack=(name,))
+        if aliases := self._as_written_aliases(defs, kept):
+            writer.aliased = True
+
+            def repoint(ref: str) -> str:
+                if (alias := aliases.get(definition_key(ref, self.defs))) is None:
+                    return ref
+                return '#/$defs/' + alias.replace('~', '~0').replace('/', '~1')
+
+            handled = writer.map_refs(handled, repoint, unwalked=False)
+            defs.update({name: writer.map_refs(schema, repoint, unwalked=False) for name, schema in defs.items()})
+            kept = {
+                aliases.get(name, name): writer.map_refs(schema, repoint, unwalked=True)
+                for name, schema in kept.items()
+            }
+        self._add_referenced_definitions(defs, handled, kept)
+        return handled
+
+    def _has_unwalked_ref_to_recursive_definition(self, walked: JsonSchema) -> bool:
+        """Whether a `$ref` under a keyword the walk doesn't enter points at a definition `walked` keeps transformed."""
+        if not self.recursive_refs:
+            return False
+        # A loop rather than recursion: the walk got through `walked`, so checking it must not raise `RecursionError`.
+        pending: list[tuple[Subschema, bool]] = [(walked, False)]
+        while pending:
+            node, unwalked = pending.pop()
+            if isinstance(node, bool):
+                continue
+            ref = node.get('$ref')
+            if (
+                unwalked
+                and isinstance(ref, str)
+                and ref.startswith('#/$defs/')
+                and definition_key(ref, self.defs) in self.recursive_refs
+            ):
+                return True
+            for keyword in node.keys() & SUBSCHEMA_KEYWORDS.keys():
+                member_unwalked = unwalked or (keyword != '$defs' and keyword not in UnwalkedRefWriter.WALKED_KEYWORDS)
+                pending.extend((member, member_unwalked) for member in iter_subschemas(node, (keyword,)))
+        return False
+
+    def _as_written_aliases(self, defs: Mapping[str, JsonSchema], kept: Mapping[str, JsonSchema]) -> dict[str, str]:
+        """A name for each as-written `kept` definition that can't share the transformed one's in `defs`.
+
+        That is one `transform()` changed, and one that `$ref`s such a definition: as written, its `$ref` leads to the
+        as-written copy.
+        """
+        aliases: dict[str, str] = {}
+        while differing := [
+            name
+            for name, schema in kept.items()
+            if name in defs
+            and name not in aliases
+            and (
+                self._walked_defs[name][2]
+                or any(definition_key(ref, self.defs) in aliases for ref in definition_refs(schema))
+            )
+        ]:
+            for name in differing:
+                alias = f'{name}_as_written'
+                while alias in self.defs or alias in aliases.values():
+                    alias = f'{alias}_as_written'
+                aliases[name] = alias
+        return aliases
 
     def _root_ref_and_key(self, defs: Mapping[str, JsonSchema], handled: JsonSchema) -> tuple[str | None, str]:
         """The root `$ref` the output keeps, if any, and the `$defs` key the walked root goes under.
@@ -529,8 +628,12 @@ class JsonSchemaTransformer(ABC):
                 root_key = f'{root_key}_root'
         return root_ref, root_key
 
-    def _walk_with_unwalked_refs_written_out(self, walked: JsonSchema) -> JsonSchema:
-        """`walk()`'s second pass, for a schema whose first pass, `walked`, leaves a `$ref` into `$defs` dangling.
+    def _walk_with_unwalked_refs_written_out(self, walked: JsonSchema, *, dangling: bool) -> JsonSchema:
+        """`walk()`'s second pass, over the `$ref`s into `$defs` under keywords the walk doesn't enter.
+
+        It runs when the first pass, `walked`, leaves a `$ref` dangling, or leaves such a `$ref` pointing at a recursive
+        definition. In the latter case `walked` is kept unless `transform()` changed that definition, in which case the
+        definition as written goes under `$defs` under a name of its own.
 
         Each `$defs` `$ref` under a keyword the walk doesn't enter is written out in place by `UnwalkedRefWriter`: in
         the schema before the walk, and in each definition as the walk reaches it. A recursive one stays, and the
@@ -555,7 +658,8 @@ class JsonSchemaTransformer(ABC):
             return walked
         finally:
             self.schema, self._unwalked_ref_writer = schema, None
-        return rewalked if writer.wrote_out or writer.kept else walked
+        changed = writer.wrote_out or writer.kept if dangling else writer.aliased
+        return rewalked if changed else walked
 
     def _percent_spelled_refs(self, schemas: Iterable[JsonSchema]) -> Iterator[tuple[str, str]]:
         """Each `$ref` in `schemas` that names a definition only once percent-decoded, as (spelling, name).
@@ -633,7 +737,17 @@ class JsonSchemaTransformer(ABC):
                 if members := schema.get(union_kind):
                     schema[union_kind] = [self._handle(member) for member in members]
         # Apply the base transform
-        return self.transform(schema)
+        if self._unwalked_ref_writer is None:
+            return self.transform(schema)
+        return self._transform_counting_changes(schema)
+
+    def _transform_counting_changes(self, schema: JsonSchema) -> JsonSchema:
+        """`transform()`, counting in `_transform_changes` a node it changed."""
+        before = deepcopy(schema)
+        transformed = self.transform(schema)
+        if transformed != before:
+            self._transform_changes += 1
+        return transformed
 
     def _inlined_ref(self, schema: JsonSchema, ref: str) -> JsonSchema | None:
         """The walked definition `ref` points at, with the other keywords of `schema` merged over it.
@@ -667,15 +781,17 @@ class JsonSchemaTransformer(ABC):
         also keeps the inlined copies independent of each other: the walk transforms schemas in place,
         so handing out the same object at multiple sites would let each site corrupt the next.
 
-        The cache keeps how many JSON values the walk counted, so each later copy counts as that many again.
+        The cache keeps how many JSON values the walk counted, so each later copy counts as that many again, and how
+        many nodes `transform()` changed, so a definition that copies this one counts them too.
         """
         if (cached := self._walked_defs.get(key)) is None:
-            start = self._inlined.count
+            start, changes_start = self._inlined.count, self._transform_changes
             walked = self._walk_def(key, {})
-            self._walked_defs[key] = (walked, self._inlined.count - start)
+            self._walked_defs[key] = (walked, self._inlined.count - start, self._transform_changes - changes_start)
         else:
-            walked, values = cached
+            walked, values, changes = cached
             self._inlined.add(values)
+            self._transform_changes += changes
         return deepcopy(walked)
 
     def _walk_def(self, key: str, siblings: JsonSchema) -> JsonSchema:
@@ -820,7 +936,8 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     Keywords that apply to every type, such as `not`, `if`/`then`/`else`, `dependentSchemas` and
     `unevaluatedProperties`, aren't walked, so `transform()` doesn't run under them. A `$ref` there is replaced by its
     definition as written, and one that leads back into its own definition stays, with the definition kept under
-    `$defs`.
+    `$defs`. When a subclass's `transform()` changes that definition, the `$ref` points at a second copy of it as
+    written, named `<name>_as_written`.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
