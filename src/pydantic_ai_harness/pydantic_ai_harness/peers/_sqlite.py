@@ -179,8 +179,7 @@ def _connect(path: Path, *, init_wal: bool = False) -> sqlite3.Connection:
     checked = _verify_private_file(path)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
     # SQLite opens the path itself and follows symlinks, and `sqlite3` does not expose the file it holds. Comparing the
-    # path's device and inode before and after the open catches a replacement that is still there afterwards, not one
-    # reverted before the second lookup.
+    # path's device and inode before and after the open is a best-effort check: it can't catch every replacement.
     try:
         if not os.path.samestat(checked, _verify_private_file(path)):
             raise UserError(f'SqlitePeerNetwork database was replaced while it was being opened: {path}')
@@ -261,8 +260,8 @@ class SqlitePeerNetwork:
     recent IDs per recipient). Once an unregistered address is unclaimed and has no pending messages, its address row,
     batch rows, and acknowledged message rows are deleted so dynamic per-conversation addresses stay bounded on disk.
 
-    Each open compares the database path's device and inode before and after SQLite opens it. This does not detect a
-    replacement that is reverted before the second lookup.
+    Each open also checks that the path still names the same file once SQLite has opened it. This is a best-effort
+    check: it can't catch every replacement.
 
     `claim_ttl_seconds` defaults to `300.0` seconds (5 minutes) and is refreshed on `take()`. If a
     durable run suspends or a single active step (such as a slow tool call) runs for longer than
