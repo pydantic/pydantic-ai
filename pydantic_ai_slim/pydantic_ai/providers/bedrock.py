@@ -977,8 +977,8 @@ class BedrockProvider(Provider[BaseClient]):
             base_url: The base URL for the Bedrock client.
             region_name: The AWS region name. If not set, the `AWS_DEFAULT_REGION` environment variable will be used if available.
             profile_name: The AWS profile name.
-            aws_read_timeout: The read timeout for Bedrock client.
-            aws_connect_timeout: The connect timeout for Bedrock client.
+            aws_read_timeout: The read timeout for Bedrock client. `0` is treated as unset: `AWS_READ_TIMEOUT` is used, or 300 seconds.
+            aws_connect_timeout: The connect timeout for Bedrock client. `0` is treated as unset: `AWS_CONNECT_TIMEOUT` is used, or 60 seconds.
         """
         aws_secret_access_key = secret_value(aws_secret_access_key)
         aws_session_token = secret_value(aws_session_token)
@@ -986,12 +986,8 @@ class BedrockProvider(Provider[BaseClient]):
         if bedrock_client is not None:
             self._client = bedrock_client
         else:
-            read_timeout = (
-                aws_read_timeout if aws_read_timeout is not None else float(os.getenv('AWS_READ_TIMEOUT', 300))
-            )
-            connect_timeout = (
-                aws_connect_timeout if aws_connect_timeout is not None else float(os.getenv('AWS_CONNECT_TIMEOUT', 60))
-            )
+            read_timeout = aws_read_timeout or float(os.getenv('AWS_READ_TIMEOUT', 300))
+            connect_timeout = aws_connect_timeout or float(os.getenv('AWS_CONNECT_TIMEOUT', 60))
             config: dict[str, Any] = {
                 'read_timeout': read_timeout,
                 'connect_timeout': connect_timeout,
@@ -1018,7 +1014,7 @@ class BedrockProvider(Provider[BaseClient]):
                     config=Config(**config),
                     endpoint_url=base_url,
                 )
-            except NoRegionError as exc:  # pragma: lax no cover
+            except NoRegionError as exc:  # pragma: no cover
                 raise UserError('You must provide a `region_name` or a boto3 client for Bedrock Runtime.') from exc
 
 

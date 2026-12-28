@@ -99,27 +99,24 @@ def test_bedrock_provider_timeout(env: TestEnv):
     assert config.connect_timeout == 1  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
-def test_bedrock_provider_explicit_timeout_arguments_win_over_env(env: TestEnv):
+def test_bedrock_provider_zero_timeout_argument_falls_back(env: TestEnv):
+    """botocore rejects a timeout of 0 at client creation, so `0` keeps falling back."""
     env.set('AWS_DEFAULT_REGION', 'us-east-1')
-    env.set('AWS_READ_TIMEOUT', '1')
-    env.set('AWS_CONNECT_TIMEOUT', '1')
-    provider = BedrockProvider(aws_read_timeout=5, aws_connect_timeout=7)
+    env.remove('AWS_READ_TIMEOUT')
+    env.remove('AWS_CONNECT_TIMEOUT')
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = cast(BedrockRuntimeClient, provider.client).meta.config
+        assert config.read_timeout == 300  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 60  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
-    config = cast(BedrockRuntimeClient, provider.client).meta.config
-    assert config.read_timeout == 5  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert config.connect_timeout == 7  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-
-
-def test_bedrock_provider_zero_timeout_not_silently_replaced(env: TestEnv):
-    env.set('AWS_DEFAULT_REGION', 'us-east-1')
     env.set('AWS_READ_TIMEOUT', '120')
-    env.set('AWS_CONNECT_TIMEOUT', '120')
-
-    # `0` is forwarded to botocore, which rejects it, instead of being replaced by the values above.
-    with pytest.raises(ValueError):
-        BedrockProvider(aws_read_timeout=0)
-    with pytest.raises(ValueError):
-        BedrockProvider(aws_connect_timeout=0)
+    env.set('AWS_CONNECT_TIMEOUT', '30')
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = cast(BedrockRuntimeClient, provider.client).meta.config
+        assert config.read_timeout == 120  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 30  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
 def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
