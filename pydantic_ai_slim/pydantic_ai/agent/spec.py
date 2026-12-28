@@ -29,8 +29,9 @@ from pydantic import (
     model_serializer,
     with_config,
 )
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import from_json, to_json
-from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
+from pydantic_core.core_schema import ModelSchema, SerializationInfo, SerializerFunctionWrapHandler
 from typing_extensions import TypedDict
 
 from pydantic_ai._agent_graph import EndStrategy
@@ -286,15 +287,16 @@ class AgentSpec(BaseModel):
             if capability_schema_types:  # pragma: no branch
                 capabilities: list[Union[tuple(capability_schema_types)]] = []  # pyright: ignore[reportUnknownVariableType, reportInvalidTypeArguments, reportInvalidTypeForm]  # noqa: UP007
 
-        json_schema = _AgentSpecSchema.model_json_schema()
+        json_schema = _AgentSpecSchema.model_json_schema(schema_generator=_AgentSpecJsonSchema)
         json_schema['title'] = 'AgentSpec'
         json_schema['properties']['$schema'] = {'type': 'string'}
 
         # ModelSettings should allow additional properties for provider-specific settings;
         # extra='forbid' on _AgentSpecSchema propagates additionalProperties:false to nested
-        # types, so we remove it from ModelSettings.
-        model_settings_def: dict[str, Any] = json_schema.get('$defs', {}).get('ModelSettings', {})
-        model_settings_def.pop('additionalProperties', None)
+        # types, so we remove it from ModelSettings. The definition is found through the field, since an app type named
+        # `ModelSettings` renames it.
+        model_settings_ref: str = json_schema['properties']['model_settings']['anyOf'][0]['$ref']
+        json_schema['$defs'][model_settings_ref.removeprefix('#/$defs/')].pop('additionalProperties', None)
 
         # Inline the single-key object for each provider name, so a provider's names share its arguments' $def
         # without adding one of their own.
@@ -312,7 +314,11 @@ class AgentSpec(BaseModel):
         # so nested capability fields (e.g. PrefixTools.capability) show
         # the same rich schema as the top-level capabilities array.
         cap_items_schema = json_schema['properties']['capabilities']['items']
-        _replace_capability_spec_refs(json_schema, cap_items_schema)
+        # There's no such definition when custom types replace every capability that nests one, like `PrefixTools`.
+        cap_spec_name = next(
+            (name for name, definition in defs.items() if definition.pop(_CAPABILITY_SPEC_MARKER, False)), ''
+        )
+        _replace_capability_spec_refs(json_schema, cap_items_schema, cap_spec_name)
 
         return json_schema
 
@@ -691,8 +697,8 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     # raise: its name-only entry always builds.
     try:
         schema_types = build_schema_types({cls.__name__: cls}, get_schema_target=lambda _: cls.__init__)
-        # The agent spec schema finds its `ModelSettings` and `CapabilitySpec` definitions by name, and a type sharing
-        # one of their names renames both.
+        # A type sharing the name of the agent spec schema's `ModelSettings` or `CapabilitySpec` definition renames
+        # both, and such a class keeps its name-only entry.
         agent_spec_types = TypeAdapter(
             tuple[ModelSettings, CapabilitySpec], config=ConfigDict(arbitrary_types_allowed=True)
         )
@@ -709,9 +715,22 @@ def _capability_schema_target(cls: type[Any]) -> Any:
     return cls.from_spec
 
 
-def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any]) -> None:
+_CAPABILITY_SPEC_MARKER = 'x-pydantic-ai-capability-spec'
+
+
+class _AgentSpecJsonSchema(GenerateJsonSchema):
+    """Marks the definition of `CapabilitySpec`, whose name an app type of the same name changes."""
+
+    def model_schema(self, schema: ModelSchema) -> JsonSchemaValue:
+        json_schema = super().model_schema(schema)
+        if schema['cls'] is CapabilitySpec:
+            json_schema[_CAPABILITY_SPEC_MARKER] = True
+        return json_schema
+
+
+def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any], cap_spec_name: str) -> None:
     """Walk the schema and replace any $ref to CapabilitySpec with the capability items Union."""
-    cap_ref = '#/$defs/CapabilitySpec'
+    cap_ref = f'#/$defs/{cap_spec_name}'
 
     if schema.get('$ref') == cap_ref:
         schema.clear()
@@ -719,15 +738,15 @@ def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict
         return
     for value in schema.values():
         if isinstance(value, dict):
-            _replace_capability_spec_refs(cast(dict[str, Any], value), cap_items_schema)
+            _replace_capability_spec_refs(cast(dict[str, Any], value), cap_items_schema, cap_spec_name)
         elif isinstance(value, list):
             for item in value:  # pyright: ignore[reportUnknownVariableType]
                 if isinstance(item, dict):
-                    _replace_capability_spec_refs(cast(dict[str, Any], item), cap_items_schema)
+                    _replace_capability_spec_refs(cast(dict[str, Any], item), cap_items_schema, cap_spec_name)
 
     # Clean up the CapabilitySpec $def entry
     defs: dict[str, Any] = schema.get('$defs', {})
-    defs.pop('CapabilitySpec', None)
+    defs.pop(cap_spec_name, None)
 
 
 _SPEC_PROVIDERS_BY_NAME: dict[str, SpecProvider] = {
