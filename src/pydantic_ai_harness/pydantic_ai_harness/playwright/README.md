@@ -586,14 +586,15 @@ These paths stay outside the policy:
   APIs until they navigate. A tab already open when the session attaches is checked
   only for each request's first URL until it loads a new document, so the browser
   follows a redirect from it to a refused host.
-- **Speculation rules in declarative closed shadow DOM.** A `<template
-  shadowrootmode="closed">` element carrying `<script type="speculationrules">`
-  is attached by Chromium's HTML parser outside `Element.prototype.attachShadow`
-  with `shadowRoot === null`, so the page observer does not reach it. A launch
-  with `headless=False` turns prefetch and prerender off through a profile
-  preference, which covers it; the default headless launch and a browser reached
-  over `cdp_url` do not get that. Read-back remains blocked by the tool URL
-  re-checks.
+- **Speculation rules in declarative shadow DOM.** Chromium's HTML parser
+  attaches the shadow root of a `<template shadowrootmode>` element without
+  calling `Element.prototype.attachShadow`. The page observer cannot see into a
+  closed root, and it misses an open root that the parser attaches after the
+  observer checked its host element, so a `<script type="speculationrules">`
+  there stays active. A launch with `headless=False` turns prefetch and
+  prerender off through a profile preference, which covers both. The default
+  headless launch and a browser reached over `cdp_url` do not get that.
+  Read-back remains blocked by the tool URL re-checks.
 - **`103 Early Hints` and `<link rel="preconnect">`.** HTTP/2 `103 Early Hints`
   `Link` preloads and preconnects, and `<link rel="preconnect">` hints, bypass
   DevTools `Fetch` interception.
