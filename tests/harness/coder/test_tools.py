@@ -224,6 +224,8 @@ class TestCoder:
         result = await agent.run('Inspect tools')
         assert result.output == 'done'
         assert [(name, getattr(args[0], 'method', args[0])) for name, args in durability.calls] == [
+            # `Shell` asks how its `shell` tool reads a finished command's log.
+            ('patch', 'pydantic_ai_harness:shell_single_log_read'),
             # Asked before any `for_run` or workspace call; the bundled `Skills` asks again, for the same answer, and
             # asks the name clash rule's patch before reading its folders, unless the run was recorded before it
             # bundled skills.
