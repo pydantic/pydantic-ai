@@ -405,6 +405,7 @@ def test_skip_exceptions_keep_their_payload(make_error: Callable[[], Exception])
     """
     exc = make_error()
     exc.add_note('added by a hook')
+    exc.args = ('kept message',)
 
     for restored in (copy(exc), pickle.loads(pickle.dumps(exc))):
         assert type(restored) is type(exc)
