@@ -576,24 +576,21 @@ class JsonSchemaTransformer(ABC):
                 pending.extend((member, member_unwalked) for member in iter_subschemas(node, (keyword,)))
         return False
 
-    def _as_written_aliases(self, defs: Mapping[str, JsonSchema], kept: Mapping[str, JsonSchema]) -> dict[str, str]:
-        """A name for each as-written `kept` definition that can't share the transformed one's in `defs`.
+    def _as_written_aliases(self, defs: Mapping[str, JsonSchema], kept: Iterable[str]) -> dict[str, str]:
+        """A name for each as-written definition in `kept` that can't share the transformed one's in `defs`.
 
-        That is one `transform()` changed, and one that `$ref`s such a definition: as written, its `$ref` leads to the
-        as-written copy.
+        That is one `transform()` changed, or whose transformed copy `$ref`s, directly or through others, one it changed.
         """
+        differing = {name for name in defs if self._walked_defs[name][2]}
+        # A transformed copy that `$ref`s a changed definition instead of inlining it counts none of its changes.
+        targets = {
+            name: {definition_key(ref, self.defs) for ref in definition_refs(schema)} for name, schema in defs.items()
+        }
+        while leading := {name for name, refs in targets.items() if name not in differing and refs & differing}:
+            differing |= leading
         aliases: dict[str, str] = {}
-        while differing := [
-            name
-            for name, schema in kept.items()
-            if name in defs
-            and name not in aliases
-            and (
-                self._walked_defs[name][2]
-                or any(definition_key(ref, self.defs) in aliases for ref in definition_refs(schema))
-            )
-        ]:
-            for name in differing:
+        for name in kept:
+            if name in differing:
                 alias = f'{name}_as_written'
                 while alias in self.defs or alias in aliases.values():
                     alias = f'{alias}_as_written'
@@ -632,8 +629,8 @@ class JsonSchemaTransformer(ABC):
         """`walk()`'s second pass, over the `$ref`s into `$defs` under keywords the walk doesn't enter.
 
         It runs when the first pass, `walked`, leaves a `$ref` dangling, or leaves such a `$ref` pointing at a recursive
-        definition. In the latter case `walked` is kept unless `transform()` changed that definition, in which case the
-        definition as written goes under `$defs` under a name of its own.
+        definition. In the latter case `walked` is kept unless `transform()` changed that definition or one it leads to,
+        in which case the definition as written goes under `$defs` under a name of its own.
 
         Each `$defs` `$ref` under a keyword the walk doesn't enter is written out in place by `UnwalkedRefWriter`: in
         the schema before the walk, and in each definition as the walk reaches it. A recursive one stays, and the

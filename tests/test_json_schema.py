@@ -1816,8 +1816,8 @@ def test_inline_defs_keeps_a_recursive_ref_under_a_keyword_the_walk_does_not_ent
 def test_inline_defs_leaves_a_ref_under_not_that_already_resolves():
     """A `$ref` under `not` to a recursive definition the output keeps under `$defs` already resolves, so it stays.
 
-    Only a schema whose walk leaves a `$ref` into `$defs` pointing at nothing is written out, so every other schema
-    gets the output it got before. Unit test: a cassette matches on method and URI, not on the request body.
+    `transform()` changes nothing in the definition here, so the `$ref` can share the walked copy and the output stays
+    as it was. Unit test: a cassette matches on method and URI, not on the request body.
     """
     node: JsonSchema = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
     schema: JsonSchema = {
@@ -2102,6 +2102,12 @@ def test_strict_bedrock_inlining_keeps_what_a_ref_under_not_to_a_recursive_defin
     assert not validator.is_valid({'root': {'n': 1, 'child': {'n': 1}}})
 
 
+class _DropMinimumTransformer(InlineDefsJsonSchemaTransformer):
+    def transform(self, schema: JsonSchema) -> JsonSchema:
+        schema.pop('minimum', None)
+        return schema
+
+
 def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transformed_one():
     """A definition `transform()` left alone is kept as written too when it `$ref`s one `transform()` changed.
 
@@ -2109,11 +2115,6 @@ def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transforme
     the schema already uses is skipped, and `Plain`, which nothing changes, keeps its one copy. Unit test: a cassette
     matches on method and URI, not on the schema in the request body.
     """
-
-    class DropMinimum(InlineDefsJsonSchemaTransformer):
-        def transform(self, schema: JsonSchema) -> JsonSchema:
-            schema.pop('minimum', None)
-            return schema
 
     def node(**properties: JsonSchema) -> JsonSchema:
         return {'type': 'object', 'properties': properties}
@@ -2134,7 +2135,7 @@ def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transforme
         }
     }
 
-    walked = DropMinimum(schema).walk()
+    walked = _DropMinimumTransformer(schema).walk()
 
     assert set(walked['$defs']) == {
         'Inner',
@@ -2147,6 +2148,31 @@ def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transforme
     validator = validator_for(walked)(walked)
     assert validator.is_valid({'guard': {'inner': {'n': -1}}})
     assert not validator.is_valid({'guard': {'inner': {'n': 1}}})
+
+
+@pytest.mark.parametrize('order', [('x', 'y'), ('y', 'x')])
+def test_inline_defs_keeps_as_written_a_definition_that_refs_a_transformed_one_whatever_the_walk_order(
+    order: tuple[str, str],
+):
+    """`X` `$ref`s the changed `Y` instead of inlining it when the walk reaches `Y` first, and is still kept as written.
+
+    Unit test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+    refs: dict[str, JsonSchema] = {'x': {'$ref': '#/$defs/X'}, 'y': {'$ref': '#/$defs/Y'}}
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {**{name: refs[name] for name in order}, 'guard': {'not': {'$ref': '#/$defs/X'}}},
+        '$defs': {
+            'X': {'type': 'object', 'properties': {'self': refs['x'], 'y': refs['y']}},
+            'Y': {'type': 'object', 'properties': {'x': refs['x'], 'n': {'type': 'integer', 'minimum': 0}}},
+        },
+    }
+
+    walked = _DropMinimumTransformer(schema).walk()
+
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'guard': {'y': {'n': -1}}})
+    assert not validator.is_valid({'guard': {'y': {'n': 1}}})
 
 
 @pytest.mark.parametrize(('type_', 'keyword'), [('object', 'propertyNames'), ('array', 'contains')])
