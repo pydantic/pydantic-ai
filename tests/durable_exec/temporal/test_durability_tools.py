@@ -1003,6 +1003,10 @@ def _patch_markers(history: WorkflowHistory) -> list[dict[str, object]]:
     ]
 
 
+def _never_counts(durability: TemporalDurability[None]) -> bool:
+    return False
+
+
 @pytest.mark.parametrize(
     ('prompt', 'expected', 'expected_without_patch'),
     [
@@ -1037,15 +1041,8 @@ async def test_durability_counts_the_usage_of_an_operation_in_flight_with_other_
     assert await _replay_operation_usage(history) == expected
 
     # A release without the patch never asks about it.
-    def never_asks(self: TemporalDurability[None]) -> bool:
-        return False
-
-    monkeypatch.setattr(TemporalDurability, '_counts_unit_usage', never_asks)
+    monkeypatch.setattr(TemporalDurability, '_counts_unit_usage', _never_counts)
     assert await _replay_operation_usage(history) == expected_without_patch
-
-
-def _never_counts(durability: TemporalDurability[None]) -> bool:
-    return False
 
 
 @pytest.mark.parametrize(

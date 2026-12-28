@@ -243,6 +243,19 @@ class RecordingDurability(BaseDurabilityCapability[Any]):
         return _RecordingBackend(self)
 
 
+class CopiedUsageDurability(RecordingDurability):
+    _records_unit_usage = True
+    replay_capability_operations = True
+
+    # Like an activity, a unit adds to a copy of the run's usage.
+    @asynccontextmanager
+    async def _durable_model_scope(
+        self, model_id: str | None, run_context: RunContext[Any], *, serving: bool = False
+    ) -> AsyncGenerator[tuple[Model, RunContext[Any]]]:
+        async with super()._durable_model_scope(model_id, run_context, serving=serving) as (model, ctx):
+            yield model, replace(ctx, usage=copy.deepcopy(ctx.usage))
+
+
 class ReplayingDurability(RecordingDurability):
     replay_capability_operations = True
 
@@ -2379,18 +2392,6 @@ async def test_engine_whose_units_record_their_own_usage_counts_parallel_operati
     Not a VCR test: the in-process test engine makes no provider request.
     """
 
-    class CopiedUsageDurability(RecordingDurability):
-        _records_unit_usage = True
-        replay_capability_operations = True
-
-        # Like an activity, a unit adds to a copy of the run's usage.
-        @asynccontextmanager
-        async def _durable_model_scope(
-            self, model_id: str | None, run_context: RunContext[Any], *, serving: bool = False
-        ) -> AsyncGenerator[tuple[Model, RunContext[Any]]]:
-            async with super()._durable_model_scope(model_id, run_context, serving=serving) as (model, ctx):
-                yield model, replace(ctx, usage=copy.deepcopy(ctx.usage))
-
     class ParallelOperations(AbstractCapability[None]):
         id = 'parallel'
 
@@ -2537,10 +2538,6 @@ async def test_operations_that_add_no_usage_record_no_unit_usage() -> None:
     Not a VCR test: the in-process test engine makes no provider request.
     """
 
-    class OwnUsageDurability(RecordingDurability):
-        _records_unit_usage = True
-        replay_capability_operations = True
-
     class SilentOperations(AbstractCapability[None]):
         id = 'silent'
 
@@ -2561,11 +2558,11 @@ async def test_operations_that_add_no_usage_record_no_unit_usage() -> None:
         TestModel(call_tools=[]),
         name='silent_usage',
         deps_type=type(None),
-        capabilities=[SilentOperations(), OwnUsageDurability()],
+        capabilities=[SilentOperations(), CopiedUsageDurability()],
     )
     await agent.run('hi')
 
-    durability = OwnUsageDurability.from_agent(agent)
+    durability = CopiedUsageDurability.from_agent(agent)
     assert durability is not None
     assert ['usage_is_own' in recorded for recorded in durability.recorded_results.values()] == [False, False]
 
