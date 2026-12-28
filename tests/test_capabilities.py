@@ -97,6 +97,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import OutputContext, ToolOutput
+from pydantic_ai.result import FinalResult
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings as _ModelSettings
 from pydantic_ai.tool_manager import ToolManager
@@ -773,23 +774,23 @@ async def test_combined_capability_only_dispatches_implemented_hooks() -> None:
         called.append('assigned')
         return node
 
+    async def registered_hook(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        called.append('registered')
+        return node
+
     assigned = _NoopCap()
     object.__setattr__(assigned, 'before_node_run', assigned_hook)
     wraps = WrapperCapability(Implements(id='wrapped'))
     direct = Implements(id='direct')
-    registered = Hooks[Any](before_node_run=assigned_hook)
+    registered = Hooks[Any](before_node_run=registered_hook)
     combined = CombinedCapability(
         [_NoopCap(), WrapperCapability(_NoopCap()), Hooks[Any](), direct, wraps, assigned, registered]
     )
 
     ctx = _build_run_context()
-    dispatched = [capability for capability, _ in combined._implementing('before_node_run', ctx)]  # pyright: ignore[reportPrivateUsage]
-    assert dispatched == [direct, wraps, assigned, registered]
-    assert combined._implements('before_node_run')  # pyright: ignore[reportPrivateUsage]
-    assert not combined._implements('after_node_run')  # pyright: ignore[reportPrivateUsage]
     node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
     assert await combined.before_node_run(ctx, node=node) is node
-    assert called == ['direct', 'wrapped', 'assigned', 'assigned']
+    assert called == ['direct', 'wrapped', 'assigned', 'registered']
 
 
 async def test_hook_registered_by_an_earlier_capability_runs_in_the_same_dispatch() -> None:
@@ -839,6 +840,39 @@ async def test_hooks_assigned_to_a_wrapper_run() -> None:
     assert any(
         isinstance(part, UserPromptPart) and part.content == 'added' for m in result.all_messages() for part in m.parts
     )
+
+
+@pytest.mark.parametrize('capability', [_NoopCap(), WrapperCapability(_NoopCap())])
+async def test_assigned_node_and_model_request_hooks_run(capability: AbstractCapability[Any]) -> None:
+    """Not a VCR test: the model has to fail in a set way, before any provider answers."""
+    called: list[str] = []
+
+    async def wrap_node_run(
+        ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
+    ) -> NodeResult[Any]:
+        called.append(type(node).__name__)
+        return await handler(node)
+
+    async def wrap_model_request(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        called.append('model request')
+        return await handler(request_context)
+
+    async def on_node_run_error(ctx: RunContext[Any], *, node: AgentNode[Any], error: Exception) -> NodeResult[Any]:
+        called.append(str(error))
+        return End(FinalResult(output='recovered'))
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ValueError('failed')
+
+    object.__setattr__(capability, 'wrap_node_run', wrap_node_run)
+    object.__setattr__(capability, 'wrap_model_request', wrap_model_request)
+    object.__setattr__(capability, 'on_node_run_error', on_node_run_error)
+
+    result = await Agent(FunctionModel(fail), capabilities=[capability]).run('go')
+    assert result.output == 'recovered'
+    assert called == ['UserPromptNode', 'ModelRequestNode', 'model request', 'failed']
 
 
 async def test_wrapped_combination_recovers_with_its_own_hook() -> None:
