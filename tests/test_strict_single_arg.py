@@ -21,7 +21,7 @@ class Launch(BaseModel):
 calls: list[date] = []
 
 
-def record_launch(launch: Launch) -> str:
+def record_launch(launch: Launch) -> str:  # pragma: no cover -- the call is always refused, so the body never runs
     calls.append(launch.when)
     return 'ran'
 
