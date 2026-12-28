@@ -96,17 +96,18 @@ async def test_an_address_that_never_answers_does_not_hold_up_the_next(
     )
 
 
+@pytest.mark.parametrize('listens_on', ['127.0.0.1', '::1'])
 @pytest.mark.parametrize('host', ['localhost', 'localhost.', 'app.localhost'])
 async def test_a_localhost_name_reaches_both_loopback_addresses_without_the_block(
-    host: str, monkeypatch: pytest.MonkeyPatch
+    host: str, listens_on: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Chromium gives these names both addresses itself, so a server on `::1` alone is reached whatever the resolver says."""
+    """Chromium gives these names both addresses itself, so a server on either alone is reached without a lookup."""
     looked_up = resolve_to(monkeypatch, '127.0.0.1')
 
     async def close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         writer.close()
 
-    async with await asyncio.start_server(close, '::1', 0) as server, socks_proxy(ALLOW_EVERYTHING) as port:
+    async with await asyncio.start_server(close, listens_on, 0) as server, socks_proxy(ALLOW_EVERYTHING) as port:
         async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
             reply = await ask_for(port, host, server.sockets[0].getsockname()[1])
     assert (reply[:2], looked_up) == (b'\x05\x00', [])
