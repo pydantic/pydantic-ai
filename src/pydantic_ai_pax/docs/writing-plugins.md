@@ -762,6 +762,7 @@ screen. Only changed cells paint. PageUp/PageDown and mouse-wheel input scroll
 output without changing the draft. New output does not move a scrolled view.
 A mouse drag selects painted cells, a double-click a word, and a triple-click a line, and
 releasing the button copies them to the clipboard, with no line break where the panel wrapped a line.
+An answer's code block wider than the panel pans sideways under a scrollbar; copies and selections leave the scrollbar out.
 On exit, the retained transcript prints into native terminal scrollback.
 Resize, theme changes, and returning from a menu repaint from the transcript.
 Assistant Markdown renders again at the new width and theme once its part
@@ -1284,7 +1285,8 @@ receives `on_conversation_changed`; when the ID changed, the status row starts a
 Resuming the conversation already held only shows its history again. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
-A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
+A captured `!command` runs locally or in the conversation's `/workspace` sandbox, and is refused, running
+nothing, when the workspace the conversation last worked in isn't available. A command that runs appends a
 `ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
 stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
