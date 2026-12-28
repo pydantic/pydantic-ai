@@ -100,7 +100,7 @@ async def test_ag_ui_reports_the_first_invalid_item_of_a_list(body: bytes) -> No
     status, errors = await post(AGUIAdapter, body)
 
     assert status == 422
-    assert len(errors) == 1
+    assert [error['loc'][-1] for error in errors] == [0]
 
 
 def lists(schema: object) -> Iterator[dict[str, object]]:
@@ -171,7 +171,7 @@ async def test_vercel_ai_reports_one_error(body: bytes) -> None:
     status, errors = await post(VercelAIAdapter, body)
 
     assert status == 422
-    assert len(errors) == 1
+    assert [error['loc'][-1] for error in errors] == [0]
 
 
 async def test_vercel_ai_reports_an_unknown_part_type() -> None:
