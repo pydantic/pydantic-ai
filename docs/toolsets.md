@@ -1204,3 +1204,24 @@ async def main(user_id: str):
 ```
 
 The tools are bound to the `user_id`, `session_id` or `run_id` you pass: give the authenticated ID of the user the run serves. Pass `only=[...]` to keep a subset of the tools by name. See Loom's [Pydantic AI guide](https://loom.clickhouse.com/docs/features/integrations/frameworks#pydantic-ai) for the other options.
+
+### pydantic-ai-famulor {#famulor-tools}
+
+[`pydantic-ai-famulor`](https://github.com/Famulor-SI/pydantic-ai-famulor) connects Pydantic AI agents to [Famulor](https://www.famulor.io), a platform for AI voice and messaging agents. Its `FamulorToolset` is a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] for the Famulor Platform API v1, with dedicated tools for common reads such as `famulor_list_assistants`, `famulor_list_calls` and `famulor_get_call`, plus `famulor_discover_operations` and `famulor_read` to reach any of the documented operations. `famulor_mcp_toolset()` returns an [`MCPToolset`][pydantic_ai.mcp.MCPToolset] for Famulor's hosted MCP server at `https://app.famulor.io/mcp`, optionally limited to selected tool groups with the `X-MCP-Toolsets` header or the `?toolsets=` query parameter.
+
+You will need to install `pydantic-ai-famulor` from [its repository](https://github.com/Famulor-SI/pydantic-ai-famulor) and set your Famulor API key in the `FAMULOR_API_KEY` environment variable, or pass `api_key=` to the constructor.
+
+```python {test="skip - needs pydantic-ai-famulor and a Famulor API key, which the docs tests do not provide" typecheck="skip - pydantic-ai-famulor is not installed in the test environment"}
+from pydantic_ai import Agent
+from pydantic_ai_famulor import FamulorToolset, famulor_mcp_toolset
+
+agent = Agent(
+    '{{ openai:medium }}',
+    toolsets=[FamulorToolset(), famulor_mcp_toolset(toolsets=['calls'])],
+)
+
+result = agent.run_sync('Summarize my last five Famulor calls.')
+print(result.output)
+```
+
+Both are read-only by default: `FamulorToolset` only enables `GET` operations unless you pass `allow_writes=True`, and `famulor_mcp_toolset()` hides MCP tools that the server does not mark as read-only unless you pass `read_only=False`. Writes can place calls, send messages or use credits, so enable them only when the user should be able to trigger them.
