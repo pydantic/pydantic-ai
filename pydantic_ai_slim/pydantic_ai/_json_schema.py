@@ -484,7 +484,7 @@ class JsonSchemaTransformer(ABC):
             return handled
 
         # Only these definitions survive inlining. `discriminator.mapping` keeps its entries for the others, although
-        # their definitions are gone, because each variant keeps its own `const` tag.
+        # their definitions are gone, because each variant of a Pydantic union keeps its own tag.
         defs = {key: self._copy_walked_def(key) for key in self.recursive_refs}
         if (writer := self._unwalked_ref_writer) is not None and writer.kept:
             # Each kept definition, written out the same way, keeping the `$ref`s that lead back into it.
@@ -818,7 +818,7 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     `$defs`.
 
     An OpenAPI `discriminator.mapping` is left as written, so its entries can name definitions that are no longer in
-    the output. Read a variant's tag from its own `const` instead of following them.
+    the output. In a schema Pydantic generates, each variant also states its own tag, as a `const` or an `enum`.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
