@@ -142,8 +142,9 @@ On a connection:
 - A save or delete runs in a savepoint, so a `ConversationConflict` undoes what that call wrote to the conversation tables and
   your transaction stays usable. Media the call externalized stays, as on a pool. With asyncpg, open the transaction with `connection.transaction()`: it refuses to open a savepoint in one
   started with a `BEGIN` statement.
-- A store's calls take turns on the connection, since it runs one statement at a time. Don't use the connection
-  yourself, or through a second store, while a call is running.
+- A store's calls take turns on the connection, since it runs one statement at a time. The SQLite conversation,
+  step and media stores take turns with each other too, so they can share one connection. A step store's first call commits an open transaction.
+  Don't use the connection yourself, or through a second `PostgresConversationStore`, while a call is running.
 - `PostgresConversationStore` holds the locks on the histories a save or delete touches until your transaction
   ends, and other saves and deletes of the conversations sharing those histories, such as forks, wait for them, so
   keep the transaction short.

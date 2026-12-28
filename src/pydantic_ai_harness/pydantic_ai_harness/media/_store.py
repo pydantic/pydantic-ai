@@ -13,7 +13,8 @@ import json
 import re
 import sqlite3
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -21,6 +22,7 @@ from typing import Protocol, runtime_checkable
 
 import anyio.to_thread
 
+from pydantic_ai_harness._connection_turns import connection_turns
 from pydantic_ai_harness._typeguards import is_object_dict
 
 _URI_SCHEME = 'media+sha256://'
@@ -369,11 +371,29 @@ class SqliteMediaStore:
             raise ValueError('provide exactly one of `database=` or `connection=`')
         self._database = Path(database) if database is not None else None
         self._connection = connection
+        self._turns: AbstractContextManager[None] = (
+            nullcontext() if connection is None else connection_turns(connection)
+        )
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', table):
             raise ValueError(f'invalid table name: {table!r}')
         self._table = table
         self._schema_ready = False
         self._public_url_resolver = public_url
+
+    @contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection]:
+        """A connection with the table in place, for one call.
+
+        A connection the store opens is closed afterwards. Calls on a caller-owned one take turns.
+        """
+        turns = self._turns
+        with turns:
+            conn = self._open()
+            try:
+                self._ensure_schema(conn)
+                yield conn
+            finally:
+                self._maybe_close(conn)
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._schema_ready:
@@ -418,23 +438,19 @@ class SqliteMediaStore:
     def _sync_put(self, data: bytes, context: MediaContext) -> str:
         uri = media_uri_for(data)
         digest = parse_media_uri(uri)
-        metadata_json = json.dumps(dict(context.metadata))
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        values = (digest, context.media_type, data, len(data), json.dumps(dict(context.metadata)))
+        with self._connect() as conn:
             in_caller_transaction = conn.in_transaction
             conn.execute(
                 f'INSERT OR IGNORE INTO {self._table} '
                 '(sha256, media_type, bytes, size_bytes, metadata) VALUES (?, ?, ?, ?, ?)',
-                (digest, context.media_type, data, len(data), metadata_json),
+                values,
             )
             # Python's default `isolation_level` opens an implicit transaction for
             # the INSERT; without this commit a caller-owned connection would hold
             # the write lock and lose the row on close.
             if not in_caller_transaction:
                 conn.commit()
-        finally:
-            self._maybe_close(conn)
         return uri
 
     async def get(self, uri: str, *, context: MediaContext = _EMPTY_CONTEXT) -> bytes:
@@ -442,12 +458,8 @@ class SqliteMediaStore:
         return await anyio.to_thread.run_sync(self._sync_get, digest)
 
     def _sync_get(self, digest: str) -> bytes:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             row = conn.execute(f'SELECT bytes FROM {self._table} WHERE sha256 = ?', (digest,)).fetchone()
-        finally:
-            self._maybe_close(conn)
         if row is None:
             raise FileNotFoundError(f'media not found: {digest}')
         return bytes(row[0])
@@ -457,12 +469,8 @@ class SqliteMediaStore:
         return await anyio.to_thread.run_sync(self._sync_exists, digest)
 
     def _sync_exists(self, digest: str) -> bool:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             row = conn.execute(f'SELECT 1 FROM {self._table} WHERE sha256 = ?', (digest,)).fetchone()
-        finally:
-            self._maybe_close(conn)
         return row is not None
 
     async def public_url(self, uri: str, *, context: MediaContext = _EMPTY_CONTEXT) -> str | None:
@@ -473,12 +481,8 @@ class SqliteMediaStore:
         return await anyio.to_thread.run_sync(self._sync_get_metadata, digest)
 
     def _sync_get_metadata(self, digest: str) -> Mapping[str, str]:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             row = conn.execute(f'SELECT metadata FROM {self._table} WHERE sha256 = ?', (digest,)).fetchone()
-        finally:
-            self._maybe_close(conn)
         if row is None:
             raise FileNotFoundError(f'media not found: {digest}')
         return coerce_metadata_mapping(json.loads(row[0]))

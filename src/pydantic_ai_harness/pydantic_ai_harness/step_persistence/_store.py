@@ -10,7 +10,7 @@ import sqlite3
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +23,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
+from pydantic_ai_harness._connection_turns import connection_turns
 from pydantic_ai_harness.media import (
     FileMediaStore,
     MediaStore,
@@ -1621,6 +1622,9 @@ class SqliteStepStore:
         self._max_snapshots_per_run = max_snapshots_per_run
         self._database = Path(database) if database is not None else None
         self._connection = connection
+        self._turns: AbstractContextManager[None] = (
+            nullcontext() if connection is None else connection_turns(connection)
+        )
         self._schema_ready = False
         resolved: MediaStore | None
         if media_store == 'auto':
@@ -1660,11 +1664,21 @@ class SqliteStepStore:
     def _connect(self) -> Generator[sqlite3.Connection]:
         """A connection to the store's database with the schema in place, closed afterwards if the store opened it.
 
+        Calls on a caller-owned connection take turns.
         `SqliteIndexedHistorySource` keeps its full-text index in the same database through this.
         """
+        turns = self._turns
+        with turns, self._opened() as conn:
+            yield conn
+
+    @contextmanager
+    def _opened(self) -> Generator[sqlite3.Connection]:
+        """Like `_connect`, but for a call that takes its own turns: only the schema setup holds one."""
         conn = self._open()
         try:
-            self._ensure_schema(conn)
+            turns = self._turns
+            with turns:
+                self._ensure_schema(conn)
             yield conn
         finally:
             self._maybe_close(conn)
@@ -1747,40 +1761,33 @@ class SqliteStepStore:
         await anyio.to_thread.run_sync(self._sync_register_run, record)
 
     def _sync_register_run(self, record: RunRecord) -> None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        values = (
+            record.run_id,
+            record.conversation_id,
+            record.parent_run_id,
+            record.agent_name,
+            json.dumps(dict(record.metadata)),
+            record.started_at.isoformat(),
+            record.registration_id,
+        )
+        with self._connect() as conn:
             conn.execute(
                 'INSERT INTO runs ('
                 'run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id'
                 ') VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (
-                    record.run_id,
-                    record.conversation_id,
-                    record.parent_run_id,
-                    record.agent_name,
-                    json.dumps(dict(record.metadata)),
-                    record.started_at.isoformat(),
-                    record.registration_id,
-                ),
+                values,
             )
-        finally:
-            self._maybe_close(conn)
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)
 
     def _sync_get_run(self, run_id: str) -> RunRecord | None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             row = conn.execute(
                 'SELECT run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id '
                 'FROM runs WHERE run_id = ?',
                 (run_id,),
             ).fetchone()
-        finally:
-            self._maybe_close(conn)
         if row is None:
             return None
         return _run_from_row(row)
@@ -1798,9 +1805,7 @@ class SqliteStepStore:
         parent_run_id: str | None,
         conversation_id: str | None,
     ) -> list[RunRecord]:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             clauses: list[str] = []
             params: list[object] = []
             if parent_run_id is not None:
@@ -1817,56 +1822,47 @@ class SqliteStepStore:
                 sql += ' WHERE ' + ' AND '.join(clauses)
             sql += ' ORDER BY started_at ASC'
             rows = conn.execute(sql, params).fetchall()
-        finally:
-            self._maybe_close(conn)
         return [_run_from_row(row) for row in rows]
 
     async def append_event(self, event: StepEvent) -> None:
         await anyio.to_thread.run_sync(self._sync_append_event, event)
 
     def _sync_append_event(self, event: StepEvent) -> None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        values = (
+            event.run_id,
+            event.kind,
+            event.step_index,
+            event.timestamp.isoformat(),
+            event.conversation_id,
+            event.parent_run_id,
+            event.agent_name,
+            event.tool_call_id,
+            event.tool_name,
+            event.error,
+            json.dumps(dict(event.metadata)),
+            event.idempotency_key,
+        )
+        with self._connect() as conn:
             conn.execute(
                 'INSERT INTO events ('
                 'run_id, kind, step_index, timestamp, conversation_id, parent_run_id, '
                 'agent_name, tool_call_id, tool_name, error, metadata, idempotency_key'
                 ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
                 'ON CONFLICT(run_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING',
-                (
-                    event.run_id,
-                    event.kind,
-                    event.step_index,
-                    event.timestamp.isoformat(),
-                    event.conversation_id,
-                    event.parent_run_id,
-                    event.agent_name,
-                    event.tool_call_id,
-                    event.tool_name,
-                    event.error,
-                    json.dumps(dict(event.metadata)),
-                    event.idempotency_key,
-                ),
+                values,
             )
-        finally:
-            self._maybe_close(conn)
 
     async def list_events(self, *, run_id: str) -> list[StepEvent]:
         return await anyio.to_thread.run_sync(self._sync_list_events, run_id)
 
     def _sync_list_events(self, run_id: str) -> list[StepEvent]:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             rows = conn.execute(
                 'SELECT run_id, kind, step_index, timestamp, conversation_id, parent_run_id, '
                 'agent_name, tool_call_id, tool_name, error, metadata, idempotency_key '
                 'FROM events WHERE run_id = ? ORDER BY seq ASC',
                 (run_id,),
             ).fetchall()
-        finally:
-            self._maybe_close(conn)
         return [_event_from_row(row) for row in rows]
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
@@ -1928,41 +1924,40 @@ class SqliteStepStore:
         self, snapshot: ContinuableSnapshot, messages_json: object, shared: int, parent_seq: int
     ) -> int | Literal['parent_gone'] | None:
         messages = _OBJECT_LIST_ADAPTER.validate_python(messages_json)
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        run_id = snapshot.run_id
+        values = (
+            run_id,
+            snapshot.step_index,
+            snapshot.conversation_id,
+            snapshot.parent_run_id,
+            snapshot.agent_name,
+            snapshot.timestamp.isoformat(),
+            snapshot.state,
+            json.dumps(_StoredMessages(stored_messages=shared + len(messages))),
+            snapshot.idempotency_key,
+        )
+        with self._connect() as conn:
             with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                seq = self._sync_insert_snapshot(conn, snapshot, messages, shared, parent_seq)
+                seq = self._sync_insert_snapshot(conn, run_id, values, messages, shared, parent_seq)
             # Only cache a committed `AUTOINCREMENT` seq: a rolled-back outer transaction can free it for reuse.
             return None if conn.in_transaction and isinstance(seq, int) else seq
-        finally:
-            self._maybe_close(conn)
 
     def _sync_insert_snapshot(
         self,
         conn: sqlite3.Connection,
-        snapshot: ContinuableSnapshot,
+        run_id: str,
+        values: tuple[object, ...],
         messages: list[object],
         shared: int,
         parent_seq: int,
     ) -> int | Literal['parent_gone'] | None:
-        if shared and not _has_message_refs(conn, snapshot.run_id, parent_seq, shared):
+        if shared and not _has_message_refs(conn, run_id, parent_seq, shared):
             return 'parent_gone'
         cursor = conn.execute(
             'INSERT INTO snapshots ('
             'run_id, step_index, conversation_id, parent_run_id, agent_name, timestamp, state, messages, '
             'idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (
-                snapshot.run_id,
-                snapshot.step_index,
-                snapshot.conversation_id,
-                snapshot.parent_run_id,
-                snapshot.agent_name,
-                snapshot.timestamp.isoformat(),
-                snapshot.state,
-                json.dumps(_StoredMessages(stored_messages=shared + len(messages))),
-                snapshot.idempotency_key,
-            ),
+            values,
         )
         seq: int | None = None
         # The idempotency trigger ignores a retried save's row, leaving `lastrowid` at an earlier one.
@@ -1970,10 +1965,10 @@ class SqliteStepStore:
             assert cursor.lastrowid is not None
             seq = cursor.lastrowid
             if shared:
-                _share_prefix(conn, seq, snapshot.run_id, parent_seq, shared)
+                _share_prefix(conn, seq, run_id, parent_seq, shared)
             _store_messages(conn, seq, messages, shared)
         # After the references are shared: pruning the parent would release the messages they share.
-        self._sync_prune_snapshots(conn, snapshot.run_id)
+        self._sync_prune_snapshots(conn, run_id)
         return seq
 
     def _sync_prune_snapshots(self, conn: sqlite3.Connection, run_id: str) -> None:
@@ -2016,18 +2011,22 @@ class SqliteStepStore:
     def _sync_compact_inline_snapshots(self) -> int:
         compacted = seq = 0
         next_sql = f'SELECT seq FROM snapshots WHERE seq > ? AND {_INLINE_HISTORY} ORDER BY seq LIMIT 1'
-        with self._connect() as conn:
-            # Found outside the write transaction, so scanning for rows doesn't hold up other writers.
-            while (row := conn.execute(next_sql, (seq,)).fetchone()) is not None:
-                (seq,) = row
-                with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                    # Unless it was pruned or compacted since.
-                    if (
-                        inline := conn.execute(
-                            f'SELECT messages FROM snapshots WHERE seq = ? AND {_INLINE_HISTORY}', (seq,)
-                        ).fetchone()
-                    ) is not None:
-                        compacted += _compact_snapshot(conn, seq, inline[0])
+        with self._opened() as conn:
+            while True:
+                turns = self._turns
+                with turns:
+                    # Found outside the write transaction, so scanning for rows doesn't hold up other writers.
+                    if (row := conn.execute(next_sql, (seq,)).fetchone()) is None:
+                        break
+                    (seq,) = row
+                    with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                        # Unless it was pruned or compacted since.
+                        if (
+                            inline := conn.execute(
+                                f'SELECT messages FROM snapshots WHERE seq = ? AND {_INLINE_HISTORY}', (seq,)
+                            ).fetchone()
+                        ) is not None:
+                            compacted += _compact_snapshot(conn, seq, inline[0])
             compacted += self._sync_compact_messages(conn)
         return compacted
 
@@ -2037,17 +2036,22 @@ class SqliteStepStore:
         next_sql = (
             f'SELECT sha256 FROM snapshot_messages WHERE sha256 > ? AND {_INLINE_INSTRUCTIONS} ORDER BY sha256 LIMIT 1'
         )
-        # Found outside the write transaction, like the snapshots above; a rewritten message no longer matches.
-        while (row := conn.execute(next_sql, (sha256,)).fetchone()) is not None:
-            (sha256,) = row
-            with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                # Unless it was released or compacted since.
-                if (
-                    inline := conn.execute(
-                        f'SELECT message FROM snapshot_messages WHERE sha256 = ? AND {_INLINE_INSTRUCTIONS}', (sha256,)
-                    ).fetchone()
-                ) is not None and _compact_message(conn, sha256, inline[0]):
-                    compacted += 1
+        while True:
+            turns = self._turns
+            with turns:
+                # Found outside the write transaction, like the snapshots above; a rewritten message no longer matches.
+                if (row := conn.execute(next_sql, (sha256,)).fetchone()) is None:
+                    break
+                (sha256,) = row
+                with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                    # Unless it was released or compacted since.
+                    if (
+                        inline := conn.execute(
+                            f'SELECT message FROM snapshot_messages WHERE sha256 = ? AND {_INLINE_INSTRUCTIONS}',
+                            (sha256,),
+                        ).fetchone()
+                    ) is not None and _compact_message(conn, sha256, inline[0]):
+                        compacted += 1
         return compacted
 
     async def compact_snapshot_deltas(self) -> int:
@@ -2077,13 +2081,17 @@ class SqliteStepStore:
             'AND seq <> (SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id) '
             'ORDER BY run_id LIMIT 1'
         )
-        with self._connect() as conn:
-            # Found outside the write transaction, so scanning for runs doesn't hold up other writers.
-            while (row := conn.execute(next_sql, (run_id,)).fetchone()) is not None:
-                found: str = row[0]
-                run_id = found
-                with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                    compacted += _rewrite_run_deltas(conn, found)
+        with self._opened() as conn:
+            while True:
+                turns = self._turns
+                with turns:
+                    # Found outside the write transaction, so scanning for runs doesn't hold up other writers.
+                    if (row := conn.execute(next_sql, (run_id,)).fetchone()) is None:
+                        break
+                    found: str = row[0]
+                    run_id = found
+                    with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                        compacted += _rewrite_run_deltas(conn, found)
         return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:
@@ -2120,9 +2128,7 @@ class SqliteStepStore:
     def _sync_load_latest_snapshot(
         self, run_id: str, include_interrupted: bool
     ) -> tuple[int, str | None, str | None, str | None, str, SnapshotState, str, str | None, dict[str, str]] | None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             sql = (
                 'SELECT step_index, conversation_id, parent_run_id, agent_name, timestamp, state, messages, '
                 'idempotency_key, seq '
@@ -2136,8 +2142,6 @@ class SqliteStepStore:
                 referenced, instructions = _snapshot_histories(conn, '?', (row[8],)) if row is not None else ({}, {})
             if row is not None:
                 row = (*row[:6], _history_json(row[6], referenced.get(row[8], [])), row[7])
-        finally:
-            self._maybe_close(conn)
         if row is None:
             return None
         step_index, conv_id, parent_id, agent_name, timestamp_iso, state_raw, messages_json_text, key = row
@@ -2201,9 +2205,7 @@ class SqliteStepStore:
     def _sync_load_snapshot_rows(
         self, run_id: str, include_interrupted: bool
     ) -> tuple[list[tuple[object, ...]], dict[str, str]]:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             where = 'FROM snapshots WHERE run_id = ?'
             if not include_interrupted:
                 where += " AND state = 'complete'"
@@ -2223,17 +2225,23 @@ class SqliteStepStore:
                     # Kept as stored, so `list_snapshots` skips and logs it like any unparsable row.
                     messages = row[6]
                 rows.append((*row[:6], messages, row[7]))
-        finally:
-            self._maybe_close(conn)
         return rows, instructions
 
     async def record_tool_effect(self, record: ToolEffectRecord) -> None:
         await anyio.to_thread.run_sync(self._sync_record_tool_effect, record)
 
     def _sync_record_tool_effect(self, record: ToolEffectRecord) -> None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        values = (
+            record.run_id,
+            record.tool_call_id,
+            record.tool_name,
+            record.status,
+            record.started_at.isoformat(),
+            record.ended_at.isoformat() if record.ended_at is not None else None,
+            record.idempotency_key,
+            record.effect_summary,
+        )
+        with self._connect() as conn:
             conn.execute(
                 'INSERT INTO tool_effects ('
                 'run_id, tool_call_id, tool_name, status, started_at, ended_at, idempotency_key, effect_summary'
@@ -2242,35 +2250,20 @@ class SqliteStepStore:
                 'tool_name=excluded.tool_name, status=excluded.status, started_at=excluded.started_at, '
                 'ended_at=excluded.ended_at, idempotency_key=excluded.idempotency_key, '
                 'effect_summary=excluded.effect_summary',
-                (
-                    record.run_id,
-                    record.tool_call_id,
-                    record.tool_name,
-                    record.status,
-                    record.started_at.isoformat(),
-                    record.ended_at.isoformat() if record.ended_at is not None else None,
-                    record.idempotency_key,
-                    record.effect_summary,
-                ),
+                values,
             )
-        finally:
-            self._maybe_close(conn)
 
     async def get_tool_effect(self, *, run_id: str, tool_call_id: str) -> ToolEffectRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_tool_effect, run_id, tool_call_id)
 
     def _sync_get_tool_effect(self, run_id: str, tool_call_id: str) -> ToolEffectRecord | None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             row = conn.execute(
                 'SELECT run_id, tool_call_id, tool_name, status, started_at, ended_at, '
                 'idempotency_key, effect_summary FROM tool_effects '
                 'WHERE run_id = ? AND tool_call_id = ?',
                 (run_id, tool_call_id),
             ).fetchone()
-        finally:
-            self._maybe_close(conn)
         if row is None:
             return None
         return _tool_effect_from_row(row)
@@ -2279,17 +2272,13 @@ class SqliteStepStore:
         return await anyio.to_thread.run_sync(self._sync_list_unresolved_tool_effects, run_id)
 
     def _sync_list_unresolved_tool_effects(self, run_id: str) -> list[ToolEffectRecord]:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
+        with self._connect() as conn:
             rows = conn.execute(
                 'SELECT run_id, tool_call_id, tool_name, status, started_at, ended_at, '
                 'idempotency_key, effect_summary FROM tool_effects '
                 "WHERE run_id = ? AND status = 'started'",
                 (run_id,),
             ).fetchall()
-        finally:
-            self._maybe_close(conn)
         return [_tool_effect_from_row(row) for row in rows]
 
 
