@@ -263,7 +263,7 @@ interactions:
               - Mango: 80
               - Banana: 6
               - Kiwi: 35
-              
+
               The cheapest is banana at 6. I should call final_result with the cheapest fruit and its price.
           finish_reason: tool_calls
           logprobs: null
