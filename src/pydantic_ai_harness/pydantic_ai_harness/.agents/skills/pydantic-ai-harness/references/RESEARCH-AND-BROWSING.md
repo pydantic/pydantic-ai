@@ -449,8 +449,8 @@ Gotchas:
   `resolved_addresses`, as above.
 - `policy` together with `allowed_domains` or `block_private_addresses=False` raises `UserError`; put
   those on the `EgressPolicy` instead. A wildcard entry like `'*.example.com'` raises.
-- Under an enforced policy, a launched Chromium connects through a local proxy and opens no WebTransport
-  connection through it. With `block_private_addresses=True`, the proxy applies the private-address block to the
+- Under an enforced policy, a launched Chromium with no proxy already set connects through a local proxy and opens
+  no WebTransport connection through it. With `block_private_addresses=True`, the proxy applies the private-address block to the
   address it dials, so DNS rebinding cannot reach a private address and a `refuse` override cannot admit one. A
   browser reached over `cdp_url`, or launched where a proxy is already set (`http_proxy`, `https_proxy`,
   `all_proxy`, or the macOS or Windows system proxy), gets no local proxy.

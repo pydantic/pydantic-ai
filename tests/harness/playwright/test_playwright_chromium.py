@@ -139,7 +139,7 @@ def policy(request: pytest.FixtureRequest) -> EgressPolicy:
 
 @asynccontextmanager
 async def _browser(
-    policy: EgressPolicy, monkeypatch: pytest.MonkeyPatch, *, headless: bool = True
+    policy: EgressPolicy, monkeypatch: pytest.MonkeyPatch, *, headless: bool = True, public_names: bool = True
 ) -> AsyncGenerator[PlaywrightBrowserToolset[None]]:
     # `.test` names need a resolver rule inside Chromium, and the session takes no launch arguments,
     # so the rule joins the switches it launches with.
@@ -155,8 +155,8 @@ async def _browser(
     dialed = dial_public_on_loopback(monkeypatch)
     async with PlaywrightBrowserSession(policy=policy, headless=headless, chromium_sandbox=False) as session:
         yield PlaywrightBrowserToolset[None](session=session)
-    # With the address block, the proxy dials only the stub's address.
-    if policy.block_private_addresses:
+    # Under an enforced policy, the proxy dials only the stub's address. A test that visits no public name records none.
+    if policy.enforced() and public_names:
         assert dialed and set(dialed) == {PUBLIC_ADDRESS}
 
 
@@ -316,7 +316,7 @@ async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypa
     # `localhost` resolves without the test's launch switch, and the override permits it.
     origin = f'http://localhost:{server.port}/page'
     target = f'127.0.0.1:{server.port}/refused'
-    async with _browser(_RefusesLoopback(block_private_addresses=False), monkeypatch) as toolset:
+    async with _browser(_RefusesLoopback(block_private_addresses=False), monkeypatch, public_names=False) as toolset:
         await toolset.navigate(origin)
         await toolset.execute_js(f'(() => {{ const target = {json.dumps(target)}; {script}; }})()')
         # real-wait: Chromium gives no signal that it will not send a request
