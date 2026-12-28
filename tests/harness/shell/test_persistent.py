@@ -131,11 +131,10 @@ class ReadsAfterJobsRemoved(LocalWorkspaceBackend):
 
 
 class RecordsCalls(LocalWorkspaceBackend):
-    """Records each call made once the launcher, the first command run, has returned."""
+    """Records each command run and file looked up."""
 
     def __init__(self, working_dir: Path) -> None:
         super().__init__(working_dir)
-        self.launched = False
         self.calls: list[str] = []
 
     async def run(
@@ -146,16 +145,11 @@ class RecordsCalls(LocalWorkspaceBackend):
         timeout: float | None = None,
         env: Mapping[str, str] | None = None,
     ) -> CommandResult:
-        launcher = not self.calls and not shell
-        if self.launched:
-            self.calls.append('run')
-        result = await super().run(command, shell=shell, timeout=timeout, env=env)
-        self.launched = self.launched or launcher
-        return result
+        self.calls.append('run')
+        return await super().run(command, shell=shell, timeout=timeout, env=env)
 
     async def stat(self, path: str) -> FileEntry:
-        if self.launched:
-            self.calls.append(f'stat {Path(path).name}')
+        self.calls.append(f'stat {Path(path).name}')
         return await super().stat(path)
 
 
@@ -336,7 +330,16 @@ class TestShellTool:
         assert len(recorder.output) == 16_000
         assert not any(isinstance(event, CommandProgressEvent) for event in recorder.events)
 
-    async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('patched', [True, False], ids=['read once', 'replayed from before the patch'])
+    async def test_large_sparse_log_is_not_scanned(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched: bool
+    ) -> None:
+        """Nor when a run recorded before `SINGLE_LOG_READ_PATCH` replays the separate reads it made then."""
+
+        async def replay_patched(ctx: RunContext[None], patch: str) -> bool:
+            return patched
+
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent.replay_patched', replay_patched)
         recorder = Recorder()
         script = 'import os; os.ftruncate(1, 1 << 32)'
         command = f'{shlex.quote(sys.executable)} -c {shlex.quote(script)}'
@@ -920,9 +923,9 @@ class TestLifecycle:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
     ) -> None:
         entered = anyio.Event()
-        jobs: list[Any] = []
+        jobs: list[Job] = []
 
-        async def block_log_read(job: Any, *, log_limited: bool) -> bytes | None:
+        async def block_log_read(job: Job, *, log_limited: bool) -> bytes | None:
             # Only the log read is held open; the cancellation path's own cleanup must still run.
             jobs.append(job)
             entered.set()
