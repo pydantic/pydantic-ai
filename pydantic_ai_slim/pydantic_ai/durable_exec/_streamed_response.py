@@ -33,12 +33,11 @@ def dump_streamed_response(response: ModelResponse) -> dict[str, JsonValue]:
     except PydanticSerializationError:
         data = None
     if data is None:
-        kept = ModelResponse(parts=[part for part in response.parts if _is_writable(ModelResponse(parts=[part]))])
-        for field in fields(ModelResponse):
-            candidate = replace(kept, **{field.name: getattr(response, field.name)})
-            if field.name != 'parts' and _is_writable(candidate):
-                kept = candidate
-        data = _dump_quietly(_with_parts(kept))
+        parts = [part for part in response.parts if _is_writable(ModelResponse(parts=[part]))]
+        kept = _with_parts(replace(response, parts=parts))
+        unwritable = {field.name for field in fields(ModelResponse) if not _is_writable(kept, include={field.name})}
+        # A field that is left out keeps the default an empty response has for it.
+        data = {**_dump_quietly(ModelResponse(parts=[])), **_dump_quietly(kept, exclude=unwritable)}
     if not _is_readable(data):
         data = _dump_quietly(load_streamed_response(data))
     return data
@@ -52,6 +51,7 @@ def load_streamed_response(data: dict[str, JsonValue]) -> ModelResponse:
     """
     if _is_readable(data):
         return _response_adapter.validate_python(data)
+    # `dump_python` of a `ModelResponse` wrote `data`, so `parts` is a list.
     parts = cast(list[JsonValue], data['parts'])
     kept: dict[str, JsonValue] = {'parts': [part for part in parts if _is_readable({'parts': [part]})]}
     for name, value in data.items():
@@ -71,13 +71,15 @@ def _with_parts(response: ModelResponse) -> ModelResponse:
     return response if response.parts else replace(response, parts=[ThinkingPart('')])
 
 
-def _dump_quietly(response: ModelResponse) -> dict[str, JsonValue]:
-    return _response_adapter.dump_python(response, mode='json', warnings=False)
+def _dump_quietly(
+    response: ModelResponse, *, include: set[str] | None = None, exclude: set[str] | None = None
+) -> dict[str, JsonValue]:
+    return _response_adapter.dump_python(response, mode='json', include=include, exclude=exclude, warnings=False)
 
 
-def _is_writable(response: ModelResponse) -> bool:
+def _is_writable(response: ModelResponse, *, include: set[str] | None = None) -> bool:
     try:
-        _dump_quietly(response)
+        _dump_quietly(response, include=include)
     except PydanticSerializationError:
         return False
     return True

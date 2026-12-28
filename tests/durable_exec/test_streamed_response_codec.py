@@ -49,15 +49,15 @@ def test_the_other_parts_and_fields_are_kept(unusable: ModelResponsePart):
 
 
 @pytest.mark.parametrize(
-    'field,value',
+    'usage,metadata',
     [
-        pytest.param('metadata', {'a': object()}, id='unwritable'),
-        pytest.param('usage', RequestUsage(input_tokens=1.5), id='unreadable'),
+        pytest.param(None, {'a': object()}, id='unwritable'),
+        pytest.param(RequestUsage(input_tokens=1.5), None, id='unreadable'),
     ],
 )
 @pytest.mark.filterwarnings('ignore:Pydantic serializer warnings')
-def test_an_unusable_field_is_left_at_its_default(field: str, value: object):
-    response = _response([TextPart('kept')], **{field: value})
+def test_an_unusable_field_is_left_at_its_default(usage: RequestUsage | None, metadata: dict[str, object] | None):
+    response = _response([TextPart('kept')], usage=usage, metadata=metadata)
 
     loaded = load_streamed_response(dump_streamed_response(response))
 
