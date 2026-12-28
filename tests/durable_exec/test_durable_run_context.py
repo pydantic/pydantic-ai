@@ -30,6 +30,7 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     SerializerFunctionWrapHandler,
+    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
@@ -1129,6 +1130,43 @@ async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(ca
         with warnings.catch_warnings():
             warnings.simplefilter('error')
             assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
+
+
+class SealedA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+class SealedB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_sends_a_labelled_union_secret_masked(round_trip: bool):
+    """A secret in a `Tag`-labelled union choice is sent masked, with no warning, when every choice is labelled and the
+    argument has no other secret.
+
+    The choices of such a union aren't searched for secrets, so no serializer is built for the parameter, and the
+    JSON form of the dump holds `'**********'`, which is the secret the tool gets. Not a VCR test: no model request
+    is involved.
+    """
+
+    def seal(labeled: Annotated[SealedA, Tag('a')] | Annotated[SealedB, Tag('b')]) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([seal])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['seal']
+    validated = tool.args_validator.validate_python({'labeled': {'kind': 'b', 'key': b'text'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped is validated
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == snapshot({'labeled': {'kind': 'b', 'key': '**********'}})
 
 
 class Referenced(BaseModel):

@@ -1049,6 +1049,8 @@ def _serializer(
     return SchemaSerializer(core_schema.definitions_schema(schema, definitions) if definitions else schema, core_config)
 
 
+# The choices of a union labelled with `Tag`, without a `Discriminator`, are `(schema, label)` tuples, which this
+# search doesn't descend into. So a secret in such a choice can be sent masked, without a warning.
 def _contains_schema(
     schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
 ) -> bool:
