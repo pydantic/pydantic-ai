@@ -1,5 +1,0 @@
-{
-  "maintenance": {
-    "disabled_jobs": ["activity_report", "forecast_report"]
-  }
-}

@@ -1,1 +1,0 @@
-Run the full suite.
