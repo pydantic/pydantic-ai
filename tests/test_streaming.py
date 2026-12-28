@@ -9160,7 +9160,12 @@ async def _failing_stream(_messages: list[ModelMessage], _info: AgentInfo) -> As
 _NO_OUTPUT = re.escape("The model's response was only partly read")
 
 
-async def test_get_output_after_cancelled_read():
+@pytest.mark.parametrize(
+    'read', [StreamedRunResult.stream_text, StreamedRunResult.stream_output, StreamedRunResult.stream_response]
+)
+async def test_get_output_after_cancelled_read(
+    read: Callable[[StreamedRunResult[object, str]], AsyncIterator[object]],
+):
     parked = asyncio.Event()
     async with _stalling_agent(parked).run_stream('go') as result:
         await _cancel_a_read(result.get_output(), parked)
@@ -9168,7 +9173,7 @@ async def test_get_output_after_cancelled_read():
             await result.get_output()
         assert exc_info.value.__cause__ is None
         with pytest.raises(UserError, match=_NO_OUTPUT):
-            [text async for text in result.stream_text()]
+            [item async for item in read(result)]
         assert result.response.parts == [TextPart('Hello')]
         assert not result.is_complete
 
