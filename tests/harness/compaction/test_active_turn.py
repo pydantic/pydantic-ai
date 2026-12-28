@@ -74,7 +74,7 @@ class _EnqueueAndCompact(AbstractCapability[None]):
 
     when: Callable[[RunContext[None], ModelRequestContext], bool]
     enqueue: bool = True
-    reason: CompactionReason | None = 'manual'
+    reason: CompactionReason = 'manual'
     done: bool = False
 
     async def before_model_request(
@@ -84,8 +84,7 @@ class _EnqueueAndCompact(AbstractCapability[None]):
             self.done = True
             if self.enqueue:
                 ctx.enqueue('REMINDER')
-            if self.reason is not None:
-                ctx.request_compaction(reason=self.reason)
+            ctx.request_compaction(reason=self.reason)
         return request_context
 
 

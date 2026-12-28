@@ -19,15 +19,14 @@ class EnqueueAndCompact(AbstractCapability[None]):
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if ctx.run_step == 1:
-            ctx.enqueue('REMINDER')
-            ctx.request_compaction(reason='manual')
+        ctx.enqueue('REMINDER')
+        ctx.request_compaction(reason='manual')
         return request_context
 
 
-# The models run in durable steps, which a replay takes from the history, so they only run while recording and in a
-# new run.
-def _summary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+# The models run in durable steps, which a replay takes from the history. The summary model runs only while the
+# histories are recorded, since a new run keeps the turn; `answer` also runs in a new run.
+def _summary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
     return ModelResponse(parts=[TextPart('SUMMARY')])
 
 
