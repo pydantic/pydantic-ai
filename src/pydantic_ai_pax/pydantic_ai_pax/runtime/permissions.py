@@ -1193,7 +1193,7 @@ def proposed_diff(request: PermissionRequest) -> str | None:
         # The missing-newline marker is for a change to the final line break, so one that neither side has is added.
         if not old.endswith('\n') and not new.endswith('\n'):
             old, new = (f'{text}\n' if text else '' for text in (old, new))
-        # The file headers are given once, above: the card drops them only before the first hunk.
+        # Each pair's own file headers are left out; one set goes before all hunks, the only place the card drops them.
         hunks += unified_rows(old, new, fromfile=path, tofile=path, context=2)[2:]
     if not hunks:
         return None

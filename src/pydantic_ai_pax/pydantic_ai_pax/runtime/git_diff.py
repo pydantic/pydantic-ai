@@ -662,9 +662,10 @@ def _unquote_git_path(raw: str) -> str:
 
 
 def unified_rows(old: str, new: str, *, fromfile: str, tofile: str, context: int = 3) -> list[str]:
-    """The rows of the unified diff from `old` to `new`, without their line breaks; none when they are the same.
+    """The rows of the unified diff from `old` to `new`, to be joined with line feeds; none when they are the same.
 
-    Lines end only at line feeds, as in `git diff`, and a last line that lacks one carries Git's marker.
+    Lines end only at line feeds, as in `git diff`. The row of a last line that lacks one also holds Git's marker,
+    after a line feed.
     """
     sides: list[list[str]] = []
     for text in (old, new):
