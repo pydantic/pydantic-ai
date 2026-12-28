@@ -691,13 +691,16 @@ class TestBuildSchemaTypes:
         @dataclass(init=False)
         class PositionalOnly(AbstractCapability[None]):
             def __init__(self, hook: Callable[[], int] = int, n: int = 0, /) -> None:
-                self.hook, self.n = hook, n  # pragma: no cover
+                self.n = n
 
         # A keyword can't set a positional-only parameter, so only the name is published.
         schema = AgentSpec.model_json_schema_with_capabilities([PositionalOnly])
         validator = validator_for(schema)(schema)
         assert list(validator.iter_errors({'model': 'test', 'capabilities': [{'PositionalOnly': {'n': 5}}]}))
-        assert list(validator.iter_errors({'model': 'test', 'capabilities': ['PositionalOnly']})) == []
+        name_only: dict[str, JsonValue] = {'model': 'test', 'capabilities': ['PositionalOnly']}
+        assert list(validator.iter_errors(name_only)) == []
+        capabilities = Agent.from_spec(name_only, custom_capability_types=[PositionalOnly]).root_capability.capabilities
+        assert [c.n for c in capabilities if isinstance(c, PositionalOnly)] == [0]
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_non_self_receiver_capability_schema(self):
