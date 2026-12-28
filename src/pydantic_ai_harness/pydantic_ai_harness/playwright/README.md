@@ -577,8 +577,9 @@ These paths stay outside the policy:
   browser reached over `cdp_url`, a `WebSocketStream` too. To block that, enforce
   egress at the network level.
 - **WebTransport in workers.** Chromium gives a dedicated worker `WebTransport` back
-  when its script starts. A browser reached over `cdp_url` gets no local proxy
-  (described below), so its workers can still connect to a refused host.
+  when its script starts. Where the session starts no local proxy (described below), a
+  worker can connect to a refused host. To block that, enforce egress at the network
+  level.
 - **Tabs a page opens.** Setup in such a tab can finish after its first scripts
   run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a

@@ -89,7 +89,7 @@ def rebind_after_first_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def dial_public_on_loopback(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Send connections to `PUBLIC_ADDRESS` or a `.test` name to loopback, and return each non-loopback dial.
+    """Send connections to `PUBLIC_ADDRESS` to loopback instead, and return each address dialed that is not loopback.
 
     A test cannot serve the public address the private-address block admits, so loopback stands in for it. Loopback
     dials are left out of the record because the test's own connections to the proxy are among them.
@@ -100,8 +100,7 @@ def dial_public_on_loopback(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     async def dial(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if host != '127.0.0.1':
             dialed.append(host)
-        stubbed = host == PUBLIC_ADDRESS or host.endswith('.test')
-        return await real_open_connection('127.0.0.1' if stubbed else host, port)
+        return await real_open_connection('127.0.0.1' if host == PUBLIC_ADDRESS else host, port)
 
     monkeypatch.setattr(asyncio, 'open_connection', dial)
     return dialed

@@ -13,7 +13,8 @@ import pytest
 
 import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness._browser_proxy as proxy_module
-from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
+from pydantic_ai_harness._browser_egress import EgressPolicy
+from pydantic_ai_harness._browser_proxy import ALLOW_EVERYTHING, PRIVATE_ADDRESS_BLOCK, socks_proxy
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._socks_client import PUBLIC_ADDRESS, name, serve_echo, socks_connect
 
@@ -65,7 +66,11 @@ async def ask_for(port: int, host: str, destination_port: int) -> bytes:
     return reply
 
 
-async def test_an_address_that_never_answers_does_not_hold_up_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('policy', [PRIVATE_ADDRESS_BLOCK, ALLOW_EVERYTHING], ids=['block', 'no-block'])
+async def test_an_address_that_never_answers_does_not_hold_up_the_next(
+    policy: EgressPolicy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each attempt dials an address from one lookup, so with the block on, only addresses that passed it."""
     looked_up = resolve_to(monkeypatch, PUBLIC_ADDRESS, SECOND_ADDRESS)
     stalled = asyncio.Event()
     cancelled: list[str] = []
@@ -80,7 +85,7 @@ async def test_an_address_that_never_answers_does_not_hold_up_the_next(monkeypat
         return await asyncio.open_connection('127.0.0.1', port)
 
     dialed = dial_with(monkeypatch, dial)
-    async with serve_echo() as echo, socks_proxy(PRIVATE_ADDRESS_BLOCK) as port:
+    async with serve_echo() as echo, socks_proxy(policy) as port:
         async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
             reply = await ask_for(port, 'stalled.example', echo.port)
     assert (reply[:2], dialed, cancelled, looked_up) == (
@@ -89,6 +94,29 @@ async def test_an_address_that_never_answers_does_not_hold_up_the_next(monkeypat
         [PUBLIC_ADDRESS],
         ['stalled.example'],
     )
+
+
+async def test_a_name_the_lookup_cannot_answer_is_dialed_as_it_is_without_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def lookup(host: str) -> tuple[str, ...]:
+        raise OSError('no answer')
+
+    monkeypatch.setattr(egress_module, 'getaddrinfo', lookup)
+    real_open_connection = asyncio.open_connection
+    dialed: list[str] = []
+
+    async def open_connection(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if host == 'unlisted.example':
+            dialed.append(host)
+            host = '127.0.0.1'
+        return await real_open_connection(host, port)
+
+    monkeypatch.setattr(asyncio, 'open_connection', open_connection)
+    async with serve_echo() as echo, socks_proxy(ALLOW_EVERYTHING) as port:
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            reply = await ask_for(port, 'unlisted.example', echo.port)
+    assert (reply[:2], dialed) == (b'\x05\x00', ['unlisted.example'])
 
 
 async def test_every_address_failing_closes_the_socket_unanswered(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -153,8 +153,9 @@ async def open_destination(
     policy a listener applies; `PRIVATE_ADDRESS_BLOCK` reads the kind only to resolve every one and ignores the
     scheme. A name the policy does not already refuse by name is looked up whenever `block_private_addresses` holds,
     whatever `resolved_kinds` leaves out. The lookup is made here rather than in `refusal_reason` so the connection
-    goes to the addresses the policy checked. A host that holds a NUL or does not parse back to itself cannot be
-    classified, so it is refused.
+    goes to the addresses the policy checked. A name the policy needs no lookup for is looked up all the same, so
+    that `dial_first` can try its addresses staggered; when that lookup does not answer, the name is dialed as it is.
+    A host that holds a NUL or does not parse back to itself cannot be classified, so it is refused.
     """
     if '\0' in host:
         return None
@@ -170,13 +171,16 @@ async def open_destination(
     checked = replace(request, resolved_addresses=addresses or (), resolution_failed=needs_lookup and addresses is None)
     if policy.refuse(checked) is not None or (needs_lookup and not addresses):
         return None
+    if addresses is None and not is_ip_literal(parsed):
+        addresses = await resolve_host(parsed)
     return await dial_first(addresses or (parsed,), port)
 
 
 async def dial_first(addresses: Sequence[str], port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Connect to the first of `addresses` that answers, and raise the last error when none does.
 
-    The addresses are the IP literals the policy checked, so no attempt looks the name up again. They are tried in
+    The addresses are IP literals, the ones the policy checked when it checks any, so no attempt looks the name up
+    again; only a name whose lookup did not answer arrives as a name. They are tried in
     the resolver's order, alternating between IPv6 and IPv4 as RFC 8305 does. Each attempt runs alone for
     `STAGGER_SECONDS`, or until it fails, and the next starts alongside it, with at most `_MAX_OPEN_ATTEMPTS` open at once
     and `_MAX_ADDRESSES` tried in all. The first to connect wins and the rest are
