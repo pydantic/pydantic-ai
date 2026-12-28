@@ -93,6 +93,7 @@ from pydantic_graph.paths import (
     MapMarker,
     Path,
     PathBuilder,
+    TransformFunction,
     TransformMarker,
 )
 from pydantic_graph.step import NodeStep, Step, StepContext, StepFunction, StepNode, StreamFunction
@@ -1939,6 +1940,9 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         edge = self.edge_from(node)
         if len(destinations) == 1:
+            # A `NodeStep` routes by the node it returns, so only other steps send their output along the edge.
+            if not isinstance(node, NodeStep):
+                edge = edge.transform(self._unwrap_returned(destinations[0]))
             return edge.to(destinations[0])
         else:
             return edge.to(self._union_decision(node, destinations))
@@ -1950,18 +1954,25 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         decision = self.decision()
         node_types = {d.node_type for d in destinations if isinstance(d, NodeStep)}
         for destination in destinations:
+            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
+            if isinstance(node, NodeStep):
+                decision = decision.branch(self.match(NoneType).to(destination))
+                continue
+            # Any other step's output goes through the decision, which has to match it.
             source: TypeOrTypeExpression[object] = NoneType
             matches: Callable[[object], bool] | None = None
-            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
-            # Any other step's output goes through the decision, which has to match it.
-            if not isinstance(node, NodeStep):
-                if isinstance(destination, NodeStep):
-                    source = destination.node_type
-                    matches = self._nearest_type_is(destination.node_type, node_types)
-                elif destination is self.end_node:
-                    # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
-                    source = TypeExpression[End | None] if destination is destinations[0] else End
-            decision = decision.branch(self.match(source, matches=matches).to(destination))
+            if isinstance(destination, NodeStep):
+                source = destination.node_type
+                matches = self._nearest_type_is(destination.node_type, node_types)
+            elif destination is self.end_node:
+                # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
+                source = TypeExpression[End | None] if destination is destinations[0] else End
+            else:
+                # The `StepNode` or `JoinNode` for this destination, or a bare `None` returned against the hint.
+                # The default binds this iteration's destination, as the branch matches after the loop ends.
+                matches = lambda value, bound=destination: value is None or GraphBuilder._wraps(value, bound)  # noqa: E731
+            branch = self.match(source, matches=matches).transform(self._unwrap_returned(destination))
+            decision = decision.branch(branch.to(destination))
         return decision
 
     @staticmethod
@@ -1972,6 +1983,27 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
 
         return matches
+
+    @staticmethod
+    def _wraps(value: object, destination: AnyDestinationNode) -> TypeGuard[StepNode[Any, Any] | JoinNode[Any, Any]]:
+        """Whether `value` is the `StepNode` or `JoinNode` that binds inputs for `destination`."""
+        match value:
+            case StepNode(step=Step(id=node_id)) | JoinNode(join=Join(id=node_id)):
+                return node_id == destination.id
+            case _:
+                return False
+
+    def _unwrap_returned(self, destination: AnyDestinationNode) -> TransformFunction[StateT, DepsT, Any, object]:
+        """The transform that turns a step's returned `StepNode`, `JoinNode` or `End` into what `destination` takes."""
+
+        def unwrap(ctx: StepContext[StateT, DepsT, Any]) -> object:
+            value = ctx.inputs
+            if destination is self.end_node and isinstance(value, End):
+                # `isinstance` on `object` leaves the generic parameter of `End` unknown.
+                return cast(End[object], value).data
+            return value.inputs if self._wraps(value, destination) else value
+
+        return unwrap
 
     def _destination_from_return_type(
         self, node: SourceNode[StateT, DepsT, Any], return_type: Any
