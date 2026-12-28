@@ -2525,6 +2525,7 @@ def test_extract_args_unknown_parameter_raises():
             return x
 
 
+@needs_logfire
 @pytest.mark.parametrize(
     'task,expected_name',
     [
