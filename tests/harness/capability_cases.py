@@ -209,6 +209,13 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
 
 
+_LOAD_ONCE_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_load_once'
+"""The DBOS patch step that gates `RepoContext` looking up each path once as it loads a run's files, asked before its
+other patches."""
+
+_LOAD_ONCE_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_load_once'
+"""The step AWS Lambda, Absurd and pgtask record the same patch as."""
+
 _NESTED_AUTHORITY_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nested_file_authority'
 """The DBOS patch step that gates `RepoContext`'s nested-file authority, which a durable run records."""
 
@@ -1331,56 +1338,61 @@ CASES: dict[str, CapabilityCase] = {
         build=_repo_context,
         calls=CALLS['RepoContext'],
         # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The run
-        # reads the working directory's `.gitmodules` once, and the nested file costs a `realpath` of itself, the
-        # authority of the file it resolves to, and a `stat` of `src/.git` to tell a submodule or clone apart.
+        # looks up each path once as it loads `AGENTS.md`, reads the working directory's `.gitmodules` once, and the
+        # nested file costs a `realpath` of itself, the authority of the file it resolves to, and a `stat` of
+        # `src/.git` to tell a submodule or clone apart.
         durable_steps=DurableSteps(
             streams=True,
             dbos=(
                 'capability__workspace.call',
+                _LOAD_ONCE_PATCH_STEP,
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
                 _STATE_PATCH_STEP,
-                *_workspace_steps(30),
+                *_workspace_steps(25),
             ),
             temporal=(
-                *('capability__workspace__call',) * 17,
+                *('capability__workspace__call',) * 12,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 10,
             ),
             prefect=(
-                *('Capability: workspace.call',) * 17,
+                *('Capability: workspace.call',) * 12,
                 'Call Tool: read_file',
                 *('Capability: workspace.call',) * 10,
             ),
             aws_lambda=(
                 'capability__workspace.call',
+                _LOAD_ONCE_PATCH_UNIT,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
-                *('capability__workspace.call',) * 16,
+                *('capability__workspace.call',) * 11,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
             absurd=(
                 'capability__workspace.call',
+                _LOAD_ONCE_PATCH_UNIT,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
-                *('capability__workspace.call',) * 16,
+                *('capability__workspace.call',) * 11,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
             pgtask=(
                 'capability__workspace.call',
+                _LOAD_ONCE_PATCH_UNIT,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
-                *('capability__workspace.call',) * 16,
+                *('capability__workspace.call',) * 11,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
             azure_durable_task=(
-                *('capability__workspace.call',) * 17,
+                *('capability__workspace.call',) * 12,
                 'function_toolset__file_system.call_tool',
                 *('capability__workspace.call',) * 10,
             ),
@@ -1496,28 +1508,29 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
-            # and `RepoContext` asks its own three (nested-file authority, `.gitmodules` and keyed state) after the
-            # first three workspace calls, then reads `.gitmodules`.
+            # and `RepoContext` asks its own four (looking up each path once, nested-file authority, `.gitmodules` and
+            # keyed state) after the first three workspace calls, then reads `.gitmodules`.
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
             dbos=(
                 'DBOS.patch-pydantic_ai_harness.coder.bundled_skills',
                 SKILLS_NAME_CLASH_STEP,
                 *_workspace_steps(3),
+                _LOAD_ONCE_PATCH_STEP,
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
                 _STATE_PATCH_STEP,
-                *_workspace_steps(53),
+                *_workspace_steps(51),
             ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
-                *('capability__workspace__call',) * 31,
+                *('capability__workspace__call',) * 29,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
                 'toolset__shell__call_tool',
             ),
             prefect=(
-                *('Capability: workspace.call',) * 10,
+                *('Capability: workspace.call',) * 8,
                 'Call Tool: write_file',
                 *('Capability: workspace.call',) * 4,
                 'Call Tool: edit_file',
@@ -1530,10 +1543,11 @@ CASES: dict[str, CapabilityCase] = {
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
+                _LOAD_ONCE_PATCH_UNIT,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
-                *('capability__workspace.call',) * 7,
+                *('capability__workspace.call',) * 5,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1546,10 +1560,11 @@ CASES: dict[str, CapabilityCase] = {
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
+                _LOAD_ONCE_PATCH_UNIT,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
-                *('capability__workspace.call',) * 7,
+                *('capability__workspace.call',) * 5,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1562,10 +1577,11 @@ CASES: dict[str, CapabilityCase] = {
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
+                _LOAD_ONCE_PATCH_UNIT,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
-                *('capability__workspace.call',) * 7,
+                *('capability__workspace.call',) * 5,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1575,7 +1591,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
             ),
             azure_durable_task=(
-                *('capability__workspace.call',) * 31,
+                *('capability__workspace.call',) * 29,
                 'function_toolset__file_system.call_tool',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__shell.call_tool',
