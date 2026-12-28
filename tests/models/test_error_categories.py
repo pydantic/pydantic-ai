@@ -4440,7 +4440,7 @@ async def test_echoed_credential_redacted_in_statusless_stream_error(
     assert error.args == (error.message,)
 
 
-# The 401 of LiteLLM's proxy, up to at least v1.79.0-stable: https://github.com/BerriAI/litellm/blob/8d495f56a9cc46be4a8b475c76cf122f340aa138/litellm/proxy/auth/user_api_key_auth.py#L808-L812
+# The 401 of LiteLLM's proxy, up to at least v1.79.0-stable: https://github.com/BerriAI/litellm/blob/8d495f56a9cc46be4a8b475c76cf122f340aa138/litellm/proxy/auth/user_api_key_auth.py
 async def test_echoed_credential_redacted_from_litellm_proxy(allow_model_requests: None):
     api_key = 'proxy-SECRET-KEY-1234'
 
