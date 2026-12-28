@@ -783,21 +783,6 @@ async def attach_conversation_workspace(
             return
 
 
-def unavailable_workspace(
-    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
-) -> WorkspaceRef | None:
-    """The workspace off this machine that `messages` works in and no capability among `plugins` supplies.
-
-    A conversation saved in a sandbox and resumed without its plugin, say: a `!command` line has nowhere to run.
-    """
-    ref = latest_workspace_ref(messages)
-    if ref is None or ref.provider == local_workspace_provider():
-        return None
-    if _conversation_supplies(plugins, messages):
-        return None
-    return ref if unreachable_workspace(plugins, messages) is None else None
-
-
 def unreachable_workspace(
     plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
 ) -> AbstractCapability[DepsT] | None:
@@ -921,7 +906,7 @@ def runs_unwrapped(
     """
     if not supplies_workspace(configured, include_dynamic=False, messages=messages):
         return attaches and not _local_wrappers(configured)
-    if _conversation_supplies(configured, messages):
+    if conversation_supplies(configured, messages):
         return False
     bare = _bare_local_workspaces(configured)
     first = _first_workspace_provider(configured)
@@ -934,7 +919,7 @@ def runs_unwrapped(
     )
 
 
-def _conversation_supplies(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
+def conversation_supplies(configured: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]) -> bool:
     """Whether a `ConversationWorkspace` supplies the workspace of a run continuing `messages`."""
     return any(supplier.supplies(messages) for supplier in _conversation_workspaces(configured))
 
@@ -1639,7 +1624,7 @@ def agent_workspace(
     root. `None` when Pax leaves it as is, or when a `ConversationWorkspace` supplies the workspace of a run
     continuing `messages`. Resolves links, so call it off the event loop.
     """
-    if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
+    if conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
     set_up: AbstractCapability[DepsT] = own
     own_level, own_entries = authority_layer(own.authority)

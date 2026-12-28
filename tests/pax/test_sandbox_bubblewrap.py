@@ -685,8 +685,8 @@ async def test_a_capability_function_that_supplies_the_history_s_workspace_refus
     """Pax calls no capability function to place a line, so it refuses one for a conversation that worked there."""
     remote = Remote()
 
-    def supply(ctx: RunContext[None]) -> AbstractCapability[None]:  # pragma: no cover
-        return remote
+    def supply(ctx: RunContext[None]) -> AbstractCapability[None]:
+        raise AssertionError('a `!` line calls no capability function')  # pragma: no cover
 
     agent = Agent(TestModel(), deps_type=type(None), capabilities=[supply])
     shell, output = bang_shell(load(folder), folder, tmp_path, agent)
