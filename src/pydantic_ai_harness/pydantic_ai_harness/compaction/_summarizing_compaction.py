@@ -55,7 +55,7 @@ from pydantic_ai_harness._inherited_settings import (
     nested_run_settings,
 )
 from pydantic_ai_harness._message_text import with_text
-from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
+from pydantic_ai_harness._summarizer_instrumentation import reports_usage, summarizer_instrumentation
 from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
@@ -849,8 +849,8 @@ class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabil
             result = self._insert_receipt(summary_message, to_summarize, result, ctx, protected_tail=len(preserved))
         part = summary_message.parts[0]
         assert isinstance(part, CompactionPart)
-        usage = None if isinstance(written, str) else written.usage
-        return handler_result(self.strategy_id, request, result, part, usage=usage)
+        usage, traced_usage = (None, None) if isinstance(written, str) else (written.usage, written.traced_usage)
+        return handler_result(self.strategy_id, request, result, part, usage=usage, traced_usage=traced_usage)
 
     def _cutoff(self, messages: list[ModelMessage]) -> int | None:
         """Where the messages to summarize end, or `None` when there's nothing to summarize."""
@@ -1107,6 +1107,7 @@ async def write_summary(
         model_settings = summarizer.model_settings
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
+    complete_summary = _CompleteSummary()
     agent: Agent[None, str] = Agent(
         cast('Model[Any] | str', model),
         name='summarizing_compaction',
@@ -1115,7 +1116,7 @@ async def write_summary(
         instructions=_summary_instructions(summarizer),
         model_settings=model_settings,
         # Traced under the run's own instrumentation and content setting, since the prompt is the transcript itself.
-        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, _CompleteSummary()],
+        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, complete_summary],
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(
@@ -1166,7 +1167,9 @@ async def write_summary(
     except BaseException:
         count_failed_nested_usage(ctx, usage)
         raise
-    return WrittenSummary(summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage))
+    return WrittenSummary(
+        summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage), traced=complete_summary.traced
+    )
 
 
 def record_summary_calls(written: WrittenSummary | str) -> None:
@@ -1365,8 +1368,15 @@ class _SummaryRequests(Generic[AgentDepsT]):
         return prompt
 
 
+@dataclass
 class _CompleteSummary(AbstractCapability[None]):
-    """Reject truncated summaries before core accepts their partial text."""
+    """Reject truncated summaries before core accepts their partial text, and note whether the summary run is traced."""
+
+    traced: bool = field(default=False, init=False)
+    """Whether the summary run's own spans report its usage."""
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        self.traced = reports_usage(ctx)
 
     async def after_model_request(
         self,

@@ -66,12 +66,13 @@ def record_tool_call(usage: RunUsage) -> None:
         run_usage.tool_calls += 1
 
 
-def record_usage(usage: RunUsage, recorded: RunUsage | RequestUsage) -> None:
+def record_usage(usage: RunUsage, recorded: RunUsage | RequestUsage, *, credited: RequestUsage | None = None) -> None:
     """Add recorded usage to this run's usage and to the run that produced it.
 
     `recorded` is one response's `RequestUsage`, or the `RunUsage` delta a durable operation
-    accumulated across the boundary — which carries its own requests and tool calls.
+    accumulated across the boundary — which carries its own requests and tool calls. `credited` is the
+    part this run's span reports, when a nested run's span already reports the rest.
     """
     usage.incr(recorded)
     if (run_usage := _active.get()) is not None:
-        run_usage.incr(recorded)
+        run_usage.incr(recorded if credited is None else credited)

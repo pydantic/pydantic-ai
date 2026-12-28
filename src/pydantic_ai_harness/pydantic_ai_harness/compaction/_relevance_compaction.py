@@ -582,6 +582,7 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
                 removed.extend(step_messages)
 
         usages = [judge_usage] if judge_usage is not None else []
+        traced_usage: RequestUsage | None = None
         added: list[ModelMessage] = []
         if self.summarizer is not None and summarized:
             # Only the standing system prompt goes ahead of a summary, so the head's requests are summarized too:
@@ -590,7 +591,7 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             # As the judge isn't, the summarizer isn't shown a replaced value of an `on_change='rewrite'` key, or a
             # dynamic system prompt that no longer applies.
             shown = drop_replaced_context_prompts(drop_rewritten_state(summarized, history=messages), history=messages)
-            summary_message, summary_usage = await self._summary_request(
+            summary_message, summary_usage, traced_usage = await self._summary_request(
                 self.summarizer, messages, ctx, head, shown, request.focus, judge_usage
             )
             head = []
@@ -614,7 +615,14 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             protected_tail=len(tail),
             insert_at=1 + len(added),
         )
-        return handler_result(self.strategy_id, request, compacted, part, usage=sum_usage(usages) if usages else None)
+        return handler_result(
+            self.strategy_id,
+            request,
+            compacted,
+            part,
+            usage=sum_usage(usages) if usages else None,
+            traced_usage=traced_usage,
+        )
 
     def _note(
         self,
@@ -674,8 +682,11 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         summarized: list[ModelMessage],
         focus: str | None,
         judge_usage: RequestUsage | None,
-    ) -> tuple[ModelRequest, RequestUsage | None]:
-        """The request holding the summary of *summarized*, written as an update of the newest earlier one, if any."""
+    ) -> tuple[ModelRequest, RequestUsage | None, RequestUsage | None]:
+        """The request holding the summary of *summarized*, written as an update of the newest earlier one, if any.
+
+        With it come its usage, and the part of that its own spans report.
+        """
         previous = extract_previous_summary(messages) if summarizer.incremental else None
         if previous is None and (earlier := _summary_parts(head)):
             # Without an anchor the earlier summary is summarized again, as `SummarizingCompaction` does.
@@ -692,13 +703,15 @@ class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             raise
         record_summary_calls(written)
         # A result recorded before the write time was kept is a bare `str`, and its summary goes without one.
-        text, created_at, usage = (
-            (written, None, None) if isinstance(written, str) else (written.text, written.created_at, written.usage)
+        text, created_at, usage, traced_usage = (
+            (written, None, None, None)
+            if isinstance(written, str)
+            else (written.text, written.created_at, written.usage, written.traced_usage)
         )
         # The summarizer is reused as configured, including its cross-model bridge note.
         summary = bridge_summary(summarizer, text, messages, ctx)
         # Written as `SummarizingCompaction` writes its own: a marked `CompactionPart` in a request of its own.
-        return summary_request(summary, created_at), usage
+        return summary_request(summary, created_at), usage, traced_usage
 
     def _receipt(
         self, ctx: RunContext[AgentDepsT], removed: Sequence[ModelMessage], *, has_summary: bool

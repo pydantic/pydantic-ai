@@ -214,6 +214,8 @@ class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
         if not results:
             return None
         last = results[-1]
+        tiers_traced = [result._traced_usage for result in results]  # pyright: ignore[reportPrivateUsage]
+        traced = [usage for usage in tiers_traced if usage is not None]
         return CompactionResult(
             messages=last.messages,
             part=last.part,
@@ -221,6 +223,7 @@ class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
             kept_from=kept_tail_start(last.messages, request.messages, last.part),
             usage=sum_usage([result.usage for result in results]),
             metadata={'tiers': [result.handler for result in results]},
+            _traced_usage=sum_usage(traced) if traced else None,
         )
 
 

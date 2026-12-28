@@ -143,3 +143,11 @@ class CompactionResult:
     For example what a later request needs to know about the compaction, like the provider-side state it relies on.
     It's serialized with the run result, so keep it to JSON-compatible values.
     """
+
+    _traced_usage: RequestUsage | None = field(default=None, repr=False, compare=False)
+    """The part of `usage` that the spans of a nested agent run already report, like a summarizer's.
+
+    It counts in the run's usage like the rest, but the spans of the run being compacted leave it out, so a trace's
+    spans add up to what was spent. Private for now: set by the Pydantic AI Harness, which pins this package's exact
+    version.
+    """

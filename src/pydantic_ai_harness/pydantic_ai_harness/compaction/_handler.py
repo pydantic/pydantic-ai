@@ -364,9 +364,13 @@ def handler_result(
     part: CompactionPart,
     *,
     usage: RequestUsage | None = None,
+    traced_usage: RequestUsage | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> CompactionResult:
-    """The `CompactionResult` of a handler that replaced `request.messages` with *compacted*, whose part is *part*."""
+    """The `CompactionResult` of a handler that replaced `request.messages` with *compacted*, whose part is *part*.
+
+    *traced_usage* is the part of *usage* that the spans of a nested run, such as a summary's, already report.
+    """
     return CompactionResult(
         messages=compacted,
         part=part,
@@ -374,6 +378,7 @@ def handler_result(
         kept_from=kept_tail_start(compacted, request.messages, part),
         usage=usage if usage is not None else RequestUsage(),
         metadata=metadata,
+        _traced_usage=traced_usage,
     )
 
 

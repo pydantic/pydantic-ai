@@ -71,7 +71,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     tool_return_ta,
 )
-from pydantic_ai.models._continuation import observe_continuation_segments
+from pydantic_ai.models._continuation import observe_continuation_segments, usage_beyond
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -91,9 +91,17 @@ from .abstract import (
 def _usage_response(request_context: ModelRequestContext) -> ModelResponse | None:
     """Represent the usage committed at the provider boundary without changing semantic output.
 
-    A response a hook rejected to make another attempt is left out: its failed attempt's span reports it.
+    A response a hook rejected to make another attempt is left out: its failed attempt's span reports it. So is
+    usage a nested agent run's spans already report, like that of a compaction's summarizer.
     """
-    responses = request_context._unrejected_usage_responses  # pyright: ignore[reportPrivateUsage]
+    responses: list[ModelResponse] = []
+    for response in request_context._unrejected_usage_responses:  # pyright: ignore[reportPrivateUsage]
+        traced = request_context._traced_usage(response)  # pyright: ignore[reportPrivateUsage]
+        if traced is not None:
+            response = replace(response, usage=usage_beyond(response.usage, traced))
+            if not response.usage.has_values():
+                continue
+        responses.append(response)
     if not responses:
         return None
     usage = RequestUsage()

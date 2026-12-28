@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
     CapabilityOrdering,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     Hooks,
     ModelFallback,
     WrapModelRequestHandler,
@@ -66,6 +67,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.spend_limits import (
     Budget,
     InMemorySpendStore,
@@ -3436,6 +3438,28 @@ class TestDiscardedCompactions:
             await agent.run('hi', event_stream_handler=_consume)
 
         assert [(event.model, event.failed_attempt) for event in events] == snapshot([('primary', True)])
+
+    async def test_a_summary_with_spans_of_its_own_is_charged(self):
+        """A summarizer's usage is left out of the run's `chat` span, not out of what the run is charged."""
+        summary = ModelResponse(parts=[TextPart('summary')], usage=RequestUsage(input_tokens=1000, output_tokens=50))
+        guard = SpendLimits[None](budgets=[Budget(window='total')], price=lambda r: Decimal(r.usage.input_tokens))
+        agent = Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[
+                guard,
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(FunctionModel(lambda _messages, _info: summary), keep_messages=1),
+                Instrumentation(),
+            ],
+        )
+        history = [ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('a long reply ' * 400)])]
+
+        result = await agent.run('next', message_history=history)
+
+        assert result.usage.input_tokens > 1000
+        [status] = await guard.status()
+        assert status.spent.tokens == result.usage.total_tokens
 
 
 class TestReportedPrecision:

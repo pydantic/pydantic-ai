@@ -703,6 +703,8 @@ class _ModelRequestUsageLedger:
     attempts: list[ModelRequestAttempt] = field(default_factory=list[ModelRequestAttempt])
     rejected: list[ModelResponse] = field(default_factory=list[ModelResponse])
     """The responses in `responses` that a hook rejected to make another attempt."""
+    traced: list[tuple[ModelResponse, RequestUsage]] = field(default_factory=list[tuple[ModelResponse, RequestUsage]])
+    """The usage of a response in `responses` that a nested agent run's spans already report, by that response."""
 
 
 @dataclass(kw_only=True)
@@ -882,6 +884,13 @@ class ModelRequestContext:
         return tuple(
             response for response in ledger.responses if not any(response is rejected for rejected in ledger.rejected)
         )
+
+    def _traced_usage(self, response: ModelResponse) -> RequestUsage | None:
+        """The part of `response`'s usage that a nested agent run's spans already report, if any.
+
+        Private for now: read by the `Instrumentation` capability.
+        """
+        return next((usage for traced, usage in self._usage_response_ledger.traced if traced is response), None)
 
     @property
     def _usage_attempts(self) -> tuple[ModelRequestAttempt, ...]:

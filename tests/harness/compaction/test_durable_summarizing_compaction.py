@@ -15,7 +15,7 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, ModelSettings
-from pydantic_ai.capabilities import CompactionThreshold
+from pydantic_ai.capabilities import CompactionThreshold, Instrumentation
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
@@ -239,3 +239,23 @@ async def test_dbos_records_the_summary_calls_on_the_span_on_replay(dbos: DBOS, 
     assert _summary_calls == 6
     spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
     assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [6, 6]
+
+
+@DBOS.workflow(name='durable_instrumented')
+async def _instrumented_workflow() -> tuple[int, int]:
+    result = await _agent.run('continue', message_history=_history(), capabilities=[Instrumentation()])
+    return result.usage.input_tokens, result.usage.output_tokens
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_dbos_summary_usage_is_reported_once(dbos: DBOS, capfire: CaptureLogfire) -> None:
+    """The recorded summary carries that its own spans reported its usage, so the run's spans leave it out."""
+    with SetWorkflowID(str(uuid.uuid4())):
+        usage = await _instrumented_workflow()
+
+    spans = [span['attributes'] for span in capfire.exporter.exported_spans_as_dict()]
+    assert 'summarizing_compaction' in {span.get('gen_ai.agent.name') for span in spans}
+    for prefix in ('gen_ai.usage', 'gen_ai.aggregated_usage'):
+        assert usage == tuple(
+            sum(span.get(f'{prefix}.{kind}_tokens', 0) for span in spans) for kind in ('input', 'output')
+        )

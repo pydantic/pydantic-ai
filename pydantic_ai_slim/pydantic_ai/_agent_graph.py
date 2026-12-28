@@ -240,6 +240,7 @@ from .models._continuation import (
     merge_responses,
     report_continuation_segment,
     resumed_response,
+    usage_beyond,
 )
 from .models._request_timeout import enforce_request_deadline, start_request_deadline, without_carried_deadline
 from .models._tool_choice import is_explicit_forcing, is_forcing, resolve_tool_choice
@@ -3514,11 +3515,17 @@ def _without_described(
     )
 
 
-def _record_billed_usage(usage: _usage.RunUsage, billed: _messages.ModelResponse) -> None:
-    """Record a response's billed usage, and that of the attempts that failed before it."""
+def _record_billed_usage(
+    usage: _usage.RunUsage, billed: _messages.ModelResponse, *, traced: _usage.RequestUsage | None = None
+) -> None:
+    """Record a response's billed usage, and that of the attempts that failed before it.
+
+    `traced` is the part of it a nested run's span already reports, so this run's span doesn't.
+    """
     # Attempts that failed before the response, such as responses a `FallbackModel` rejected, were billed too.
     _record_attempts_usage(usage, billed.failed_attempts)
-    _usage_attribution.record_usage(usage, billed.usage)
+    credited = usage_beyond(billed.usage, traced) if traced is not None else None
+    _usage_attribution.record_usage(usage, billed.usage, credited=credited)
 
 
 def _check_continuation_usage(
@@ -6702,7 +6709,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             pricing_provider=model._pricing_provider_stamp,  # pyright: ignore[reportPrivateUsage]
             timestamp=_compaction_timestamp(holder, self.request),
         )
-        self._record_response_usage(ctx, compaction.billed, request_context=request_context)
+        self._record_response_usage(
+            ctx,
+            compaction.billed,
+            request_context=request_context,
+            traced=result._traced_usage,  # pyright: ignore[reportPrivateUsage]
+        )
         # Before the request is sent, like the check a later attempt gets for an earlier one's rejected response.
         ctx.deps.usage_limits.check_tokens(ctx.state.usage)
         ctx.deps.usage_limits.check_cost(ctx.state.usage, warn_if_cost_unavailable=False)
@@ -7157,21 +7169,26 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         *,
         request_context: ModelRequestContext | None = None,
         described: Sequence[_messages.ModelRequestAttempt] = (),
+        traced: _usage.RequestUsage | None = None,
     ) -> None:
         """Commit billed usage at the provider-response boundary.
 
         A request that resumed a suspended response from history counts only what it billed beyond it,
         and records that in the request's billed-response record too: see `billed_beyond`. `described`
         are failed attempts whose usage was already committed, when they failed, so a response carrying
-        them only describes it.
+        them only describes it. `traced` is the part of the usage a nested agent run's spans already report:
+        it's committed like the rest, but this run's spans leave it out.
         """
         fill_response_cost(response)
         billed = _without_described(
             response if request_context is None else _billed_by_request(response, request_context.messages), described
         )
         if request_context is not None:
-            request_context._usage_response_ledger.responses.append(billed)  # pyright: ignore[reportPrivateUsage]
-        _record_billed_usage(ctx.state.usage, billed)
+            ledger = request_context._usage_response_ledger  # pyright: ignore[reportPrivateUsage]
+            ledger.responses.append(billed)
+            if traced is not None:
+                ledger.traced.append((billed, traced))
+        _record_billed_usage(ctx.state.usage, billed, traced=traced)
 
     @staticmethod
     def _enforce_usage_limits(

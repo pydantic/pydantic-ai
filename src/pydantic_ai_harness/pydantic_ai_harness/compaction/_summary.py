@@ -48,6 +48,13 @@ class WrittenSummary:
     """The number of requests the summary was written in; a result recorded before it was kept wrote it in one."""
     usage: RequestUsage | None = None
     """The tokens and cost of writing it; a result recorded before it was kept counted them in the run's usage."""
+    traced: bool = False
+    """Whether the spans of the run that wrote it report `usage`, so the spans of the run it's for leave it out."""
+
+    @property
+    def traced_usage(self) -> RequestUsage | None:
+        """The usage the summarizer's own spans report, or `None` when they report none."""
+        return self.usage if self.traced else None
 
 
 def summary_request(summary: str, created_at: datetime | None = None) -> ModelRequest:
