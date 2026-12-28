@@ -174,6 +174,15 @@ async def test_vercel_ai_reports_one_error(body: bytes) -> None:
     assert len(errors) == 1
 
 
+async def test_vercel_ai_reports_an_unknown_part_type() -> None:
+    status, errors = await post(VercelAIAdapter, vercel_part(type='hologram'))
+
+    assert status == 422
+    assert [(error['type'], error['loc']) for error in errors] == snapshot(
+        [('union_tag_invalid', ['submit-message', 'messages', 0, 'parts', 0])]
+    )
+
+
 async def test_vercel_ai_validates_a_part_against_one_model() -> None:
     status, errors = await post(VercelAIAdapter, vercel_part(type='tool-x', state='approval-responded'))
 
