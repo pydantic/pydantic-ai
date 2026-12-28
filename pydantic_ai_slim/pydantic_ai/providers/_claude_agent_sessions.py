@@ -976,6 +976,9 @@ class ClaudeCodeSessions:
         post_hooks = [HookMatcher(matcher=f'^{_TOOL_PREFIX}', hooks=[session.post_tool_use])]
         return ClaudeAgentOptions(
             model=config.model,
+            # Claude Code sends an MCP screenshot's base64 data twice in one message, exceeding the default at ~384 KiB.
+            # https://code.claude.com/docs/en/agent-sdk/troubleshooting#large-tool-calls-and-results
+            max_buffer_size=64 * 1024 * 1024,
             system_prompt=system_prompt,
             # Claude Code's own tools are off, except its `WebSearch` when the request has a `WebSearchTool`.
             tools=[CLAUDE_CODE_WEB_SEARCH] if config.web_search else [],
