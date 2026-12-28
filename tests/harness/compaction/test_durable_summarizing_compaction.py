@@ -3,7 +3,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -255,12 +254,13 @@ async def test_dbos_summary_usage_is_reported_once(dbos: DBOS, capfire: CaptureL
     with SetWorkflowID(workflow_id):
         usage = await _instrumented_workflow()
 
-    def spans() -> list[dict[str, Any]]:
+    def spans() -> list[dict[str, object]]:
         return [span['attributes'] for span in capfire.exporter.exported_spans_as_dict()]
 
-    def reported(spans: list[dict[str, Any]], prefix: str) -> tuple[int, int]:
+    def reported(spans: list[dict[str, object]], prefix: str) -> tuple[int, int]:
         input_tokens, output_tokens = (
-            sum(span.get(f'{prefix}.{kind}_tokens', 0) for span in spans) for kind in ('input', 'output')
+            sum(tokens for span in spans if isinstance(tokens := span.get(f'{prefix}.{kind}_tokens'), int))
+            for kind in ('input', 'output')
         )
         return input_tokens, output_tokens
 

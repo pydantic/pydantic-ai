@@ -1706,6 +1706,26 @@ def _is_exported(histogram: Histogram) -> bool:
     return instrument is not None and not isinstance(instrument, NoOpHistogram)
 
 
+def _note_metered(settings: InstrumentationSettings) -> None:
+    """Note that a request's usage was recorded as metrics, if they reach a meter provider."""
+    if _is_exported(settings.tokens_histogram):
+        _usage_attribution.note_reported(metrics=True)
+
+
+def _span_and_metrics_prices(
+    response: ModelResponse, usage_response: ModelResponse | None, metrics_response: ModelResponse | None
+) -> tuple[PriceCalculation | None, PriceCalculation | None]:
+    """The price of `response` for a request's span and for its metrics, `None` for one that was passed its usage.
+
+    Usage passed in was priced when it was committed, so a cost it lacks is unknown: pricing it again could charge a
+    nested run's tokens at this model's rate.
+    """
+    if usage_response is not None and metrics_response is not None:
+        return None, None
+    price = response_price_calculation(response)
+    return price if usage_response is None else None, price if metrics_response is None else None
+
+
 @contextmanager
 def open_model_request_span(
     settings: InstrumentationSettings,
@@ -1818,19 +1838,15 @@ def open_model_request_span(
                     settings.record_metrics(
                         metered_response, metered_price_calculation, metric_attributes, time_to_first_chunk
                     )
-                    if _is_exported(settings.tokens_histogram):
-                        _usage_attribution.note_reported(metrics=True)
+                    _note_metered(settings)
 
                 record_metrics = _record_metrics
 
                 # Compute cost before the `is_recording()` gate so `_record_metrics`
                 # always emits cost data, even when the span is dropped by sampling.
-                # Usage passed in was priced when it was committed, so a cost it lacks is unknown: pricing it again
-                # could charge a nested run's tokens at this model's rate.
-                if usage_response is None or metrics_response is None:
-                    own_price_calculation = response_price_calculation(response)
-                    price_calculation = own_price_calculation if usage_response is None else None
-                    metered_price_calculation = own_price_calculation if metrics_response is None else None
+                price_calculation, metered_price_calculation = _span_and_metrics_prices(
+                    response, usage_response, metrics_response
+                )
 
                 if not span.is_recording():
                     return prepared_request_context

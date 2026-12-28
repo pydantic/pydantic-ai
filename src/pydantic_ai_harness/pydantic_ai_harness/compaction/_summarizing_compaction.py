@@ -1132,7 +1132,8 @@ async def write_summary(
     summary = previous_summary
     start = 0
     calls = 0
-    reported = UsageReport()
+    # Usage only some of the requests reported is left to the run being compacted, rather than lost.
+    reported = UsageReport(chat_spans=True, run_span=True, metrics=True)
     usage = nested_usage(ctx, uncounted=uncounted_usage)
     try:
         while True:
@@ -1161,8 +1162,7 @@ async def write_summary(
                     request_step_usage_limits(ctx),
                     usage.usage,
                 )
-            # Usage only some of the requests reported is left to the run being compacted, rather than lost.
-            reported = observed.report if calls == 0 else reported & observed.report
+            reported &= observed.report
             summary = result.output
             calls += 1
             if start == len(messages):

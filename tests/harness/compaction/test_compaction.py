@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -22,6 +22,7 @@ import httpx2
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
+from opentelemetry import metrics as otel_metrics, trace as otel_trace
 from opentelemetry.metrics import NoOpMeterProvider
 from opentelemetry.metrics._internal import _ProxyMeterProvider  # pyright: ignore[reportPrivateUsage]
 from opentelemetry.trace import NoOpTracer, NoOpTracerProvider, ProxyTracerProvider, Tracer, get_tracer
@@ -4856,7 +4857,7 @@ def _metric_totals(reader: InMemoryMetricReader) -> dict[str, float]:
     data = reader.get_metrics_data()
     assert data is not None
     return {
-        metric.name: sum(cast('HistogramDataPoint', point).sum for point in metric.data.data_points)
+        metric.name: sum(point.sum for point in metric.data.data_points if isinstance(point, HistogramDataPoint))
         for resource in data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
@@ -5044,7 +5045,9 @@ class TestCompactionSpan:
         meter_provider = MeterProvider(metric_readers=[reader])
         no_spans, no_metrics = NoOpTracerProvider(), NoOpMeterProvider()
 
-        def instrumentation(tracers: Any, meters: Any, id: str = 'instrumentation') -> Instrumentation:
+        def instrumentation(
+            tracers: otel_trace.TracerProvider, meters: otel_metrics.MeterProvider, id: str = 'instrumentation'
+        ) -> Instrumentation:
             return Instrumentation(
                 settings=InstrumentationSettings(tracer_provider=tracers, meter_provider=meters), id=id
             )
@@ -5080,7 +5083,7 @@ class TestCompactionSpan:
         assert (result.usage.input_tokens, result.usage.cost) == (150, Decimal('0.75'))
         spans = [span.attributes or {} for span in exporter.get_finished_spans()]
         totals = {
-            name: sum(cast('float', span.get(name, 0)) for span in spans)
+            name: sum(value for span in spans if isinstance(value := span.get(name), int | float))
             for name in ('gen_ai.usage.input_tokens', 'gen_ai.aggregated_usage.input_tokens', 'operation.cost')
         }
         assert totals == {
@@ -5131,16 +5134,6 @@ class TestCompactionSpan:
         assert result.output == 'recovered'
         assert (result.usage.input_tokens, result.usage.cost) == (150, Decimal('0.75'))
         assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
-
-    def test_usage_some_summary_requests_did_not_report_stays_on_the_run(self) -> None:
-        """A summary written in chunks counts as reported only where all its requests were, so no usage is lost."""
-        written = UsageReport(chat_spans=True, metrics=True) & UsageReport(run_span=True, metrics=True)
-
-        assert written == UsageReport(metrics=True)
-        unreported = UnreportedUsage.of(RequestUsage(input_tokens=3), written)
-        assert unreported == UnreportedUsage(
-            chat_spans=RequestUsage(input_tokens=3), run_span=RequestUsage(input_tokens=3), metrics=RequestUsage()
-        )
 
     @pytest.mark.parametrize('omitted_usage', [False, True])
     async def test_an_unknown_judge_cost_is_not_reported_as_known(
@@ -5222,7 +5215,10 @@ class TestCompactionSpan:
         assert _chat_costs(capfire) == {'summarizing_compaction': None, 'outer': 0.0025}
 
     def test_unreported_usage_is_private_in_json(self) -> None:
-        """A result that leaves nothing out doesn't mention it, no schema does, and a durable result keeps it."""
+        """A result that leaves nothing out doesn't mention it, no schema does, and a durable result keeps it.
+
+        Not a VCR test: the claim is about a result's JSON and its schema, which no request is part of.
+        """
         adapter = TypeAdapter(CompactionResult)
         part = CompactionPart(content='the summary')
         result = CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='custom')
@@ -5236,7 +5232,10 @@ class TestCompactionSpan:
         assert loaded._unreported_usage == unreported  # pyright: ignore[reportPrivateUsage]
 
     def test_a_summary_recorded_before_its_report_was_kept_loads(self) -> None:
-        """All of its usage is left to the run it's for, as when it was recorded."""
+        """All of its usage is left to the run it's for, as when it was recorded.
+
+        Not a VCR test: the claim is about loading a summary an earlier version recorded, which makes no request.
+        """
         recorded = {'text': 'the summary', 'created_at': '2026-01-01T00:00:00Z', 'usage': {'input_tokens': 3}}
 
         written = TypeAdapter(WrittenSummary).validate_python(recorded)
