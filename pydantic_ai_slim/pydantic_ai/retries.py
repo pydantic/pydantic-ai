@@ -557,7 +557,7 @@ def wait_retry_after(
     Args:
         fallback_strategy: Wait strategy to use when no Retry-After header is present
                           or parsing fails. Defaults to exponential backoff with max 60s.
-        max_wait: Maximum time to wait in seconds, regardless of header value.
+        max_wait: Maximum time to wait in seconds, regardless of header value or fallback strategy.
                  Defaults to 300 (5 minutes).
 
     Returns:
@@ -599,7 +599,7 @@ def wait_retry_after(
             return header_wait
 
         # Use fallback strategy
-        return fallback_strategy(state)
+        return min(fallback_strategy(state), max_wait)
 
     return wait_func
 

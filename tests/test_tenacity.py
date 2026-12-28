@@ -940,6 +940,26 @@ class TestWaitRetryAfter:
 
         assert wait_func(retry_state) == expected
 
+    @pytest.mark.parametrize(
+        ('fallback_seconds', 'max_wait', 'expected'),
+        [
+            pytest.param(10, 2, 2, id='custom-above-max-wait'),
+            # `None` uses the default fallback, whose first backoff is 1 s
+            pytest.param(None, 0.5, 0.5, id='default-above-max-wait'),
+            pytest.param(1, 2, 1, id='custom-below-max-wait'),
+        ],
+    )
+    def test_max_wait_caps_fallback(self, fallback_seconds: float | None, max_wait: float, expected: float):
+        """`max_wait` also bounds the wait the fallback strategy returns."""
+        fallback = None if fallback_seconds is None else wait_fixed(fallback_seconds)
+        wait_func = wait_retry_after(fallback_strategy=fallback, max_wait=max_wait)
+
+        retry_state = Mock(spec=RetryCallState)
+        retry_state.attempt_number = 1
+        retry_state.outcome = None
+
+        assert wait_func(retry_state) == expected
+
     def test_default_max_wait(self):
         """Test that default max_wait of 300 seconds is used."""
         wait_func = wait_retry_after()  # Use all defaults
