@@ -51,8 +51,9 @@ _HTML_TAG_ATTRIBUTE_RE = re.compile(
 )
 _WHITESPACE_RUN_RE = re.compile(r'[\t \r\n]+')
 _LINE_WITH_CONTENT_RE = re.compile(r'^(.*)', flags=re.MULTILINE)
-# A `\uXXXX` JSON escape can produce a lone surrogate, which no UTF-8 encoding accepts.
-_LONE_SURROGATE_RE = re.compile('[\ud800-\udfff]')
+# Characters `ensure_ascii=False` leaves literal that stay escaped in a JSON body: `DEL`, which is ASCII,
+# and lone surrogates, which no UTF-8 encoding accepts.
+_JSON_KEEP_ESCAPED_RE = re.compile('[\x7f\ud800-\udfff]')
 # `markdownify`'s stub doesn't declare its per-tag `convert_<tag>` methods, which it looks up by name.
 _upstream_convert_li: Callable[[MarkdownConverter, Tag, str, set[str]], str] = getattr(MarkdownConverter, 'convert_li')
 _upstream_convert_td: Callable[[MarkdownConverter, Tag, str, set[str]], str] = getattr(MarkdownConverter, 'convert_td')
@@ -248,10 +249,8 @@ def _decode_text(response: httpx2.Response) -> str:
 def _format_json(text: str, max_length: int | None) -> str:
     r"""Pretty-print a JSON body in a code block, stopping once the result is longer than `max_length`.
 
-    Non-ASCII characters stay literal rather than escaped, so a body of them doesn't expand past
-    `max_length`. A `\uXXXX` escape that decodes to a lone surrogate becomes `U+FFFD`, since no UTF-8
-    encoding accepts one, and it is replaced one code point per code point so the stopping point is
-    unaffected.
+    Non-ASCII characters stay literal, so each counts once toward `max_length` rather than as a
+    `\uXXXX` escape. `DEL` and lone surrogates stay escaped.
 
     A stopped result ends in a value or bracket rather than indentation, so stripping its ends keeps
     it longer than `max_length`, and truncating it gives the same content as truncating the whole
@@ -265,7 +264,7 @@ def _format_json(text: str, max_length: int | None) -> str:
         content = io.StringIO()
         content.write('```json\n')
         for chunk in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(parsed):
-            content.write(_LONE_SURROGATE_RE.sub('\ufffd', chunk))
+            content.write(_JSON_KEEP_ESCAPED_RE.sub(lambda match: f'\\u{ord(match[0]):04x}', chunk))
             if content.tell() > limit and not chunk.endswith((' ', '\n')):
                 return text if max_length is None else content.getvalue()
         content.write('\n```')

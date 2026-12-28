@@ -951,6 +951,19 @@ class TestWebFetchLocalTool:
         assert isinstance(result, dict)
         assert result['content'] == '```json\n{\n  "name": "東京タワー",\n  "city": "Köln"\n}\n```'
 
+    async def test_fetch_json_keeps_del_escaped(self):
+        """`DEL` is ASCII, so it stays escaped even though non-ASCII characters are returned literally."""
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(r'{"a": "x\u007fy"}', content_type='application/json'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == '```json\n{\n  "a": "x\\u007fy"\n}\n```'
+
     async def test_fetch_json_preserves_non_ascii_within_max_content_length(self):
         """A literal non-ASCII body fits where its escaped form wouldn't, so it isn't truncated."""
         body = json.dumps({'title': 'Café Zürich', 'text': 'é' * 30})
@@ -967,8 +980,8 @@ class TestWebFetchLocalTool:
         assert isinstance(result, dict)
         assert result['content'] == formatted
 
-    async def test_fetch_json_lone_surrogate_body_does_not_raise(self):
-        r"""A `\uXXXX` escape that decodes to a lone surrogate becomes `U+FFFD`, in values and keys alike.
+    async def test_fetch_json_lone_surrogate_stays_escaped(self):
+        r"""A `\uXXXX` escape that decodes to a lone surrogate stays escaped, in values and keys alike.
 
         A surrogate pair is joined into one character by the parser, so only lone surrogates reach
         the encoder, and emitting them literally would make the result unencodable as UTF-8.
@@ -983,8 +996,20 @@ class TestWebFetchLocalTool:
             result = await tool('https://example.com')
 
         assert isinstance(result, dict)
-        assert result['content'] == '```json\n{\n  "bad": "�",\n  "pair": "😀",\n  "�key": 1\n}\n```'
-        assert result['content'].encode('utf-8').decode('utf-8') == result['content']
+        assert result['content'] == '```json\n{\n  "bad": "\\ud800",\n  "pair": "😀",\n  "\\udfffkey": 1\n}\n```'
+
+    async def test_fetch_json_keys_differing_in_lone_surrogate_stay_distinct(self):
+        """Keys that differ only in their lone surrogate are each written as their own escape."""
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(r'{"\ud800": 1, "\ud801": 2}', content_type='application/json'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == '```json\n{\n  "\\ud800": 1,\n  "\\ud801": 2\n}\n```'
 
     async def test_json_output_matches_full_formatting_at_every_length(self):
         """Every `max_content_length` returns the same content as indenting the whole document, then truncating."""
