@@ -17,7 +17,9 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
+    WorkspaceAccessError,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
@@ -146,13 +148,16 @@ class TestCreate:
     ) -> None:
         monkeypatch.setattr(f'{_MODULE}._UNLISTED_TIMEOUT', 0.05)
         host.unlisted_polls = 10**9
-        with pytest.raises(WorkspaceUnavailableError, match="The boxd machine 'machine-1' was not found"):
+        with pytest.raises(WorkspaceUnavailableError, match="The boxd machine 'machine-1' was not found") as exc_info:
             await BoxdSandboxBackend().run(['true'])
+        # Post-create unlisted timeout must not claim confirmed deletion (`WorkspaceGoneError`),
+        # so callers do not discard the ref while boxd may still be starting the machine.
+        assert type(exc_info.value) is WorkspaceUnavailableError
 
     async def test_a_new_machine_deleted_once_listed_is_unavailable_at_once(self, host: FakeBoxd) -> None:
         host.boot_polls = 1
         host.delete_on_lookup = 2
-        with pytest.raises(WorkspaceUnavailableError, match="The boxd machine 'machine-1' was not found"):
+        with pytest.raises(WorkspaceGoneError, match="The boxd machine 'machine-1' was not found"):
             await BoxdSandboxBackend().run(['true'])
         assert host.only.lookups == 2
 
@@ -188,7 +193,7 @@ class TestCreate:
 
     async def test_rejected_credentials_are_unavailable(self, host: FakeBoxd) -> None:
         host.reject_credentials = True
-        with pytest.raises(WorkspaceUnavailableError, match='boxd did not accept the credentials'):
+        with pytest.raises(WorkspaceAccessError, match='boxd did not accept the credentials'):
             await BoxdSandboxBackend().run(['true'])
 
     async def test_a_server_error_propagates_so_durable_engines_retry_it(self, host: FakeBoxd) -> None:

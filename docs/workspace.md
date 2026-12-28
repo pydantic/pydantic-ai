@@ -315,10 +315,12 @@ async def main() -> None:
   over in an empty one. Providers implementing the error split (`E2BSandbox`, `DaytonaSandbox`,
   `BoxdSandbox`, and `DockerContainer`) raise the more specific
   [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] when the sandbox is confirmed
-  gone and [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing or
-  refused credentials, so callers can tell a credential failure apart from a deleted sandbox and
-  keep the reference; other providers may raise the parent `WorkspaceUnavailableError`. Pass
-  `workspace='new'` to start over on purpose.
+  gone or failed and [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing
+  or refused credentials, so callers can tell a credential failure apart from a deleted sandbox and
+  keep the reference; other providers may raise the parent `WorkspaceUnavailableError`. Because a
+  failed sandbox (such as a Docker `dead` container or a failed cloud VM) can still hold volumes or
+  account resources, call `destroy(ref)` (a no-op if already deleted) before discarding the reference.
+  Pass `workspace='new'` to start over on purpose.
 - [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] and the [UI adapters](ui/overview.md)
   strip references from history a client sends you, so a client can't choose where your agent works.
   Save the reference on your server and pass it as `workspace=`.

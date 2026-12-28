@@ -98,7 +98,13 @@ class WorkspaceUnavailableError(WorkspaceError):
 
 
 class WorkspaceGoneError(WorkspaceUnavailableError):
-    """The provider confirmed this environment was deleted or can no longer run (deleted, expired, failed, or missing)."""
+    """The provider confirmed this environment was deleted or can no longer run (deleted, expired, failed, or missing).
+
+    Failed or ended sandboxes (such as a Docker `dead` container with volumes, a Daytona
+    `build_failed` sandbox, or a boxd `failed` machine) may still occupy account resources until
+    removed; call `destroy(ref)` (which returns quietly if already deleted) before discarding the
+    stored ref.
+    """
 
 
 class WorkspaceAccessError(WorkspaceUnavailableError):

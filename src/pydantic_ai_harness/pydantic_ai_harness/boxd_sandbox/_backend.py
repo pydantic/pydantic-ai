@@ -420,13 +420,20 @@ async def _find_named(client: AsyncBoxd, name: str, org: str | None) -> Machine 
 async def _look_up_machine(client: AsyncBoxd, machine_id: str, *, listed_by: float | None) -> Machine | None:
     """The machine's record; `None` if boxd does not list it yet and the clock has not reached `listed_by`.
 
-    Otherwise a machine boxd does not find raises `WorkspaceUnavailableError`.
+    When `listed_by` is set (the post-create wait) and runs out, raises `WorkspaceUnavailableError`
+    rather than `WorkspaceGoneError` because boxd may still be starting and listing the machine.
+    On attach (`listed_by is None`), a `NotFoundError` raises `WorkspaceGoneError`.
     """
     try:
         return await client.machines.get(machine_id)
     except boxd.NotFoundError as error:
-        if listed_by is not None and anyio.current_time() < listed_by:
-            return None
+        if listed_by is not None:
+            if anyio.current_time() < listed_by:
+                return None
+            raise WorkspaceUnavailableError(
+                f'The boxd machine {machine_id!r} was not found within {_UNLISTED_TIMEOUT:g}s of creation '
+                "(it may still be starting). Pass `workspace='new'` to start a fresh machine."
+            ) from error
         raise WorkspaceGoneError(
             f'The boxd machine {machine_id!r} was not found (it was deleted, or never existed '
             "for these credentials). Pass `workspace='new'` to start a fresh machine."
