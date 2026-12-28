@@ -834,8 +834,7 @@ async def test_union_returning_step_routes_by_returned_type(wrap: bool) -> None:
 
     assert await graph.run(inputs=1) == 'finish 1'
     assert await graph.run(inputs=-1) == 'sub finish -1'
-    # Like a step annotated `-> End[str]`, the step's output is the graph's output as is.
-    assert await graph.run(inputs=0) == End('end')
+    assert await graph.run(inputs=0) == 'end'
 
 
 async def test_union_step_routes_unlisted_subclass_to_nearest_member() -> None:
@@ -883,3 +882,85 @@ async def test_union_step_returning_none_ends_run_when_end_is_listed_first() -> 
     g.add(g.node(UnionFinish), g.edge_from(g.start_node).to(g.step(create)))
 
     assert await g.build().run() is None
+
+
+@pytest.mark.parametrize('union', [False, True], ids=['single', 'union'])
+async def test_step_returning_step_node_passes_bound_inputs(union: bool) -> None:
+    g = GraphBuilder(output_type=object)
+
+    @g.step
+    async def other(ctx: StepContext[None, None, int]) -> str:
+        return f'other got {ctx.inputs}'
+
+    async def single(ctx: StepContext[None, None, None]) -> Annotated[StepNode[None, None], other]:
+        return other.as_node(1)
+
+    async def either(ctx: StepContext[None, None, None]) -> Annotated[StepNode[None, None], other] | End[int]:
+        return other.as_node(1)
+
+    g.add(
+        g.edge_from(g.start_node).to(g.step(either if union else single)),
+        g.edge_from(other).to(g.end_node),
+    )
+
+    assert await g.build().run() == 'other got 1'
+
+
+async def test_union_step_routes_step_nodes_by_step() -> None:
+    g = GraphBuilder(input_type=int, output_type=str)
+
+    @g.step
+    async def first(ctx: StepContext[None, None, int]) -> str:
+        return f'first got {ctx.inputs}'
+
+    @g.step
+    async def second(ctx: StepContext[None, None, int]) -> str:
+        return f'second got {ctx.inputs}'
+
+    async def route(
+        ctx: StepContext[None, None, int],
+    ) -> Annotated[StepNode[None, None], first] | Annotated[StepNode[None, None], second]:
+        return (first if ctx.inputs == 1 else second).as_node(ctx.inputs)
+
+    g.add(
+        g.edge_from(g.start_node).to(g.step(route)),
+        g.edge_from(first, second).to(g.end_node),
+    )
+    graph = g.build()
+
+    assert await graph.run(inputs=1) == 'first got 1'
+    assert await graph.run(inputs=2) == 'second got 2'
+
+
+@pytest.mark.parametrize('union', [False, True], ids=['single', 'union'])
+async def test_step_returning_join_node_passes_bound_inputs(union: bool) -> None:
+    g = GraphBuilder(output_type=list[int])
+    collect = g.join(reduce_list_append, initial_factory=list[int])
+
+    @g.step
+    async def items(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    async def single(ctx: StepContext[None, None, int]) -> Annotated[JoinNode[None, None], collect]:
+        return collect.as_node(ctx.inputs * 10)
+
+    async def either(ctx: StepContext[None, None, int]) -> Annotated[JoinNode[None, None], collect] | End[int]:
+        return collect.as_node(ctx.inputs * 10)
+
+    g.add(
+        g.edge_from(g.start_node).to(items),
+        g.edge_from(items).map().to(g.step(either if union else single)),
+        g.edge_from(collect).to(g.end_node),
+    )
+
+    assert sorted(await g.build().run()) == [10, 20]
+
+
+async def test_step_returning_end_outputs_its_data() -> None:
+    async def create(ctx: StepContext[None, None, None]) -> End[int]:
+        return End(1)
+
+    g = GraphBuilder(output_type=int)
+    g.add(g.edge_from(g.start_node).to(g.step(create)))
+
+    assert await g.build().run() == 1
