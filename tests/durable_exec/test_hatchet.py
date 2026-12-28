@@ -1853,7 +1853,9 @@ async def test_unserializable_tool_result_is_not_retried(app: App):
 )
 @pytest.mark.filterwarnings('ignore:Pydantic serializer warnings')
 async def test_stream_failing_after_output_does_not_fall_back(app: App, prompt: str, output_tokens: int):
-    """A stream that fails after producing output in its task is raised, not fallen back from, and its usage counts.
+    """A stream that fails after producing output in its task is raised, not fallen back from.
+
+    Its usage counts, unless it holds a value that doesn't validate, which leaves it out.
 
     The model request task delivers the output to the event handler before the durable task sees the stream, so the
     error crosses with what the stream produced, as outside durable execution, where only a stream that fails before
@@ -2712,7 +2714,10 @@ def test_model_error_recorded_with_an_unreadable_response_still_rebuilds():
     rebuilt = _rebuild_error(TaskRunError(f'{prefix}:{json.dumps(payload)}', 'NonRetryableError', '', None))
 
     assert isinstance(rebuilt, ModelHTTPError)
-    assert streamed_before_failing(rebuilt) is not None
+    partial = streamed_before_failing(rebuilt)
+    assert partial is not None
+    assert partial.parts == [TextPart('partial')]
+    assert partial.usage == RequestUsage()
 
 
 def test_model_error_keeps_its_attempt_timing():

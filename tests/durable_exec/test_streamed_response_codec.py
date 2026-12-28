@@ -52,8 +52,7 @@ def test_the_other_parts_and_fields_are_kept(unusable: ModelResponsePart):
 
     loaded = load_streamed_response(dump_streamed_response(response))
 
-    assert loaded == _response([loaded.parts[0]], usage=RequestUsage(input_tokens=1))
-    assert [part.content for part in loaded.parts if isinstance(part, TextPart)] == ['kept']
+    assert loaded == _response([TextPart('kept')], usage=RequestUsage(input_tokens=1))
 
 
 @pytest.mark.parametrize(
@@ -69,7 +68,7 @@ def test_an_unusable_field_is_left_at_its_default(usage: RequestUsage | None, me
 
     loaded = load_streamed_response(dump_streamed_response(response))
 
-    assert loaded == _response([loaded.parts[0]])
+    assert loaded == _response([TextPart('kept')])
 
 
 @pytest.mark.parametrize(
@@ -84,7 +83,7 @@ def test_a_response_with_no_usable_part_keeps_an_empty_thinking_part(part: Model
     """With no parts, the replayed stream would read as one that failed to open, which `ModelFallback` starts over."""
     loaded = load_streamed_response(dump_streamed_response(_response([part])))
 
-    assert [(type(p), p.content) for p in loaded.parts if isinstance(p, ThinkingPart)] == [(ThinkingPart, '')]
+    assert loaded.parts == [ThinkingPart('')]
 
 
 def test_an_older_record_keeps_what_validates():
@@ -97,12 +96,13 @@ def test_an_older_record_keeps_what_validates():
 
     loaded = load_streamed_response(record)
 
-    assert loaded == _response([loaded.parts[0]])
+    assert loaded == _response([TextPart('kept')])
 
 
-def test_a_serializer_warning_raised_as_an_error_propagates():
-    """Only the errors that writing and validating raise are handled: anything else fails the unit as it did."""
-    response = _response([TextPart('hi')], usage=RequestUsage(input_tokens=1.5))
+def test_a_serializer_warning_raised_as_an_error_keeps_the_rest():
+    """With warnings turned into errors, as in this suite, writing the response raises, and it still crosses."""
+    response = _response([TextPart('kept')], usage=RequestUsage(input_tokens=1.5))
 
-    with pytest.raises(UserWarning, match='Pydantic serializer warnings'):
-        dump_streamed_response(response)
+    loaded = load_streamed_response(dump_streamed_response(response))
+
+    assert loaded == _response([TextPart('kept')])

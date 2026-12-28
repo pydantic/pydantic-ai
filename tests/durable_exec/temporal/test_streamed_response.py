@@ -143,6 +143,11 @@ async def test_a_workflow_stuck_on_an_unreadable_streamed_response_gets_the_mode
         MAIN_RECORDED_UNREADABLE_WORKFLOW_ID, MAIN_RECORDED_UNREADABLE_HISTORY.read_text()
     )
 
+    [failed] = [e for e in history.events if e.HasField('activity_task_failed_event_attributes')]
+    payloads = failed.activity_task_failed_event_attributes.failure.application_failure_info.details.payloads
+    [detail] = pydantic_data_converter.payload_converter.from_payloads(payloads)
+    assert detail['pydantic_ai_streamed_before_failing']['usage']['input_tokens'] == 1.5
+
     await Replayer(
         workflows=[MainRecordedUnreadableWorkflow],
         workflow_runner=UnsandboxedWorkflowRunner(),
