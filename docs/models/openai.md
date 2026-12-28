@@ -134,11 +134,16 @@ provider = OpenAIProvider(
     base_url='https://jarbird.com/api/v1',
     api_key=os.environ['JARBIRD_API_KEY'],
 )
-model = OpenAIChatModel('anthropic/claude-sonnet-5.6', provider=provider)
+model = OpenAIChatModel(
+    'anthropic/claude-sonnet-5.6',
+    provider=provider,
+    # Without this, requests may go through relays that can see prompts.
+    settings={'extra_body': {'provider': {'zdr': True}}},
+)
 agent = Agent(model)
 ```
 
-Jarbird applies a 0% beta markup, capped at OpenRouter list prices, and fails over between relays only before streaming starts. Ordinary relays can see prompts, so for sensitive calls pass `extra_body={'provider': {'zdr': True}}` to pin them to OpenRouter (see [Jarbird safety](https://jarbird.com/safety/)). Disclosure: this example was added by the jarbird-router-ops account, which is affiliated with Jarbird.
+Jarbird applies a 0% beta markup, capped at OpenRouter list prices, and fails over between relays only before streaming starts. Ordinary relays can see prompts, so the example above passes `settings={'extra_body': {'provider': {'zdr': True}}}` to pin requests to OpenRouter; omit `settings` for non-sensitive workloads eligible for third-party relay routing (see [Jarbird safety](https://jarbird.com/safety/)). Disclosure: this example was added by the jarbird-router-ops account, which is affiliated with Jarbird.
 
 ## Image generation
 
