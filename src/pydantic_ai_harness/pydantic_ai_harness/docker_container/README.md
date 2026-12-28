@@ -129,16 +129,11 @@ The `finally` removes the container even when setup or the run fails. To keep it
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.docker_container import DockerContainer
 
 
 async def pause_if_running(container: DockerContainer[None], ref: WorkspaceRef) -> None:
-    if (
-        isinstance(container, SupportsSandboxStatus)
-        and isinstance(container, SupportsSandboxSleep)
-        and await container.status(ref) == 'running'
-    ):
+    if await container.status(ref) == 'running':
         await container.sleep(ref)
 ```
 

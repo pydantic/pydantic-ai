@@ -14,7 +14,10 @@ as is and once with `PYDANTIC_AI_HARNESS_DOCKER_EXECUTABLE=podman`:
 - `docker exec` waits until every copy of the command's output is closed; `podman exec` returns at exit.
 - Docker reports a missing `exec --workdir` on stdout.
 - A missing container's errors contain `no such container`, in any case.
-- `inspect --format` reads labels through `{{index .Config.Labels "<key>"}}`.
+- `inspect --format` reads labels through `{{index .Config.Labels "<key>"}}`, container state through
+  `{{.State.Status}}`, and `--rm` through `{{.HostConfig.AutoRemove}}` (verified against Docker Engine API
+  v1.47 / Docker 29.x docs: `created | restarting | running | removing | paused | exited | dead`; and Podman
+  6.x / libpod `ContainerState` docs, which add `configured | initialized | stopping | stopped`).
 - Of repeated `--pids-limit` flags the last wins.
 - Both refuse a second `--network` next to `--network none`.
 - A `--tmpfs` mount is mode 1777, so a non-root `--user` can write it, also with `--read-only`.
@@ -216,6 +219,8 @@ def _is_missing(result: CommandResult) -> bool:
     return 'no such container' in result.stderr.lower()
 
 
+# Verified against Docker Engine API v1.47 (`created | restarting | running | removing | paused | exited | dead`)
+# and Podman 6.x / libpod `ContainerState` (adds `configured | initialized | stopping | stopped`).
 _DOCKER_STATES: Mapping[str, SandboxState] = {
     'missing': 'missing',
     'running': 'running',
@@ -224,6 +229,7 @@ _DOCKER_STATES: Mapping[str, SandboxState] = {
     'created': 'stopped',
     'configured': 'stopped',
     'initialized': 'stopped',
+    'stopped': 'stopped',
     'exited': 'stopped',
     'paused': 'stopped',
     'removing': 'deleting',

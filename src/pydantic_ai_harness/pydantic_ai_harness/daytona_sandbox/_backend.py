@@ -2,6 +2,15 @@
 
 Daytona's session logs can deliver a block of stdout as stderr or the reverse, so each command writes
 both streams to files that are downloaded once it exits.
+
+SDK lifecycle facts verified 2026-12-28 against `daytona==0.226.1` (`daytona.SandboxState`,
+`daytona.CreateSandboxBaseParams`, `daytona._async.sandbox.AsyncSandbox`, and
+`daytona_api_client.models.sandbox.Sandbox`):
+
+- `Sandbox.auto_delete_interval` is in minutes; `0` means delete immediately upon stopping
+  (`CreateSandboxBaseParams` sets `auto_delete_interval=0` when `ephemeral=True`).
+- `SandboxState` has 23 enum members; `AsyncSandbox.wait_for_sandbox_start` treats `ERROR` and
+  `BUILD_FAILED` as terminal error states that cannot reach `STARTED`.
 """
 
 from __future__ import annotations
@@ -131,6 +140,9 @@ async def _lifecycle_client(client: AsyncDaytona | None, sandbox_id: str) -> Asy
             await _close_quietly(active)
 
 
+# Verified 2026-12-28 against `daytona==0.226.1` (`daytona.SandboxState`, 23 members).
+# Ambiguous or non-lifecycle states (`error`, `unknown`, `resizing`, `snapshotting`, `forking`,
+# `unknown_default_open_api`) intentionally fall back to `'unknown'`.
 _DAYTONA_STATES: Mapping[str, SandboxState] = {
     'started': 'running',
     'creating': 'starting',
@@ -153,6 +165,9 @@ _DAYTONA_STATES: Mapping[str, SandboxState] = {
 
 
 def _is_terminal_state(sandbox: AsyncSandbox) -> bool:
+    # Verified 2026-12-28 against `daytona==0.226.1`: `AsyncSandbox.wait_for_sandbox_start` treats
+    # `BUILD_FAILED` as terminal (cannot reach `STARTED`), so attach, probe, and sleep all treat it
+    # as gone alongside `DESTROYING` and `DESTROYED`.
     return _in_deleted_state(sandbox) or sandbox.state == daytona.SandboxState.BUILD_FAILED
 
 
@@ -195,6 +210,8 @@ async def sleep_sandbox(client: AsyncDaytona | None, sandbox_id: str) -> None:
                 sandbox = await active.get(sandbox_id, request_timeout=_REQUEST_TIMEOUT)
                 if _is_terminal_state(sandbox):
                     raise WorkspaceGoneError(_unavailable_message(sandbox.id))
+                # Verified 2026-12-28 against `daytona==0.226.1` (`daytona_api_client.models.sandbox.Sandbox`
+                # and `CreateSandboxBaseParams`): `auto_delete_interval == 0` deletes immediately on stop.
                 if sandbox.auto_delete_interval == 0:
                     raise WorkspaceError(
                         f'Daytona sandbox {sandbox.id!r} is ephemeral (`auto_delete_interval=0`), '

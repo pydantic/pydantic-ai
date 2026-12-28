@@ -37,6 +37,11 @@ production cluster. Re-check these before changing acquisition, command, file, o
   a machine with `secrets` gets both from the spec, its size as `'{vcpu}x{4 * vcpu}'` (vCPUs x GiB of memory).
   A spec combines with `from_snapshot`. In the machine, a secret's variable holds a `bxds_` stand-in, never
   the value. A secret can be deleted while a machine still names it; the machine keeps running.
+- Lifecycle APIs verified 2026-12-28 against the `boxd==0.3.4` SDK (`boxd.models.MachineStatus` and
+  `boxd.resources.machines.AsyncMachines`; RPC mappings checked in the SDK source, not re-run live):
+  `MachineStatus` is `pending | starting | running | suspended | hibernated | stopped | failed | destroyed | migrating`,
+  and `AsyncMachines` exposes `hibernate()` (`HibernateVm`, suspend to disk), `pause()` (`SuspendVm`, suspend to RAM),
+  `resume()` (`ResumeVm`, from `suspended`), `wake()` (`WakeVm`, from `hibernated`), and `start()` (`StartVm`, from `stopped`).
 """
 
 from __future__ import annotations
@@ -198,6 +203,8 @@ def _credentials_rejected(error: Exception) -> bool:
     return isinstance(error, boxd.AuthenticationError | boxd.PermissionDeniedError)
 
 
+# Verified 2026-12-28 against `boxd==0.3.4` (`boxd.models.MachineStatus`). `'migrating'` and any
+# future server status intentionally fall back to `'unknown'`.
 _BOXD_STATES: Mapping[str, SandboxState] = {
     'pending': 'starting',
     'starting': 'starting',
@@ -300,6 +307,8 @@ async def wake_machine(client: AsyncBoxd | None, machine_id: str) -> None:
                     _check_attachable(machine_id, machine)
                     if machine.status == 'running':
                         return
+                    # Verified 2026-12-28 against `boxd==0.3.4` (`AsyncMachines`): `stopped` -> `start`
+                    # (`StartVm`), `suspended` -> `resume` (`ResumeVm`), `hibernated` -> `wake` (`WakeVm`).
                     if machine.status == 'stopped':
                         await active.machines.start(machine.id)
                     elif machine.status == 'suspended':

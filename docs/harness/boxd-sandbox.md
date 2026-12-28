@@ -123,16 +123,11 @@ For boxd features the workspace API doesn't cover, such as snapshots and public 
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.boxd_sandbox import BoxdSandbox
 
 
 async def pause_if_running(sandbox: BoxdSandbox[None], ref: WorkspaceRef) -> None:
-    if (
-        isinstance(sandbox, SupportsSandboxStatus)
-        and isinstance(sandbox, SupportsSandboxSleep)
-        and await sandbox.status(ref) == 'running'
-    ):
+    if await sandbox.status(ref) == 'running':
         await sandbox.sleep(ref)
 ```
 

@@ -8,15 +8,18 @@ https://github.com/e2b-dev/E2B/blob/main/packages/python-sdk/e2b/sandbox_async/m
 https://github.com/e2b-dev/E2B/blob/main/packages/python-sdk/e2b/sandbox_async/commands/command.py
 before changing acquisition or deadline behavior.
 
-Exception types verified 2026-09-25 against E2B 2.51.0
-(https://github.com/e2b-dev/E2B/blob/main/packages/python-sdk/e2b/exceptions.py): a missing key or
-a 401 is `AuthenticationException`; a gone sandbox is `SandboxNotFoundException` from the control
-plane and a `TimeoutException` from envd (its proxy's 502); a 429 is `RateLimitException`, a
-`SandboxException` subclass; a create the API refuses is a `SandboxException` carrying its 4xx
-`status_code`; a 503 is `ServiceBusyException` (new in 2.48.0, hence the floor),
-which is not. envd types only a missing path; its other path failures arrive as a 400
-(`InvalidArgumentException`) or a 500 (`SandboxException`) whose message carries envd's wording
-or Go's errno text, which `_path_error` reads.
+Exception types verified 2026-09-25 and lifecycle APIs verified 2026-12-28 against E2B 2.51.0
+(https://github.com/e2b-dev/E2B/blob/main/packages/python-sdk/e2b/exceptions.py, `e2b.api.api_exception_from_code`,
+and `e2b.sandbox_async.sandbox_api.SandboxApi`): a missing key or a 401 is `AuthenticationException`, while HTTP 403
+arrives as a plain `SandboxException` with `status_code == 403`; a gone sandbox is `SandboxNotFoundException` from
+the control plane and a `TimeoutException` from envd (its proxy's 502); a 429 is `RateLimitException`, a
+`SandboxException` subclass; a create the API refuses is a `SandboxException` carrying its 4xx `status_code`; a 503
+is `ServiceBusyException` (new in 2.48.0, hence the floor), which is not. `SandboxApi._cls_get_info` calls
+`GET /sandboxes/{sandbox_id}` without resuming a paused sandbox (`SandboxInfo.state` is `'running'` or `'paused'`),
+and `SandboxApi._cls_pause` calls `POST /sandboxes/{sandbox_id}/pause` and returns `False` on HTTP 409 (already
+paused), making `sleep_sandbox` idempotent. envd types only a missing path; its other path failures arrive as a 400
+(`InvalidArgumentException`) or a 500 (`SandboxException`) whose message carries envd's wording or Go's errno text,
+which `_path_error` reads.
 
 E2B's `desktop` template has Xvfb, XFCE (`startxfce4`), `xdotool`, `xwininfo`, `scrot`, `setsid` and
 `google-chrome` installed. It starts no X server when the sandbox boots: E2B's `e2b-desktop` package starts its
@@ -92,7 +95,7 @@ _MISSING_KEY_MESSAGE = (
 
 
 def _is_forbidden(error: BaseException) -> bool:
-    """Whether E2B answered HTTP 403, which the SDK raises as a plain `SandboxException`."""
+    """Whether E2B answered HTTP 403, which `e2b==2.51.0` (`api_exception_from_code`) raises as `SandboxException`."""
     return isinstance(error, e2b.SandboxException) and error.status_code == 403
 
 
@@ -887,6 +890,7 @@ def _sandboxes(client: e2b.E2B | None) -> type[e2b.AsyncSandbox]:
     return client.AsyncSandbox if client is not None else e2b.AsyncSandbox
 
 
+# Verified 2026-12-28 against `e2b==2.51.0` (`e2b.sandbox.sandbox_api.SandboxState`: `'running' | 'paused'`).
 _E2B_STATES: Mapping[str, SandboxState] = {
     'running': 'running',
     'paused': 'stopped',
@@ -926,7 +930,12 @@ async def kill_sandbox(sandbox_id: str, *, client: e2b.E2B | None = None) -> Non
 
 
 async def sandbox_status(sandbox_id: str, *, client: e2b.E2B | None = None) -> SandboxState:
-    """Read the live state of an E2B sandbox without waking or attaching to it."""
+    """Read the live state of an E2B sandbox without waking or attaching to it.
+
+    Verified 2026-12-28 against `e2b==2.51.0`: `SandboxApi._cls_get_info` calls
+    `GET /sandboxes/{sandbox_id}` without resuming a paused sandbox and raises
+    `SandboxNotFoundException` on 404.
+    """
     try:
         async with _lifecycle_errors(sandbox_id):
             info = await _sandboxes(client).get_info(sandbox_id)
@@ -936,7 +945,11 @@ async def sandbox_status(sandbox_id: str, *, client: e2b.E2B | None = None) -> S
 
 
 async def sleep_sandbox(sandbox_id: str, *, client: e2b.E2B | None = None) -> None:
-    """Pause an E2B sandbox by ID without connecting to it first."""
+    """Pause an E2B sandbox by ID without connecting to it first.
+
+    Verified 2026-12-28 against `e2b==2.51.0`: `SandboxApi._cls_pause` returns `False` on HTTP 409
+    when the sandbox is already paused, so repeated calls are idempotent.
+    """
     async with _lifecycle_errors(sandbox_id):
         await _sandboxes(client).pause(sandbox_id)
 

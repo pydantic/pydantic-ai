@@ -131,16 +131,11 @@ The `finally` kills the sandbox even when setup or the run fails. To keep it, st
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox
 
 
 async def pause_if_running(sandbox: E2BSandbox[None], ref: WorkspaceRef) -> None:
-    if (
-        isinstance(sandbox, SupportsSandboxStatus)
-        and isinstance(sandbox, SupportsSandboxSleep)
-        and await sandbox.status(ref) == 'running'
-    ):
+    if await sandbox.status(ref) == 'running':
         await sandbox.sleep(ref)
 ```
 

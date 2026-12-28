@@ -123,16 +123,11 @@ The run leaves a backend you built open, so close it with `aclose()` when no `cl
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_harness import SupportsSandboxSleep, SupportsSandboxStatus
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox
 
 
 async def pause_if_running(sandbox: DaytonaSandbox[None], ref: WorkspaceRef) -> None:
-    if (
-        isinstance(sandbox, SupportsSandboxStatus)
-        and isinstance(sandbox, SupportsSandboxSleep)
-        and await sandbox.status(ref) == 'running'
-    ):
+    if await sandbox.status(ref) == 'running':
         await sandbox.sleep(ref)
 ```
 
