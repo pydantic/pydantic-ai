@@ -2451,6 +2451,9 @@ of its own, such as a durable engine's agent, rather than run them here, where t
 capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
 another workspace capability is registered after the function.
 
+A conversation that last worked off this machine, resumed without the plugin or capability that supplies that
+workspace, such as a sandbox conversation without the `workspace` plugin, refuses `!` lines and saves nothing.
+
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
 

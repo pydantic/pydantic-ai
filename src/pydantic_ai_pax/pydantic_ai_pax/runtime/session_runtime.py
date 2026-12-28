@@ -163,6 +163,7 @@ from pydantic_ai_pax.runtime.session import (
     shell_line_workspace,
     shell_line_workspace_name,
     supplies_workspace,
+    unavailable_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
     wrapped_shell_line_workspace,
@@ -2800,6 +2801,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
+            if (ref := unavailable_workspace(configured, session.messages)) is not None:
+                raise UserError(
+                    f"This conversation's commands run in a {ref.provider!r} sandbox, which isn't available. "
+                    'Nothing ran.'
+                )
             if place is None:
                 place = await to_thread.run_sync(
                     partial(

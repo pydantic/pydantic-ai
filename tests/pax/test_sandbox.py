@@ -1270,6 +1270,44 @@ async def test_a_shell_line_attaches_its_sandbox_off_the_event_loop(
     assert provider.key_reads_on_loop == [False, False]
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+async def test_a_shell_line_in_a_resumed_sandbox_conversation_needs_the_sandbox_plugin(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    await plugin_of(loaded).command(['fake'])
+    for line in ('go', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+    saved = shell.session.summary.id
+
+    output = io.StringIO()
+    resumed = create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=[],
+        usage_limits=None,
+        console=Console(file=output, force_terminal=False, width=200),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=checkout,
+    )
+    for line in (f'/resume {saved}', '!touch ran', '/exit'):
+        resumed.send_input(line)
+    assert await resumed.run() == 'exit'
+
+    assert resumed.session.summary.id == saved
+    assert (
+        "This conversation's commands run in a 'fake' sandbox, which isn't available. Nothing ran." in output.getvalue()
+    )
+    assert saved_shell_outputs(resumed) == []
+    assert not (checkout / 'ran').exists()
+
+
 @pytest.mark.parametrize('command', [['fake'], ['local']])
 async def test_workspace_reads_the_key_store_off_the_event_loop(
     checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch, command: list[str]

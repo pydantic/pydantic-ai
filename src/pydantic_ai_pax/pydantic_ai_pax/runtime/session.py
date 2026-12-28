@@ -783,6 +783,21 @@ async def attach_conversation_workspace(
             return
 
 
+def unavailable_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> WorkspaceRef | None:
+    """The workspace off this machine that `messages` works in and no capability among `plugins` supplies.
+
+    A conversation saved in a sandbox and resumed without its plugin, say: a `!command` line has nowhere to run.
+    """
+    ref = latest_workspace_ref(messages)
+    if ref is None or ref.provider == local_workspace_provider():
+        return None
+    if any(supplier.supplies(messages) for supplier in _conversation_workspaces(plugins)):
+        return None
+    return ref if unreachable_workspace(plugins, messages) is None else None
+
+
 def unreachable_workspace(
     plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
 ) -> AbstractCapability[DepsT] | None:
