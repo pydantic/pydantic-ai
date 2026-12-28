@@ -586,7 +586,7 @@ async def relay_events(client: Client, prompt: str) -> str:
         AssistantWorkflow.run, prompt, id=f'assistant-{uuid4()}', task_queue='my-task-queue'
     )
     async for event in durability.stream_agent_events(client, handle, output_type=str):
-        ...  # transform events with a `UIAdapter`, then send them to the frontend over SSE
+        ...  # the stream goes through a `UIAdapter` before it reaches the frontend over SSE
     return await handle.result()
 ```
 
@@ -684,7 +684,7 @@ while True:
     events = durability.stream_agent_events(client, handle, from_offset=last_offset + 1)
     try:
         async for event in events:
-            print(event)  # transform events with a `UIAdapter`, then send them to the frontend over SSE
+            print(event)  # the stream goes through a `UIAdapter` before it reaches the frontend over SSE
             last_offset = events.offset
     except RPCError:
         continue  # the connection dropped: resubscribe at the next offset
