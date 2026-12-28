@@ -1537,6 +1537,22 @@ def test_clai_web_markup_server_error_prints_literally(mocker: MockerFixture, ca
     assert 'Error starting server: boom [/red]markup[/red]' in capfd.readouterr().out
 
 
+def test_clai_web_keyboard_interrupt_stops_the_server(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    mocker.patch('uvicorn.run', side_effect=KeyboardInterrupt)
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert cli(['web', '-m', 'test']) == 0
+    assert 'Server stopped.' in capfd.readouterr().out
+
+
+def test_clai_web_without_uvicorn(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    mocker.patch.dict(sys.modules, {'uvicorn': None})
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert cli(['web', '-m', 'test']) == 1
+    assert 'Error: uvicorn is required to run the chat UI' in capfd.readouterr().out
+
+
 def test_clai_web_markup_agent_path_prints_literally(
     mocker: MockerFixture, capfd: CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

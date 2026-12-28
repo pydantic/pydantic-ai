@@ -92,10 +92,10 @@ def run_web_command(
 
         uvicorn.run(app, host=host, port=port)
         return 0
-    except KeyboardInterrupt:  # pragma: no cover
+    except KeyboardInterrupt:
         console.print('\n[dim]Server stopped.[/dim]')
         return 0
-    except ImportError:  # pragma: no cover
+    except ImportError:
         console.print('[red]Error: uvicorn is required to run the chat UI[/red]')
         console.print('[dim]Install it with: pip install uvicorn[/dim]')
         return 1
