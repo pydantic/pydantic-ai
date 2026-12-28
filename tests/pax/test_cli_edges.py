@@ -145,18 +145,23 @@ def test_saved_model_without_its_sdk_keeps_the_session(
     assert 'never ran' not in output
 
 
-def test_startup_imports_the_claude_agent_sdk_login_installed(
+def test_startup_looks_in_the_claude_agent_sdk_folder_first(
     tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The SDK `/login claude-agent` installs in Pax's own folder is importable when the saved model's profile loads."""
-    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
-    monkeypatch.delitem(sys.modules, 'pydantic_ai.providers.claude_agent', raising=False)
-    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: sys.modules.pop('claude_agent_sdk', None))
+    calls: list[str] = []
+    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: calls.append('sdk path'))
+
+    def profile(model: str) -> ModelProfile:
+        calls.append(model)
+        return ModelProfile()
+
+    monkeypatch.setattr(session_runtime, 'infer_model_profile', profile)
     database = tmp_path / 'config.db'
     SettingsStore(database).set('model', 'claude-agent:claude-opus-5-5')
     result = run_cli('--database', str(database), cwd=tmp_path)
     assert result.returncode == 0, result.stderr
-    assert 'Claude Agent SDK' not in result.stdout
+    assert calls[:2] == ['sdk path', 'claude-agent:claude-opus-5-5']
 
 
 @pytest.mark.parametrize('args', [[], ['config', 'show']])

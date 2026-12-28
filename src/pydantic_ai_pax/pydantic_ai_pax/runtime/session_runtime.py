@@ -91,7 +91,7 @@ from pydantic_ai_pax.config import (
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.errors import error_message
-from pydantic_ai_pax.models import login_names
+from pydantic_ai_pax.models import claude_code, login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
@@ -3463,13 +3463,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
 def _missing_sdk(model: str) -> str | None:
     """Import `model`'s provider SDK, as its profile lookup does; what to install when it is missing."""
-    from pydantic_ai_pax.models.model_catalog import check_installed
-
+    if provider_of(model) == claude_code.ACCOUNT:
+        claude_code.add_sdk_path()
     try:
-        check_installed(model)
-    except ValueError as exc:
-        return str(exc)
-    infer_model_profile(model)
+        infer_model_profile(model)
+    except ImportError as exc:
+        from pydantic_ai_pax.models.model_catalog import check_installed
+
+        missing = str(exc)
+        try:
+            check_installed(model)
+        except ValueError as checked:
+            missing = str(checked)
+        return missing
     return None
 
 
