@@ -1985,9 +1985,11 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
     @staticmethod
     def _wraps(value: object, destination: AnyDestinationNode) -> TypeGuard[StepNode[Any, Any] | JoinNode[Any, Any]]:
         """Whether `value` is the `StepNode` or `JoinNode` that binds inputs for `destination`."""
-        if isinstance(value, StepNode):
-            return cast(StepNode[Any, Any], value).step.id == destination.id
-        return isinstance(value, JoinNode) and cast(JoinNode[Any, Any], value).join.id == destination.id
+        match value:
+            case StepNode(step=Step(id=node_id)) | JoinNode(join=Join(id=node_id)):
+                return node_id == destination.id
+            case _:
+                return False
 
     def _is_none_or_wrapper_for(self, destination: AnyDestinationNode) -> Callable[[object], bool]:
         """Match the `StepNode` or `JoinNode` for `destination`, or a bare `None` returned against the hint."""
@@ -1999,6 +2001,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         def unwrap(ctx: StepContext[StateT, DepsT, Any]) -> object:
             value = ctx.inputs
             if destination is self.end_node and isinstance(value, End):
+                # `isinstance` on `object` leaves the generic parameter of `End` unknown.
                 return cast(End[object], value).data
             return value.inputs if self._wraps(value, destination) else value
 
