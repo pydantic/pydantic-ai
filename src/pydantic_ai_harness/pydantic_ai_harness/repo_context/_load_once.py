@@ -36,7 +36,8 @@ class LoadOnceWorkspace(WrapperWorkspace):
                 self._entries[path] = error
         entry = self._entries[path]
         if isinstance(entry, OSError):
-            raise entry
+            # Each raise adds to the kept error's traceback, so start it afresh.
+            raise entry.with_traceback(None)
         return entry
 
     async def exists(self, path: str) -> bool:

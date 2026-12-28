@@ -342,52 +342,6 @@ async def test_dbos_recovers_a_docs_read_recorded_before_it_was_confined(
         assert (recovered.output, recovered.units) == ('done', recorded.units)
 
 
-@pytest.fixture
-def repo_agent(tmp_path: Path) -> Agent[None, str]:
-    """Loads a repository's `AGENTS.md` as it starts. Not async, since it writes the file."""
-    repo = tmp_path / 'repo'
-    (repo / '.git').mkdir(parents=True)
-    (repo / 'AGENTS.md').write_text('Root rules.', encoding='utf-8')
-    return Agent(
-        TestModel(custom_output_text='done'),
-        name='repo_agent',
-        deps_type=type(None),
-        capabilities=[LocalWorkspace[None](repo), RepoContext[None](), DBOSDurability[None]()],
-    )
-
-
-async def test_dbos_recovers_a_repo_context_load_recorded_before_it_looked_up_each_path_once(
-    dbos: DBOS, repo_agent: Agent[None, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A workflow recorded before `RepoContext` looked up each path once recovers with the repeated calls it recorded.
-
-    Answering `False` for the patch stands in for the code before the upgrade, which never asked it. Not a VCR test:
-    it pins the steps DBOS records as a run starts, not a model's behavior.
-    """
-    engine = DBOSEngine()
-    marker = 'pydantic_ai_harness:repo_context_load_once'
-    patch = DBOS.patch_async
-
-    async def before_the_patch(patch_name: str) -> bool:
-        return patch_name != marker and await patch(patch_name)
-
-    with monkeypatch.context() as before_upgrade:
-        before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
-        recorded = await engine.run(repo_agent, 'go')
-    assert recorded.output == 'done'
-    assert recorded.units.count('capability__workspace.call') == snapshot(12)
-
-    # After every step, before the model request, and in the middle of the load.
-    last = len(recorded.units)
-    for after in (None, last - 1, last - 4):
-        recovered = await engine.recover(recorded, after=after)
-        assert (recovered.output, recovered.units) == ('done', recorded.units)
-
-    upgraded = await engine.run(repo_agent, 'go')
-    assert upgraded.output == 'done'
-    assert upgraded.units.count('capability__workspace.call') == snapshot(7)
-
-
 class _SlowReadPlanStore(InMemoryPlanStore):
     """A plan store whose `get_item` waits, once a plan tool has emitted `last_event`, until it's handled.
 
@@ -616,3 +570,49 @@ async def test_the_suite_fails_a_start_order_engine_that_does_not_say_so(dbos: D
         await TestDBOS().test_concurrent_units_keep_their_results(_UndeclaredDBOSEngine())
     with pytest.raises(pytest.skip.Exception, match='sets `steps_identified_by_start_order`'):
         await TestDBOS().test_concurrent_units_keep_their_results(DBOSEngine())
+
+
+@pytest.fixture
+def repo_agent(tmp_path: Path) -> Agent[None, str]:
+    """Loads a repository's `AGENTS.md` as it starts. Not async, since it writes the file."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'AGENTS.md').write_text('Root rules.', encoding='utf-8')
+    return Agent(
+        TestModel(custom_output_text='done'),
+        name='repo_agent',
+        deps_type=type(None),
+        capabilities=[LocalWorkspace[None](repo), RepoContext[None](), DBOSDurability[None]()],
+    )
+
+
+async def test_dbos_recovers_a_repo_context_load_recorded_before_it_looked_up_each_path_once(
+    dbos: DBOS, repo_agent: Agent[None, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before `RepoContext` looked up each path once recovers with the repeated calls it recorded.
+
+    Answering `False` for the patch stands in for the code before the upgrade, which never asked it. Not a VCR test:
+    it pins the steps DBOS records as a run starts, not a model's behavior.
+    """
+    engine = DBOSEngine()
+    marker = 'pydantic_ai_harness:repo_context_load_once'
+    patch = DBOS.patch_async
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return patch_name != marker and await patch(patch_name)
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
+        recorded = await engine.run(repo_agent, 'go')
+    assert recorded.output == 'done'
+    assert recorded.units.count('capability__workspace.call') == snapshot(12)
+
+    # After every step, before the model request, and in the middle of the load.
+    last = len(recorded.units)
+    for after in (None, last - 1, last - 4):
+        recovered = await engine.recover(recorded, after=after)
+        assert (recovered.output, recovered.units) == ('done', recorded.units)
+
+    upgraded = await engine.run(repo_agent, 'go')
+    assert upgraded.output == 'done'
+    assert upgraded.units.count('capability__workspace.call') == snapshot(7)
