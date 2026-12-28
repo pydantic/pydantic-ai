@@ -683,7 +683,6 @@ async def test_a_capability_function_that_supplies_the_history_s_workspace_refus
     folder: Path, tmp_path: Path
 ) -> None:
     """Pax calls no capability function to place a line, so it refuses one for a conversation that worked there."""
-    remote = Remote()
 
     def supply(ctx: RunContext[None]) -> AbstractCapability[None]:
         raise AssertionError('a `!` line calls no capability function')  # pragma: no cover
@@ -692,14 +691,13 @@ async def test_a_capability_function_that_supplies_the_history_s_workspace_refus
     shell, output = bang_shell(load(folder), folder, tmp_path, agent)
     shell.session.agent_folder = folder
     shell.session.replace_messages(
-        [ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='remote', id='box'))]
+        [ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='ssh', id='box'))]
     )
     for line in ('!touch ran', '/exit'):
         shell.send_input(line)
     assert await shell.run() == 'exit'
 
-    assert "commands run in a 'remote' sandbox, which isn't available. Nothing ran." in output.getvalue()
-    assert remote.backend.commands == []
+    assert "commands run in its 'ssh' workspace, which isn't available here. Nothing ran." in output.getvalue()
     assert not (folder / 'ran').exists()
 
 

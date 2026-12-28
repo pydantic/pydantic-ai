@@ -1302,7 +1302,8 @@ async def test_a_shell_line_in_a_resumed_sandbox_conversation_needs_the_sandbox_
 
     assert resumed.session.summary.id == saved
     assert (
-        "This conversation's commands run in a 'fake' sandbox, which isn't available. Nothing ran." in output.getvalue()
+        "This conversation's commands run in its 'fake' workspace, which isn't available here. Nothing ran."
+        in output.getvalue()
     )
     assert saved_shell_outputs(resumed) == []
     assert not (checkout / 'ran').exists()

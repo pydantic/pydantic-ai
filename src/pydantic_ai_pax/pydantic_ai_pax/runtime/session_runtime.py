@@ -2707,7 +2707,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         run_level = (*self.plugins, *self.loader.run_capabilities())
         configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
         if (ref := unavailable_workspace(configured, self.session.messages)) is not None:
-            return f'the {ref.provider!r} sandbox', None
+            return f'the {ref.provider!r} workspace', None
         folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
         if name := shell_line_workspace_name(
             configured,
@@ -2808,7 +2808,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 place = shell_line_workspace(configured, session.messages)
             if (ref := unavailable_workspace(configured, session.messages)) is not None:
                 raise UserError(
-                    f"This conversation's commands run in a {ref.provider!r} sandbox, which isn't available. "
+                    f"This conversation's commands run in its {ref.provider!r} workspace, which isn't available here. "
                     'Nothing ran.'
                 )
             if place is None:
