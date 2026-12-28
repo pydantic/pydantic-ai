@@ -1072,7 +1072,7 @@ def test_inline_defs_root_never_takes_the_name_of_a_dropped_definition(schema: J
 def test_inline_defs_root_keeps_its_name_without_a_dropped_definition_to_collide_with(
     schema: JsonSchema, expected: JsonSchema
 ):
-    """Unit test: these pin the walker's output byte for byte, which a cassette wouldn't."""
+    """Unit test: the claim is about the walker's output, and a cassette would only pin one provider's copy of it."""
     assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == expected
 
 
