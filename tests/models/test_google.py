@@ -147,9 +147,11 @@ with try_import() as imports_successful:
         RagChunk,
         SafetyRating,
         Segment,
+        TrafficType,
         UploadToFileSearchStoreConfigDict,
     )
 
+    from pydantic_ai.images.google import GoogleImageGenerationModel
     from pydantic_ai.models.google import (
         GeminiStreamedResponse,
         GoogleModel,
@@ -171,6 +173,9 @@ if not imports_successful():  # pragma: lax no cover
     from types import SimpleNamespace
 
     errors = SimpleNamespace(ServerError=Exception, ClientError=Exception, APIError=Exception)
+
+with try_import() as spend_limits_imports_successful:
+    from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimits, UnpricedModelError
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='google-genai not installed'),
@@ -3623,6 +3628,112 @@ def test_map_usage():
         provider_url='',
     ) == RequestUsage(unmeasured_requests=1)
 
+    # Metadata present without input/output token counts is unmeasured, like omitted metadata:
+    # an empty object, a trafficType-only block (e.g. a Model Armor refusal), or a total that
+    # cannot be split into input/output for pricing.
+    for metadata in [
+        GenerateContentResponseUsageMetadata(),
+        GenerateContentResponseUsageMetadata(traffic_type=TrafficType.ON_DEMAND),
+        GenerateContentResponseUsageMetadata(total_token_count=4200),
+    ]:
+        assert _metadata_as_usage(
+            GenerateContentResponse(usage_metadata=metadata), provider='', provider_url=''
+        ) == RequestUsage(unmeasured_requests=1)
+
+    # Explicitly reported zeros are measured, not unmeasured.
+    assert (
+        _metadata_as_usage(
+            GenerateContentResponse(
+                usage_metadata=GenerateContentResponseUsageMetadata(
+                    prompt_token_count=0, candidates_token_count=0, total_token_count=0
+                )
+            ),
+            provider='',
+            provider_url='',
+        )
+        == RequestUsage()
+    )
+
+    # Token detail entries without a count (or without a modality) carry no count either.
+    for details in [
+        [ModalityTokenCount(modality=MediaModality.TEXT)],
+        [ModalityTokenCount(token_count=5)],
+    ]:
+        assert _metadata_as_usage(
+            GenerateContentResponse(usage_metadata=GenerateContentResponseUsageMetadata(prompt_tokens_details=details)),
+            provider='',
+            provider_url='',
+        ) == RequestUsage(unmeasured_requests=1)
+
+    # A detail entry with a modality and a count is a reported count on its own.
+    assert _metadata_as_usage(
+        GenerateContentResponse(
+            usage_metadata=GenerateContentResponseUsageMetadata(
+                prompt_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            )
+        ),
+        provider='',
+        provider_url='',
+    ) == RequestUsage(input_text_tokens=5, details={'text_prompt_tokens': 5})
+
+    # Each remaining count source on its own is also a reported count: dropping any one field from the gate
+    # would discard its count and mark the response unmeasured.
+    for metadata, expected in [
+        (GenerateContentResponseUsageMetadata(prompt_token_count=9), RequestUsage(input_tokens=9)),
+        (GenerateContentResponseUsageMetadata(candidates_token_count=5), RequestUsage(output_tokens=5)),
+        (
+            GenerateContentResponseUsageMetadata(cached_content_token_count=9100),
+            RequestUsage(cache_read_tokens=9100, details={'cached_content_tokens': 9100}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(tool_use_prompt_token_count=7),
+            RequestUsage(input_tokens=7, input_tool_tokens=7, details={'tool_use_prompt_tokens': 7}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(thoughts_token_count=70),
+            RequestUsage(output_tokens=70, output_reasoning_tokens=70, details={'thoughts_tokens': 70}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(
+                cache_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            ),
+            RequestUsage(cache_text_read_tokens=5, details={'text_cache_tokens': 5}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(
+                candidates_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            ),
+            RequestUsage(output_text_tokens=5, details={'text_candidates_tokens': 5}),
+        ),
+        (
+            GenerateContentResponseUsageMetadata(
+                tool_use_prompt_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            ),
+            RequestUsage(
+                input_text_tokens=5,
+                input_text_tool_tokens=5,
+                details={'text_tool_use_prompt_tokens': 5},
+            ),
+        ),
+    ]:
+        assert (
+            _metadata_as_usage(GenerateContentResponse(usage_metadata=metadata), provider='', provider_url='')
+            == expected
+        )
+
+    # A detail entry reporting zero is measured, like a reported scalar zero.
+    zero_detail_usage = _metadata_as_usage(
+        GenerateContentResponse(
+            usage_metadata=GenerateContentResponseUsageMetadata(
+                prompt_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=0)]
+            )
+        ),
+        provider='',
+        provider_url='',
+    )
+    assert zero_detail_usage.unmeasured_requests == 0
+    assert zero_detail_usage.total_tokens == 0
+
     response = GenerateContentResponse(
         usage_metadata=GenerateContentResponseUsageMetadata(
             prompt_token_count=1,
@@ -3652,6 +3763,95 @@ def test_map_usage():
             output_reasoning_tokens=9500,
         )
     )
+
+
+async def test_google_image_model_tokenless_usage_is_unmeasured(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+):
+    """`GoogleImageGenerationModel.generate` shares `_metadata_as_usage`, so it inherits the tokenless rule.
+    Mocked at the SDK client because the tokenless shape is driven by the response, not the request."""
+    model = GoogleImageGenerationModel('gemini-3.1-flash-image', provider=google_provider)
+    response = GenerateContentResponse(
+        candidates=[
+            Candidate(
+                content=Content(
+                    parts=[Part(inline_data=Blob(data=b'fake-png-bytes', mime_type='image/png'))], role='model'
+                ),
+                finish_reason=GoogleFinishReason.STOP,
+            )
+        ],
+        response_id='resp-1',
+        model_version='gemini-3.1-flash-image',
+        usage_metadata=GenerateContentResponseUsageMetadata(total_token_count=4200),
+    )
+    mocker.patch.object(
+        google_provider.client.aio.models, 'generate_content', new_callable=mocker.AsyncMock, return_value=response
+    )
+
+    result = await model.generate('a robot')
+
+    assert result.usage == RequestUsage(unmeasured_requests=1)
+
+
+@pytest.mark.skipif(not spend_limits_imports_successful(), reason='pydantic-ai-harness not installed')
+async def test_google_tokenless_usage_metadata_is_unpriced_under_spend_limits(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+):
+    """End to end: metadata without token counts must not pass `SpendLimits(on_unpriced='raise')` as priced $0,
+    streamed or not (#20073). Mocked because the API can't be made to omit the split counts on demand."""
+
+    def response_with(metadata: GenerateContentResponseUsageMetadata) -> GenerateContentResponse:
+        return GenerateContentResponse(
+            candidates=[
+                Candidate(
+                    content=Content(parts=[Part(text='hello')], role='model'),
+                    finish_reason=GoogleFinishReason.STOP,
+                )
+            ],
+            response_id='resp-1',
+            model_version='gemini-2.5-flash',
+            usage_metadata=metadata,
+        )
+
+    tokenless = GenerateContentResponseUsageMetadata(total_token_count=4200)
+    zeros = GenerateContentResponseUsageMetadata(prompt_token_count=0, candidates_token_count=0, total_token_count=0)
+
+    for response, stream in [
+        (response_with(tokenless), False),
+        (response_with(tokenless), True),
+    ]:
+        model = GoogleModel('gemini-2.5-flash', provider=google_provider)
+        if stream:
+            mocker.patch.object(
+                model.client.aio.models, 'generate_content_stream', return_value=_aiter_chunks([response])
+            )
+        else:
+            mocker.patch.object(
+                model.client.aio.models, 'generate_content', new_callable=mocker.AsyncMock, return_value=response
+            )
+        limits = SpendLimits(
+            budgets=[Budget(name='cap', usd=Decimal('10'))], store=InMemorySpendStore(), on_unpriced='raise'
+        )
+        agent = Agent(model, capabilities=[limits])
+        with pytest.raises(UnpricedModelError):
+            if stream:
+                async with agent.run_stream('hi') as result:
+                    await result.get_output()
+            else:
+                await agent.run('hi')
+
+    # Explicitly reported zeros stay measured and priced, so the run completes.
+    model = GoogleModel('gemini-2.5-flash', provider=google_provider)
+    mocker.patch.object(
+        model.client.aio.models,
+        'generate_content',
+        new_callable=mocker.AsyncMock,
+        return_value=response_with(zeros),
+    )
+    limits = SpendLimits(
+        budgets=[Budget(name='cap', usd=Decimal('10'))], store=InMemorySpendStore(), on_unpriced='raise'
+    )
+    assert (await Agent(model, capabilities=[limits]).run('hi')).output == 'hello'
 
 
 def test_google_vertex_skips_include_server_side_tool_invocations(
@@ -4485,6 +4685,53 @@ _USAGE_RETENTION_CASES = [
                 details={'cached_content_tokens': 16365, 'thoughts_tokens': 100},
             )
         ),
+    ),
+    _UsageRetentionCase(
+        id='empty_metadata_on_every_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata()}
+            ),
+            _usage_chunk(candidates=0, text='lo').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata()}
+            ),
+        ],
+        expected=snapshot(RequestUsage(unmeasured_requests=1)),
+    ),
+    _UsageRetentionCase(
+        id='total_only_metadata_on_every_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata(total_token_count=4200)}
+            ),
+            _usage_chunk(candidates=0, text='lo').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata(total_token_count=4200)}
+            ),
+        ],
+        expected=snapshot(RequestUsage(unmeasured_requests=1)),
+    ),
+    _UsageRetentionCase(
+        id='reported_zero_metadata_on_every_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={
+                    'usage_metadata': GenerateContentResponseUsageMetadata(
+                        prompt_token_count=0, candidates_token_count=0, total_token_count=0
+                    )
+                }
+            ),
+        ],
+        expected=snapshot(RequestUsage()),
+    ),
+    _UsageRetentionCase(
+        id='empty_metadata_then_measured_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata()}
+            ),
+            _usage_chunk(candidates=5, text='lo'),
+        ],
+        expected=snapshot(RequestUsage(input_tokens=20025, output_tokens=5)),
     ),
 ]
 
