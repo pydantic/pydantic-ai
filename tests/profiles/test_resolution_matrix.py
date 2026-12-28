@@ -4913,7 +4913,6 @@ def test_openai_provider_muse_route():
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
-            'openai_responses_rejects_cut_off_previous_response': True,
             'openai_responses_background_items_expire': True,
             'openai_supports_batch_api': True,
             'supports_compaction_on_demand': True,

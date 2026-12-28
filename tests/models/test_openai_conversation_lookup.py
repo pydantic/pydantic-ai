@@ -26,6 +26,7 @@ from pydantic_ai import (
     ModelResponse,
     PartStartEvent,
     RunContext,
+    TextPart,
     ToolCallPart,
     UsageLimitExceeded,
     capture_run_messages,
@@ -1140,6 +1141,53 @@ async def test_openai_previous_response_id_auto_resends_without_any_cut_off_resp
     refused, resent = transport.bodies[-2:]
     assert refused['previous_response_id'] == 'resp_cut_2'
     assert resent.get('previous_response_id') == ('resp_final' if after_completed_turn else None)
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_does_not_resend_an_id_from_extra_body(allow_model_requests: None):
+    """An ID in `extra_body` replaces the chain's, so the refusal is raised after one request.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    transport = _ConversationTransport(turns=[_cut_off_turn('text'), _refusal('not-stored')], conversation_items=[])
+
+    with pytest.raises(ModelHTTPError):
+        await _continue_after_cut_off(
+            transport,
+            continuation_settings=OpenAIResponsesModelSettings(extra_body={'previous_response_id': 'resp_seed'}),
+        )
+
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_seed']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_resends_when_another_endpoint_shares_the_id(allow_model_requests: None):
+    """The cut-off response looked up is the one the chain continued from, not a later one from another endpoint
+    with the same ID.
+
+    A mock transport stands in for a cassette: no real provider drops a stream on demand.
+    """
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn('text'), _refusal('not-stored'), httpx2.Response(200, json=_FINAL_MESSAGE_JSON)],
+        conversation_items=[],
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value') as result:
+                await result.get_output()
+        foreign = ModelResponse(
+            parts=[TextPart('From elsewhere')],
+            provider_name='openai',
+            provider_url='https://compatible.example.com/v1',
+            provider_response_id='resp_cut',
+            finish_reason='stop',
+        )
+
+        await agent.run('Continue', message_history=[*history, foreign])
+
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_cut', None]
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])

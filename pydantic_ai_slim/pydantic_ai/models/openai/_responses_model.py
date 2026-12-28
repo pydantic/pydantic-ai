@@ -2199,11 +2199,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         previous_response_id = create_params.get('previous_response_id')
         if given_settings.get('openai_previous_response_id') != 'auto' or not isinstance(previous_response_id, str):
             return False
+        # An ID in `extra_body` replaces the chain's, so a resend would continue from it all the same.
+        extra_body = given_settings.get('extra_body')
+        if _utils.is_body_mapping(extra_body) and 'previous_response_id' in extra_body:
+            return False
         # An `'auto'` request only names a response that's in the history.
         response = next(
             message
             for message in reversed(messages)
-            if isinstance(message, ModelResponse) and message.provider_response_id == previous_response_id
+            if isinstance(message, ModelResponse)
+            and self.accepts_server_state(message)
+            and message.provider_response_id == previous_response_id
         )
         return self._run_was_cut_off(response)
 
