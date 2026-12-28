@@ -1329,6 +1329,12 @@ calls the model requests.
 - A workflow history recorded by an earlier version replays without adding the usage: a
   `workflow.patched()` marker tells the two apart.
 
+!!! warning "Compatibility impact: usage from capability operations"
+
+    What a [capability operation](../capabilities/custom.md#durable-capability-operations) adds to `ctx.usage` in its activity now counts even when a parallel operation or tool call changes the run's usage while it runs. That usage was dropped before, so a run near a [usage limit](../agent.md#usage-limits) can stop earlier with [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] (see the [version policy](../version-policy.md)).
+
+    New histories record the deprecated `pydantic_ai:unit_usage` patch marker. An upgraded worker replaying a history that got past an operation's result without the marker keeps its original totals. A worker on an older version replays a history that carries the marker and drops the usage again, so rolling back is safe unless the extra usage changed what the run did, such as by making a usage limit fire. Keep such a workflow on the upgraded version until it closes.
+
 Control-flow exceptions the tool body raises, like [`ModelRetry`][pydantic_ai.exceptions.ModelRetry],
 [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] and [`CallDeferred`][pydantic_ai.exceptions.CallDeferred],
 cross back to the parent as the tool's result. Any other exception fails the child workflow. The child is retried according to its

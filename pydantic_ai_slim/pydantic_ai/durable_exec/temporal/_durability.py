@@ -714,7 +714,8 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _counts_unit_usage(self) -> bool:
         # `deprecate_patch` writes the marker as deprecated, which a worker without this patch replays, so rolling back
-        # doesn't fail the workflow: it drops the usage, as that release does. `patched` then returns the answer
+        # doesn't fail on the marker: it drops the usage, as that release does, and replay diverges only where the extra
+        # usage changed what the run did, such as by making a usage limit fire. `patched` then returns the answer
         # `deprecate_patch` settled, without a second marker: `False` for a history that got past here without one.
         workflow.deprecate_patch(UNIT_USAGE_PATCH)
         return workflow.patched(UNIT_USAGE_PATCH)
