@@ -109,7 +109,7 @@ def test_bedrock_provider_zero_timeout_argument_falls_back(env: TestEnv, monkeyp
     monkeypatch.delenv('AWS_CONNECT_TIMEOUT', raising=False)
     for zero in (0, 0.0):
         provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
-        config = cast(BedrockRuntimeClient, provider.client).meta.config
+        config = provider.client.meta.config
         assert config.read_timeout == 300  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         assert config.connect_timeout == 60  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
@@ -117,7 +117,7 @@ def test_bedrock_provider_zero_timeout_argument_falls_back(env: TestEnv, monkeyp
     monkeypatch.setenv('AWS_CONNECT_TIMEOUT', '30')
     for zero in (0, 0.0):
         provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
-        config = cast(BedrockRuntimeClient, provider.client).meta.config
+        config = provider.client.meta.config
         assert config.read_timeout == 120  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         assert config.connect_timeout == 30  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
