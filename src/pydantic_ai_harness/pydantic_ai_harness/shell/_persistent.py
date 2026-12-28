@@ -223,7 +223,7 @@ class _CommandOutput(Generic[AgentDepsT]):
     async def wait(self) -> None:
         """Wait inside the workspace for output to emit, unless the events' budget is spent and only growth is reported."""
         if self.emitted < _OUTPUT_TAIL_BYTES:
-            await _finish_or_stop(partial(self.job.wait_for_change, self.job.output_path, self.offset))
+            await _finish_or_stop(partial(self.job.wait_for_change, self.job.output_path, self.offset, self.clears))
 
     async def start(self, *, tool_call_id: str | None, command: str) -> None:
         if self.ctx is not None:

@@ -347,16 +347,20 @@ signalled, which does not stop the command.
 """
 
 
-_WAIT_SCRIPT = """steps=0
+_WAIT_SCRIPT = """size() { echo $(( $(wc -c 2> /dev/null < "$1") + 0 )); }
+steps=0
 while [ "$steps" -lt 100 ] && [ -f "$1" ]; do
   state=
   read -r state 2> /dev/null < "$2"
   case $state in *'"exit_code": null'*) ;; *) exit 0 ;; esac
-  [ $(( $(wc -c < "$1") + 0 )) -eq "$3" ] || exit 0
+  [ "$(size "$1")" -eq "$3" ] && [ "$(size "$4")" -eq "$5" ] || exit 0
   if sleep 0.2 2> /dev/null; then steps=$((steps + 1)); else sleep 1; steps=$((steps + 5)); fi
 done
 """
 """Wait until the log `$1` no longer holds `$3` bytes or the status file `$2` holds an exit code, for about 20 seconds.
+
+A log that was emptied may have grown back to the same size, so the wait also ends once its `log_clears` file `$4` no
+longer holds `$5` bytes. That file is missing until the first clear, which counts as empty.
 
 It waits inside the workspace, so a quiet command costs one request per wait rather than one per check. The waits are
 counted, with room for a slow machine before `CONTROL_TIMEOUT`. `sleep 1` stands in where `sleep` takes only whole
@@ -696,15 +700,16 @@ class Job:
             raise WorkspaceError(result.stderr.strip() or f'Unable to read job log {path!r}.')
         return base64.b64decode(result.stdout)
 
-    async def wait_for_change(self, path: str, size: int) -> None:
-        """Return once `path` no longer holds `size` bytes, the job has exited, or a bounded wait is over."""
+    async def wait_for_change(self, path: str, size: int, clears: int) -> None:
+        """Return once `path` is not `size` bytes long after `clears` clears, the job has exited, or a bounded wait is over."""
         if self.workspace.platform == 'windows':
             return
         # A provider's own errors (as a rate limit) included: the caller reads the log next, which reports a workspace
         # that keeps failing, and no wait is worth ending a healthy command for.
         with suppress(Exception):
             await self.workspace.run(
-                ['sh', '-c', _WAIT_SCRIPT, 'sh', path, self.status_path, str(size)], timeout=CONTROL_TIMEOUT
+                ['sh', '-c', _WAIT_SCRIPT, 'sh', path, self.status_path, str(size), self.clears_path, str(clears)],
+                timeout=CONTROL_TIMEOUT,
             )
 
     async def tail(self, path: str, max_bytes: int, *, secrets: Sequence[bytes] = ()) -> bytes:

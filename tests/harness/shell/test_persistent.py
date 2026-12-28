@@ -26,6 +26,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
+    Workspace,
     WorkspaceCommand,
     WorkspaceError,
     WorkspaceTimeoutError,
@@ -703,6 +704,7 @@ class WaitsForOutput(LocalWorkspaceBackend):
         self.waiting = working_dir / 'waiting'
         self.outcome = outcome
         self.ends: list[str] = []
+        self.reads = 0
 
     async def run(
         self,
@@ -712,6 +714,9 @@ class WaitsForOutput(LocalWorkspaceBackend):
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> CommandResult:
+        if isinstance(command, str) and command.endswith('| base64'):  # a read of the log
+            self.reads += 1
+            (self.waiting.parent / f'read{self.reads}').touch()
         # Of the scripts the tool runs, only the wait counts its steps.
         if isinstance(command, str) or 'steps=0' not in command[2]:
             return await super().run(command, shell=shell, env=env, timeout=timeout)
@@ -780,6 +785,34 @@ class TestQuietCommand:
         assert '"exit_code": 0' in output
         assert recorder.output == 'late\n'
         assert workspace.ends
+
+    async def test_a_command_that_ends_during_the_backoff_is_not_waited_for(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """So a short command makes no more requests than its reads."""
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent.POLL_MAX', math.inf)
+        workspace = WaitsForOutput(tmp_path, WorkspaceError('no wait'))
+        output, _ = await self.call(workspace, bounded_until('[ -e read3 ]'))
+        assert '"exit_code": 0' in output
+        assert workspace.ends == []
+
+    @pytest.mark.parametrize(('clears', 'waits'), [('', True), ('xx', False)])
+    async def test_a_log_cleared_and_grown_back_to_its_size_ends_the_wait(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clears: str, waits: bool
+    ) -> None:
+        """On the job itself: a command cannot make its log end at one exact size as the watcher clears it."""
+        programs = tmp_path / 'bin'
+        programs.mkdir()
+        (programs / 'sleep').write_text(f'#!/bin/sh\ntouch {shlex.quote(str(tmp_path / "slept"))}\n')
+        (programs / 'sleep').chmod(0o755)
+        monkeypatch.setenv('PATH', str(programs), prepend=os.pathsep)
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        job = Job(workspace=workspace, directory=str(tmp_path), pid=1, pgid=None, combined=True)
+        Path(job.output_path).write_text('same', encoding='utf-8')
+        Path(job.status_path).write_text('{"exit_code": null}', encoding='utf-8')
+        Path(job.clears_path).write_text(clears, encoding='utf-8')
+        await job.wait_for_change(job.output_path, len('same'), 0)
+        assert (tmp_path / 'slept').exists() == waits
 
     async def test_past_the_event_budget_nothing_waits(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """The growth of the log is then reported at an interval, which a wait would hold up."""

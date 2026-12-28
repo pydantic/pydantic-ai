@@ -3285,7 +3285,7 @@ async def test_a_windows_job_is_not_waited_for_in_the_workspace(monkeypatch: pyt
     run = AsyncMock()
     monkeypatch.setattr(backend, 'run', run)
     job = Job(workspace=Workspace(backend), directory='C:\\job', pid=1, pgid=None, combined=True)
-    await job.wait_for_change(job.output_path, 0)
+    await job.wait_for_change(job.output_path, 0, 0)
     run.assert_not_awaited()
 
 
