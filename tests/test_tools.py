@@ -682,6 +682,7 @@ def test_docstring_auto_nested_field_line_keeps_google_descriptions():
         ('S.\n\nKeyword Args:\n    :param q: d', 'sphinx', 'google'),
         ('S.\n\nArgs:\n    q: A query.\n\nRaises:\n    :raises ValueError: d', 'google', 'sphinx'),
         ('S.\n\nArgs:\n    q: A query.\n\nReturns:\n    :returns: d', 'google', 'sphinx'),
+        ('S.\n\nParameters\n----------\nq : str\n    A query.\n\nArgs:\n:param r: d', 'numpy', 'sphinx'),
         # Field lines at the docstring's base indentation.
         ('S.\n\n    :param q: d\n    ', 'sphinx', 'google'),
         ('S.\n\n\t:param q: d', 'sphinx', 'google'),

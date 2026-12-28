@@ -290,6 +290,8 @@ _google_headers = [
     'warnings',
 ]
 
+_sphinx_field_line = r':(' + '|'.join(_sphinx_fields) + r')([ \t]+\w+)*:([ \t]+.+)?'
+
 # See https://github.com/mkdocstrings/griffe/issues/329#issuecomment-2425017804
 _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
     (
@@ -300,18 +302,15 @@ _docstring_style_patterns: list[tuple[str, list[str], DocstringStyle]] = [
     # A field line directly under a Google section header at the base indentation is nested, but reading the docstring
     # as Google would drop the field's text. Not under `Examples:`, where such a line is an example.
     (
-        r'\n{0}:[ \t]*\n[ \t]*:(' + '|'.join(_sphinx_fields) + r')([ \t]+\w+)*:([ \t]+.+)?\n',
+        r'\n{0}:[ \t]*\n[ \t]*' + _sphinx_field_line + r'\n',
         [header for header in _google_headers if header != 'examples'],
         'sphinx',
     ),
-    # The same, with the field line ending the docstring. Only under a parameter header with no Google header before it:
-    # Google drops the field under these, while an earlier section may hold descriptions that Sphinx would lose.
+    # The same, with an indented field line ending the docstring. Only under a parameter header with no Google header
+    # before it: Google drops the field under these, while an earlier section may hold descriptions that Sphinx would
+    # lose. A field line flush with the header is left to the patterns below, so a NumPy docstring keeps its style.
     (
-        r'\A(?:(?!(?:'
-        + '|'.join(_google_headers)
-        + r'):).*\n)*{0}:[ \t]*\n[ \t]*:('
-        + '|'.join(_sphinx_fields)
-        + r')([ \t]+\w+)*:([ \t]+.+)?\Z',
+        r'\A(?:(?!(?:' + '|'.join(_google_headers) + r'):).*\n)*{0}:[ \t]*\n[ \t]+' + _sphinx_field_line + r'\Z',
         _google_parameter_headers,
         'sphinx',
     ),
