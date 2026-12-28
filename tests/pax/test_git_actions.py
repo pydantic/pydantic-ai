@@ -4,7 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from types import TracebackType
@@ -22,9 +22,10 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ThinkingLevel
+from pydantic_ai.workspaces import CommandResult, LocalWorkspaceBackend, WorkspaceCommand
 from pydantic_ai_pax import gh_cli
 from pydantic_ai_pax.builtin_plugins import logfire_session
-from pydantic_ai_pax.builtin_plugins.sandbox.seed import snapshot as seed_snapshot
+from pydantic_ai_pax.builtin_plugins.sandbox.seed import seed, snapshot as seed_snapshot
 from pydantic_ai_pax.builtin_plugins.web.changes import session_changes
 from pydantic_ai_pax.builtin_plugins.web.files import list_paths
 from pydantic_ai_pax.commands import Command, Commands
@@ -46,7 +47,7 @@ from pydantic_ai_pax.runtime.git_actions import (
     push,
     summary,
 )
-from pydantic_ai_pax.runtime.project_identity import project_identity
+from pydantic_ai_pax.runtime.project_identity import project_identity, worktree_roots
 from pydantic_ai_pax.runtime.session import untrusted_paths_authority
 from tests.pax.test_web_sessions import MakeFleet, make_fleet
 
@@ -502,11 +503,40 @@ async def test_diff_and_sandbox_seed_filters_never_see_api_keys(sensor_repo: tup
     _assert_no_sensor_keys(log, 'filter-sensor')
 
 
+class _SandboxHolding(LocalWorkspaceBackend):
+    """A sandbox whose clone already holds `head`, so `seed` has nothing to send and no script runs here."""
+
+    def __init__(self, directory: Path, *, head: str) -> None:
+        super().__init__(directory)
+        self.head = head
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        return CommandResult(exit_code=0, stdout=self.head, stderr='')
+
+
+async def test_sandbox_seed_commit_check_never_sees_api_keys(sensor_repo: tuple[Path, Path, Path]) -> None:
+    repo, log, _ = sensor_repo
+    taken = await anyio.to_thread.run_sync(seed_snapshot, repo)
+    assert taken.head is not None
+    log.write_text('')
+    await seed(_SandboxHolding(repo.parent, head=taken.head), taken)
+    _assert_no_sensor_keys(log, 'git')
+
+
 async def test_bare_git_and_gh_reads_never_see_api_keys(
     sensor_repo: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, log, _ = sensor_repo
-    assert (await anyio.to_thread.run_sync(project_identity, str(repo))).root == str(repo)
+    identity = await anyio.to_thread.run_sync(project_identity, str(repo))
+    assert identity.root == str(repo)
+    assert await anyio.to_thread.run_sync(worktree_roots, identity) == [str(repo)]
     assert await logfire_session.git_email(cwd=repo) == 'sensor@example.invalid'
     await anyio.to_thread.run_sync(partial(untrusted_paths_authority, [], working_dir=repo))
     assert await list_paths(repo)
