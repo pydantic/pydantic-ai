@@ -125,7 +125,7 @@ from ._capability_operation import (
     operation_capability,
     recover_capability,
 )
-from ._engine_support import dump_function_call_args
+from ._engine_support import dump_function_call_args, validate_leaving_out_inputs
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -1230,7 +1230,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     arguments = self.engine_spec.codec.load(
                         dict[str, Any], self.engine_spec.codec.dump(dict[str, Any], params.arguments)
                     )
-                    validated = cast(dict[str, Any], declaration.schema.validator.validate_python(arguments))
+                    validated = validate_leaving_out_inputs(
+                        lambda: cast(dict[str, Any], declaration.schema.validator.validate_python(arguments)),
+                        title=declaration.name,
+                    )
                     semantic_params = CapabilityOperationParams(
                         run_context=params.run_context, arguments=validated, model_id=params.model_id
                     )

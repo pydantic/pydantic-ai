@@ -7,13 +7,13 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, M
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, assert_never, cast
+from typing import Annotated, Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import TypeAdapter
-from pydantic_core import to_json
+from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, ValidationError
+from pydantic_core import PydanticCustomError, to_json
 
 from pydantic_ai import (
     Agent,
@@ -48,6 +48,8 @@ from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
+    ToolsetCallToolParams,
+    revalidate_function_call,
 )
 from pydantic_ai.durable_exec._base import (
     BaseDurabilityCapability,
@@ -3842,3 +3844,181 @@ def test_journal_with_a_record_keeps_its_files():
     assert loaded == result
     assert loaded.result['files'][2].force_download == 'allow-local'
     assert type(loaded.result['rows'][0]) is dict
+
+
+def _upper_once(value: str) -> str:
+    """A validator that rejects its own output, so a value fails the second time it's validated."""
+    if value.isupper():
+        raise ValueError('already normalized')
+    return value.upper()
+
+
+def _custom_once(value: str) -> str:
+    if value.isupper():
+        raise PydanticCustomError('not_{kind}', 'already {state}', {'state': 'normalized'})
+    return value.upper()
+
+
+def _known_type_once(value: str) -> str:
+    """A custom error that takes the type name of one of Pydantic's own."""
+    if value.isupper():
+        raise PydanticCustomError('value_error', 'already normalized')
+    return value.upper()
+
+
+def _type_error_once(value: str) -> str:
+    if value.isupper():
+        raise TypeError('already normalized')
+    return value.upper()
+
+
+def _mismatched_type_once(value: str) -> str:
+    """A custom error that takes the type name of a Pydantic one with another message."""
+    if value.isupper():
+        raise PydanticCustomError('missing', 'already normalized')
+    return value.upper()
+
+
+class _Patient(BaseModel):
+    name: Annotated[str, AfterValidator(_upper_once)]
+
+
+async def _revalidation_error(function: Callable[..., str], model_args: dict[str, Any]) -> ValidationError:
+    """The error from validating again what the tool's first validation of `model_args` produced."""
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(model_args)
+    wire = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], validated))
+    with pytest.raises(ValidationError) as exc_info:
+        await revalidate_function_call(
+            toolset,
+            ToolsetCallToolParams(function.__name__, tool_args=wire, ctx=ctx, tool=None),
+            engine_spec=_REVALIDATING_ENGINE,
+        )
+    return exc_info.value
+
+
+_REVALIDATING_ENGINE = DurabilityEngineSpec(
+    engine_name='Revalidating', durable_unit_noun='unit', durable_container_noun='container'
+)
+
+
+def _assert_holds_no_input(error: ValidationError) -> None:
+    assert 'input_value' not in str(error)
+    assert 'secret' not in str(error).lower().replace('secret_key', '')
+    assert [detail['input'] for detail in error.errors()] == [None] * error.error_count()
+    assert (error.__cause__, error.__context__) == (None, None)
+
+
+async def test_revalidation_error_leaves_out_every_input() -> None:
+    """Not a VCR test: the arguments are validated again without a model request.
+
+    The location and message of each error stay as Pydantic wrote them, dict keys included.
+    """
+
+    def note(
+        text: Annotated[str, AfterValidator(_upper_once)],
+        patients: dict[str, _Patient],
+        custom: Annotated[str, AfterValidator(_custom_once)],
+        known: Annotated[str, AfterValidator(_known_type_once)],
+        mismatched: Annotated[str, AfterValidator(_mismatched_type_once)],
+    ) -> str:
+        return text  # pragma: no cover
+
+    error = await _revalidation_error(
+        note,
+        {
+            'text': 'secret one',
+            'patients': {'secret_key': {'name': 'secret two'}},
+            'custom': 'secret three',
+            'known': 'secret four',
+            'mismatched': 'secret five',
+        },
+    )
+
+    _assert_holds_no_input(error)
+    assert str(error) == snapshot("""\
+5 validation errors for note
+text
+  Value error, already normalized [type=value_error]
+    For further information visit https://errors.pydantic.dev/2.14/v/value_error
+patients.secret_key.name
+  Value error, already normalized [type=value_error]
+    For further information visit https://errors.pydantic.dev/2.14/v/value_error
+custom
+  already normalized [type=not_{kind}]
+known
+  already normalized [type=value_error]
+mismatched
+  already normalized [type=missing]\
+""")
+    assert [(d['type'], d['loc'], sorted(d.get('ctx', {}))) for d in error.errors()] == snapshot(
+        [
+            ('value_error', ('text',), ['error']),
+            ('value_error', ('patients', 'secret_key', 'name'), ['error']),
+            ('not_{kind}', ('custom',), ['state']),
+            ('value_error', ('known',), []),
+            ('missing', ('mismatched',), []),
+        ]
+    )
+
+
+async def test_revalidation_error_read_by_name_leaves_out_every_input() -> None:
+    """Not a VCR test: no model request is involved. The arguments cross by Python name, so the alias reading fails
+    and they're read by name."""
+
+    def book(guest: Annotated[str, Field(alias='guestName')], text: Annotated[str, AfterValidator(_upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    error = await _revalidation_error(book, {'guestName': 'secret guest', 'text': 'secret words'})
+
+    _assert_holds_no_input(error)
+    assert [(d['loc'], d['msg']) for d in error.errors()] == snapshot([(('text',), 'Value error, already normalized')])
+
+
+async def test_error_read_by_name_does_not_chain_the_alias_reading() -> None:
+    """Not a VCR test: no model request is involved. An error Pydantic doesn't turn into a `ValidationError` must not
+    chain the alias reading's, which quotes the arguments."""
+
+    def book(
+        guest: Annotated[str, Field(alias='guestName')], text: Annotated[str, AfterValidator(_type_error_once)]
+    ) -> str:
+        return text  # pragma: no cover
+
+    toolset = FunctionToolset[None]([book])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    with pytest.raises(TypeError) as exc_info:
+        await revalidate_function_call(
+            toolset,
+            ToolsetCallToolParams('book', tool_args={'guest': 'secret', 'text': 'SECRET'}, ctx=ctx, tool=None),
+            engine_spec=_REVALIDATING_ENGINE,
+        )
+    assert exc_info.value.__context__ is None
+
+
+class _Shout(AbstractCapability[Any]):
+    id = 'shout'
+
+    @durable_operation('shout')
+    async def shout(self, ctx: RunContext[Any], text: Annotated[str, AfterValidator(_upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        await self.shout(ctx, 'secret words')
+
+
+async def test_durable_operation_argument_error_leaves_out_the_input() -> None:
+    """Not a VCR test: the model is never requested. An operation's arguments are validated again in its unit."""
+    agent = Agent(TestModel(), name='shouting', capabilities=[JournalDurability(), _Shout()])
+
+    with pytest.raises(ValidationError) as exc_info:
+        await agent.run('go')
+
+    _assert_holds_no_input(exc_info.value)
+    assert str(exc_info.value) == snapshot("""\
+1 validation error for shout
+text
+  Value error, already normalized [type=value_error]
+    For further information visit https://errors.pydantic.dev/2.14/v/value_error\
+""")

@@ -2039,14 +2039,20 @@ async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
 
     # Arguments the schema rejects for anything but a computed field fail the task as they did, as do ones of a call
     # whose task input didn't carry the tool's definition.
+    # Neither way does the error hold or chain the arguments.
     for args, call_tool in [
-        ({'order': {'qty': 'many', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret'}}, tool),
         ({'order': {'qty': 2, 'doubled': 4}}, None),
     ]:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc_info:
             await transports.prepare_function_call(
                 toolset, ToolsetCallToolParams('place', tool_args=args, ctx=ctx, tool=call_tool)
             )
+        error = exc_info.value
+        assert 'input_value' not in str(error)
+        assert {detail['input'] for detail in error.errors()} == {None}
+        assert (error.__cause__, error.__context__) == (None, None)
 
 
 async def test_file_shaped_tool_data_comes_back_as_data(app: App):

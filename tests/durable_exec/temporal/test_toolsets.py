@@ -15,7 +15,17 @@ from typing import Annotated, Any, cast
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, TypeAdapter, computed_field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    computed_field,
+)
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import (
@@ -115,6 +125,7 @@ try:
         DynamicCallToolParams,
         GetToolsParams,
         TemporalWrapperToolset,
+        call_tool_in_activity,
         heartbeating,
         resolve_tool_activity_config,
         toolset_temporal_activities,
@@ -1012,6 +1023,31 @@ async def test_temporal_dynamic_toolset_rejects_activity_opt_out():
     )
     with pytest.raises(UserError, match='activity disabled'):
         await durable.call_tool('boom', {}, ctx, tool)
+
+
+async def test_call_tool_in_activity_argument_error_leaves_out_the_input() -> None:
+    """Not a VCR test: the activity's body validates the arguments again without a model request."""
+
+    def upper_once(value: str) -> str:
+        if value.isupper():
+            raise ValueError('already normalized')
+        return value.upper()
+
+    async def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    toolset = FunctionToolset[None]([note], id='tools')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['note']
+    tool_args = tool.args_validator.validate_python({'text': 'secret'})
+
+    with pytest.raises(ValidationError) as exc_info:
+        await call_tool_in_activity(toolset, 'note', tool_args, ctx, tool)
+
+    error = exc_info.value
+    assert 'secret' not in str(error).lower()
+    assert [detail['input'] for detail in error.errors()] == [None]
+    assert (error.__cause__, error.__context__) == (None, None)
 
 
 async def test_temporalize_dynamic_toolset_runs_args_validator_in_activity() -> None:

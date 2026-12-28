@@ -905,6 +905,9 @@ async def revalidate_function_call(
     Looks the tool up in `toolset` when it wasn't transported, then validates the arguments
     against its schema with the context's validation context, so the tool receives the same
     Python values it would in-process.
+
+    A `ValidationError` leaves without the input of each error, as an engine records and logs it.
+    Its locations and messages stay as they are, including any part of the input they quote.
     """
     tool = params.tool
     if tool is None:

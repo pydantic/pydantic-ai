@@ -8,9 +8,11 @@ so a change to what it dumps reaches third-party engines as well.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import ValidationError
+from pydantic_core import ErrorDetails, InitErrorDetails, PydanticCustomError
 
 from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
@@ -19,6 +21,8 @@ from ._operation import ParameterTransports
 
 if TYPE_CHECKING:
     from pydantic_ai._function_schema import FunctionSchema
+
+T = TypeVar('T')
 
 
 def dump_function_call_args(
@@ -47,12 +51,78 @@ def dump_function_call_args(
 
 
 def revalidate_function_args(
-    toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], *, context: Any = None
+    toolset: FunctionToolset[Any],
+    tool: ToolsetTool[Any],
+    tool_args: dict[str, Any],
+    *,
+    context: Any = None,
+    drop_rejected_computed_fields: bool = False,
 ) -> dict[str, Any]:
-    """Validate a function tool's already-validated arguments again after they crossed a durable boundary as JSON."""
-    if (function_schema := _validating_function_schema(toolset, tool)) is not None:
-        return function_schema.revalidate(tool_args, context=context)
-    return tool.args_validator.validate_python(tool_args, context=context)
+    """Validate a function tool's already-validated arguments again after they crossed a durable boundary as JSON.
+
+    A `ValidationError` leaves without the inputs, as an engine records it and logs it, see `_without_inputs`.
+
+    With `drop_rejected_computed_fields`, arguments rejected only for computed fields are validated again without
+    them, see `without_rejected_computed_fields`.
+    """
+
+    def validate(args: dict[str, Any]) -> dict[str, Any]:
+        if (function_schema := _validating_function_schema(toolset, tool)) is not None:
+            return function_schema.revalidate(args, context=context)
+        return tool.args_validator.validate_python(args, context=context)
+
+    # Nothing is raised inside an `except` block, which would chain the error that holds the inputs.
+    try:
+        return validate(tool_args)
+    except ValidationError as e:
+        error = e
+    if drop_rejected_computed_fields:
+        stripped = without_rejected_computed_fields(toolset, tool, tool_args, error)
+        if stripped is not None:
+            try:
+                return validate(stripped)
+            except ValidationError as e:
+                error = e
+    raise _without_inputs(error, title=tool.tool_def.name)
+
+
+def validate_leaving_out_inputs(validate: Callable[[], T], *, title: str) -> T:
+    """Call `validate`, raising its `ValidationError` without the inputs, see `_without_inputs`."""
+    try:
+        return validate()
+    except ValidationError as e:
+        error = e
+    raise _without_inputs(error, title=title)
+
+
+def _without_inputs(error: ValidationError, *, title: str) -> ValidationError:
+    """A copy of `error` without the input of each of its errors.
+
+    Each location and message stays as it is, including any part of the input it quotes, like a dict key.
+    """
+    return ValidationError.from_exception_data(
+        title, [_without_input(detail) for detail in error.errors()], hide_input=True
+    )
+
+
+def _without_input(detail: ErrorDetails) -> InitErrorDetails:
+    rebuilt = InitErrorDetails(type=detail['type'], loc=detail['loc'], input=None)
+    if 'ctx' in detail:
+        rebuilt['ctx'] = detail['ctx']
+    try:
+        [check] = ValidationError.from_exception_data('', [rebuilt]).errors()
+    except (KeyError, TypeError):
+        pass  # A custom error: its type isn't one of Pydantic's.
+    else:
+        if check['msg'] == detail['msg']:
+            return rebuilt
+    # A custom error's template is gone, so its message is the template.
+    custom = PydanticCustomError(
+        detail['type'],  # pyright: ignore[reportArgumentType]
+        detail['msg'],  # pyright: ignore[reportArgumentType]
+        detail.get('ctx'),
+    )
+    return InitErrorDetails(type=custom, loc=detail['loc'], input=None)
 
 
 def without_rejected_computed_fields(
