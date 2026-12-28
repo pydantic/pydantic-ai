@@ -172,6 +172,7 @@ async def open_destination(
     if policy.refuse(checked) is not None or (needs_lookup and not addresses):
         return None
     if addresses is None and not is_ip_literal(parsed):
+        # Reached only without the block, which looks up every name it has not refused: these addresses go unchecked.
         addresses = await resolve_host(parsed)
     return await dial_first(addresses or (parsed,), port)
 
@@ -179,12 +180,12 @@ async def open_destination(
 async def dial_first(addresses: Sequence[str], port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Connect to the first of `addresses` that answers, and raise the last error when none does.
 
-    The addresses are IP literals, the ones the policy checked when it checks any, so no attempt looks the name up
-    again; only a name whose lookup did not answer arrives as a name. They are tried in
-    the resolver's order, alternating between IPv6 and IPv4 as RFC 8305 does. Each attempt runs alone for
-    `STAGGER_SECONDS`, or until it fails, and the next starts alongside it, with at most `_MAX_OPEN_ATTEMPTS` open at once
-    and `_MAX_ADDRESSES` tried in all. The first to connect wins and the rest are
-    cancelled, so an address that drops packets does not hold up the ones behind it.
+    The addresses are IP literals, so no attempt looks the name up again. With the block on they are the ones the
+    policy checked; only a name whose lookup did not answer arrives as a name. They are tried in the resolver's order,
+    alternating between IPv6 and IPv4 as RFC 8305 does. Each attempt runs alone for `STAGGER_SECONDS`, or until it
+    fails, and the next starts alongside it, with at most `_MAX_OPEN_ATTEMPTS` open at once and `_MAX_ADDRESSES` tried
+    in all. The first to connect wins and the rest are cancelled, so an address that drops packets does not hold up the
+    ones behind it.
     """
     remaining = interleave_families(addresses)[:_MAX_ADDRESSES]
     attempts: list[asyncio.Task[Connection]] = []
