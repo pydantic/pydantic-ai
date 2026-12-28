@@ -756,8 +756,10 @@ class TestQuietCommand:
             )
         return output, recorder
 
-    async def test_output_and_exit_each_end_the_wait(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        # The grace outlasts the test, so a wait that did not end by itself would fail it.
+    async def test_a_wait_reports_late_output_and_the_exit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The grace outlasts the test, so no wait is stopped for the command's exit.
         monkeypatch.setattr('pydantic_ai_harness.shell._persistent._WAIT_GRACE', math.inf)
         workspace = WaitsForOutput(tmp_path, 'ends')
         waited = bounded_until('[ -e waiting ]')
@@ -797,11 +799,19 @@ class TestQuietCommand:
         assert '"exit_code": 0' in output
         assert workspace.ends == []
 
-    @pytest.mark.parametrize(('clears', 'waits'), [('', True), ('xx', False)])
-    async def test_a_log_cleared_and_grown_back_to_its_size_ends_the_wait(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clears: str, waits: bool
+    @pytest.mark.parametrize(
+        ('log', 'exit_code', 'clears', 'waits'),
+        [
+            pytest.param('same', 'null', '', True, id='nothing changed'),
+            pytest.param('same and more', 'null', '', False, id='output'),
+            pytest.param('same', '3', '', False, id='exit'),
+            pytest.param('same', 'null', 'xx', False, id='cleared and grown back to its size'),
+        ],
+    )
+    async def test_a_change_ends_the_wait(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log: str, exit_code: str, clears: str, waits: bool
     ) -> None:
-        """On the job itself: a command cannot make its log end at one exact size as the watcher clears it."""
+        """On the job itself, with one change at a time: a wait that misses one still ends, at its last step."""
         programs = tmp_path / 'bin'
         programs.mkdir()
         (programs / 'sleep').write_text(f'#!/bin/sh\ntouch {shlex.quote(str(tmp_path / "slept"))}\n')
@@ -809,8 +819,8 @@ class TestQuietCommand:
         monkeypatch.setenv('PATH', str(programs), prepend=os.pathsep)
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         job = Job(workspace=workspace, directory=str(tmp_path), pid=1, pgid=None, combined=True)
-        Path(job.output_path).write_text('same', encoding='utf-8')
-        Path(job.status_path).write_text('{"exit_code": null}', encoding='utf-8')
+        Path(job.output_path).write_text(log, encoding='utf-8')
+        Path(job.status_path).write_text(f'{{"exit_code": {exit_code}}}', encoding='utf-8')
         Path(job.clears_path).write_text(clears, encoding='utf-8')
         await job.wait_for_change(job.output_path, len('same'), 0)
         assert (tmp_path / 'slept').exists() == waits
