@@ -51,6 +51,8 @@ _HTML_TAG_ATTRIBUTE_RE = re.compile(
 )
 _WHITESPACE_RUN_RE = re.compile(r'[\t \r\n]+')
 _LINE_WITH_CONTENT_RE = re.compile(r'^(.*)', flags=re.MULTILINE)
+# A `\uXXXX` JSON escape can produce a lone surrogate, which no UTF-8 encoding accepts.
+_LONE_SURROGATE_RE = re.compile('[\ud800-\udfff]')
 # `markdownify`'s stub doesn't declare its per-tag `convert_<tag>` methods, which it looks up by name.
 _upstream_convert_li: Callable[[MarkdownConverter, Tag, str, set[str]], str] = getattr(MarkdownConverter, 'convert_li')
 _upstream_convert_td: Callable[[MarkdownConverter, Tag, str, set[str]], str] = getattr(MarkdownConverter, 'convert_td')
@@ -244,7 +246,12 @@ def _decode_text(response: httpx2.Response) -> str:
 
 
 def _format_json(text: str, max_length: int | None) -> str:
-    """Pretty-print a JSON body in a code block, stopping once the result is longer than `max_length`.
+    r"""Pretty-print a JSON body in a code block, stopping once the result is longer than `max_length`.
+
+    Non-ASCII characters stay literal rather than escaped, so a body of them doesn't expand past
+    `max_length`. A `\uXXXX` escape that decodes to a lone surrogate becomes `U+FFFD`, since no UTF-8
+    encoding accepts one, and it is replaced one code point per code point so the stopping point is
+    unaffected.
 
     A stopped result ends in a value or bracket rather than indentation, so stripping its ends keeps
     it longer than `max_length`, and truncating it gives the same content as truncating the whole
@@ -257,8 +264,8 @@ def _format_json(text: str, max_length: int | None) -> str:
         parsed = json.loads(text)
         content = io.StringIO()
         content.write('```json\n')
-        for chunk in json.JSONEncoder(indent=2).iterencode(parsed):
-            content.write(chunk)
+        for chunk in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(parsed):
+            content.write(_LONE_SURROGATE_RE.sub('\ufffd', chunk))
             if content.tell() > limit and not chunk.endswith((' ', '\n')):
                 return text if max_length is None else content.getvalue()
         content.write('\n```')
