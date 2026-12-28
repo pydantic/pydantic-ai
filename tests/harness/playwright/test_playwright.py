@@ -5365,6 +5365,37 @@ class TestConnectionProxy:
             assert echo.connections == []
         assert (admitted, reply[:2]) == (None, b'\x05\x02')
 
+    async def test_the_launch_proxy_follows_the_policy_setting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With `block_private_addresses=False`, the launch proxy admits a request to a private address."""
+
+        async def private(host: str) -> tuple[str, ...]:
+            return ('10.0.0.1',)
+
+        dialed: list[str] = []
+        real_open_connection = asyncio.open_connection
+
+        async def stubbed(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            if host != '10.0.0.1':
+                return await real_open_connection(host, port)
+            dialed.append(host)
+            reader = asyncio.StreamReader()
+            reader.feed_eof()
+            return reader, Mock(spec=asyncio.StreamWriter)
+
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setattr(egress_module, 'getaddrinfo', private)
+        monkeypatch.setattr(asyncio, 'open_connection', stubbed)
+        policy = EgressPolicy(allowed_domains=['example.com'], block_private_addresses=False)
+        async with PlaywrightBrowserSession(policy=policy) as session:
+            await session.ensure_page()
+            proxy = cm.driver.chromium.proxies[-1]
+            assert proxy is not None and 'server' in proxy
+            port = int(proxy['server'].rsplit(':', 1)[1])
+            _, writer, reply = await socks_connect(port, socks_name('example.com', 80))
+            writer.close()
+            await writer.wait_closed()
+        assert (dialed, reply[:2]) == (['10.0.0.1'], b'\x05\x00')
+
     async def test_the_proxy_dials_what_the_guard_checked_and_closes_with_the_session(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
