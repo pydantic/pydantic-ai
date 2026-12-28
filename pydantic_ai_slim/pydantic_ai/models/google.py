@@ -111,6 +111,11 @@ from ._tool_choice import ResolvedToolChoice, resolve_tool_choice
 from ._transport_errors import transport_error_message
 
 try:
+    from aiohttp import ClientResponse as _AiohttpResponse
+except ImportError:  # pragma: lax no cover
+    _AiohttpResponse = None
+
+try:
     from google.auth.exceptions import (
         RefreshError as GoogleAuthRefreshError,
         TransportError as GoogleAuthTransportError,
@@ -535,6 +540,10 @@ def _map_api_error(
             # Both raise `RuntimeError` for a response that has no request.
             with suppress(RuntimeError):
                 _model_errors.redact_credentials(error, e.response.request.headers)
+        elif _AiohttpResponse is not None and isinstance(e.response, _AiohttpResponse):  # pyright: ignore[reportUnknownMemberType]
+            # What `google.genai` uses for a user's client that has no `httpx` one. It holds the request as sent here.
+            with suppress(AttributeError):
+                _model_errors.redact_credentials(error, e.response.request_info.headers)
         return error
     return ModelAPIError(model_name=model_name, message=str(e))
 

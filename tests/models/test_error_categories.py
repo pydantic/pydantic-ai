@@ -6,7 +6,8 @@ provider SDK, using a mock transport where the SDK has an HTTP one and a stub wh
 Mock transports use `localhost` base URLs, which VCR ignores. Exception: the `invalid_tool_name_hint` unit tests below pin matcher
 negatives and its five-tool cap, which are not responses a provider can be made to return; the four positive wordings are recorded
 live in the provider tests.
-The serialized-error tests and the Google response without a request are built in the test, as no provider sends either.
+The serialized-error tests build their errors, and the tests for a Google response without a request or from `aiohttp`
+patch it into the client, as neither can be recorded.
 """
 
 from __future__ import annotations as _annotations
@@ -61,6 +62,7 @@ from ..conftest import gave_up_on, retrying_client, try_import
 with try_import() as imports_successful:
     import grpc
     import httpx
+    from aiohttp import ClientResponse as AiohttpResponse
     from anthropic import AsyncAnthropic, AsyncAnthropicBedrock
     from botocore.exceptions import (
         BotoCoreError,
@@ -4595,3 +4597,32 @@ async def test_google_error_response_without_a_request(allow_model_requests: Non
         await Agent(model).run('hello')
 
     assert exc_info.value.message == f'status_code: 401, model_name: gemini-2.5-flash, body: {body}'
+
+
+@pytest.mark.parametrize(
+    'request_headers',
+    [pytest.param({'X-Goog-Api-Key': _API_KEY}, id='with-request-info'), pytest.param(None, id='without-request-info')],
+)
+async def test_google_aiohttp_error_response(
+    allow_model_requests: None, mocker: MockerFixture, request_headers: dict[str, str] | None
+):
+    """`google.genai` answers with an `aiohttp` response for a user's client that has no `httpx` one."""
+    model = _keyed_google(_mock_client(_echo_error))
+    assert isinstance(model, GoogleModel)
+    response = mocker.MagicMock(spec=AiohttpResponse)
+    response.headers = {}
+    if request_headers is None:
+        del response.request_info
+    else:
+        response.request_info.headers = request_headers
+    body = {'error': {'code': 401, 'message': f'Incorrect API key: {_API_KEY}', 'status': 'UNAUTHENTICATED'}}
+    error = google_errors.ClientError(401, body, response)
+    mocker.patch.object(model.client.aio.models, 'generate_content', side_effect=error)
+
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(model).run('hello')
+
+    shown_key = '[redacted]' if request_headers else _API_KEY
+    assert exc_info.value.message == (
+        f'status_code: 401, model_name: gemini-2.5-flash, body: {body}'.replace(_API_KEY, shown_key)
+    )
