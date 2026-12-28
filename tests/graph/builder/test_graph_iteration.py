@@ -641,6 +641,77 @@ async def test_iter_error_caught_without_override_re_raises_on_continue():
             await run.next()
 
 
+@pytest.mark.parametrize(
+    'failing,caught,error_type',
+    [
+        ('reducer', 'inside', ValueError),
+        ('step', 'inside', ValueError),
+        ('reducer', 'outside', ValueError),
+        ('step', 'inside', KeyboardInterrupt),
+        ('step', 'inside', SystemExit),
+        ('reducer', 'inside', KeyboardInterrupt),
+    ],
+    ids=[
+        'reducer',
+        'step',
+        'reducer-caught-outside',
+        'step-keyboard-interrupt',
+        'step-system-exit',
+        'reducer-keyboard-interrupt',
+    ],
+)
+async def test_iter_exit_cancels_waiting_task_after_run_ending_error(
+    failing: str, caught: str, error_type: type[BaseException]
+):
+    """An error that ends the run must not leave exit waiting on other tasks, wherever the caller catches it."""
+    g = GraphBuilder(input_type=list[int], output_type=int)
+    started = anyio.Event()
+    cancelled = anyio.Event()
+
+    @g.step
+    async def work(ctx: StepContext[None, None, int]) -> int:
+        if ctx.inputs == 0:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                cancelled.set()
+        await started.wait()
+        if failing == 'step':
+            raise error_type('bad item')
+        return ctx.inputs
+
+    def combine(total: int, item: int) -> int:
+        raise error_type('bad item')
+
+    collect = g.join(combine, initial=0)
+    g.add(
+        g.edge_from(g.start_node).map().to(work),
+        g.edge_from(work).to(collect),
+        g.edge_from(collect).to(g.end_node),
+    )
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        if caught == 'outside':
+            with pytest.raises(error_type, match='bad item'):
+                async with g.build().iter(inputs=[0, 1]) as run:
+                    async for _event in run:
+                        pass
+        else:
+            async with g.build().iter(inputs=[0, 1]) as run:
+                with pytest.raises(error_type, match='bad item'):
+                    async for _event in run:
+                        pass
+                if failing == 'step':
+                    # Advancing without `override_next` re-raises the step's error and ends the run.
+                    with pytest.raises(error_type, match='bad item'):
+                        await run.next()
+                # The caller's code after the error still runs alongside the unfinished task.
+                await anyio.lowlevel.checkpoint()
+                assert not cancelled.is_set()
+        assert cancelled.is_set()
+
+
 @pytest.mark.parametrize('yield_first', [False, True], ids=['before-first-yield', 'after-first-yield'])
 @pytest.mark.parametrize('use_next', [False, True], ids=['async-for', 'next'])
 @pytest.mark.parametrize(

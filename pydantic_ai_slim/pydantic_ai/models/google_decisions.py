@@ -238,7 +238,7 @@ def _http_options(client: Client, model_settings: DecisionModelSettings) -> Http
     http_options = _request_http_options(client, model_settings, dict(model_settings.get('extra_headers', {})))
     if (extra_body := model_settings.get('extra_body')) is None:
         return http_options
-    if not _utils.is_str_dict(extra_body):
+    if not _utils.is_body_mapping(extra_body):
         raise UserError(f'`extra_body` must be a dict to send it to the Gemini API; got {extra_body!r}.')
     # The SDK merges `extra_body` into the body by key with `_` removed and case ignored, so `Questions` sets it too.
     if any(key.replace('_', '').lower() == 'questions' for key in extra_body):
@@ -246,7 +246,7 @@ def _http_options(client: Client, model_settings: DecisionModelSettings) -> Http
             '`extra_body` cannot set `questions`: each question goes under an ID of its own, '
             'which its answer is read back by.'
         )
-    http_options['extra_body'] = extra_body
+    http_options['extra_body'] = dict(extra_body)
     return http_options
 
 

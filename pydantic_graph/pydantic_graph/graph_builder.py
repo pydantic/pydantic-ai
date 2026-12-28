@@ -14,6 +14,7 @@ import inspect
 import itertools
 import json
 import re
+import sys
 from collections import defaultdict, deque
 from collections.abc import (
     AsyncGenerator,
@@ -49,7 +50,14 @@ from typing import (
     overload,
 )
 
-from anyio import BrokenResourceError, CancelScope, ClosedResourceError, create_memory_object_stream, create_task_group
+from anyio import (
+    BrokenResourceError,
+    CancelScope,
+    ClosedResourceError,
+    create_memory_object_stream,
+    create_task_group,
+    get_cancelled_exc_class,
+)
 from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from typing_extensions import TypeAliasType, TypeVar
@@ -541,6 +549,9 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
                     self._iterator_instance.iter_stream_sender.close()
                     self._iterator_instance.iter_stream_receiver.close()
                     await self._iterator.aclose()
+                    # `aclose()` does nothing once the iterator has raised, and the task group would wait on its tasks.
+                    if self._iterator_instance.failed:
+                        self._iterator_instance.cancel_remaining_tasks()
 
     @overload
     def _traceparent(self, *, required: Literal[False]) -> str | None: ...
@@ -701,6 +712,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     iter_stream_sender: MemoryObjectSendStream[_GraphTaskResult] = field(init=False)
     iter_stream_receiver: MemoryObjectReceiveStream[_GraphTaskResult] = field(init=False)
     ended: bool = field(default=False, init=False)
+    failed: bool = field(default=False, init=False)
+    """Whether `iter_graph` raised, leaving its tasks for `GraphRun` to cancel when the context exits."""
 
     def __post_init__(self):
         self.cancel_scopes = {}
@@ -730,17 +743,12 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                             # recover via on_node_run_error by sending new tasks.
                             maybe_overridden_result = yield caller_view
                             self._raise_if_echoed(task_result, maybe_overridden_result)
-                        source_fork_run_ids = {fsi.node_run_id for fsi in task_result.source.fork_stack}
-                        # A map task's result may complete its own fork run.
-                        if (
-                            streamed_fork_run_id := self.streaming_fork_runs.get(task_result.source.task_id)
-                        ) is not None:
-                            source_fork_run_ids.add(streamed_fork_run_id)
+                        source_fork_run_ids = self._completable_fork_run_ids(task_result.source)
                         if await self._apply_task_result(task_result, maybe_overridden_result) == 'end':
                             # If we got an end marker, this task is definitely done, and we're ready to
                             # start cleaning everything up
                             await self._finish_task(task_result.source.task_id)
-                            self._cancel_remaining_tasks()
+                            self.cancel_remaining_tasks()
                             return
 
                         # Finalize each join this result completed, and hand its tasks to the caller as their own
@@ -750,7 +758,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                             new_tasks = self._finalize_join(join_id, fork_run_id)
                             maybe_overridden_result = yield new_tasks
                             if isinstance(maybe_overridden_result, EndMarker):
-                                self._cancel_remaining_tasks()
+                                self.cancel_remaining_tasks()
                                 return
                             assert not isinstance(maybe_overridden_result, ErrorMarker)
                             await self._finish_dropped_tasks(new_tasks, maybe_overridden_result)
@@ -758,6 +766,12 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             except GeneratorExit:
                 self.task_group.cancel_scope.cancel()
                 return
+            except BaseException as exc:
+                # The run can't be resumed, but the caller may catch this inside `graph.iter()` and keep running there,
+                # so tasks are only cancelled on exit. This includes non-`Exception` errors such as `SystemExit`, but not
+                # the backend's cancellation, which is left to the scope that raised it.
+                self.failed = not isinstance(exc, get_cancelled_exc_class())
+                raise
 
         raise RuntimeError(  # pragma: lax no cover
             'Graph run completed, but no result was produced. This is either a bug in the graph or a bug in the graph runner.'
@@ -779,6 +793,14 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         """Raise a task's error when the caller sent its `ErrorMarker` back instead of recovering."""
         if task_result.error is not None and isinstance(sent, ErrorMarker):
             raise task_result.error
+
+    def _completable_fork_run_ids(self, source: GraphTask) -> set[NodeRunID]:
+        """The fork runs that a result from `source` may complete."""
+        fork_run_ids = {fsi.node_run_id for fsi in source.fork_stack}
+        # A map task's result may complete its own fork run.
+        if (streamed_fork_run_id := self.streaming_fork_runs.get(source.task_id)) is not None:
+            fork_run_ids.add(streamed_fork_run_id)
+        return fork_run_ids
 
     def _has_pending_work(self) -> bool:
         return bool(self.active_tasks or self.active_reducers)
@@ -839,7 +861,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             if t.task_id not in kept_task_ids:
                 await self._finish_task(t.task_id)
 
-    def _cancel_remaining_tasks(self) -> None:
+    def cancel_remaining_tasks(self) -> None:
         # Cancel each task through its own scope, not the task group's: that scope also covers the caller's code inside
         # `graph.iter()`, which keeps running after the end. A task that has not started yet cancels itself when it does.
         self.ended = True
@@ -1395,6 +1417,11 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         This method can be used as a decorator or called directly to create
         a step node from an async function.
 
+        `add()` infers a step's outgoing edge when every type in its return annotation is a node or `End`,
+        so adding that edge by hand runs the target twice. A callable instance or `functools.partial` has
+        no annotation to read, so it needs an explicit outgoing edge, unless it carries a wrapped function's
+        annotations, as `functools.update_wrapper` gives it.
+
         Args:
             call: The step function to wrap
             node_id: Optional ID for the node
@@ -1629,7 +1656,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 continue
             if infer_missing and self._edges_by_source.get(destination.id):
                 continue
-            type_hints = get_type_hints(destination.call, localns=parent_namespace, include_extras=True)
+            type_hints = self._step_type_hints(destination.call, parent_namespace)
             try:
                 return_hint = type_hints['return']
             except KeyError:
@@ -1642,6 +1669,18 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                         self._add((edge,), parent_namespace, infer_missing=True)
                     else:
                         self.add(edge)
+
+    def _step_type_hints(
+        self, call: StepFunction[StateT, DepsT, Any, Any], parent_namespace: dict[str, object] | None
+    ) -> dict[str, Any]:
+        try:
+            return get_type_hints(call, localns=parent_namespace, include_extras=True)
+        except TypeError:
+            # Before Python 3.14, `get_type_hints` rejects objects without annotations, such as callable instances.
+            # From 3.14 it accepts any object, so a `TypeError` comes from evaluating a hint.
+            if sys.version_info >= (3, 14) or hasattr(call, '__annotations__'):
+                raise
+            return {}
 
     def add_edge(self, source: Source[T], destination: Destination[T], *, label: str | None = None) -> None:
         """Add a simple edge between two nodes.
