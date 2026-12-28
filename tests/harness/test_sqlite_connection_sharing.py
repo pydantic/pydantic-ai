@@ -17,7 +17,6 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
-from types import TracebackType
 from typing import Protocol, TypeVar
 
 import anyio
@@ -56,8 +55,8 @@ class _Connection(sqlite3.Connection):
         if self.hold and not self.held.is_set() and sql.startswith(self.hold_at):
             self.held.set()
             assert self.release.wait(READINESS_WAIT_TIMEOUT)
-        elif self.held.is_set() and not self.release.is_set():
-            self.overlapped = True
+        else:
+            self.overlapped |= self.held.is_set() and not self.release.is_set()
         return super().execute(sql, parameters)
 
 
@@ -90,14 +89,6 @@ class _WatchedLock:
 
     def release(self) -> None:
         self._lock.release()
-
-    def __enter__(self) -> bool:
-        return self.acquire()
-
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        self.release()
 
 
 _Args = TypeVarTuple('_Args')
@@ -183,20 +174,11 @@ class _NoWaitLock:
         self._lock = lock
 
     def acquire(self) -> bool:
-        if not self._lock.acquire(blocking=False):
-            raise AssertionError('the lock is taken')
+        assert self._lock.acquire(blocking=False), 'the lock is taken'
         return True
 
     def release(self) -> None:
         self._lock.release()
-
-    def __enter__(self) -> bool:
-        return self.acquire()
-
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        self.release()
 
 
 async def _wait(event: threading.Event) -> None:
@@ -271,7 +253,8 @@ async def test_a_task_cancelled_mid_call_keeps_its_turn_until_the_call_ends(
     with monkeypatch.context() as patch:
         patch.setattr(anyio.to_thread, 'run_sync', run_sync_and_report)
         first = asyncio.ensure_future(sharing.first('first'))
-        await _wait(connection.held)
+        # Not `_wait`: its own thread would go through the patch and set `thread_finished`.
+        assert await run_sync(connection.held.wait, READINESS_WAIT_TIMEOUT)
     first.cancel()
     await asyncio.wait([first], timeout=0)
     try:
@@ -427,14 +410,6 @@ class _HandoverLock:
         self._lock.release()
         if free:
             self.on_free()
-
-    def __enter__(self) -> bool:
-        return self.acquire()
-
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        self.release()
 
 
 def _inline_histories(connection: sqlite3.Connection) -> None:
