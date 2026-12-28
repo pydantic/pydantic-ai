@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import copyreg
 import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -228,16 +229,15 @@ class ApprovalRequired(Exception):
         return self.__class__, (self.metadata,)
 
 
-def _new_without_init(cls: type[BaseException], *args: object) -> BaseException:
-    # Pickles refer to this function by name, so renaming or moving it breaks loading them.
-    return cls.__new__(cls, *args)
+# Pickles refer to this stdlib function, so any release can load them. Typeshed doesn't declare it.
+_newobj: Callable[..., BaseException] = getattr(copyreg, '__newobj__')
 
 
 def _reduce_without_init(
     self: BaseException,
 ) -> tuple[Callable[..., BaseException], tuple[object, ...], dict[str, object]]:
     """Rebuild an exception without calling `__init__`, whose signature a subclass may have changed."""
-    return _new_without_init, (self.__class__, *self.args), self.__dict__
+    return _newobj, (self.__class__, *self.args), self.__dict__
 
 
 class SkipModelRequest(Exception):
