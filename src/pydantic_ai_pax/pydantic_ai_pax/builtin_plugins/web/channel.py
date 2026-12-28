@@ -52,6 +52,7 @@ from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, LiveSession, TurnOutcom
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
+from pydantic_ai_pax.ui.rendering.tool_output import escape_unprintable
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 
 if TYPE_CHECKING:
@@ -159,7 +160,7 @@ class SessionChannel:
         status = self.session.status
         return StatusInfo(
             model=status.model,
-            activity=(status.sub_agent() or status).agent_activity if self.running else 'ready',
+            activity=escape_unprintable((status.sub_agent() or status).agent_activity) if self.running else 'ready',
             context_tokens=status.context_tokens,
             context_window=status.window,
             cost=None if status.cost is None else str(status.cost),
