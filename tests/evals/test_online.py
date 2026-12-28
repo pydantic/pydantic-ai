@@ -450,7 +450,7 @@ async def test_evaluate_decorator_span_name_from_default_target(
         pytest.param({}, 'double', None, id='unnamed'),
     ],
 )
-async def test_evaluate_decorator_default_span_name_does_not_use_repr(
+async def test_evaluate_decorator_default_span_name_never_calls_repr(
     capfire: CaptureLogfire, name_attributes: dict[str, str], target: str | None, expected_span_name: str | None
 ):
     """A callable's own `__repr__` never names its span, as it can differ between processes or hold arguments.
@@ -460,12 +460,15 @@ async def test_evaluate_decorator_default_span_name_does_not_use_repr(
     Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
     """
     config = OnlineEvalConfig(emit_otel_events=False)
+    repr_calls = 0
 
     class Double:
         def __call__(self, x: int) -> int:
             return x * 2
 
         def __repr__(self) -> str:
+            nonlocal repr_calls
+            repr_calls += 1
             return 'repr_of_callable'
 
     func = Double()
@@ -475,6 +478,7 @@ async def test_evaluate_decorator_default_span_name_does_not_use_repr(
 
     await wait_for_evaluations()
 
+    assert repr_calls == 0
     span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
     assert (expected_span_name or f'Calling {Double.__qualname__}.__call__') in span_names, span_names
     assert not any(repr(func) in name for name in span_names), span_names
