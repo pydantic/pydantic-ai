@@ -98,6 +98,7 @@ from pydantic_ai.durable_exec._base import construction_toolsets
 from pydantic_ai.exceptions import ContentFilterError, ToolRetryError
 from pydantic_ai.messages import AgentStreamEvent, FunctionToolResultEvent, ModelResponseStreamEvent
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, BuiltinToolCallsReturns, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -3752,26 +3753,30 @@ async def test_output_retries_error_says_when_the_model_wrote_tool_calls_as_text
 
 
 @pytest.mark.parametrize(
-    'profile',
+    'profile,fallback',
     [
-        pytest.param(ModelProfile(supports_forced_tool_choice=False), id='no-forcing'),
-        pytest.param(ModelProfile(supports_forced_tool_choice_with_thinking=False), id='no-forcing-while-thinking'),
-        pytest.param(ModelProfile(forced_tool_choice_disables_thinking=True), id='forcing-disables-thinking'),
+        pytest.param(ModelProfile(supports_forced_tool_choice=False), False, id='no-forcing'),
+        pytest.param(
+            ModelProfile(supports_forced_tool_choice_with_thinking=False), False, id='no-forcing-while-thinking'
+        ),
+        pytest.param(ModelProfile(forced_tool_choice_disables_thinking=True), False, id='forcing-disables-thinking'),
+        pytest.param(ModelProfile(supports_forced_tool_choice=False), True, id='fallback-model'),
     ],
 )
 async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_profile_may_stop_forcing(
-    profile: ModelProfile,
+    profile: ModelProfile, fallback: bool
 ):
     """When the profile may keep an output tool's forced choice from being sent, the hint doesn't tell the user to set
     the flag that stops forcing.
 
     `supports_forced_tool_choice=False` always keeps it from being sent. The two thinking flags only do so on a request
-    that thinks, but the hint reads the profile alone, so it leaves the advice out for this request too.
+    that thinks, but the hint reads the profile alone, so it leaves the advice out for this request too. A
+    `FallbackModel` has no profile of its own to read, so the advice is left out there as well.
 
     No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
     """
     model = FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)]), profile=profile)
-    agent = Agent(model, output_type=ToolOutput(int), retries={'output': 1})
+    agent = Agent(FallbackModel(model) if fallback else model, output_type=ToolOutput(int), retries={'output': 1})
 
     with pytest.raises(UnexpectedModelBehavior) as exc_info:
         await agent.run('What is the weather in Paris?')

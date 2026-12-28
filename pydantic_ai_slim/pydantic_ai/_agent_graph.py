@@ -3239,7 +3239,7 @@ def _can_force_tool_choice(model: models.Model) -> bool:
     would turn off, counts as unable to force even on a request that doesn't think. The output retries error then
     leaves out its forced tool choice advice rather than give it for a request that wasn't forced.
 
-    A `FallbackModel` has no single profile, so it counts as able to force.
+    A `FallbackModel` has no single profile to read, so it counts as unable to force.
 
     Only the generic profile flags are read, so a model class with its own forcing gate, such as Bedrock's
     `bedrock_supports_tool_choice`, can count as forcing when it doesn't force.
@@ -3247,7 +3247,7 @@ def _can_force_tool_choice(model: models.Model) -> bool:
     try:
         profile = model.profile
     except NotImplementedError:
-        return True
+        return False
     return (
         profile.get('supports_forced_tool_choice', True)
         and profile.get('supports_forced_tool_choice_with_thinking', True)
