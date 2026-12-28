@@ -6,6 +6,8 @@ GitHub evicts the least recently used caches to stay under the limit, `main`'s a
 
 `ci.yml` gives jobs that install the same environment one cache key, and only the job whose environment holds the
 others' saves it: the first save fixes a key's contents, and an exact hit saves nothing.
+
+Also here, on the same workflow model: shallow `actions/checkout` steps, and nothing else, carry Git's low-speed limit.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ ON_MAIN = "${{ github.ref == 'refs/heads/main' }}"
 class Step(BaseModel):
     uses: str = ''
     options: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
+    env: dict[str, str] = Field(default_factory=dict[str, str])
 
     @property
     def action(self) -> str:
@@ -33,10 +36,12 @@ class Step(BaseModel):
 
 
 class Job(BaseModel):
+    env: dict[str, str] = Field(default_factory=dict[str, str])
     steps: list[Step] = []
 
 
 class Workflow(BaseModel):
+    env: dict[str, str] = Field(default_factory=dict[str, str])
     jobs: dict[str, Job]
 
 
@@ -112,3 +117,46 @@ def test_each_uv_cache_in_ci_has_one_saving_job():
 )
 def test_saves_off_main(options: dict[str, object], saves_off_main: bool):
     assert _saves_off_main(Step.model_validate(options)) is saves_off_main
+
+
+# Git aborts a transfer that stays under the limit, and only `actions/checkout` retries its fetch: a script's own
+# fetch would fail on the first abort (#20478). A full-history fetch (`fetch-depth: 0`) can run slower than the limit for
+# longer than its time and still finish, so it goes without.
+LOW_SPEED = {'GIT_HTTP_LOW_SPEED_LIMIT': '500000', 'GIT_HTTP_LOW_SPEED_TIME': '60'}
+LOW_SPEED_WORKFLOWS = (
+    'actions-lockfile.yml',
+    'after-ci.yml',
+    'ci.yml',
+    'live-service-images-daily.yml',
+    'pax-web.yml',
+    'pr-review-checks.yml',
+    'pr-review-gates.yml',
+)
+
+
+def _low_speed(env: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in env.items() if key in LOW_SPEED}
+
+
+def _shallow_checkout(step: Step) -> bool:
+    # `actions/checkout` fetches one commit unless `fetch-depth` says otherwise.
+    return step.action == 'actions/checkout' and step.options.get('fetch-depth', '1') != '0'
+
+
+@pytest.mark.parametrize('name', LOW_SPEED_WORKFLOWS)
+def test_shallow_checkouts_abort_a_stalled_fetch(name: str):
+    workflow = Workflow.model_validate(_load(GITHUB / 'workflows' / name))
+    steps = [step for job in workflow.jobs.values() for step in job.steps]
+    assert any(step.action == 'actions/checkout' for step in steps)
+    assert all(_low_speed(step.env) == LOW_SPEED for step in steps if _shallow_checkout(step))
+
+
+def test_nothing_else_sets_the_low_speed_limit():
+    for path in sorted((GITHUB / 'workflows').glob('*.yml')):
+        workflow = Workflow.model_validate(_load(path))
+        assert not _low_speed(workflow.env), path.name
+        for name, job in workflow.jobs.items():
+            assert not _low_speed(job.env), (path.name, name)
+            for step in job.steps:
+                if not _shallow_checkout(step) or path.name not in LOW_SPEED_WORKFLOWS:
+                    assert not _low_speed(step.env), (path.name, name, step.uses)

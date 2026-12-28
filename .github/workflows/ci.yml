@@ -56,6 +56,11 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Git aborts a fetch under 500,000 bytes per second for 60 seconds, and `actions/checkout` then retries
+        # it (https://github.com/pydantic/pydantic-ai/issues/20478). Only shallow checkouts set this.
+        env: &checkout-env
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           persist-credentials: false
       - name: Select tool cache key
@@ -340,6 +345,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -525,6 +531,7 @@ jobs:
       pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -734,6 +741,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
           # The base is `HEAD^1`: on a pull request, the base branch tip its merge commit was made on;
@@ -764,6 +772,7 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -787,6 +796,7 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -843,6 +853,7 @@ jobs:
       BLOCKBUSTER_ENABLED: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -891,6 +902,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1004,6 +1016,7 @@ jobs:
       CLAI2_ALL_EXTRAS: ${{ matrix.clai2_only == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1119,6 +1132,7 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
@@ -1306,6 +1320,7 @@ jobs:
       PGTASK_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1632,6 +1647,7 @@ jobs:
       TEMPORAL_DEBUG: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1854,6 +1870,7 @@ jobs:
       BLOCKBUSTER_ENABLED: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1930,6 +1947,7 @@ jobs:
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2065,6 +2083,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2111,6 +2130,7 @@ jobs:
       FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2165,6 +2185,7 @@ jobs:
       COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.harness-browser-use
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2256,6 +2277,7 @@ jobs:
       GIT_CONFIG_VALUE_0: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2299,6 +2321,7 @@ jobs:
       GIT_CONFIG_VALUE_0: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2392,6 +2415,7 @@ jobs:
       TEMPORAL_DEBUG: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2662,6 +2686,7 @@ jobs:
       LOCALSTACK_IMAGE: localstack/localstack
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2714,6 +2739,7 @@ jobs:
       MONGODB_TEST_URL: mongodb://127.0.0.1:27017
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2753,6 +2779,7 @@ jobs:
       POSTGRES_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2791,6 +2818,7 @@ jobs:
       REDIS_CLUSTER_TEST_URL: redis://127.0.0.1:6380
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2836,6 +2864,7 @@ jobs:
       AZURE_DURABLE_TASK_TEST_TASKHUB: default
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2862,6 +2891,7 @@ jobs:
       SANDBOXD_BIN: ${{ github.workspace }}/.bin/sandboxd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2901,6 +2931,7 @@ jobs:
       BWRAP_REQUIRE_LIVE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2946,6 +2977,7 @@ jobs:
       }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -3343,6 +3375,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -3446,6 +3479,7 @@ jobs:
     steps:
       # Consumers compile the definition from the default branch, which may have moved past the tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
