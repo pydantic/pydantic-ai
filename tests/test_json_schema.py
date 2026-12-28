@@ -2295,7 +2295,10 @@ def test_inline_defs_percent_ref_left_in_place_never_binds_to_the_root(monkeypat
 async def test_openrouter_recursive_ref_that_stays(
     allow_model_requests: None, request_capture: RequestCapture, schema: JsonSchema, expected: JsonSchema
 ) -> None:
-    """A tool schema's `$ref` that stays is sent as written, beside a definition under that spelling.
+    """A tool schema's `$ref` that stays is sent as written, and never binds to the root.
+
+    A recursive definition stays under the `$ref`'s spelling. A definition the walk drops leaves the `$ref` naming
+    nothing.
 
     Not a VCR test: the claim is about the outbound body.
     """
