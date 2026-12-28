@@ -437,6 +437,42 @@ class TestPersonalData:
         """Fixed 4-4-4-4 and 4-6-5 groups let a 13, 14 or 19-digit card through untouched."""
         assert redact_personal_data(f'card {number} on file').replacement == 'card [redacted:credit_card] on file'
 
+    @pytest.mark.parametrize(
+        ('text', 'expected'),
+        [
+            pytest.param(
+                'qty 2 4111 1111 1111 1111 12/28', 'qty 2 [redacted:credit_card] 12/28', id='digits-on-both-sides'
+            ),
+            pytest.param('card 4111-1111-1111-1111-123', 'card [redacted:credit_card]-123', id='dashes'),
+            pytest.param(
+                'card 4111 1111 1111 1111 12 5555 5555 5555 4444',
+                'card [redacted:credit_card] 12 [redacted:credit_card]',
+                id='two-cards',
+            ),
+            pytest.param('pay BE68 5390 0754 7034 for rent', 'pay [redacted:iban] for rent', id='iban-before-a-word'),
+            pytest.param(
+                'pay BE68 5390 0754 7034 AT61 1904 3002 3457 3201',
+                'pay [redacted:iban] [redacted:iban]',
+                id='two-ibans',
+            ),
+            pytest.param('7 BE68 5390 0754 7034 42', '7 [redacted:iban]', id='overlapping-card-digits'),
+        ],
+    )
+    def test_a_number_beside_other_text_is_redacted(self, text: str, expected: str):
+        """A digit group or a word beside the number widens the greedy match past what passes the check."""
+        assert redact_personal_data(text).replacement == expected
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('2001 2002 2003 2004 2005 2006 2007', id='years'),
+            pytest.param('192 27 75 53 173 58 186 108 23 198', id='short-numbers'),
+        ],
+    )
+    def test_a_list_of_numbers_is_not_searched_piece_by_piece(self, text: str):
+        """Pieces of a match must look like printed card groups, which these lists do not."""
+        assert redact_personal_data(text).action == 'allow'
+
     def test_luhn_discards_a_digit_run_that_is_not_a_card(self):
         """It discards most of them. A run that satisfies the checksum by chance is still redacted."""
         assert redact_personal_data('revenue for 2021 2022 2023 2024 was flat').action == 'allow'

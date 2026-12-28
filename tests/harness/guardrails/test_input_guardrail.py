@@ -75,7 +75,7 @@ from pydantic_ai_harness.guardrails._capability import (
     _find_prompt_part,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails._shared import takes_ctx
-from pydantic_ai_harness.guardrails.detectors import redact_personal_data, redact_secrets
+from pydantic_ai_harness.guardrails.detectors import redact_secrets
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTask,
@@ -1390,33 +1390,6 @@ class TestInputGuardrailRedaction:
         part = result.all_messages()[0].parts[0]
         assert isinstance(part, UserPromptPart)
         assert part.content == f'my key is {_SECRET}'
-
-    async def test_input_guardrail_redacts_card_number_followed_by_date(self):
-        """A date after the card number widens the greedy match, and the number is still redacted."""
-        seen, model = _request_prompts_model()
-        agent = Agent(model, capabilities=[InputGuardrail(guard=redact_personal_data)])
-
-        await agent.run('my card is 4111 1111 1111 1111 12/28')
-
-        assert seen == [['my card is [redacted:credit_card] 12/28']]
-
-    async def test_input_guardrail_redacts_iban_followed_by_word(self):
-        """A word after the IBAN widens the greedy match, and the IBAN is still redacted."""
-        seen, model = _request_prompts_model()
-        agent = Agent(model, capabilities=[InputGuardrail(guard=redact_personal_data)])
-
-        await agent.run('pay BE68 5390 0754 7034 for rent')
-
-        assert seen == [['pay [redacted:iban] for rent']]
-
-    async def test_input_guardrail_redacts_card_number_after_a_leading_date(self):
-        """A date before the card number widens the greedy match too, and the date is kept."""
-        seen, model = _request_prompts_model()
-        agent = Agent(model, capabilities=[InputGuardrail(guard=redact_personal_data)])
-
-        await agent.run('my card expires 12/28 4111 1111 1111 1111')
-
-        assert seen == [['my card expires 12/28 [redacted:credit_card]']]
 
 
 class TestInputGuardrailSequential:

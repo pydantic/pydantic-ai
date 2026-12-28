@@ -31,6 +31,7 @@ for narrowing the defaults.
 from __future__ import annotations
 
 import re
+import string
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
@@ -217,6 +218,10 @@ def _luhn(digits: str) -> bool:
     return len(values) >= 12 and total % 10 == 0
 
 
+_LETTER_VALUES = str.maketrans({letter: str(value) for value, letter in enumerate(string.ascii_uppercase, 10)})
+"""The digits ISO 7064 reads each letter as, from A as 10."""
+
+
 def _iban_mod97(candidate: str) -> bool:
     """Whether a candidate satisfies the ISO 7064 mod-97 check every IBAN carries.
 
@@ -229,7 +234,7 @@ def _iban_mod97(candidate: str) -> bool:
     if not 15 <= len(compact) <= 34:
         return False
     rotated = compact[4:] + compact[:4]
-    return int(''.join(str(int(character, 36)) for character in rotated)) % 97 == 1
+    return int(rotated.translate(_LETTER_VALUES)) % 97 == 1
 
 
 _VALIDATORS: Mapping[str, Callable[[str], bool]] = {'credit_card': _luhn, 'iban': _iban_mod97}
@@ -293,29 +298,50 @@ def _require_text(value: object) -> str:
     return value
 
 
-_GAP_CHARS = ' -'
-"""Characters a pattern may allow between the printed parts of one value."""
+_EXTRA_PIECE_SHAPES: Mapping[Callable[[str], bool], re.Pattern[str]] = {
+    # Printed card groups have at least four digits, except the last, so this keeps lists of short
+    # numbers intact. The cited table lists no card network under 20 or 21, so a run of years is not read as a card:
+    # <https://en.wikipedia.org/w/index.php?title=Payment_card_number&oldid=1388918296>.
+    _luhn: re.compile(r'(?!2[01])(?:\d{4,}[ -])*\d+'),
+}
+"""The shape, by validator, that a piece of a match must also have. A validator absent here accepts any."""
 
 
-def _recovered_span(candidate: str, pattern: re.Pattern[str], valid: Callable[[str], bool]) -> tuple[int, int] | None:
-    """The span of `candidate` holding the value a greedy match widened past, if there is one.
-
-    A digit group or a word beside a card number or IBAN widens what the pattern matches,
-    and the validator then rejects a candidate that does hold a real value, as a date after
-    a card number does. Cut the candidate where its parts meet and keep the longest piece
-    that still matches and validates, trying the piece at the start first. Only a pattern
-    with a validator recovers, and only inside the one match that failed.
-    """
-    cuts = [index for index, character in enumerate(candidate) if character in _GAP_CHARS]
-    for cut in reversed(cuts):
-        piece = candidate[:cut]
-        if piece and pattern.fullmatch(piece) and valid(piece):
-            return 0, cut
-    for cut in cuts:
-        piece = candidate[cut + 1 :]
-        if piece and pattern.fullmatch(piece) and valid(piece):
-            return cut + 1, len(candidate)
+def _longest_valid_end(
+    source: str, start: int, end: int, pattern: re.Pattern[str], valid: Callable[[str], bool]
+) -> int | None:
+    """Where the longest piece of `source[start:end]` that matches and passes ends, cutting at spaces and dashes."""
+    while end > start:
+        if pattern.fullmatch(source, start, end) and valid(source[start:end]):
+            return end
+        end = max(source.rfind(' ', start, end), source.rfind('-', start, end))
     return None
+
+
+def _validated_spans(source: str, pattern: re.Pattern[str], valid: Callable[[str], bool]) -> list[tuple[int, int]]:
+    """The spans of values that pass `valid`, including those a greedy match runs past.
+
+    A digit group or a word beside a card number or IBAN widens the match, and the validator rejects
+    it. So the search resumes at every group and keeps the longest piece from there that passes.
+    Resuming after a passing piece instead would skip a second value it overlaps by chance. A whole
+    match that starts after the previous one ends needs only the validator, not the piece shape.
+    """
+    shape = _EXTRA_PIECE_SHAPES.get(valid)
+    spans: list[tuple[int, int]] = []
+    position = previous_end = 0
+    while (match := pattern.search(source, position)) is not None:
+        start, end = match.span()
+        position = start + 1
+        after_previous = start >= previous_end
+        if after_previous:
+            previous_end = end
+        cut = end
+        if shape is not None and not (after_previous and valid(match.group())):
+            shaped = shape.match(source, start, end)
+            cut = shaped.end() if shaped else start
+        if (cut := _longest_valid_end(source, start, cut, pattern, valid)) is not None:
+            spans.append((start, cut))
+    return spans
 
 
 def _spans(
@@ -331,17 +357,9 @@ def _spans(
     folded, fold_map = folding
 
     def found(source: str) -> list[tuple[int, int]]:
-        spans: list[tuple[int, int]] = []
-        for match in pattern.finditer(source):
-            if match.end() <= match.start():
-                continue
-            if valid is None or valid(match.group()):
-                spans.append(match.span())
-                continue
-            recovered = _recovered_span(match.group(), pattern, valid)
-            if recovered is not None:
-                spans.append((match.start() + recovered[0], match.start() + recovered[1]))
-        return spans
+        if valid is None:
+            return [m.span() for m in pattern.finditer(source) if m.end() > m.start()]
+        return _validated_spans(source, pattern, valid)
 
     spans = found(text)
     if folded != text:
