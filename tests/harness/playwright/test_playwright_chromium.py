@@ -294,10 +294,13 @@ async def test_page_script_walks_deeply_nested_shadow_roots(server: _Server, mon
     origin, _ = _urls(server, 307)
     rules = _rules('prefetch', f'http://127.0.0.1:{server.port}/refused')
     # A chain of hosts, each in the open shadow root of the next, added in one step beside a rule in the light DOM.
+    # The deepest root holds an inert rules script, which only a walk that reaches it removes.
     # `setHTMLUnsafe` parses each root: a chain built with `attachShadow` loads far more slowly.
     # 6000 levels: a walk that recurses per root ran out of stack in 30 of 30 loads here, and in none of 10 at 5000.
     page = (
-        "<body><script>let chain = document.createElement('i'); for (let i = 0; i < 6000; i++) { "
+        "<body><script>const start = document.createElement('div'); "
+        "start.setHTMLUnsafe('<script type=speculationrules>{}<\\/script>'); "
+        'const inner = start.firstChild; let chain = inner; for (let i = 0; i < 6000; i++) { '
         "const wrapper = document.createElement('section'); "
         "wrapper.setHTMLUnsafe('<div><template shadowrootmode=open></template></div>'); "
         'const host = wrapper.firstChild; host.shadowRoot.append(chain); chain = host; } '
@@ -307,11 +310,11 @@ async def test_page_script_walks_deeply_nested_shadow_roots(server: _Server, mon
     )
     async with _browser(_POLICIES['allowlist'], monkeypatch) as toolset:
         await toolset.navigate(f'{origin}/page?body={quote(page, safe="")}')
-        built = await toolset.execute_js('document.title')
+        built = await toolset.execute_js('`${document.title} ${inner.isConnected}`')
         # real-wait: Chromium gives no signal that it will not send a request
         await asyncio.sleep(1.5)
 
-    assert 'built' in str(built)
+    assert 'built false' in str(built)
     assert 'GET /refused' not in server.requests
 
 

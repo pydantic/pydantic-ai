@@ -595,10 +595,11 @@ These paths stay outside the policy:
   calling `Element.prototype.attachShadow`. The page observer cannot see into a
   closed root, and it misses an open root that the parser attaches after the
   observer checked its host element, so a `<script type="speculationrules">`
-  there stays active. A launch with `headless=False` turns prefetch and
-  prerender off through a profile preference, which covers both. The default
-  headless launch and a browser reached over `cdp_url` do not get that.
-  Read-back remains blocked by the tool URL re-checks.
+  there stays active. A launch with `headless=False` covers both with a profile
+  preference that turns off network prediction, which covers prefetch, prerender
+  and preconnect, including Chromium's own predicted preconnects to allowed
+  sites. The default headless launch and a browser reached over `cdp_url` do not
+  get that. Read-back remains blocked by the tool URL re-checks.
 - **`103 Early Hints` and `<link rel="preconnect">`.** HTTP/2 `103 Early Hints`
   `Link` preloads and preconnects, and `<link rel="preconnect">` hints, bypass
   DevTools `Fetch` interception.
