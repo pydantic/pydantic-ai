@@ -43,7 +43,7 @@ from pydantic_ai._utils import get_signature, is_async_callable
 
 from . import _online as _online_internal, _task_run
 from ._online import CallbackSink, EvaluationSink, SinkPayload
-from ._utils import UNSET, Unset, logfire_span
+from ._utils import UNSET, Unset, get_unwrapped_task_name, logfire_span
 from .evaluators._run_evaluator import as_evaluator, run_evaluator
 from .evaluators.context import EvaluatorContext
 from .evaluators.evaluator import EvaluationResult, Evaluator, EvaluatorFailure, EvaluatorFunc
@@ -397,6 +397,17 @@ def _default_call_span_name(func: Callable[..., Any]) -> str:
     return f'Calling {qualname}'
 
 
+def _default_target(func: Callable[..., Any]) -> str:
+    """Name the evaluated function: its `__name__`, else a name that is the same in every process."""
+    if hasattr(func, '__name__'):
+        return func.__name__
+    try:
+        return get_unwrapped_task_name(func)
+    except AttributeError:
+        # Callables like `operator.attrgetter(...)` have no `__name__`.
+        return type(func).__name__
+
+
 @contextmanager
 def _open_call_span(
     msg_template: str,
@@ -554,7 +565,8 @@ class OnlineEvalConfig:
                 `OnlineEvaluator` instances.
             target: Name of the thing being evaluated. Written to sinks and emitted
                 OTel events as `gen_ai.evaluation.target`. Defaults to the decorated
-                function's `__name__` when omitted.
+                function's `__name__` when omitted. A callable without one, like a `functools.partial`
+                or an instance with `__call__`, is named after the function or type behind it.
             msg_template: Template for the call span's message. Defaults to
                 `"Calling {module}.{qualname}"` like `@logfire.instrument`.
                 When logfire is installed, `{arg=}`-style placeholders in the
@@ -587,7 +599,7 @@ class OnlineEvalConfig:
         # defaults if users ask for it.
 
         def decorator(func: Callable[_P, _R]) -> Callable[_P, _R]:
-            resolved_target = target if target is not None else func.__name__
+            resolved_target = target if target is not None else _default_target(func)
             sig = get_signature(func)
             resolved_extract_args = _resolve_extract_args(func, sig, extract_args)
             resolved_msg_template = msg_template if msg_template is not None else _default_call_span_name(func)
@@ -867,7 +879,8 @@ def evaluate(
             `OnlineEvaluator` instances.
         target: Name of the thing being evaluated. Written to sinks and emitted
             OTel events as `gen_ai.evaluation.target`. Defaults to the decorated
-            function's `__name__` when omitted.
+            function's `__name__` when omitted. A callable without one, like a `functools.partial`
+            or an instance with `__call__`, is named after the function or type behind it.
         msg_template: Template for the call span's message. Defaults to
             `"Calling {module}.{qualname}"` like `@logfire.instrument`.
         span_name: Override for the call span's name. Defaults to `msg_template`.
