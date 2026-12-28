@@ -6,6 +6,7 @@ the user, then sends only the commits that clone lacks, in a Git bundle; any oth
 checkout travels whole. It then rebuilds the same branch and files in the sandbox.
 """
 
+import os
 import re
 import shlex
 import subprocess
@@ -18,7 +19,7 @@ from typing import Protocol
 from anyio import to_thread
 
 from pydantic_ai.workspaces import SupportsCommands, Workspace, WorkspaceBackend
-from pydantic_ai_pax.runtime.git_command import git_command, git_environment
+from pydantic_ai_pax.runtime.git_command import git_command, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 
 _SEED_REFS = 'refs/pax-seed/'
@@ -73,7 +74,7 @@ def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
         capture_output=True,
         text=True,
         encoding='utf-8',
-        env=git_environment() if env is None else env,
+        env=without_api_keys(os.environ) if env is None else env,
         stdin=subprocess.DEVNULL,
         check=False,
     )
@@ -110,7 +111,7 @@ def _work_commit(root: Path, head: str | None) -> str | None:
     """`head`, or a commit on top of it holding every file Git would add, without touching the real index."""
     with tempfile.TemporaryDirectory() as scratch:
         env = {
-            **git_environment(),
+            **without_api_keys(os.environ),
             'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
             'GIT_AUTHOR_NAME': 'pax',
             'GIT_AUTHOR_EMAIL': 'pax@localhost',
@@ -156,7 +157,7 @@ def _present(root: Path, commits: list[str]) -> list[str]:
         capture_output=True,
         text=True,
         encoding='utf-8',
-        env=git_environment(),
+        env=without_api_keys(os.environ),
         check=True,
     )
     return [line.split()[0] for line in result.stdout.splitlines() if line.endswith(' commit')]

@@ -394,21 +394,30 @@ async def test_gh_never_sees_api_keys(repo: Path, gh_state: Path, monkeypatch: p
 SENSOR_KEYS = ('OPENAI_API_KEY', 'PYDANTIC_AI_GATEWAY_API_KEY')
 """The fake provider keys the sensors watch for, by name only; never their values."""
 
+GIT_VARS = ('GIT_TERMINAL_PROMPT', 'GIT_OPTIONAL_LOCKS')
+"""The variables that stop Git from prompting or taking optional locks, which the sensors also watch for."""
+
 
 def _sensor(log: Path, label: str, tail: str) -> str:
-    seen = 's=""; for n in ' + ' '.join(SENSOR_KEYS) + '; do eval v=\\${$n+set}; [ "$v" = set ] && s="$s$n,"; done; '
+    seen = (
+        's=""; for n in '
+        + ' '.join((*SENSOR_KEYS, *GIT_VARS))
+        + '; do eval v=\\${$n+set}; [ "$v" = set ] && s="$s$n,"; done; '
+    )
     return f'#!/bin/sh\n{seen}echo "{label} :: $s" >> "{log}"\n{tail}\n'
 
 
 @pytest.fixture
 def sensor_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
-    """A repo whose hooks and clean filter log the key names they saw, behind sensor `git` and `gh` on `PATH`.
+    """A repo whose hooks and clean filter log the watched names they saw, behind sensor `git` and `gh` on `PATH`.
 
-    Returns the repo, the sensor log, and the folder holding the sensor hooks. Only key names are logged,
+    Returns the repo, the sensor log, and the folder holding the sensor hooks. Only variable names are logged,
     never values, and the fake keys are exported only after the repo is built.
     """
     real_git = shutil.which('git')
     assert real_git is not None
+    for name in GIT_VARS:
+        monkeypatch.delenv(name, raising=False)
     config = tmp_path / 'gitconfig'
     config.write_text('')
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config))
@@ -462,11 +471,14 @@ def _sensor_lines(log: Path) -> list[str]:
     return log.read_text(encoding='utf-8').splitlines() if log.exists() else []
 
 
-def _assert_no_sensor_keys(log: Path, label: str) -> None:
+def _assert_only_keys_withheld(log: Path, label: str, *, git_vars: tuple[str, ...] = ()) -> None:
+    """No line saw a fake key, and of `GIT_VARS` the lines saw exactly `git_vars`, those the route already set."""
     lines = _sensor_lines(log)
     assert any(line.startswith(label) for line in lines), lines
     for key in SENSOR_KEYS:
         assert not any(key in line for line in lines), lines
+    for name in GIT_VARS:
+        assert any(name in line for line in lines) == (name in git_vars), lines
 
 
 async def test_worktree_and_clone_hooks_never_see_api_keys(
@@ -474,11 +486,11 @@ async def test_worktree_and_clone_hooks_never_see_api_keys(
 ) -> None:
     repo, log, hooks_dir = sensor_repo
     await anyio.to_thread.run_sync(partial(worktrees.new_worktree, repo=repo, branch='feat-sensor', base=''))
-    _assert_no_sensor_keys(log, 'hook post-checkout')
+    _assert_only_keys_withheld(log, 'hook post-checkout')
     log.write_text('')
     monkeypatch.chdir(repo)
     await anyio.to_thread.run_sync(partial(worktrees.open_worktree, name='wt-sensor'))
-    _assert_no_sensor_keys(log, 'hook post-checkout')
+    _assert_only_keys_withheld(log, 'hook post-checkout')
     log.write_text('')
     monkeypatch.setenv('GIT_CONFIG_COUNT', '1')
     monkeypatch.setenv('GIT_CONFIG_KEY_0', 'core.hooksPath')
@@ -487,20 +499,21 @@ async def test_worktree_and_clone_hooks_never_see_api_keys(
     destination.mkdir()
     returncode, _ = await clone_repository(str(repo), destination)
     assert returncode == 0
-    _assert_no_sensor_keys(log, 'hook post-checkout')
+    _assert_only_keys_withheld(log, 'hook post-checkout', git_vars=('GIT_TERMINAL_PROMPT',))
     log.write_text('')
     await anyio.to_thread.run_sync(partial(worktrees.clone_or_fetch, url=str(repo), path=repo.parent / 'clone-fetch'))
-    _assert_no_sensor_keys(log, 'git')
+    _assert_only_keys_withheld(log, 'git')
 
 
 async def test_diff_and_sandbox_seed_filters_never_see_api_keys(sensor_repo: tuple[Path, Path, Path]) -> None:
     repo, log, _ = sensor_repo
     (repo / 'a.txt').write_text('two\n')
     await session_changes([], repo, scope='uncommitted')
-    _assert_no_sensor_keys(log, 'filter-sensor')
+    # The diff runs `git --no-optional-locks`, which Git passes on to filters as the variable.
+    _assert_only_keys_withheld(log, 'filter-sensor', git_vars=('GIT_OPTIONAL_LOCKS',))
     log.write_text('')
     await anyio.to_thread.run_sync(seed_snapshot, repo)
-    _assert_no_sensor_keys(log, 'filter-sensor')
+    _assert_only_keys_withheld(log, 'filter-sensor')
 
 
 class _SandboxHolding(LocalWorkspaceBackend):
@@ -527,7 +540,7 @@ async def test_sandbox_seed_commit_check_never_sees_api_keys(sensor_repo: tuple[
     assert taken.work is not None
     log.write_text('')
     await seed(_SandboxHolding(repo.parent, commit=taken.work), taken)
-    _assert_no_sensor_keys(log, 'git')
+    _assert_only_keys_withheld(log, 'git')
 
 
 async def test_bare_git_and_gh_reads_never_see_api_keys(
@@ -546,11 +559,8 @@ async def test_bare_git_and_gh_reads_never_see_api_keys(
     login = await anyio.to_thread.run_sync(partial(gh_cli.start_login, 'github.com', stopping=lambda: False))
     assert login is not None and not isinstance(login, str)
     await anyio.to_thread.run_sync(login.cancel)
-    lines = _sensor_lines(log)
-    assert any(line.startswith('git') for line in lines), lines
-    assert any(line.startswith('gh') for line in lines), lines
-    for key in SENSOR_KEYS:
-        assert not any(key in line for line in lines), lines
+    _assert_only_keys_withheld(log, 'git')
+    _assert_only_keys_withheld(log, 'gh')
 
 
 async def test_push_confirms_the_default_branch_and_sets_the_upstream(repo: Path) -> None:

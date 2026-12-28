@@ -1,6 +1,7 @@
 """A plugin-owned session root, shared by UI events and agent instrumentation."""
 
 import asyncio
+import os
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, get_current
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, WrapRunHandler
 from pydantic_ai_pax.plugins import SessionEndReason
-from pydantic_ai_pax.runtime.git_command import git_environment
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.telemetry import SCOPE, parent_span
 
@@ -249,7 +250,7 @@ async def git_email(*, cwd: Path) -> str | None:
         try:
             git = await to_thread.run_sync(git_executable, abandon_on_cancel=True)
             result = await run_process(
-                [git, 'config', '--get', 'user.email'], cwd=cwd, env=git_environment(), check=False
+                [git, 'config', '--get', 'user.email'], cwd=cwd, env=without_api_keys(os.environ), check=False
             )
         except OSError:
             return None

@@ -682,7 +682,6 @@ async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailabl
     deadline = anyio.CancelScope()
 
     async def run_process(command: list[str], *, cwd: Path, check: bool, env: dict[str, str]) -> None:
-        assert env['GIT_TERMINAL_PROMPT'] == '0'
         if unavailable == 'missing':
             raise FileNotFoundError('git')
         deadline.cancel()  # The time limit passes while Git runs.
