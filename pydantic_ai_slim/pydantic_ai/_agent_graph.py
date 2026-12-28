@@ -6655,7 +6655,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         )
         sent, _ = _keep_capability_loads(run_context, view.view, view.sent(result.messages, kept_from), kept_from)
         holder = next(message for message in result.messages if result.part in message.parts)
-        _keep_workspace_ref(holder, ctx.deps.workspace_ref)
+        _keep_workspace_ref(holder, history)
         if isinstance(holder, _messages.ModelResponse) and all(
             isinstance(part, _messages.CompactionPart) for part in holder.parts
         ):
@@ -7376,10 +7376,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     __repr__ = dataclasses_no_defaults_repr
 
 
-def _keep_workspace_ref(holder: _messages.ModelMessage, workspace_ref: WorkspaceRef | None) -> None:
+def _keep_workspace_ref(holder: _messages.ModelMessage, history: Sequence[_messages.ModelMessage]) -> None:
     # The compaction stands in for the responses it replaces.
     if isinstance(holder, _messages.ModelResponse) and holder.workspace_ref is None:
-        holder.workspace_ref = workspace_ref
+        holder.workspace_ref = next(
+            (m.workspace_ref for m in reversed(history) if isinstance(m, _messages.ModelResponse)), None
+        )
 
 
 @dataclasses.dataclass
