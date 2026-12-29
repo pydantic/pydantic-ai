@@ -822,7 +822,6 @@ async def test_mcp_client_example_url_elicitation(
     tmp_path: Path,
     env: TestEnv,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ):
     """The `elicitation_handler` in `docs/mcp/client.md` shows a URL and accepts it only with consent.
 
@@ -831,12 +830,19 @@ async def test_mcp_client_example_url_elicitation(
     handle_elicitation, params_adapter = _mcp_client_example_elicitation_handler(tmp_path, env)
 
     url = 'https://example.com/authorize?state=42'
+    shown: list[str] = []
     shown_before_asking: list[str] = []
 
+    def record(line: str) -> None:
+        shown.append(line)
+
     def answer_prompt(prompt: str) -> str:
-        shown_before_asking.append(capsys.readouterr().out)
+        shown_before_asking.extend(shown)
         return answer
 
+    # Not `capsys`: this is the first import of `mcp.client.stdio` in a test process, which keeps the `sys.stderr` of
+    # that moment as its subprocess `errlog`, and `capsys` swaps in a stream without a file descriptor.
+    monkeypatch.setattr('builtins.print', record)
     monkeypatch.setattr('builtins.input', answer_prompt)
     params = params_adapter.validate_python(
         {'mode': 'url', 'message': 'Authorize the booking', 'url': url, 'elicitationId': '42'}
@@ -845,7 +851,7 @@ async def test_mcp_client_example_url_elicitation(
 
     assert result.action == action
     assert result.content is None
-    assert shown_before_asking == [f'\nAuthorize the booking\n{url}\n']
+    assert shown_before_asking == ['\nAuthorize the booking', url]
 
 
 async def test_mcp_client_example_form_without_fields(tmp_path: Path, env: TestEnv, monkeypatch: pytest.MonkeyPatch):
