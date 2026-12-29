@@ -1419,9 +1419,8 @@ async def test_dbos_concurrent_compact_context_refuses_a_small_history(dbos: DBO
 def _lone_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returns = _returns(messages)
     # Compacting keeps only the latest response and its returns, so the next call's ID tells how far the run is.
-    for call_id, next_id in (('third', None), ('second', 'third'), ('first', 'second'), (None, 'first')):
-        if call_id is None or call_id in returns:
-            break
+    steps = (('third', None), ('second', 'third'), ('first', 'second'))
+    next_id = next((following for call_id, following in steps if call_id in returns), 'first')
     compact_returns.append(returns)
     if next_id is None:
         return ModelResponse(parts=[TextPart('done')])
