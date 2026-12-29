@@ -1205,7 +1205,13 @@ async def test_indexed_stores_are_garbage_collected(tmp_path: Path) -> None:
         pg_ref = weakref.ref(pg_store)
         del pg_source, pg_store
 
+        # `anyio.WorkerThread.run` deletes its `func`/`args` locals right after waking the event loop,
+        # so wait briefly if the worker thread has not yet finished that cleanup on a busy runner.
         gc.collect()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while sqlite_ref() is not None or pg_ref() is not None:
+                await anyio.sleep(0.005)
+                gc.collect()
         assert sqlite_ref() is None
         assert pg_ref() is None
     finally:
