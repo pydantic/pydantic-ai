@@ -841,7 +841,7 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     assert {caller: len(found) for caller, found in keys.items()} == dict.fromkeys(keys, 1)
     assert len({found[0] for found in keys.values()}) == 1, 'every caller restores the key the warm job saves'
     warm = yaml.safe_load((WORKFLOW.parent / 'ci.yml').read_text(encoding='utf-8'))['jobs']['warm-douwebot-tools']
-    assert warm['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert warm['if'] == "github.event_name == 'schedule'"
 
     manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
     lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())

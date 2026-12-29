@@ -37,11 +37,11 @@ Durations = dict[str, float]
 GhApi = Callable[[str], bytes]
 
 WORKFLOW_FILE = 'ci.yml'
-# How many `main` runs back to look for one that uploaded every shard's durations. Most reuse the merge
-# group's results and upload none; merge-group runs are not read, as they can carry code that never merges.
+# How many `main` runs back to look for one that uploaded every shard's durations. A run on a commit an
+# earlier run tested uploads none; merge-group runs are not read, as they can carry code that never merges.
 MAX_CANDIDATE_RUNS = 100
 # Cap fallback scanning to the 5 newest completed successful contiguous runs: enough to look past a
-# streak of `harness_only` pushes on `main` to find a full-suite baseline during a shard-count change.
+# streak of partial runs on `main` to find a full-suite baseline during a shard-count change.
 MAX_FALLBACK_CANDIDATES = 5
 NEW_TEST_MIN_SECONDS = 1.0
 SLOWDOWN_FACTOR = 2.0
@@ -140,7 +140,7 @@ def _list_run_artifacts(api: GhApi, repo: str, run_id: int) -> list[dict[str, An
 
 
 def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api) -> tuple[int, Durations] | None:
-    """The merged durations of the newest `main` push run created before `before` that uploaded all `shards`.
+    """The merged durations of the newest hourly `main` run created before `before` that uploaded all `shards`.
 
     A run created before this one has either uploaded its artifacts or is still running; requiring all
     `shards` of them skips the latter, so a re-run (which keeps the run's creation time) picks the same
@@ -152,7 +152,7 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
     runs: dict[str, list[dict[str, Any]]] = json.loads(
         api(
             f'repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs'
-            f'?branch=main&event=push&created=%3C{before}&per_page={MAX_CANDIDATE_RUNS}'
+            f'?branch=main&event=schedule&created=%3C{before}&per_page={MAX_CANDIDATE_RUNS}'
         )
     )
     wanted = {f'{prefix}{shard}' for shard in range(1, shards + 1)}

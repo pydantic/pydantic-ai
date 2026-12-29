@@ -24,13 +24,12 @@ from temporalio.workflow import ActivityConfig
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness import ReportToolErrors
-from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
+from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
     pytest.mark.xdist_group(name='harness-temporal-report-tool-errors'),
-    skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]
 

@@ -1,8 +1,8 @@
 """Report whether Pyright got much slower on `main`.
 
-CI type-checks a `main` push that changes a file Pyright checks, in the `Type-check with Pyright` step of its
+CI's hourly run type-checks each new head of `main`, in the `Type-check with Pyright` step of its
 `quality checks` job, and no run fails on how long that step took: one shared runner can take twice as long as
-another on the same commit. This compares the step's median duration over the newest `WINDOW` `main` push runs
+another on the same commit. This compares the step's median duration over the newest `WINDOW` hourly `main` runs
 that ran it with its median over the `WINDOW` runs before those, and reports a slowdown when the newer median is at
 least `SLOWDOWN_FACTOR` times the older one.
 
@@ -39,7 +39,7 @@ STEP_NAME = 'Type-check with Pyright'
 WINDOW = 20
 SLOWDOWN_FACTOR = 1.5
 FRESH_FOR = timedelta(minutes=90)
-# A push that changes no file Pyright checks skips the step, so this many `main` runs are listed to find
+# A run on a commit an earlier run tested skips the step, so this many `main` runs are listed to find
 # `2 * WINDOW` that ran it.
 RUNS_LISTED = 100
 
@@ -63,7 +63,7 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
         for line in api(
             [
                 f'repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs'
-                f'?branch=main&event=push&status=completed&per_page={RUNS_LISTED}',
+                f'?branch=main&event=schedule&status=completed&per_page={RUNS_LISTED}',
                 '--jq',
                 '.workflow_runs[] | [.id, .updated_at] | @tsv',
             ]

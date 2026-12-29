@@ -4,7 +4,6 @@ import asyncio
 import io
 import json
 import re
-import sys
 import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
@@ -203,16 +202,6 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
-
-# The 3.14 durable-exec CI leg takes this skip; every other leg falls through. `lax` rather than
-# plain because which of the two arms a run measures depends on its Python version.
-if sys.version_info >= (3, 14):  # pragma: lax no cover
-    pytest.skip(
-        'temporalio sandbox is incompatible with Python 3.14: '
-        'sandbox module state accumulates across validation cycles causing import failures after ~22 workflows '
-        '(remove when https://github.com/temporalio/sdk-python/issues/1326 closes)',
-        allow_module_level=True,
-    )
 
 try:
     import logfire

@@ -23,9 +23,9 @@ REPO = 'pydantic/pydantic-ai'
 PREFIX = 'test-durations-3.12-all-extras-'
 CREATED_AT = '2026-10-09T12:00:00Z'
 CURRENT_RUN_PATH = f'repos/{REPO}/actions/runs/999'
-HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=100'
+HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=schedule&created=%3C{CREATED_AT}&per_page=100'
 BASELINES: list[tuple[str, int]] = [
-    ('3.11-all-extras', 14),
+    ('3.11-all-extras', 7),
     ('3.11-lowest-versions', 6),
     ('3.12-all-extras', 7),
     ('3.12-lowest-versions', 6),
@@ -34,9 +34,8 @@ BASELINES: list[tuple[str, int]] = [
     ('3.14-all-extras', 8),
     ('3.14-lowest-versions', 6),
     ('3.15-all-extras', 6),
-    ('3.11-durable-exec-locked', 2),
-    ('3.12-durable-exec-locked', 2),
-    ('3.12-durable-exec-lowest', 2),
+    ('3.14-durable-exec-locked', 2),
+    ('3.14-durable-exec-lowest', 2),
 ]
 
 
@@ -349,7 +348,7 @@ def test_baseline_workflow_invocation_and_dependencies(
     assert '&& steps.key.outputs.prefix ||' in restore['with']['restore-keys']
     assert steps['fetch']['if'] == "steps.restore.outputs.cache-matched-key == ''"
     assert save['if'] == (
-        "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' "
+        "github.event_name == 'schedule' && github.run_attempt == '1' "
         "&& steps.fetch.outputs.errors == '0'"
     )
 
@@ -378,7 +377,7 @@ def test_fetch_merges_shards_of_newest_complete_main_run():
     )
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) == (200, {'a': 1.0, 'b': 2.0})
     assert api.paths[0] == (
-        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=100'
+        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=schedule&created=%3C2026-10-09T12:00:00Z&per_page=100'
     )
 
 
@@ -388,7 +387,7 @@ def test_fetch_without_a_complete_run():
 
 
 def test_fetch_paginates_run_artifacts_past_100():
-    # A full `main` push run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
+    # A full hourly `main` run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
     page1_noise = [_artifact(i, f'coverage-other-{i}') for i in range(1, 101)]
     page2_wanted = [_artifact(101, f'{PREFIX}1'), _artifact(102, f'{PREFIX}2')]
     api = FakeApi(

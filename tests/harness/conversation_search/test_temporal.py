@@ -24,13 +24,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import ConversationSearch, ToolBudgets
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
-from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
+from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
     pytest.mark.xdist_group(name='harness-temporal-conversation-search'),
-    skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]
 

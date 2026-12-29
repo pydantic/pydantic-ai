@@ -10,7 +10,6 @@ re-imports the scenario module and can construct a backend, but only an activity
 from __future__ import annotations
 
 import json
-import sys
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
@@ -66,15 +65,6 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
-
-# The 3.14 durable-exec CI leg takes this skip; every other leg falls through.
-if sys.version_info >= (3, 14):  # pragma: lax no cover
-    pytest.skip(
-        'temporalio sandbox is incompatible with Python 3.14: '
-        'sandbox module state accumulates across validation cycles causing import failures after ~22 workflows '
-        '(remove when https://github.com/temporalio/sdk-python/issues/1326 closes)',
-        allow_module_level=True,
-    )
 
 try:
     import logfire  # pyright: ignore[reportUnusedImport]  # noqa: F401

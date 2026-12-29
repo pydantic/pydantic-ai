@@ -6,7 +6,6 @@ data converter, which a provider recording could not show.
 
 from __future__ import annotations
 
-import sys
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
@@ -32,14 +31,6 @@ try:
     from pydantic_ai.durable_exec.temporal import AgentPlugin, TemporalDurability
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
-
-# The 3.14 durable-exec CI leg takes this skip; every other leg falls through.
-if sys.version_info >= (3, 14):  # pragma: lax no cover
-    pytest.skip(
-        'temporalio sandbox is incompatible with Python 3.14 '
-        '(remove when https://github.com/temporalio/sdk-python/issues/1326 closes)',
-        allow_module_level=True,
-    )
 
 with workflow.unsafe.imports_passed_through():
     try:

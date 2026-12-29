@@ -1,17 +1,12 @@
-"""Pull requests run a subset of the CI test matrix; the merge queue and tags run all of it.
+"""Pull requests and merge groups test one Python version; the hourly run on `main` and tags test all of them.
 
-A push to `main` runs all of it too, unless it reuses the merge group's results for the same commit:
-`classify` then outputs `reuse`, and the test jobs skip.
+The one exception is `test-python-3-13`, which runs the tests that need an older Python. Pull requests and
+merge groups run the same legs: if the merge queue collected coverage the pull request did not, a
+`pragma: no cover` line only it reaches would fail `strict-no-cover` in the queue, and a line only it covers
+would fail the pull request's gate.
 
-Each test job's matrix carries a single-value `pull_request` dimension whose `exclude` entries drop the
-legs a pull request skips. Those legs may only repeat what another leg already checks: a leg that collects
-coverage, detects blocking calls or enforces the per-test budget has to run on the pull request too. For
-coverage that is a correctness requirement, not a preference: if the merge queue collected coverage the pull
-request did not, a `pragma: no cover` line only it reaches would fail `strict-no-cover` in the queue, and a
-line only it covers would fail the pull request's gate.
-
-These tests expand every matrix for both events from `ci.yml` itself and evaluate the job-level `env`
-expressions per leg, so a new coverage leg on a skipped version fails here rather than in the merge queue.
+These tests expand every matrix for each event from `ci.yml` itself and evaluate the job-level `env`
+expressions per leg, so a check placed on a version pull requests skip fails here.
 """
 
 from __future__ import annotations
@@ -40,6 +35,8 @@ LANE_VARS = (
     'DURABLE_EXEC_MANIFEST_FRESHNESS',
 )
 REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions')
+PULL_REQUEST_PYTHON = '3.14'
+PYTHONS = ('3.11', '3.12', '3.13', '3.14', '3.15')
 # The `classify` outputs of each route a change can take through the test jobs: the full one, and the narrower
 # ones for a change confined to `pydantic-ai-harness` (and `pydantic-ai-pax`) or to `pydantic-ai-pax`.
 ROUTES = {
@@ -282,26 +279,20 @@ def _values(values: object, context: Mapping[str, object]) -> list[object]:
 
 def _identity(leg: Leg) -> str:
     return json.dumps(
-        {
-            key: value if _maybe_mapping(value) is not None else _text(value)
-            for key, value in leg.items()
-            if key != 'pull_request'
-        },
+        {key: value if _maybe_mapping(value) is not None else _text(value) for key, value in leg.items()},
         sort_keys=True,
         default=str,
     )
 
 
-def _lane_values(job_name: str, leg: Leg, route: str) -> dict[str, str]:
+def _lane_values(job_name: str, leg: Leg, event_name: str, route: str) -> dict[str, str]:
     env = _mapping(_job(job_name).get('env', {}))
-    values: dict[str, str] = {}
-    # A check either event enforces needs a leg the pull request keeps.
-    for event_name in ('pull_request', 'merge_group'):
-        context = {**_context(event_name, route), 'matrix': leg}
-        for name in LANE_VARS:
-            if name in env and (value := _text(_render(env[name], context))) not in ('', 'false'):
-                values[name] = value
-    return values
+    context = {**_context(event_name, route), 'matrix': leg}
+    return {
+        name: value
+        for name in LANE_VARS
+        if name in env and (value := _text(_render(env[name], context))) not in ('', 'false')
+    }
 
 
 # --- Tests ------------------------------------------------------------------------------------------------------------
@@ -313,7 +304,7 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
     assert _mapping(triggers['merge_group'])['types'] == ['checks_requested']
 
     cancel_in_progress = _mapping(workflow['concurrency'])['cancel-in-progress']
-    for event_name, cancels in (('pull_request', True), ('merge_group', False), ('push', False)):
+    for event_name, cancels in (('pull_request', True), ('merge_group', False), ('schedule', False)):
         assert _render(cancel_in_progress, {'github': {'event_name': event_name}}) is cancels
 
 
@@ -347,17 +338,19 @@ def test_merge_groups_stop_a_matrix_at_its_first_failed_leg():
     assert matrix_jobs
     for name in matrix_jobs:
         fail_fast = _mapping(_mapping(jobs[name])['strategy'])['fail-fast']
-        for event_name, stops in (('merge_group', True), ('pull_request', False), ('push', False)):
+        for event_name, stops in (('merge_group', True), ('pull_request', False), ('schedule', False)):
             assert _render(fail_fast, {'github': {'event_name': event_name}}) is stops, (name, event_name)
 
 
 @pytest.mark.parametrize('route', ROUTES)
 @pytest.mark.parametrize('job_name', REDUCED_JOBS)
 def test_pull_requests_run_a_subset_of_the_full_matrix(job_name: str, route: str):
-    full = {_identity(leg) for leg in _expand(job_name, 'merge_group', route)}
+    full = {_identity(leg) for leg in _expand(job_name, 'schedule', route)}
     reduced = {_identity(leg) for leg in _expand(job_name, 'pull_request', route)}
 
     assert reduced < full
+    assert {_identity(leg) for leg in _expand(job_name, 'merge_group', route)} == reduced
+    # A tag, the one push that starts this workflow.
     assert {_identity(leg) for leg in _expand(job_name, 'push', route)} == full
 
 
@@ -365,30 +358,55 @@ def test_pull_requests_run_a_subset_of_the_full_matrix(job_name: str, route: str
 @pytest.mark.parametrize('job_name', REDUCED_JOBS)
 def test_pull_requests_keep_every_leg_that_carries_a_check(job_name: str, route: str):
     reduced = {_identity(leg) for leg in _expand(job_name, 'pull_request', route)}
-    for leg in _expand(job_name, 'merge_group', route):
-        if lanes := _lane_values(job_name, leg, route):
+    for leg in _expand(job_name, 'schedule', route):
+        if lanes := _lane_values(job_name, leg, 'schedule', route):
             assert _identity(leg) in reduced, f'{job_name} {leg} sets {lanes} but a pull request skips it'
 
 
-def test_pull_requests_test_the_oldest_and_newest_python():
-    versions = sorted(
-        {_text(leg['python-version']) for leg in _expand('test', 'merge_group')},
-        key=lambda v: tuple(map(int, v.split('.'))),
-    )
-    reduced = {_text(leg['python-version']) for leg in _expand('test', 'pull_request')}
+def test_pull_requests_and_merge_groups_test_one_python():
+    for name, job in _mapping(_workflow()['jobs']).items():
+        matrix = _mapping(_mapping(_mapping(job).get('strategy', {})).get('matrix', {}))
+        if 'python-version' not in matrix:
+            continue
+        for event_name, route in itertools.product(('pull_request', 'merge_group'), ROUTES):
+            assert {_text(leg['python-version']) for leg in _expand(name, event_name, route)} <= {PULL_REQUEST_PYTHON}
+    assert {_text(leg['python-version']) for leg in _expand('test', 'schedule')} == set(PYTHONS)
 
-    assert {versions[0], versions[-1]} <= reduced
+
+def test_python_3_13_job_runs_every_test_that_needs_it():
+    """A test only Python 3.13 can run is untested, and uncovered, on pull requests unless this job lists it."""
+    root = WORKFLOW.parents[2]
+    (step,) = [
+        step for step in map(_mapping, _list(_job('test-python-3-13')['steps'])) if step.get('name') == 'run tests'
+    ]
+    run = str(step['run'])
+    skipped = {
+        path.relative_to(root).as_posix()
+        for path in (root / 'tests').rglob('test_*.py')
+        if re.search(
+            r'skipif\(sys\.version_info >= \(3, 14\)|skipif\(not (?:voyageai|sentence_transformers)_installed'
+            r"|importorskip\('(?:voyageai|sentence_transformers)'",
+            path.read_text(encoding='utf-8'),
+        )
+    }
+    assert {'tests/test_embeddings.py', 'tests/test_utils.py', 'tests/evals/test_utils.py'} <= skipped
+    assert {path for path in skipped if path not in run} == set()
+    # `tests/test_examples.py -k embeddings` selects the examples by their file's name.
+    capped = {
+        path.relative_to(root).as_posix()
+        for directory in ('docs', 'pydantic_ai_slim/pydantic_ai', 'src')
+        for path in (root / directory).rglob('*')
+        if path.suffix in ('.md', '.py') and 'max_py="3.13"' in path.read_text(encoding='utf-8')
+    }
+    assert capped and all('embeddings' in path for path in capped), capped
+    assert 'tests/test_examples.py -k embeddings' in run
 
 
 def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
-    if version == '3.11':
-        return 6 if route == 'harness_only' else 14
-    if version == '3.14':
-        return 4 if route == 'harness_only' else 8
-    if version == '3.12':
-        return 4 if route == 'harness_only' else 7
-    return 4 if route == 'harness_only' else 6
+    if route == 'harness_only':
+        return 4
+    return {'3.11': 7, '3.12': 7, '3.14': 8}.get(version, 6)
 
 
 def _all_extras_test_paths(route: str, shard: object) -> str:
@@ -404,17 +422,12 @@ def _all_extras_test_paths(route: str, shard: object) -> str:
     )
 
 
-@pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group', 'schedule'))
 @pytest.mark.parametrize('route', ('full', 'harness_only'))
 def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     job = _job('test-all-extras')
     env = _mapping(job['env'])
-    versions: set[str] = {'3.11', '3.13', '3.14'}
-    if event_name != 'pull_request':
-        versions |= {'3.12', '3.15'}
-    elif route == 'harness_only':
-        # The `test` job runs no 3.15 cell for this route, so this leg is its only 3.15 run of `tests/harness`.
-        versions.add('3.15')
+    versions = PYTHONS if event_name == 'schedule' else (PULL_REQUEST_PYTHON,)
     expected: set[tuple[str, int]] = {
         (version, shard) for version in versions for shard in range(1, _all_extras_splits(version, route) + 1)
     }
@@ -429,7 +442,7 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
         assert _render(env['SPLITS'], context) == splits
         assert _render(env['SHARD'], context) == leg['shard']
         assert _render(job['name'], context) == f'test on {version} (all-extras, shard {leg["shard"]}/{splits})'
-        assert _render(env['COLLECT_COVERAGE'], context) is (version in ('3.11', '3.14'))
+        assert _render(env['COLLECT_COVERAGE'], context) is (version == '3.14')
         test_paths = _render(env['TEST_PATHS'], context)
         assert test_paths == _all_extras_test_paths(route, leg['shard'])
         # A missing path fails the shard with pytest's 'file or directory not found'.
@@ -437,7 +450,7 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
         step_context = {**context, 'env': {'COLLECT_COVERAGE': _text(_render(env['COLLECT_COVERAGE'], context))}}
         for step in map(_mapping, _list(job['steps'])):
             if step.get('name') in ('combine coverage files', 'store coverage files'):
-                assert _Expression(str(step['if']), step_context).evaluate() is (version in ('3.11', '3.14'))
+                assert _Expression(str(step['if']), step_context).evaluate() is (version == '3.14')
 
 
 def test_every_dependency_resolution_runs_on_a_pull_request():
@@ -446,7 +459,7 @@ def test_every_dependency_resolution_runs_on_a_pull_request():
     assert _expand('test-lowest-versions', 'pull_request')
 
 
-@pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group', 'schedule'))
 @pytest.mark.parametrize('route', ('full', 'harness_only'))
 def test_lowest_versions_shards_match_the_partition(event_name: str, route: str):
     """A leg missing from the matrix would leave its shard's modules untested."""
@@ -454,7 +467,7 @@ def test_lowest_versions_shards_match_the_partition(event_name: str, route: str)
     env = _mapping(job['env'])
     splits = env['SPLITS']
     assert isinstance(splits, int)
-    versions = ('3.14',) if event_name == 'pull_request' else ('3.11', '3.12', '3.13', '3.14')
+    versions = PYTHONS[:-1] if event_name == 'schedule' else (PULL_REQUEST_PYTHON,)
     legs = _expand('test-lowest-versions', event_name, route)
     assert [(leg['python-version'], leg['shard']) for leg in legs] == [
         (version, shard) for version in versions for shard in range(1, splits + 1)
@@ -475,7 +488,7 @@ def test_render_local_runtime_job_opts_into_its_tests():
     assert _mapping(step['env'])['PYDANTIC_AI_HARNESS_RENDER_LOCAL_RUNTIME'] == '1'
 
 
-@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group', 'schedule'))
 def test_durable_exec_runs_each_suite_in_its_own_leg(event_name: str):
     def suites(route: str) -> dict[tuple[str, str], set[str]]:
         legs: dict[tuple[str, str], set[str]] = {}
@@ -485,22 +498,22 @@ def test_durable_exec_runs_each_suite_in_its_own_leg(event_name: str):
 
     full = suites('full')
     assert all(legs == {'durable-exec', 'harness-temporal'} for legs in full.values())
+    if event_name == 'schedule':
+        return  # `classify` narrows the route of a pull request only.
     # A `pydantic-ai-harness`-only change keeps every harness leg, and of `tests/durable_exec` only the
-    # 3.15 leg that runs the contract manifest freshness test.
+    # leg that runs the contract manifest freshness test.
     assert suites('harness_only') == {
-        key: {'durable-exec', 'harness-temporal'} if key == ('3.15', 'locked') else {'harness-temporal'} for key in full
+        key: {'durable-exec', 'harness-temporal'} if key == ('3.14', 'locked') else {'harness-temporal'} for key in full
     }
 
 
-@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group', 'schedule'))
 @pytest.mark.parametrize('route', ('full', 'harness_only'))
 def test_durable_exec_shards_its_slow_coverage_legs(event_name: str, route: str):
     job = _job('test-durable-exec')
     env = _mapping(job['env'])
     legs = _expand('test-durable-exec', event_name, route)
-    sharded: set[tuple[str, str]] = (
-        {('3.11', 'locked'), ('3.12', 'locked'), ('3.12', 'lowest')} if route == 'full' else set()
-    )
+    sharded: set[tuple[str, str]] = {('3.14', 'locked'), ('3.14', 'lowest')} if route == 'full' else set()
     assert {
         (_text(leg['python-version']), _text(leg['resolution']))
         for leg in legs
@@ -544,34 +557,31 @@ def test_pull_requests_keep_every_leg_a_coverage_or_report_step_runs_on(job_name
             continue
         condition = re.sub(r'^\s*\$\{\{(.*)\}\}\s*$', r'\1', condition, flags=re.DOTALL)
         condition = re.sub(r'^\s*!cancelled\(\)\s*&&', '', condition)
-        for leg in _expand(job_name, 'merge_group', route):
-            if _truthy(_Expression(condition, {**_context('merge_group', route), 'matrix': leg}).evaluate()):
+        for leg in _expand(job_name, 'schedule', route):
+            if _truthy(_Expression(condition, {**_context('schedule', route), 'matrix': leg}).evaluate()):
                 assert _identity(leg) in reduced, f'{job_name}: {step.get("name")!r} runs on {leg}, which a PR skips'
 
 
-# --- Reuse on `main` --------------------------------------------------------------------------------------------------
+# --- Skipping a tested commit -----------------------------------------------------------------------------------------
 
 
-def test_check_allows_the_reuse_skips_only_when_reusing():
+def test_check_allows_every_skip_only_on_a_tested_commit():
     jobs = _mapping(_workflow()['jobs'])
     (step,) = [
         step for step in map(_mapping, _list(_job('check')['steps'])) if 'allowed-skips' in _mapping(step['with'])
     ]
 
-    def allowed_skips(reuse: str) -> set[str]:
-        outputs = {**ROUTES['full'], 'content_only': 'false', 'docs_changed': 'false', 'reuse': reuse}
+    def allowed_skips(already_tested: str) -> set[str]:
+        outputs = {**ROUTES['full'], 'content_only': 'false', 'docs_changed': 'false', 'already_tested': already_tested}
         context = {'github': {'ref_type': 'branch'}, 'needs': {'classify': {'outputs': outputs}}}
         return set(_text(_render(_mapping(step['with'])['allowed-skips'], context)).split(','))
 
-    gated = {name for name, job in jobs.items() if 'outputs.reuse' in str(_mapping(job).get('if', ''))}
+    gated = {name for name, job in jobs.items() if 'outputs.already_tested' in str(_mapping(job).get('if', ''))}
     # These skip with `harness-integration-changes`, whose outputs are then empty.
     dependents = {name for name, job in jobs.items() if _mapping(job).get('needs') == ['harness-integration-changes']}
     # `docs-only` and `content-checks` run for changes only a pull request is classified as having.
-    assert allowed_skips('true') == gated | dependents | {'docs-only', 'content-checks'}
+    assert allowed_skips('true') == (gated - {'report-main-run'}) | dependents | {'docs-only', 'content-checks'}
     for job_name in gated:
-        assert "needs.classify.outputs.reuse != 'true'" in str(_job(job_name)['if'])
+        assert "needs.classify.outputs.already_tested != 'true'" in str(_job(job_name)['if'])
     assert not {'quality', 'workflow-checks', 'coverage', 'test', 'test-all-extras'} & allowed_skips('')
-    assert not {'quality', 'workflow-checks'} & allowed_skips('true')
-    # These feed later runs, or check against a file that changes outside this repository, so they run on every
-    # `main` push.
-    assert not {'warm-douwebot-tools', 'classify', 'quality', 'workflow-checks', 'test-durations-baseline'} & gated
+    assert not {'warm-douwebot-tools', 'classify', 'test-durations-baseline'} & gated

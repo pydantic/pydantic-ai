@@ -138,7 +138,7 @@ make
 
 `make typecheck` runs Pyright over every file in the project. Pre-commit does not run Pyright: CI
 runs the full check on every pull request that touches something Pyright reads, and on every merge
-group, push to `main` and tag. Locally, type-check the files you changed:
+group, hourly `main` run and tag. Locally, type-check the files you changed:
 
 ```bash
 PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run pyright path/to/file.py
@@ -152,7 +152,7 @@ GitHub Actions always sets `CI`, and on seeing it `make typecheck-changed` narro
 the whole project to `make typecheck-pyright`. On a pull request and in the merge queue, CI first
 runs that target with [pyright-rs](https://github.com/dsfaccini/pyright-rs), a Rust port of
 Pyright's command-line check, and runs Pyright whenever pyright-rs fails, cannot be installed, or
-ports a Pyright version other than the one `uv.lock` pins. A push to `main` or of a tag runs Pyright
+ports a Pyright version other than the one `uv.lock` pins. The hourly run on `main` and a tag run Pyright
 alone. The `PYRIGHT` variable names the command the target runs, so
 `make typecheck-pyright PYRIGHT=path/to/pyright-rs` repeats that check locally.
 

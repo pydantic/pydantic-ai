@@ -2,7 +2,7 @@
 
 **No requirement gate.** Unlike the test modules and `_shared` beside it, this file carries no
 `pytest.skip(..., allow_module_level=True)`, and has to stay importable without `temporalio`,
-`logfire`, `mcp` or `openai` and on Python 3.14. `pytest.skip` raises `Skipped`, a `BaseException`;
+`logfire`, `mcp` or `openai`. `pytest.skip` raises `Skipped`, a `BaseException`;
 pytest loads the conftest of every command-line argument's directory up front, from
 `PytestPluginManager._set_initial_conftests`, and `_importconftest` catches only `Exception` — so a
 gate here escapes as a traceback with exit 1 on `pytest tests/durable_exec/temporal` rather than

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Generator
 from contextlib import contextmanager
@@ -60,16 +59,6 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
-
-# Nothing imports this module on 3.14: the test modules carry the same gate and skip first, and the
-# conftest fixture that imports it is never requested once nothing is collected.
-if sys.version_info >= (3, 14):  # pragma: lax no cover
-    pytest.skip(
-        'temporalio sandbox is incompatible with Python 3.14: '
-        'sandbox module state accumulates across validation cycles causing import failures after ~22 workflows '
-        '(remove when https://github.com/temporalio/sdk-python/issues/1326 closes)',
-        allow_module_level=True,
-    )
 
 try:
     import logfire

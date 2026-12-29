@@ -38,13 +38,11 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkfl
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.memory import InMemoryMemoryStore, Memory, MemoryFile
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
     pytest.mark.xdist_group(name='harness-temporal-memory-temporal-replay'),
-    skip_temporal_sandbox_on_314,
 ]
 
 

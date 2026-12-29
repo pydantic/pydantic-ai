@@ -1,7 +1,7 @@
 """The Temporal suite has to skip cleanly when a requirement is missing, however it is invoked.
 
-`tests/durable_exec/temporal/` gates itself on `temporalio`, `logfire`, `mcp`, `openai` and Python
-< 3.14 with module-level `pytest.skip(..., allow_module_level=True)` calls, which belong in the test
+`tests/durable_exec/temporal/` gates itself on `temporalio`, `logfire`, `mcp` and `openai` with
+module-level `pytest.skip(..., allow_module_level=True)` calls, which belong in the test
 modules only. pytest loads the conftest of every command-line argument's directory up front, from
 `PytestPluginManager._set_initial_conftests`, and `_importconftest` catches only `Exception` while
 `Skipped` is a `BaseException` — so a gate in `conftest.py` turns `pytest tests/durable_exec/temporal`
@@ -40,7 +40,7 @@ TEMPORAL_SUITE = REPO_ROOT / 'tests' / 'durable_exec' / 'temporal'
 # `pytest11` entry point, whereas masking `logfire` makes pytest's own
 # `load_setuptools_entrypoints('pytest11')` raise before it can report anything. So this covers a
 # re-added `temporalio` or version gate, and — through the shared conftest-loading path — the shape
-# of all five; it does not cover a module-level `import logfire` / `mcp` / `openai` sneaking back in,
+# of all four; it does not cover a module-level `import logfire` / `mcp` / `openai` sneaking back in,
 # which the `--all-extras` install this suite runs under would satisfy anyway.
 _BLOCK_TEMPORALIO = """
 import sys
