@@ -2524,6 +2524,9 @@ _YAML_QUOTED_TITLE = re.compile(
 )
 """Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
 
+_LINE_BREAK = re.compile(r'\r\n?|\n')
+"""Matches the line breaks Mermaid recognizes, which would split a statement."""
+
 _YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
 """Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
 
@@ -2648,7 +2651,7 @@ class MermaidGraph:
 
 def _escape_label_newlines(label: str) -> str:
     """Write newlines in a label as Mermaid line breaks, so they don't split the statement."""
-    return re.sub(r'\r\n?|\n', '<br/>', label)
+    return _LINE_BREAK.sub('<br/>', label)
 
 
 def _mermaid_node_lines(node: MermaidNode) -> list[str]:
