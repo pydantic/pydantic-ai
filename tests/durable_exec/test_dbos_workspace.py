@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -1504,6 +1505,96 @@ async def test_dbos_compact_context_call_a_wrapper_answers_is_not_requested(dbos
         assert await skipped_workflow() == 'done'
     assert compactions == [('model_requested', 'second')]
     assert compact_returns[-1]['second'] == SCHEDULED
+
+
+skipped_workspace_agent = Agent(
+    FunctionModel(_skipped_model),
+    name='dbos_compaction_skipped_workspace',
+    deps_type=type(None),
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        CompactOnRequest[None](),
+        _SkipsFirstCall(),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def skipped_workspace_workflow() -> str:
+    return (await skipped_workspace_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_compact_context_call_a_wrapper_answers_is_requested_with_a_workspace(dbos: DBOS) -> None:
+    """With a workspace, a call another capability answers without running it still asks for a compaction."""
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await skipped_workspace_workflow() == 'done'
+    assert compactions == [('model_requested', 'first'), ('model_requested', 'second')]
+    assert compact_returns[0] == {'first': 'cached'}
+
+
+@dataclass
+class _AnnotatesReturn(AbstractCapability[None]):
+    """Wraps the `compact_context` return, recording the result it was given."""
+
+    seen: list[Any] = field(default_factory=list[Any])
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if call.tool_name != 'compact_context':
+            return result
+        self.seen.append(result)
+        return ToolReturn(return_value=f'annotated: {result}', metadata={'annotated': True})
+
+
+annotator = _AnnotatesReturn()
+
+annotated_agent = Agent(
+    FunctionModel(_beside_model),
+    name='dbos_compaction_annotated',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        annotator,
+        CompactOnRequest[None](min_tokens=10_000),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def annotated_workflow() -> list[tuple[str, Any]]:
+    result = await annotated_agent.run('go')
+    return [
+        (str(part.content), part.metadata)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'compact_context'
+    ]
+
+
+async def test_dbos_concurrent_compact_context_refusal_replaces_an_earlier_hooks_return(dbos: DBOS) -> None:
+    annotator.seen.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        [(content, metadata)] = await annotated_workflow()
+    assert content.startswith('Not compacted: the history is about ')
+    assert metadata is None
+    assert annotator.seen == [SCHEDULED]
 
 
 @DBOS.step()
