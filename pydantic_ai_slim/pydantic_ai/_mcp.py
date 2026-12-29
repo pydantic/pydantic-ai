@@ -133,7 +133,7 @@ def _map_sampling_tool_result(
 
 
 def map_from_pai_messages(
-    pai_messages: list[messages.ModelMessage], instructions: str | None = None
+    pai_messages: list[messages.ModelMessage], *, instructions: str | None = None
 ) -> tuple[str, list[mcp_types.SamplingMessage]]:
     """Convert from pydantic-ai messages to MCP sampling messages.
 

@@ -95,7 +95,7 @@ class MCPSamplingModel(Model):
         model_settings = cast(MCPSamplingModelSettings, model_settings or {})
 
         instructions = InstructionPart.join(self._get_instruction_parts(messages, model_request_parameters) or [])
-        system_prompt, sampling_messages = _mcp.map_from_pai_messages(messages, instructions)
+        system_prompt, sampling_messages = _mcp.map_from_pai_messages(messages, instructions=instructions)
 
         # MCP deprecated sampling (SEP-2577); this model exists to use it.
         result = await self.session.create_message(  # pyright: ignore[reportDeprecated]
