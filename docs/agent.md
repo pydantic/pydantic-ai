@@ -682,7 +682,7 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
-If a timeout or cancellation of your own interrupts `next()` and you catch it inside the `agent.iter()` block, the run can't be advanced any further: calling `next()` again, or continuing to iterate, raises [`UserError`][pydantic_ai.exceptions.UserError], as does calling `next()` after the block has exited. Start a new run instead.
+If a timeout or cancellation of your own interrupts a node's execution and you catch it inside the `agent.iter()` block, the run can't be advanced any further: calling `next()` again, or continuing to iterate, raises [`UserError`][pydantic_ai.exceptions.UserError], as does calling `next()` after the block has exited. Start a new run instead.
 
 #### Accessing usage and final output
 
