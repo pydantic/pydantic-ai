@@ -2403,3 +2403,62 @@ class TestCrossScopeThinkingOverrideWarning:
             "instead of `thinking`, or remove it from the model's `settings`."
         ]
         assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'low'
+
+    async def test_spec_provider_setting_over_agent_thinking_under_callable_is_silent(self, allow_model_requests: None):
+        """The spec's provider setting is narrower than the agent's `thinking`, also under a run's callable.
+
+        Not a VCR test: the warning is decided before any request goes out.
+        """
+        model, client = _mock_openai_chat('gpt-5', OpenAIChatModelSettings(openai_reasoning_effort='low'))
+        agent = Agent(model, model_settings=ModelSettings(thinking='high'))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            await agent.run(
+                'What is 2+2?',
+                spec={'model_settings': {'openai_reasoning_effort': 'medium'}},
+                model_settings=lambda ctx: ModelSettings(max_tokens=100),
+            )
+        assert override_warnings(caught) == []
+        assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'medium'
+
+    async def test_model_setting_overriding_spec_thinking_under_callable(self, allow_model_requests: None):
+        """The model's provider setting beats the spec's `thinking` under a run's callable, and the warning says so.
+
+        Not a VCR test: the warning is decided before any request goes out.
+        """
+        model, client = _mock_openai_chat('gpt-5', OpenAIChatModelSettings(openai_reasoning_effort='low'))
+        agent = Agent(model)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            await agent.run(
+                'What is 2+2?',
+                spec={'model_settings': {'thinking': 'high'}},
+                model_settings=lambda ctx: ModelSettings(max_tokens=100),
+            )
+        assert override_warnings(caught) == [
+            "`openai_reasoning_effort` from the model's `settings` takes precedence over `thinking='high'` "
+            "from the spec's `model_settings`. Set `openai_reasoning_effort` in the spec's `model_settings` "
+            "instead of `thinking`, or remove it from the model's `settings`."
+        ]
+        assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'low'
+
+    async def test_agent_setting_overriding_spec_thinking_under_callable(self, allow_model_requests: None):
+        """The agent's provider setting beats the spec's `thinking` under a run's callable, and the warning says so.
+
+        Not a VCR test: the warning is decided before any request goes out.
+        """
+        model, client = _mock_openai_chat('gpt-5', ModelSettings())
+        agent = Agent(model, model_settings=OpenAIChatModelSettings(openai_reasoning_effort='low'))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            await agent.run(
+                'What is 2+2?',
+                spec={'model_settings': {'thinking': 'high'}},
+                model_settings=lambda ctx: ModelSettings(max_tokens=100),
+            )
+        assert override_warnings(caught) == [
+            "`openai_reasoning_effort` from the agent's `model_settings` takes precedence over `thinking='high'` "
+            "from the spec's `model_settings`. Set `openai_reasoning_effort` in the spec's `model_settings` "
+            "instead of `thinking`, or remove it from the agent's `model_settings`."
+        ]
+        assert get_mock_chat_completion_kwargs(client)[0]['reasoning_effort'] == 'low'
