@@ -19,7 +19,6 @@ from pydantic_ai.conversation_store import (
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._conversation_search_index import (
     MAX_INDEX_CANDIDATES,
-    SEARCH_INDEX_VERSION,
     IndexedEntryCandidate,
     IndexedSearchBackend,
     IndexedSearchResult,
@@ -41,7 +40,12 @@ from pydantic_ai_harness.conversation_store._codec import (
     redact_entries_for_indexing,
     serialize_entry_messages,
 )
-from pydantic_ai_harness.conversation_store._search_index import IndexedEntryRow, IndexedStateRow, index_entries
+from pydantic_ai_harness.conversation_store._search_index import (
+    IndexedEntryRow,
+    IndexedStateRow,
+    index_entries,
+    search_index_version,
+)
 from pydantic_ai_harness.media import MediaStore, PostgresConnection, PostgresMediaStore, PostgresPool
 from pydantic_ai_harness.step_persistence._postgres import (
     _MESSAGES_PER_INSERT,  # pyright: ignore[reportPrivateUsage]
@@ -227,7 +231,7 @@ class PostgresConversationStore(ConversationStore):
                         'doc_len INTEGER NOT NULL, '
                         'tokens TEXT NOT NULL, '
                         'tsv TSVECTOR NOT NULL, '
-                        'version INTEGER NOT NULL)'
+                        'version TEXT NOT NULL)'
                     )
                     await connection.execute(
                         f'CREATE INDEX IF NOT EXISTS {self._search_entries}_tsv '
@@ -607,7 +611,7 @@ class PostgresConversationStore(ConversationStore):
                         item.doc_len,
                         item.tokens,
                         item.unique_tokens,
-                        SEARCH_INDEX_VERSION,
+                        search_index_version(),
                     )
                 )
             await connection.execute(
@@ -697,7 +701,7 @@ class PostgresConversationStore(ConversationStore):
                     f'LEFT JOIN {self._search_entries} s ON s.entry_id = e.id '
                     'WHERE s.entry_id IS NULL OR s.version != $1 '
                     'ORDER BY e.id LIMIT $2',
-                    SEARCH_INDEX_VERSION,
+                    search_index_version(),
                     _REINDEX_BATCH,
                 )
             return await connection.fetch(
@@ -707,7 +711,7 @@ class PostgresConversationStore(ConversationStore):
                 'WHERE e.id > $1 AND (s.entry_id IS NULL OR s.version != $2) '
                 'ORDER BY e.id LIMIT $3',
                 after_id,
-                SEARCH_INDEX_VERSION,
+                search_index_version(),
                 _REINDEX_BATCH,
             )
 
@@ -760,7 +764,7 @@ class PostgresConversationStore(ConversationStore):
                     item.doc_len,
                     item.tokens,
                     item.unique_tokens,
-                    SEARCH_INDEX_VERSION,
+                    search_index_version(),
                 )
                 if inserted is not None:
                     await connection.execute(f'DELETE FROM {self._search_state} WHERE entry_id = $1', item.entry_id)
@@ -909,7 +913,7 @@ class _PostgresSearchBackend:
         run_id: str | None,
     ) -> tuple[int, int | None, int, int]:
         v_pos = len(cte_args) + 1
-        args: list[object] = [*cte_args, SEARCH_INDEX_VERSION]
+        args: list[object] = [*cte_args, search_index_version()]
         stats_select = _pg_stats_select(v_pos, None if run_id is None else v_pos + 1)
         if run_id is not None:
             args.append(run_id)
@@ -930,7 +934,7 @@ class _PostgresSearchBackend:
         term_tsqueries: Sequence[str],
     ) -> tuple[int, int | None, int, int, bool, list[int]]:
         """Compute corpus stats, matching-state presence, and all per-term DFs in one statement over materialized `live`."""
-        args: list[object] = [*cte_args, SEARCH_INDEX_VERSION]
+        args: list[object] = [*cte_args, search_index_version()]
         v_pos = len(args)
         r_pos: int | None = None
         run_filter = ''
@@ -989,7 +993,7 @@ class _PostgresSearchBackend:
         conversation_id: str | None,
         run_id: str | None,
     ) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
-        match_args: list[object] = [*cte_args, or_tsquery, SEARCH_INDEX_VERSION]
+        match_args: list[object] = [*cte_args, or_tsquery, search_index_version()]
         q_pos = len(cte_args) + 1
         v_pos = len(cte_args) + 2
         run_filter = ''
@@ -1027,7 +1031,7 @@ class _PostgresSearchBackend:
         matching_keys = {(row.state_kind, row.state_key) for row in matching_rows}
         kinds = sorted({k for k, _ in matching_keys})
         keys = sorted({v for _, v in matching_keys})
-        meta_args: list[object] = [*cte_args, SEARCH_INDEX_VERSION, kinds, keys]
+        meta_args: list[object] = [*cte_args, search_index_version(), kinds, keys]
         mv_pos = len(cte_args) + 1
         mk_pos = mv_pos + 1
         mn_pos = mv_pos + 2
@@ -1081,7 +1085,7 @@ class _PostgresSearchBackend:
         run_id: str | None,
         weighted_terms: Sequence[tuple[str, float]],
     ) -> Sequence[Sequence[object]]:
-        cand_args: list[object] = [*cte_args, or_tsquery, SEARCH_INDEX_VERSION]
+        cand_args: list[object] = [*cte_args, or_tsquery, search_index_version()]
         q_pos = len(cte_args) + 1
         ver_pos = len(cte_args) + 2
         run_filter = ''

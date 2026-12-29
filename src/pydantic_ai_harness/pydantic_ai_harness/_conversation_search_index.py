@@ -15,8 +15,10 @@ from typing import Literal, Protocol
 from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
 
-SEARCH_INDEX_VERSION = 1
-"""Index row format version. Bump when extraction, truncation, or tokenization changes."""
+SEARCH_INDEX_SCHEMA_VERSION = 1
+"""Manual index row/schema version. Bump when the index table columns or row layout change;
+rendering and tokenization changes are detected automatically by `search_index_version()`.
+"""
 
 MAX_INDEXED_CHARS = 32_768
 """Maximum rendered characters indexed per entry. Bounds index size and stays well under PostgreSQL's tsvector limit."""

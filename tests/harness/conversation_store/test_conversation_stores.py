@@ -84,6 +84,24 @@ class TestSqliteConversationStoreOnACallerConnection(ConversationStoreContract):
         connection.close()
 
 
+class TestSqliteConversationStoreWithSearchIndex(ConversationStoreContract):
+    @pytest.fixture
+    def backend(self, tmp_path: Path) -> Backend:
+        database = tmp_path / 'conversations_indexed.db'
+        store = SqliteConversationStore(database=database, search_index=True)
+        return _sqlite_backend(store, lambda: sqlite3.connect(database), owned=True)
+
+
+class TestSqliteConversationStoreOnACallerConnectionWithSearchIndex(ConversationStoreContract):
+    @pytest.fixture
+    def backend(self) -> Iterator[Backend]:
+        connection = sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None)
+        yield _sqlite_backend(
+            SqliteConversationStore(connection=connection, search_index=True), lambda: connection, owned=False
+        )
+        connection.close()
+
+
 async def test_an_update_on_a_caller_connection_commits(tmp_path: Path) -> None:
     """A connection with Python's default isolation level opens a transaction before an `UPDATE`, which the store closes."""
     database = tmp_path / 'conversations.db'
@@ -147,6 +165,23 @@ class TestPostgresConversationStoreOnACallerConnection(ConversationStoreContract
         pool = SqlitePool()
         connection = SqliteConnection(pool.db, pool.statements)
         yield _postgres_backend(PostgresConversationStore(connection=connection, table='app'), pool)
+        pool.close()
+
+
+class TestPostgresConversationStoreWithSearchIndex(ConversationStoreContract):
+    @pytest.fixture
+    def backend(self) -> Iterator[Backend]:
+        pool = SqlitePool()
+        yield _postgres_backend(PostgresConversationStore(pool, table='app', search_index=True), pool)
+        pool.close()
+
+
+class TestPostgresConversationStoreOnACallerConnectionWithSearchIndex(ConversationStoreContract):
+    @pytest.fixture
+    def backend(self) -> Iterator[Backend]:
+        pool = SqlitePool()
+        connection = SqliteConnection(pool.db, pool.statements)
+        yield _postgres_backend(PostgresConversationStore(connection=connection, table='app', search_index=True), pool)
         pool.close()
 
 
@@ -598,7 +633,7 @@ def _make_sqlite_file_index_fixture(tmp_path: Path, media_store: FileMediaStore)
 
     async def mark_stale() -> None:
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute('UPDATE conversation_entry_search SET version = 0')
+            conn.execute("UPDATE conversation_entry_search SET version = 'stale'")
             conn.commit()
 
     async def delete_entry_raw(entry_id: str) -> None:
@@ -650,7 +685,7 @@ def _make_sqlite_conn_index_fixture(conn: sqlite3.Connection, media_store: FileM
         return int(conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone()[0])
 
     async def mark_stale() -> None:
-        conn.execute('UPDATE conversation_entry_search SET version = 0')
+        conn.execute("UPDATE conversation_entry_search SET version = 'stale'")
 
     async def delete_entry_raw(entry_id: str) -> None:
         await anyio.to_thread.run_sync(conn.execute, 'DELETE FROM conversation_entries WHERE id = ?', (entry_id,))
@@ -689,7 +724,7 @@ def _make_postgres_index_fixture(pool: SqlitePool, media_store: FileMediaStore) 
         return await pool.count_rows('app_conv_entry_search')
 
     async def mark_stale() -> None:
-        pool.db.execute('UPDATE app_conv_entry_search SET version = 0')
+        pool.db.execute("UPDATE app_conv_entry_search SET version = 'stale'")
 
     async def delete_entry_raw(entry_id: str) -> None:
         async with pool.acquire() as connection:
@@ -957,26 +992,47 @@ async def test_reindex_only_unreadable_gap_keeps_index_active(indexed_store_fixt
 
 
 async def test_unindexed_writer_delete_cleans_up_search_index(tmp_path: Path) -> None:
-    # SQLite: AFTER DELETE trigger cleans up even when an unindexed store deletes.
+    msg_with_state: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('temporary_fox'),
+                StatePart(key='k', content='temporary_state_fox', source=UserSource(), on_change='rewrite'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('bye')]),
+    ]
+
+    # SQLite: AFTER DELETE trigger cleans up both base and state search tables even when an unindexed store deletes.
     db_path = tmp_path / 'cleanup.db'
     indexed_sqlite = SqliteConversationStore(database=db_path, search_index=True)
     plain_sqlite = SqliteConversationStore(database=db_path, search_index=False)
-    await _save_entries(indexed_sqlite, 'gone', _search_turn('temporary_fox', 'bye'), scope='ada')
+    await _save_entries(indexed_sqlite, 'gone', msg_with_state, scope='ada')
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone() == (2,)
+        assert conn.execute('SELECT count(*) FROM conversation_entry_search_state').fetchone() == (1,)
     await plain_sqlite.delete('gone', scope='ada')
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone() == (0,)
+        assert conn.execute('SELECT count(*) FROM conversation_entry_search_state').fetchone() == (0,)
     source = ConversationStoreHistorySource(indexed_sqlite, conversation_scope='ada')
     assert await source.search('temporary_fox', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert await source.search('temporary_state_fox', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
 
-    # Postgres (SqlitePool with FK enforcement): ON DELETE CASCADE cleans up when an unindexed store deletes.
+    # Postgres (SqlitePool with FK enforcement): ON DELETE CASCADE cleans up both search tables on unindexed delete.
     pool = SqlitePool()
     pool.db.execute('PRAGMA foreign_keys = ON')
     indexed_pg = PostgresConversationStore(pool, table='clean', search_index=True)
     plain_pg = PostgresConversationStore(pool, table='clean', search_index=False)
-    await _save_entries(indexed_pg, 'gone', [ModelRequest(parts=[UserPromptPart('temporary_fox')])], scope='ada')
+    await _save_entries(indexed_pg, 'gone', msg_with_state[:1], scope='ada')
     assert await pool.count_rows('clean_conv_entry_search') == 1
+    assert await pool.count_rows('clean_conv_entry_state') == 1
     await plain_pg.delete('gone', scope='ada')
     assert await pool.count_rows('clean_conv_entry_search') == 0
+    assert await pool.count_rows('clean_conv_entry_state') == 0
+    pg_source = ConversationStoreHistorySource(indexed_pg, conversation_scope='ada')
+    assert (
+        await pg_source.search('temporary_state_fox', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    )
     pool.close()
 
 

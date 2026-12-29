@@ -564,7 +564,7 @@ async def test_indexed_matches_scan_parity_on_compaction_tools_and_forks(
     fork = await indexed.fork('src', scope='ada')
     fork.messages.extend(_turn('older_fork_tail_puffin', 'ack'))
     await indexed.save(fork, scope='ada')
-    # Save `src` again so `src` is newer than `fork` — `fork` is listed after `src`, so its context stays clipped.
+    # Save `src` again so `src` is newer than `fork`. `fork` is listed after `src`, so its context stays clipped.
     src_latest = await indexed.load('src', scope='ada')
     assert src_latest is not None
     src_latest.messages.extend(_turn('newer_src_tail', 'ack'))
@@ -792,27 +792,52 @@ async def test_indexed_candidate_and_stage2_caps(
     indexed_pair: tuple[ConversationStore, ConversationStore], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     indexed, _ = indexed_pair
-    # Old rare hit + 2,001 newer common-word hits crossing the real 2,000 Stage-1 cap: IDF-weighted Stage-1
-    # ordering must keep the rare hit inside the cap and tool output must not falsely claim older messages were skipped.
+    # Oldest common-only hit + old rare hit + 2,001 newer common-word hits crossing the real 2,000 Stage-1 cap:
+    # Stage-1 LIMIT 2,000 must drop `very-old-common` while IDF-weighted ordering keeps `old-rare` inside the cap.
+    await _save(
+        indexed,
+        'very-old-common',
+        [
+            ModelRequest(
+                parts=[UserPromptPart('common_term oldest_excluded')], timestamp=datetime(2024, 1, 1, tzinfo=UTC)
+            )
+        ],
+        scope='ada',
+    )
     await _save(
         indexed,
         'old-rare',
         _turn('rare_beluga archived note', 'ok', timestamp=datetime(2025, 1, 1, tzinfo=UTC)),
         scope='ada',
     )
-    bulk_common: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart(f'the common_term item_{i}')], timestamp=datetime(2026, 8, 4, tzinfo=UTC))
-        for i in range(2_001)
-    ]
-    await _save(indexed, 'bulk-common', bulk_common, scope='ada')
+    for conv_i in range(40):
+        count = 51 if conv_i == 0 else 50
+        await _save(
+            indexed,
+            f'bulk-common-{conv_i:02d}',
+            [
+                ModelRequest(
+                    parts=[UserPromptPart(f'the common_term item_{conv_i}_{i}')],
+                    timestamp=datetime(2026, 8, 4, tzinfo=UTC),
+                )
+                for i in range(count)
+            ],
+            scope='ada',
+        )
 
     source = ConversationStoreHistorySource(indexed, conversation_scope='ada')
     assert await _find(source, 'absent_alpha absent_beta', limit=5) == []
     assert [m.conversation_id for m in await _find(source, 'rare_beluga absent_beta', limit=5)] == ['old-rare']
 
+    # Observe the 2,000 Stage-1 cap directly: 2,002 matching entries exist, yet only 2,000 newest are returned
+    # and the oldest common-only entry is excluded.
+    all_common = await _find(source, 'common_term', limit=2_005)
+    assert len(all_common) == 2_000
+    assert 'very-old-common' not in {m.conversation_id for m in all_common}
+
     rare_over_common = await _find(source, 'the rare_beluga', limit=5)
     assert rare_over_common[0].conversation_id == 'old-rare'
-    assert rare_over_common.searched_messages == rare_over_common.total_messages == 2_003
+    assert rare_over_common.searched_messages == rare_over_common.total_messages == 2_004
 
     agent = Agent(_search_model('the rare_beluga'), capabilities=[ConversationSearch(source, scope='all')])
     tool_output = _tool_return((await agent.run('find')).all_messages())
@@ -923,31 +948,37 @@ async def test_indexed_state_candidate_cap_and_merged_cap(
 ) -> None:
     """State-only hits and merged base+state hits enforce the 2,000 Stage-1 cap cleanly."""
     indexed, _ = indexed_pair
-    state_msgs: list[ModelMessage] = [
-        ModelRequest(
-            parts=[
-                StatePart(
-                    key='k0' if i % 2 == 0 else 'k1',
-                    content='common_state_token rare_state_eagle' if i == 1_999 else 'common_state_token filler',
-                    source=UserSource(),
-                    on_change='append',
-                )
-            ]
-        )
-        for i in range(2_000)
-    ]
-    await _save(indexed, 'bulk-state', state_msgs, scope='ada')
+    for conv_i in range(40):
+        state_msgs: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    StatePart(
+                        key='k0' if i % 2 == 0 else 'k1',
+                        content=(
+                            'common_state_token rare_state_eagle'
+                            if conv_i == 39 and i == 49
+                            else 'common_state_token filler'
+                        ),
+                        source=UserSource(),
+                        on_change='append',
+                    )
+                ]
+            )
+            for i in range(50)
+        ]
+        await _save(indexed, f'bulk-state-{conv_i:02d}', state_msgs, scope='ada')
     await _save(indexed, 'base-a', [ModelRequest(parts=[UserPromptPart('common_state_token base_a')])], scope='ada')
     await _save(indexed, 'base-b', [ModelRequest(parts=[UserPromptPart('common_state_token base_b')])], scope='ada')
 
     source = ConversationStoreHistorySource(indexed, conversation_scope='ada')
-    single = await _find(source, 'common_state_token', limit=5)
-    assert len(single) == 5
+    # Observe the 2,000 merged cap directly: 2,002 matching entries (2 base + 2,000 state) are capped to 2,000.
+    single = await _find(source, 'common_state_token', limit=2_005)
+    assert len(single) == 2_000
     assert single.searched_messages == single.total_messages == 2_002
 
-    multi = await _find(source, 'common_state_token rare_state_eagle', limit=5)
-    assert len(multi) == 5
-    assert multi[0].conversation_id == 'bulk-state'
+    multi = await _find(source, 'common_state_token rare_state_eagle', limit=2_005)
+    assert len(multi) == 2_000
+    assert multi[0].conversation_id == 'bulk-state-39'
 
     # State-only entry with ONLY a rewritten StatePart (searchable_live becomes 0 after rewrite resolution).
     await _save(

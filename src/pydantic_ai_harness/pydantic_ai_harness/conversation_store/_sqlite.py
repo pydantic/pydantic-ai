@@ -24,7 +24,6 @@ from pydantic_ai.conversation_store import (
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._conversation_search_index import (
     MAX_INDEX_CANDIDATES,
-    SEARCH_INDEX_VERSION,
     IndexedEntryCandidate,
     IndexedSearchBackend,
     IndexedSearchResult,
@@ -46,7 +45,7 @@ from pydantic_ai_harness.conversation_store._codec import (
     redact_entries_for_indexing,
     serialize_entry_messages,
 )
-from pydantic_ai_harness.conversation_store._search_index import IndexedEntryRow, index_entries
+from pydantic_ai_harness.conversation_store._search_index import IndexedEntryRow, index_entries, search_index_version
 from pydantic_ai_harness.media import MediaStore, SqliteMediaStore
 from pydantic_ai_harness.step_persistence._store import (
     _BUSY_TIMEOUT_SECONDS,  # pyright: ignore[reportPrivateUsage]
@@ -109,7 +108,7 @@ _SEARCH_SCHEMA = (
     'run_id TEXT, '
     'doc_len INTEGER NOT NULL, '
     'tokens TEXT NOT NULL, '
-    'version INTEGER NOT NULL)',
+    'version TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS conversation_entry_search_state ('
     'rowid INTEGER PRIMARY KEY, '
     'entry_id TEXT NOT NULL, '
@@ -572,7 +571,7 @@ class SqliteConversationStore(ConversationStore):
                     'LEFT JOIN conversation_entry_search s ON s.entry_id = e.id '
                     'WHERE s.entry_id IS NULL OR s.version != ? '
                     'ORDER BY e.id LIMIT ?',
-                    (SEARCH_INDEX_VERSION, _REINDEX_BATCH),
+                    (search_index_version(), _REINDEX_BATCH),
                 ).fetchall()
             return conn.execute(
                 'SELECT e.id, e.parent_id, m.message '
@@ -581,7 +580,7 @@ class SqliteConversationStore(ConversationStore):
                 'LEFT JOIN conversation_entry_search s ON s.entry_id = e.id '
                 'WHERE e.id > ? AND (s.entry_id IS NULL OR s.version != ?) '
                 'ORDER BY e.id LIMIT ?',
-                (after_id, SEARCH_INDEX_VERSION, _REINDEX_BATCH),
+                (after_id, search_index_version(), _REINDEX_BATCH),
             ).fetchall()
 
     def _sync_upsert_reindexed(self, rows: Sequence[IndexedEntryRow]) -> int:
@@ -598,7 +597,7 @@ class SqliteConversationStore(ConversationStore):
                         item.run_id,
                         item.doc_len,
                         item.tokens,
-                        SEARCH_INDEX_VERSION,
+                        search_index_version(),
                         item.entry_id,
                     ),
                 ).fetchone()
@@ -738,7 +737,7 @@ def _sqlite_upsert_search_rows(conn: sqlite3.Connection, indexed: Sequence[Index
                 item.run_id,
                 item.doc_len,
                 item.tokens,
-                SEARCH_INDEX_VERSION,
+                search_index_version(),
             )
             for item in indexed
         ],
@@ -822,7 +821,7 @@ def _sqlite_matching_state(
     run_id: str | None,
 ) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
     run_filter = ' AND s.run_id = ?' if run_id is not None else ''
-    match_args: list[object] = [fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
+    match_args: list[object] = [fts5_or_query(query_terms), search_index_version()]
     if run_id is not None:
         match_args.append(run_id)
     match_args.append(MAX_INDEX_CANDIDATES)
@@ -863,7 +862,7 @@ def _sqlite_matching_state(
         'JOIN conversation_entry_search s ON s.entry_id = st.entry_id '
         'JOIN temp._pai_search_live live ON live.id = st.entry_id '
         'WHERE s.version = ?',
-        (json.dumps([[kind, key] for kind, key in matching_keys]), SEARCH_INDEX_VERSION),
+        (json.dumps([[kind, key] for kind, key in matching_keys]), search_index_version()),
     ).fetchall()
     metadata_rows = [
         StateMetadataRow(
@@ -897,6 +896,7 @@ def _sqlite_matching_state(
 
 
 def _sqlite_index_stats(conn: sqlite3.Connection, run_id: str | None) -> tuple[int, int | None, int, int]:
+    version = search_index_version()
     if run_id is None:
         stats_row = conn.execute(
             'SELECT COUNT(*), '
@@ -904,7 +904,7 @@ def _sqlite_index_stats(conn: sqlite3.Connection, run_id: str | None) -> tuple[i
             'COALESCE(SUM(CASE WHEN s.version = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
             'COALESCE(SUM(CASE WHEN s.version = ? THEN s.doc_len ELSE 0 END), 0) '
             'FROM temp._pai_search_live live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
-            (SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION),
+            (version, version, version),
         ).fetchone()
         return int(stats_row[1]), int(stats_row[0]), int(stats_row[2]), int(stats_row[3])
     stats_row = conn.execute(
@@ -914,15 +914,7 @@ def _sqlite_index_stats(conn: sqlite3.Connection, run_id: str | None) -> tuple[i
         'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? AND s.doc_len > 0 THEN 1 ELSE 0 END), 0), '
         'COALESCE(SUM(CASE WHEN s.version = ? AND s.run_id = ? THEN s.doc_len ELSE 0 END), 0) '
         'FROM temp._pai_search_live live LEFT JOIN conversation_entry_search s ON s.entry_id = live.id',
-        (
-            SEARCH_INDEX_VERSION,
-            SEARCH_INDEX_VERSION,
-            run_id,
-            SEARCH_INDEX_VERSION,
-            run_id,
-            SEARCH_INDEX_VERSION,
-            run_id,
-        ),
+        (version, version, run_id, version, run_id, version, run_id),
     ).fetchone()
     total_live_all = int(stats_row[0])
     all_indexed_live = int(stats_row[1])
@@ -941,9 +933,10 @@ def _sqlite_term_dfs(conn: sqlite3.Connection, run_id: str | None, terms: Sequen
         'JOIN temp._pai_search_live live ON live.id = s.entry_id '
         f'WHERE conversation_entry_search_fts MATCH ? AND s.version = ?{run_filter}'
     )
+    version = search_index_version()
     dfs: list[int] = []
     for term in terms:
-        args: list[object] = [fts5_or_query((term,)), SEARCH_INDEX_VERSION]
+        args: list[object] = [fts5_or_query((term,)), version]
         if run_id is not None:
             args.append(run_id)
         dfs.append(int(conn.execute(sql, args).fetchone()[0]))
@@ -959,7 +952,7 @@ def _sqlite_index_candidates(
     # Order Stage-1 candidates strictly by in-scope IDF weights (never global FTS5 `bm25()`, which reads
     # corpus statistics across all tenants and could leak cross-tenant term presence via tie-breaking or cutoff).
     run_filter = ' AND s.run_id = ?' if run_id is not None else ''
-    cand_args: list[object] = [fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
+    cand_args: list[object] = [fts5_or_query(query_terms), search_index_version()]
     if run_id is not None:
         cand_args.append(run_id)
     order_prefix = ''

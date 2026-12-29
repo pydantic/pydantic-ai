@@ -2,15 +2,36 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic_ai._state_parts import statement_record
 from pydantic_ai.conversation_store import ConversationEntry
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart
-from pydantic_ai_harness._conversation_search_index import rendered_index_tokens
+from pydantic_ai.messages import (
+    CompactionPart,
+    InstructionBaselinePart,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    OperatorSource,
+    SpeechPart,
+    StatePart,
+    SystemPromptPart,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UnknownCapabilityPart,
+    UserPromptPart,
+    UserSource,
+)
+from pydantic_ai_harness._conversation_search_index import SEARCH_INDEX_SCHEMA_VERSION, rendered_index_tokens
 from pydantic_ai_harness.conversation_search._source import without_compaction_artifacts
 from pydantic_ai_harness.conversation_search._toolset import format_message
 
@@ -113,3 +134,70 @@ def index_entry(entry: ConversationEntry) -> IndexedEntryRow:
 def index_entries(entries: Sequence[ConversationEntry]) -> list[IndexedEntryRow]:
     """Build search-index rows for a batch of `ConversationEntry` objects."""
     return [index_entry(entry) for entry in entries]
+
+
+@functools.cache
+def search_index_version() -> str:
+    """Self-fingerprinting index version combining `SEARCH_INDEX_SCHEMA_VERSION` with probe output.
+
+    Hashes `index_entry` output across fixed probe messages so any release that changes `format_message`,
+    `tokenize`, `without_compaction_artifacts`, or `statement_record` automatically invalidates older rows
+    and prompts `reindex_search()` without relying on a manual constant bump.
+    """
+    at = datetime(2000, 1, 1, tzinfo=UTC)
+    probes = (
+        ConversationEntry(
+            id='p1',
+            parent_id=None,
+            message=ModelRequest(
+                parts=[
+                    SystemPromptPart(content='sys probe', timestamp=at),
+                    SystemPromptPart(content='ephemeral', timestamp=at, scope='request'),
+                    UserPromptPart(content='user probe_token', timestamp=at),
+                    SpeechPart(speaker='user', transcript='speech probe'),
+                    InstructionBaselinePart(instructions=[]),
+                    UnknownCapabilityPart(
+                        kind='probe.event',
+                        source=OperatorSource(),
+                        content='cap probe',
+                        timestamp=at,
+                        record_id='rec-cap',
+                    ),
+                    StatePart(key='k1', content='append state', source=UserSource(), on_change='append'),
+                    StatePart(key='k2', content='rewrite state', source=UserSource(), on_change='rewrite'),
+                    StatePart(key='k2', content='', source=UserSource(), on_change='rewrite', withdrawn=True),
+                    ToolReturnPart(tool_name='fn', content='tool result', tool_call_id='c1', timestamp=at),
+                    ToolReturnPart(
+                        tool_name='fn', content='retry probe', tool_call_id='c2', outcome='retried', timestamp=at
+                    ),
+                ],
+                timestamp=at,
+            ),
+        ),
+        ConversationEntry(
+            id='p2',
+            parent_id='p1',
+            message=ModelRequest(parts=[CompactionPart(content='compacted probe', kind='truncation')], timestamp=at),
+        ),
+        ConversationEntry(
+            id='p3',
+            parent_id='p2',
+            message=ModelResponse(
+                parts=[
+                    ThinkingPart(content='hidden thought'),
+                    ToolCallPart(tool_name='fn', args={'arg': 'val'}, tool_call_id='c1'),
+                    TextPart(content='reply probe'),
+                ],
+                timestamp=at,
+            ),
+        ),
+    )
+    payload = [
+        {
+            'tokens': row.tokens,
+            'statements': [(s.state_kind, s.state_key, s.on_change, s.withdrawn, s.tokens) for s in row.statements],
+        }
+        for row in index_entries(probes)
+    ]
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+    return f'{SEARCH_INDEX_SCHEMA_VERSION}-{digest}'
