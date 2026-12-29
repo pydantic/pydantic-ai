@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -11,6 +11,7 @@ from typing import Any, Literal, TypeGuard, assert_never
 
 import httpx2
 from pydantic import BaseModel, ConfigDict, GetJsonSchemaHandler, JsonValue, TypeAdapter, ValidationError
+from pydantic.config import JsonDict
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 
@@ -97,6 +98,19 @@ _CLAIRIC_FIELD_KEY = 'x-cloudflare-clairic'
 _CLAIRIC_RESULT_KEY = 'x-cloudflare-clairic-result'
 
 
+def _result_schema(result_type: str) -> Callable[[JsonDict, type[BaseModel]], None]:
+    """Mark a result type's JSON schema with how to request it."""
+
+    def extra(schema: JsonDict, model: type[BaseModel]) -> None:
+        schema[_CLAIRIC_RESULT_KEY] = result_type
+        # A field's description becomes its instructions, and these docstrings document the Python API rather than
+        # the task. A subclass keeps its own docstring.
+        if model.__module__ == __name__:
+            schema.pop('description', None)
+
+    return extra
+
+
 @dataclass(frozen=True, kw_only=True)
 class ClairicField:
     """Native Clairic controls for an `Annotated` output field.
@@ -163,7 +177,7 @@ class ClairicNumberEstimate(BaseModel):
     retained. Use `ClairicField(min=..., max=...)` when requesting an estimate.
     """
 
-    model_config = ConfigDict(extra='allow', json_schema_extra={_CLAIRIC_RESULT_KEY: 'number-estimate'})
+    model_config = ConfigDict(extra='allow', json_schema_extra=_result_schema('number-estimate'))
     value: float
     """Native point prediction, preserved independently of the median."""
     mean: float
@@ -185,7 +199,7 @@ class ClairicNumberEstimate(BaseModel):
 class ClairicDateEstimate(BaseModel):
     """Native date distribution. Configure date bounds with `ClairicField`."""
 
-    model_config = ConfigDict(extra='allow', json_schema_extra={_CLAIRIC_RESULT_KEY: 'date-estimate'})
+    model_config = ConfigDict(extra='allow', json_schema_extra=_result_schema('date-estimate'))
     value: date
     """Native point prediction, which can differ from `median`."""
     mean: date
@@ -211,7 +225,7 @@ class ClairicForecast(BaseModel):
     complete distribution; forecast steps need no native `type` discriminator.
     """
 
-    model_config = ConfigDict(extra='allow', json_schema_extra={_CLAIRIC_RESULT_KEY: 'forecast'})
+    model_config = ConfigDict(extra='allow', json_schema_extra=_result_schema('forecast'))
     value: list[float]
     """Native point predictions, independent of `median`."""
     median: list[float]

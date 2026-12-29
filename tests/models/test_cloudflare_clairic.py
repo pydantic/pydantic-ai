@@ -321,6 +321,48 @@ async def test_nullable_field_keeps_outer_and_branch_descriptions():
     assert 'Outer text' in fields['both']['instructions'] and 'Branch text' in fields['both']['instructions']
 
 
+async def test_result_type_docstrings_are_not_sent_as_instructions():
+    """Only the user's own descriptions reach the model, including a result subclass's docstring."""
+
+    class AmountInEuros(ClairicNumberEstimate):
+        """The total in euros."""
+
+    bounds = ClairicField(min=0, max=10)
+
+    class Output(BaseModel):
+        plain: Annotated[ClairicNumberEstimate, bounds]
+        nullable: Annotated[ClairicNumberEstimate | None, bounds]
+        described: Annotated[ClairicNumberEstimate | None, bounds] = Field(None, description='The amount due')
+        when: Annotated[ClairicDateEstimate, ClairicField(min=date(2026, 1, 1), max=date(2027, 1, 1))]
+        later: Annotated[ClairicForecast, ClairicField(min=0, max=10, horizon=1, interval='week')]
+        subclass: Annotated[AmountInEuros, bounds]
+
+    estimate = {'type': 'estimate', 'value': 1, 'mean': 1, 'median': 1, 'p10': 1, 'p90': 1}
+    captured = mock_model(
+        {name: estimate for name in Output.model_fields} | {'later': {'type': 'forecast', 'value': [1]}}
+    )
+    await captured.model.request([ModelRequest.user_text_prompt('state')], None, params(Output.model_json_schema()))
+    fields = json.loads(captured.requests[0].content)['fields']
+    assert {name: field['instructions'] for name, field in fields.items()} == snapshot(
+        {
+            'plain': 'Field: plain',
+            'nullable': 'Field: nullable',
+            'described': """\
+Field: described
+
+The amount due\
+""",
+            'when': 'Field: when',
+            'later': 'Field: later',
+            'subclass': """\
+Field: subclass
+
+The total in euros.\
+""",
+        }
+    )
+
+
 async def test_fallback_model_takes_over_when_media_is_over_an_endpoint_limit():
     """The media limits describe the endpoint, so a `FallbackModel` hands the request to the next model."""
     captured = mock_model({})
@@ -1478,11 +1520,7 @@ async def test_live_unit_on_date_estimate(request_capture: RequestCapture):
             'step': 'month',
             'unit': 'USD',
             'nullable': False,
-            'instructions': """\
-Field: when
-
-Native date distribution. Configure date bounds with `ClairicField`.\
-""",
+            'instructions': 'Field: when',
         }
     )
     assert result.output.when.value == date(2026, 5, 1)
