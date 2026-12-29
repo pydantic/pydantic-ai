@@ -11,7 +11,7 @@ from inline_snapshot import snapshot
 from pydantic import Field, JsonValue
 from typing_extensions import TypeAliasType
 
-from pydantic_ai import Agent, NativeOutput
+from pydantic_ai import Agent, NativeOutput, Tool
 
 from ..conftest import RequestCapture, try_import
 
@@ -772,3 +772,124 @@ async def test_azure_grok_tool_schema(
     assert tool_schemas == case.tool_schemas
     if case.native_schema is not None:
         assert native_schemas == case.native_schema
+
+
+async def _sent_tool_schemas(
+    request_capture: RequestCapture, schema: dict[str, JsonValue]
+) -> dict[bool | None, JsonValue]:
+    """The parameters Azure Grok is sent for a `Tool.from_schema` tool, per tool `strict`."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        message = {'role': 'assistant', 'content': 'done'}
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'chatcmpl-test',
+                'object': 'chat.completion',
+                'created': 0,
+                'model': 'grok-4',
+                'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
+            },
+        )
+
+    provider = AzureProvider(
+        azure_endpoint='https://example.services.ai.azure.com/openai/v1',
+        api_key='test',
+        http_client=request_capture.http_client(transport=httpx2.MockTransport(handler)),
+    )
+
+    def accept(**kwargs: object) -> str:
+        return 'ok'  # pragma: no cover
+
+    sent: dict[bool | None, JsonValue] = {}
+    for strict in (True, False, None):
+        tool = Tool.from_schema(accept, name='accept', description=None, json_schema=schema)
+        tool.strict = strict
+        await Agent(OpenAIChatModel('grok-4', provider=provider), tools=[tool]).run('Say hi.')
+        body = request_capture.bodies('/chat/completions')[-1]
+        tools = body['tools']
+        assert isinstance(tools, list)
+        sent_tool = tools[0]
+        assert isinstance(sent_tool, dict)
+        function = sent_tool['function']
+        assert isinstance(function, dict)
+        sent[strict] = function['parameters']
+    return sent
+
+
+async def test_azure_grok_inlined_root_ref(allow_model_requests: None, request_capture: RequestCapture):
+    """A root `$ref` is sent as its inlined definition, with no `$ref` left to the `$defs` that inlining dropped.
+
+    Not a VCR test: the claim is about the request, and Azure's rejection of `$ref` is reporter-verified.
+    """
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/$defs/Outer',
+        '$defs': {
+            'Outer': {
+                'type': 'object',
+                'title': 'Outer',
+                'properties': {'inner': {'$ref': '#/$defs/Inner'}, 'opt': {'type': 'string', 'default': 'x'}},
+                'required': ['inner', 'opt'],
+            },
+            'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}, 'required': ['value']},
+        },
+    }
+
+    assert await _sent_tool_schemas(request_capture, schema) == snapshot(
+        {
+            True: {
+                'type': 'object',
+                'properties': {
+                    'inner': {
+                        'type': 'object',
+                        'properties': {'value': {'type': 'integer'}},
+                        'required': ['value'],
+                        'additionalProperties': False,
+                    },
+                    'opt': {'type': 'string'},
+                },
+                'required': ['inner', 'opt'],
+                'additionalProperties': False,
+            },
+            False: {
+                'type': 'object',
+                'properties': {
+                    'inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}, 'required': ['value']},
+                    'opt': {'type': 'string', 'default': 'x'},
+                },
+                'required': ['inner', 'opt'],
+            },
+            None: {
+                'type': 'object',
+                'properties': {
+                    'inner': {
+                        'type': 'object',
+                        'properties': {'value': {'type': 'integer'}},
+                        'required': ['value'],
+                        'additionalProperties': False,
+                    },
+                    'opt': {'type': 'string', 'default': 'x'},
+                },
+                'required': ['inner', 'opt'],
+                'additionalProperties': False,
+            },
+        }
+    )
+
+
+async def test_azure_grok_root_ref_with_kept_definition(allow_model_requests: None, request_capture: RequestCapture):
+    """The walk doesn't enter `not`, so the definition it points at stays and the root `$ref` must still be replaced.
+
+    Not a VCR test: the claim is about the request.
+    """
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/$defs/Node',
+        '$defs': {
+            'Node': {'type': 'object', 'properties': {'x': {'type': 'string', 'not': {'$ref': '#/$defs/Node'}}}},
+        },
+    }
+
+    for sent in (await _sent_tool_schemas(request_capture, schema)).values():
+        assert isinstance(sent, dict)
+        assert sent['type'] == 'object'
+        assert '$ref' not in sent

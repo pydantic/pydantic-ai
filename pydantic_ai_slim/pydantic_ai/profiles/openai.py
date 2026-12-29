@@ -1124,7 +1124,9 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
 
         # For recursive models, we need to tweak the schema to make it compatible with strict mode.
         # Because the following should never change the semantics of the schema we apply it unconditionally.
-        if self.root_ref is not None:
+        # An inlining transformer has already written the root definition out when no `$ref` is left at the root,
+        # and the raw definition would bring back `$ref`s to the `$defs` that inlining dropped.
+        if self.root_ref is not None and (not self.prefer_inlined_defs or '$ref' in result):
             result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
             root_key = _definition_key(self.root_ref, self.defs)
             root_schema = self.defs.get(root_key)
