@@ -255,8 +255,10 @@ async def test_prompt_rerun_reads_deps_the_resumed_tool_changed():
 @pytest.mark.parametrize('path', PATHS)
 async def test_resumed_run_sends_new_prompt(path: ResumePath):
     shop = Shop(path)
-    history = await shop.history()
-    stored = ModelMessagesTypeAdapter.dump_json(history)
+    original_history = await shop.history()
+    stored = ModelMessagesTypeAdapter.dump_json(original_history)
+    history = ModelMessagesTypeAdapter.validate_json(stored)
+    assert history == original_history
 
     result = await shop.resume(history)
 
