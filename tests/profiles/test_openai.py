@@ -909,3 +909,35 @@ async def test_root_ref_keeps_the_document_definitions(allow_model_requests: Non
     defs = parameters['$defs']
     assert isinstance(defs, dict)
     assert set(defs) == {'Global'}
+
+
+async def test_root_ref_to_a_missing_definition(allow_model_requests: None, request_capture: RequestCapture):
+    """A root `$ref` into `definitions` that points at nothing adds no fields to the root."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Missing',
+        'type': 'object',
+        'definitions': {'Node': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    parameters = function['parameters']
+    assert isinstance(parameters, dict)
+    assert parameters['anyOf'] == [{'$ref': '#'}]
+    assert parameters['properties'] == {}
+
+
+async def test_root_ref_keeps_a_sibling_one_of(allow_model_requests: None, request_capture: RequestCapture):
+    """A `oneOf` beside the root `$ref`, sent as `anyOf` in strict mode, stays beside the definition's fields."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Node',
+        'oneOf': [{'required': ['a']}, {'required': ['b']}],
+        'definitions': {'Node': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=True)
+
+    parameters = function['parameters']
+    assert isinstance(parameters, dict)
+    assert parameters['anyOf'] == [{'required': ['a']}, {'required': ['b']}]
+    assert parameters['properties'] == {'a': {'type': 'string'}}
