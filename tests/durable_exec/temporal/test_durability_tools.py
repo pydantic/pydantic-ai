@@ -128,6 +128,7 @@ try:
         NondeterminismError,
     )
 
+    from pydantic_ai import _mcp_compat
     from pydantic_ai.durable_exec._toolset import unwrap_tool_call_result
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
@@ -3617,9 +3618,12 @@ async def _spend_around_mcp_call(
     return await call_tool(name, tool_args)
 
 
-# Only a legacy session has the channel a server needs to send a sampling request.
+# Only a legacy session has the channel a server needs to send a sampling request. FastMCP 4 takes
+# `mode='legacy'` to pin one; FastMCP 3 speaks nothing else and has no such parameter.
 _usage_mcp_toolset = MCPToolset(
-    MCPClient(_usage_mcp_server, mode='legacy'), id='usage_mcp', process_tool_call=_spend_around_mcp_call
+    MCPClient(_usage_mcp_server, mode='legacy') if _mcp_compat.MCP_SDK_V2 else MCPClient(_usage_mcp_server),
+    id='usage_mcp',
+    process_tool_call=_spend_around_mcp_call,
 )
 _usage_mcp_toolset.set_sampling_model(FunctionModel(_sampled_model_fn))
 
@@ -3683,7 +3687,7 @@ async def _replay_tool_usage(history: WorkflowHistory) -> str:
 
 
 # The MCP tool samples, which the protocol deprecates from 2026-07-28 and a legacy session still serves.
-@pytest.mark.filterwarnings('ignore:The sampling capability is deprecated:mcp.shared.exceptions.MCPDeprecationWarning')
+@pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
 @pytest.mark.parametrize(
     ('prompt', 'expected', 'expected_without_patch'),
     [
