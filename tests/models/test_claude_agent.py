@@ -70,6 +70,7 @@ with try_import() as imports_successful:
 
     from .claude_code_fake import (
         FakeClaudeCode,
+        FakeClaudeCodeProcess,
         FakeResponse,
         FakeSession,
         claude_agent,
@@ -169,6 +170,36 @@ async def test_safe_options_and_our_prompt():
     )
     assert frame_shape(session) == snapshot([('user', ['text'], True)])
     assert session.closed
+
+
+async def test_a_large_tool_result_fits_in_one_line_of_claude_codes_output(monkeypatch: pytest.MonkeyPatch):
+    """Claude Code writes a tool's result twice in one line, so an image takes over twice its base64 size.
+
+    The process is faked rather than the transport, so the SDK's own reader and its line limit are in the path.
+    """
+    script = FakeClaudeCode(
+        [
+            FakeResponse([tool_use('toolu_1', 'screenshot', {})], stop_reason='tool_use'),
+            FakeResponse([text('A screenshot.')]),
+        ]
+    )
+
+    async def open_process(*args: object, **kwargs: object) -> FakeClaudeCodeProcess:
+        return FakeClaudeCodeProcess(script(ClaudeAgentOptions(model='claude-sonnet-5-5')))
+
+    monkeypatch.setattr('anyio.open_process', open_process)
+    provider = ClaudeAgentProvider(cli_path='claude')
+    # A retry would start a second process, which has no large line to read.
+    model = ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0})
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def screenshot() -> BinaryImage:
+        return BinaryImage(data=bytes(1024 * 1024), media_type='image/png')
+
+    result = await agent.run('Describe the screen.')
+
+    assert result.output == 'A screenshot.'
 
 
 async def test_tool_calls_continue_the_same_session():

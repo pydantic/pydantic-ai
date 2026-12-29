@@ -6,22 +6,82 @@ teardown) are recorded in the `_client` module docstring.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Self, TypeGuard
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
+from pydantic_ai_harness.cdp_browser._toolset import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    CDPBrowserToolset,
+    check_extra_args,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
+
+
+async def _call_resolver(fn: Callable[[RunContext[AgentDepsT]], object], ctx: RunContext[AgentDepsT]) -> object:
+    raw = fn(ctx)
+    if inspect.isawaitable(raw):
+        resolved: object = await raw
+        return resolved
+    return raw
+
+
+def _validate_user_data_dir(raw: object) -> Path:
+    if isinstance(raw, str):
+        if not raw.strip() or Path(raw) == Path():
+            raise UserError('`user_data_dir` callable must return a non-empty path.')
+        return Path(raw)
+    if isinstance(raw, Path):
+        if raw == Path() or not str(raw).strip():
+            raise UserError('`user_data_dir` callable must return a non-empty path.')
+        return raw
+    got = 'None' if raw is None else type(raw).__name__
+    raise UserError(f'`user_data_dir` callable must return a `str` or `Path`, got {got}.')
+
+
+def _is_object_sequence(value: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray)
+
+
+def _validate_allowed_domains(raw: object) -> list[str]:
+    if not _is_object_sequence(raw):
+        got = 'None' if raw is None else type(raw).__name__
+        raise UserError(
+            f'`allowed_domains` callable must return a list of domain strings, got {got} (use [] to deny all).'
+        )
+    domains: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise UserError(
+                '`allowed_domains` callable must return a list of domain strings, '
+                f'got element of type {type(item).__name__}.'
+            )
+        stripped = item.strip()
+        if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+            raise UserError(
+                '`allowed_domains` callable entries must be non-empty hostnames without whitespace or control characters.'
+            )
+        domains.append(stripped)
+    return domains
+
+
+def _validate_policy(raw: object) -> EgressPolicy:
+    if not isinstance(raw, EgressPolicy):
+        got = 'None' if raw is None else type(raw).__name__
+        raise UserError(f'`policy` callable must return an EgressPolicy, got {got}.')
+    return raw
 
 
 @dataclass
@@ -80,7 +140,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     with no AppArmor profile of its own. A renderer exploit then runs with the agent's own access.
     """
 
-    user_data_dir: str | Path | None = None
+    user_data_dir: str | Path | Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]] | None = None
     """A Chrome profile directory to use and keep, so cookies, logins and storage carry over between runs.
 
     It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
@@ -90,6 +150,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     The run that launched it (in `'agent'` scope, its capability's close) waits for the runs in its process attached to
     it, for up to 30 seconds, before closing it, and a run starting meanwhile launches a new Chrome after it has closed;
     a run in another process loses its tab when the launching run ends.
+
+    Also accepts a sync/async `(ctx: RunContext) -> str | Path` per run (requires `session_scope='run'`; `None`,
+    blank, or empty `Path` raises `UserError`; make I/O callables `async`).
     """
 
     extra_args: Sequence[str] = ()
@@ -102,12 +165,15 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
     """The CDP commands the model may send. Defaults to `DEFAULT_ALLOWED_CDP_METHODS`."""
 
-    allowed_domains: list[str] | None = None
+    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]] | None = None
     """Egress allowlist. `None` (default) allows every public host.
 
     Each entry matches its exact host and any subdomain. It bounds top-level navigation and the requests a page's
     scripts use to move data (`fetch`, XHR, EventSource, `sendBeacon`); passive subresources and sub-frame documents
     are left alone. Pass an `EgressPolicy` as `policy` for anything this does not express.
+
+    Also accepts a sync/async `(ctx: RunContext) -> list[str]` per run (`[]` denies all; requires `session_scope='run'`;
+    invalid returns raise `UserError`; make I/O callables `async`).
     """
 
     block_private_addresses: bool = True
@@ -119,11 +185,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     app or an internal dashboard.
     """
 
-    policy: EgressPolicy | None = None
+    policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None
     """Full egress policy, the same `EgressPolicy` `PlaywrightBrowser` takes, for rules the shorthands cannot express.
 
     Mutually exclusive with `allowed_domains` and `block_private_addresses`. Absent from `from_spec`, since a
     policy subclass can carry arbitrary code.
+
+    Also accepts a sync/async `(ctx: RunContext) -> EgressPolicy` per run (requires `session_scope='run'`; invalid
+    returns raise `UserError`; make I/O callables `async`).
     """
 
     overlay: bool = False
@@ -160,9 +229,16 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     To keep two, give each its own `id` and wrap them in `PrefixTools`.
     """
 
-    _policy: EgressPolicy = field(init=False, repr=False, compare=False)
+    _static_policy: EgressPolicy | None = field(init=False, repr=False, compare=False)
     _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
     _shared: CDPBrowserToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _has_per_run_callable(self) -> bool:
+        return (
+            callable(self.user_data_dir)
+            or callable(self.allowed_domains)
+            or (self.policy is not None and not isinstance(self.policy, EgressPolicy) and callable(self.policy))
+        )
 
     def __post_init__(self) -> None:
         if self.policy is not None and (self.allowed_domains is not None or not self.block_private_addresses):
@@ -174,14 +250,24 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
+        if self.session_scope == 'agent' and self._has_per_run_callable():
+            raise UserError(
+                "`session_scope='agent'` cannot be combined with per-run callable "
+                "`user_data_dir`, `allowed_domains`, or `policy`; use `session_scope='run'`."
+            )
         # Normalized, so the same settings given in either form compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self.extra_args = check_extra_args(self.extra_args)
-        if self.user_data_dir is not None:
+        if isinstance(self.user_data_dir, str | Path):
             self.user_data_dir = Path(self.user_data_dir)
-        self._policy = self.policy or EgressPolicy(
-            allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
-        )
+        if isinstance(self.policy, EgressPolicy):
+            self._static_policy = self.policy
+        elif self.policy is None and not callable(self.allowed_domains):
+            self._static_policy = EgressPolicy(
+                allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
+            )
+        else:
+            self._static_policy = None
         self._driver = (
             None
             if self.driver is None
@@ -189,6 +275,39 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             if isinstance(self.driver, CDPDriver)
             else CDPDriver(self.driver)
         )
+
+    def _make_toolset(self, *, user_data_dir: str | Path | None, policy: EgressPolicy) -> CDPBrowserToolset[AgentDepsT]:
+        toolset = CDPBrowserToolset[AgentDepsT](
+            headless=self.headless,
+            chrome_path=self.chrome_path,
+            chrome_sandbox=self.chrome_sandbox,
+            user_data_dir=user_data_dir,
+            extra_args=self.extra_args,
+            allowed_methods=self.allowed_methods,
+            policy=policy,
+            overlay=self.overlay,
+            driver=self._driver,
+            session_scope=self.session_scope,
+            id=self.id,
+        )
+        toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        return toolset
+
+    async def _build_for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
+        user_data_dir: str | Path | None = (
+            _validate_user_data_dir(await _call_resolver(self.user_data_dir, ctx))
+            if callable(self.user_data_dir)
+            else self.user_data_dir
+        )
+        if self._static_policy is not None:
+            policy = self._static_policy
+        elif callable(self.policy) and not isinstance(self.policy, EgressPolicy):
+            policy = _validate_policy(await _call_resolver(self.policy, ctx))
+        else:
+            assert callable(self.allowed_domains)
+            domains = _validate_allowed_domains(await _call_resolver(self.allowed_domains, ctx))
+            policy = EgressPolicy(allowed_domains=domains, block_private_addresses=self.block_private_addresses)
+        return self._make_toolset(user_data_dir=user_data_dir, policy=policy)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -202,24 +321,14 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """
         return f'a live Chrome cannot survive {spec.durable_unit_noun} replay or worker restart'
 
-    def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
+    def get_toolset(self) -> AbstractToolset[AgentDepsT]:
         """Provide the `browser_cdp` tool, and `browser_drive` when `driver` is set."""
+        if self._has_per_run_callable():
+            return DynamicToolset(self._build_for_run, per_run_step=False, id=self.id)
         if self._shared is not None:
             return self._shared
-        toolset = CDPBrowserToolset[AgentDepsT](
-            headless=self.headless,
-            chrome_path=self.chrome_path,
-            chrome_sandbox=self.chrome_sandbox,
-            user_data_dir=self.user_data_dir,
-            extra_args=self.extra_args,
-            allowed_methods=self.allowed_methods,
-            policy=self._policy,
-            overlay=self.overlay,
-            driver=self._driver,
-            session_scope=self.session_scope,
-            id=self.id,
-        )
-        toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        assert not callable(self.user_data_dir) and self._static_policy is not None
+        toolset = self._make_toolset(user_data_dir=self.user_data_dir, policy=self._static_policy)
         if self.session_scope == 'agent':
             self._shared = toolset
         return toolset
@@ -230,7 +339,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         A later run raises, even if no run had started Chrome yet. Runs in progress keep Chrome until the last ends.
         """
         if self.session_scope == 'agent':
-            await self.get_toolset().aclose()
+            toolset = self.get_toolset()
+            assert isinstance(toolset, CDPBrowserToolset)
+            await toolset.aclose()
 
     async def __aenter__(self) -> Self:
         return self

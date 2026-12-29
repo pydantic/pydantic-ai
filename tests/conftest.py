@@ -88,11 +88,11 @@ from . import (
     cassette_hooks,
     cost_guards,
     gc_isolation,
-    import_writer_probe,
     io_reinit_probe,
     main_module_guard,
     session_telemetry,
     span_schema,
+    sys_modules_snapshot_guard,
     worker_coverage,
 )
 from ._inline_snapshot import Builder, Custom, customize
@@ -227,7 +227,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
-    config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
+    config.pluginmanager.register(sys_modules_snapshot_guard, sys_modules_snapshot_guard.PLUGIN_NAME)
     config.pluginmanager.register(session_telemetry, session_telemetry.PLUGIN_NAME)
     # After the telemetry, so that its `session finish hooks` step includes saving and checking the coverage.
     config.pluginmanager.register(worker_coverage, worker_coverage.PLUGIN_NAME)
@@ -800,7 +800,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.write', 'pydantic_ai_pax/cli/shell_terminal.py', 'pass_through'),
     ('os.write', 'pydantic_ai_pax/cli/self_update.py', '_print_line'),
     # On Windows, the socket pair that lets Ctrl+C wake the loop connects over loopback, once per turn.
-    ('socket.socket.accept', 'pydantic_ai_pax/ui/prompt/interrupts.py', '_wake'),
+    ('socket.socket.accept', 'pydantic_ai_pax/ui/prompt/interrupts.py', 'wake_on_signals'),
     # Rich writes each render to its console's file: the terminal, `os.devnull` for a background agent, or a test's file.
     ('io.TextIOWrapper.write', 'rich/console.py', '_write_buffer'),
     ('io.BufferedWriter.write', 'rich/console.py', '_write_buffer'),
@@ -906,6 +906,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/azure_container_apps_sandbox/fake_azure.py',
     'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
@@ -2381,11 +2382,7 @@ def model(
     bedrock_provider: BedrockProvider,
 ) -> Model:  # pragma: lax no cover
     try:
-        if request.param == 'test':
-            from pydantic_ai.models.test import TestModel
-
-            return TestModel()
-        elif request.param == 'openai':
+        if request.param == 'openai':
             from pydantic_ai.models.openai import OpenAIChatModel
             from pydantic_ai.providers.openai import OpenAIProvider
 
