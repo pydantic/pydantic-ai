@@ -3931,7 +3931,7 @@ async def test_huggingface_error_category(allow_model_requests: None):
     hf_client = cast(
         AsyncInferenceClient, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     )
-    model = HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client, api_key='test'))
+    model = HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client))
     with pytest.raises(ModelOverloadedError) as exc_info:
         await Agent(model).run('hello')
 
@@ -3973,7 +3973,7 @@ async def test_huggingface_status_category(
     hf_client = cast(
         AsyncInferenceClient, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     )
-    model = HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client, api_key='test'))
+    model = HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client))
     with pytest.raises(ModelAPIError) as exc_info:
         await Agent(model).run('hello')
 
