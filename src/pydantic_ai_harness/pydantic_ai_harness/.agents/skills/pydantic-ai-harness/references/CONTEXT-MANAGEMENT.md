@@ -276,7 +276,7 @@ catches. This gap is tracked in [#12291](https://github.com/pydantic/pydantic-ai
 
 ### `InContextCompaction`
 
-`InContextCompaction(instruction=..., max_quotes=8, max_quote_chars=400)`: opt-in; a `compact_history`
+`InContextCompaction(instruction=..., max_quotes=8, max_quote_chars=400, model_settings=None)`: opt-in; a `compact_history`
 handler that asks the conversation's own model, with its settings and tools, for a record (a third-person
 summary and verbatim quotes) appended to the cached prefix, so it is cheap while the prompt cache is warm.
 The summary becomes a request-side `CompactionPart`; quotes follow it as unverified data. Only the standing
@@ -288,6 +288,9 @@ The record request counts in `usage.requests` and `request_limit`; on any reason
 declines (`compaction.skipped='request_limit'`) when it would leave no request after the one it precedes.
 Each compaction emits a `compact_messages` span with the record's token usage, and each fall-through one with
 `compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
+`model_settings` applies to the record request alone, merged over the conversation's settings, which keep
+every setting it doesn't name. `tool_choice='none'` doesn't stop hosted tools on Google, nor on Anthropic
+when the request has only hosted tools.
 
 ### `RelevanceCompaction`
 

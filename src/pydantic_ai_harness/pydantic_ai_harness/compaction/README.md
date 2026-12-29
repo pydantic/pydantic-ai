@@ -632,6 +632,19 @@ the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
 
+### Settings for the record request
+
+`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. A reply cut off at the output token limit before its `<summary>` closes counts as one without a record, and the error says so.
+
+`tool_choice='none'` turns off function tools, not [output tools](https://pydantic.dev/docs/ai/core-concepts/output/#tool-output), and like any `tool_choice` change it can cost cache reads. What it does to the request depends on the provider:
+
+| Provider | Function tools | Hosted tools, such as web search |
+|---|---|---|
+| OpenAI Chat Completions | Sent as `"none"`, tools still declared | Not verified |
+| OpenAI Responses | Sent as `"none"`, tools still declared | Not verified |
+| Anthropic | Sent as `{"type": "none"}`, tools still declared | With only hosted tools, no `tool_choice` is sent, and a web search ran |
+| Google | Sent as function calling mode `NONE` | Not stopped: a web search ran |
+
 ## `RelevanceCompaction`: keep what the task still needs
 
 `RelevanceCompaction` asks a judge model about each older step of the history, then keeps it

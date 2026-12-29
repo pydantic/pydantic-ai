@@ -661,6 +661,19 @@ The record request is a request of the run, counted in `usage.requests` and agai
 
 When it compacts, it emits a `compact_messages` span with `compaction.strategy='in_context'`, the reason, the message and estimated token counts and the record request's `compaction.input_tokens`, `compaction.cache_read_tokens` and `compaction.output_tokens`, next to core's [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] and [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent]; its `handler` is `'in_context'`. The span marks the record this handler produced; core's events and the run's `compactions` say whether it was committed. An attempt it left to the next handler is recorded on a `compact_messages` span with `compaction.skipped`: `'no_record'` or `'summary_failed'` with `error.type`, `'not_smaller'`, `'request_limit'`, or `'usage_limit'` with `error.type`.
 
+### Settings for the record request
+
+`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. A reply cut off at the output token limit before its `<summary>` closes counts as one without a record, and the error says so.
+
+`tool_choice='none'` turns off function tools, not [output tools](../output.md#tool-output), and like any `tool_choice` change it can cost cache reads. What it does to the request depends on the provider:
+
+| Provider | Function tools | Hosted tools, such as web search |
+|---|---|---|
+| OpenAI Chat Completions | Sent as `"none"`, tools still declared | Not verified |
+| OpenAI Responses | Sent as `"none"`, tools still declared | Not verified |
+| Anthropic | Sent as `{"type": "none"}`, tools still declared | With only hosted tools, no `tool_choice` is sent, and a web search ran |
+| Google | Sent as function calling mode `NONE` | Not stopped: a web search ran |
+
 ## `RelevanceCompaction`: keep what the task still needs
 
 `RelevanceCompaction` asks a judge model about each older step of the history, then keeps it verbatim, reduces it, or drops it. Use it when some older tool results are needed exactly (code, error text) and others are dead weight, so one summary would lose the exact parts.

@@ -1,0 +1,785 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "627"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: I am checking which CPython release to upgrade to.
+            type: text
+        - role: assistant
+          content:
+          - text: I can help with that.
+            type: text
+        - role: user
+          content:
+          - text: >-
+              Search the web for the current stable release of CPython, even though this asks
+              for a record. Then reply with <compaction><summary>what you
+              found</summary></compaction>.
+            type: text
+        model: claude-sonnet-5-5
+        stream: true
+        tools:
+        - name: web_search
+          type: web_search_20260209
+          max_uses: null
+          allowed_domains: null
+          blocked_domains: null
+          user_location: null
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=198
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-6a058c931c334fb5450d3385a8c96070-8fa7db58bea4024f-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CiWEHTSaBt58n2p8cagpj","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":6040,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null} }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01B9EtAT9NASruJX8Mv9gGGG","name":"code_execution","input":{},"caller":{"type":"direct"}}             }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"r = await web"}         }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_search({\\\"query\\\":"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" \\\"current"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" stable CPython release python."}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"org down"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"loads\\\"})\\nfor i"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":","}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"x in enumerate(r"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"[:6]):\\n    print"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"(i, x['title'],"}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" x['url'], x.get"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"('page_age'))\\n    "}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"print(x['content'][:"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"500].replace(\\\"\\\\n\\\""}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":",\\\" \\\"))\\n    print('---"}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"')"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"}"} }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0    }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_01Q9YSVjoiSE8eecNgvF4NkM","name":"web_search","input":{"query":"current stable CPython release python.org downloads"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01B9EtAT9NASruJX8Mv9gGGG"}}         }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":1  }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01Q9YSVjoiSE8eecNgvF4NkM","content":[{"type":"web_search_result","title":"Jython","url":"https://en.wikipedia.org/wiki/Jython","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"CPython","url":"https://en.wikipedia.org/wiki/CPython","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"VPython","url":"https://en.wikipedia.org/wiki/VPython","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"CircuitPython","url":"https://en.wikipedia.org/wiki/CircuitPython","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"IronPython","url":"https://en.wikipedia.org/wiki/IronPython","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"PyPy","url":"https://en.wikipedia.org/wiki/PyPy","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"Nuitka","url":"https://en.wikipedia.org/wiki/Nuitka","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"Python (programming language)","url":"https://en.wikipedia.org/wiki/Python_(programming_language)","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"PyScript","url":"https://en.wikipedia.org/wiki/PyScript","encrypted_content":"EvENCioIFxgCIiRmMDIyNDhmOC1jZWJhLTRlNmMtYmU3MC0yMGZkNzI5ZWM4YTESDEBG6WWHa0VyMePloRoMayL0EFsN1g4NmWMlIjCFDaUi9SPxcsA3MZ3Pf5AmBQpqZQsRC/hStEig3NCkoJM3uA7FvUTKl7KP8e1m3Aoq9Az8kr7X+N2wHkbjCW1SPngv5BQhq6efDjRnohad24VO/oCCLctYmUdePMJYt4ysF7pUBo+GNx5pw6XZKI+K32tBK7z1WQ25OZfYrDppr0utNAKQApT1Iii2iiQ0d1AUZ2FAePKFioxDDlo6Xwmbwjl1l6ToA0/ctpW9d8cOzAtUjKWUIzXN3V8O/uKSaDBJfYidKsHqUHNCpJtgwXevGUIrj4z/ywdQtpu2RKDzF6GSZ44c3enopaNkJCHo6G5FUROizJ1opKAhJBn5bJD9CcxP8IqzedkFhNAVFEPY4lIdsedajxdgJbmxs2OYA5245b60QMrlCoXbu6aE5kFcFYhe//BzEEbEMFgG7yLD5Q0yWIhoSwEBMeD7fXfYa85q4Q6y34hDQ/RASRJrpAZxhxHFrmuHSLQITlY76NuW7gY5DJC0Uah4k9+R0nPzZH3NjKMfS3KMJkww3PHaVYetU+eLXLTefirhtPIjqi9U1zsRJzOMPZ+WytFVkLCxi8zmrfo8FrTFeI9aDeyLPBx2fY2Qjp3n/eSqXEs8PO3bz01HJvJXnKIcj5q17WRJph+Txlr8zToFDc+kXZSxDTF6FxU9SIHWmxHH+Q4x4EgRQ4Sey8/MpZLSPvXLiDX1UmGPkp/G1/k/qpFOac83GW7vgTNbD//9YY1lcrwYUDfHrkgoB7/u2nADbU7a7Y8QHetAX2MtfUGpXpSj1f0z/diruZ1V3KhCLFT3he99uo73qJ8IiO8VYx4my21C9waEGzh/r+SscY3Q05iWSJDWm+yarJ1O0zGXywH2RPqDz+Z+PLnIj2rFM5jh1iYoz8iHR/JqNnNm2spJgwHLeO3Bzw7pDPwyfYMOH+H7VR2VK1CsBllKVIIJheducp/IgeGBCGzXyO5UJV35YDjc46OkLcV4zmXZLmzE2jX2r+yW0X7IUrr+NHaByI+hxtvcwcUTs2MCH0Yup5mWs+ywc4SFyIkyVSYymCRlKPZ1b3fltFbW6/rraMZeWcI5AYXxSGcdJsxeml5fxxqyctMj1ahXI0cumHNWBJbJ8SR62oC4WvfHLNBUAtH7rcqBWIefnR6QZ0ytZ6rzDCiS+fz11z+N4ohTlfy1WmYblN9o+QvFCptaEzdfuoyciGOPz1aFdg8uFSaKSYvY0hodSkVWkb//9pTSWAP1X5cxD44WV4HaZVLimfQnlGGANiEUOOwOJDg0IdjIcS1u2uQTbfMPB3QnpuFRRTon1+J4zYntG8wELUQ9sjyRuo9l+IJL1ryTq9+bRA1R2V3ElkZM/N0M1ggQTYYFZSbjDstqMVA6Vr+oAkn5NnntKwvt6aBCS0HTPAlQHGVANwyHmfKnFZ80RV9Kk4SV/0W9JFlSCCW75/lEghKdjU+wks7362qPPl5B/UJJFO0PwkxSjLKxaHhEyQbg9hNycIVIm96HSRKDLTUfKb7CSZi47AH27zElukLa1TmU4IJHmhk6r6qBmhyELGFXkeTmgff15c20xQ4CWTR6fY4KmqrTgt99vUi55jsyKdVjU6QInrE0xuSBX6XgK/Qjc+MWsAQhPPCUQ2TNF1FkG7xzzlg0nFOshMW91keWMHn+YuPX24+7VKyrv3trh3FVAW3V751dnicPCUeD3FLuLk8fRXwDADqJitmRRXAMDxfkotQ91HBNbgdC77GmGa4FNv1HLHHnS8JTZdId2wMgvqZD7GprrESEhPKQ/6F2JL2BYmNnFOrbM1DJ8Gu3l2J+YDogJFBj7MVk9zZiv85d8xrO4fZU2/lBhTQc0fIaF2YPUvjSm8n3ietljN+5SzLnV8QSGo42s4jcttM8HXMF+dIzSJs7cpJtsXc8hFHoNtpZt2ZO1RBjtwc9yXISH6enuEP4QA8zGJZmjQsssPPuH0B5LcwTsD5rvrNFGolP7uyE4caqBpy8JvUNrZ78svagdFtCm7yOqwcdOqFAd9YJuc24Xs9vU+Qn/sfzmVZHXgQfysNeMVYuf2Xt2HubGnlqy9HbqZHJLPlwnrFdYYGSD+y7ZdI1S5JRvcLz0+8quuMPa2s4PG5o4f6RcFwxaJZ5RQekWaelX7vW0ZD2NwSf+CVj9i/u8+xuYbDtAkZrr0TyS14bGDgCkg+7e5vMjaqThzFhCTHOY8STa9tuTVGKoL/MOZy0CewmxxF4zW8MPajfMfeIVPTqosXQq29HkJD0aqw8IWDneVTjgBgD","page_age":null},{"type":"web_search_result","title":"Python Source Releases","url":"https://www.python.org/downloads/source/","encrypted_content":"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","page_age":"446 days ago"}],"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01B9EtAT9NASruJX8Mv9gGGG"}}  }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":2  }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":3,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01B9EtAT9NASruJX8Mv9gGGG","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"Eo4BCioIFxgCIiRmMDIyNDhmOC1jZWJhLTRlNmMtYmU3MC0yMGZkNzI5ZWM4YTESDPQKgJyizHajAxPv6xoMuVCXH/8ybtl8mDpCIjB/soX8ZG8UUMRfK4ZPsBYMhdy0Rs0gb9CmCcYCb42kxJxZAl1PUH6A+rjD3YdDomQqEmEuVecqfyQaj4Pz0XYAQaRgQhgD","stderr":"Traceback (most recent call last):\n  File \"/usr/local/lib/python3.11/asyncio/runners.py\", line 190, in run\n    return runner.run(main)\n           ^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.11/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.11/asyncio/base_events.py\", line 654, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/tmp/srvtoolu_01B9EtAT9NASruJX8Mv9gGGG/cell.py\", line 10, in <module>\n    print(i, x['title'], x['url'], x.get('page_age'))\n             ~^^^^^^^^^\nTypeError: string indices must be integers, not 'str'\n","return_code":1,"content":[]}}      }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":3               }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":4,"content_block":{"type":"server_tool_use","id":"srvtoolu_01T4Qj7XZP7VcVrgPKse1WAB","name":"code_execution","input":{},"caller":{"type":"direct"}}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":""}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"print(type("}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"r),"}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":" str"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"(r)[:1"}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"500])"}         }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"\"}"}               }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":4       }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":5,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01T4Qj7XZP7VcVrgPKse1WAB","content":{"type":"code_execution_result","stdout":"<class 'str'> [{\"type\": \"web_search_result\", \"title\": \"Jython\", \"url\": \"https://en.wikipedia.org/wiki/Jython\", \"content\": \"- Stable release: 2.7.5 / 30 November 2026; 1 day ago\\n\\n# Write out the current date and the system info\\n\\n| org.python.core.PyNone | null |\\n| org.python.core.PyObject | java.lang.Object |\\n| org.python.core.PyInteger | int, java.lang.Integer |\\n| org.python.core.PyFloat | double, java.lang.Double |\\n| org.python.core.PyUnicode | java.lang.String |\\n| org.python.core.PyList | java.lang.List |\\n| org.python.core.PyDictionary | java.lang.Map |\\n\\nThe [Python Software Foundation](https://en.wikipedia.org/wiki/Python_Software_Foundation) awarded a grant in January 2005.\\n\\nThe most recent release is Jython 2.7.4.\\n\\n[CPython](https://en.wikipedia.org/wiki/CPython), which is the [reference implementation](https://en.wikipedia.org/wiki/Reference_implementation) of Python.\\n\\n[Python Software Foundation License](https://en.wikipedia.org/wiki/Python_Software_Foundation_License) (v2).\\n\\n[\\\"jython: 3d8067c56a1d News\\\"](https://hg.python.org/jython/file/tip/NEWS).\\n\\n[\\u2191](https://en.wikipedia.org/wiki/Jython#cite_ref-wikidata-b01839ddd1c8f1e4926f4d7d49851d69524b924f-v22_2-0) [\\\"Release 2.7.5\\\"](https://github.com/jython/jython/releases/tag/v2.7.5).\\n\\n[\\u2191](https://en.wikipedia.org/wiki/Jython#cite_ref-3) [\\\"JythonFaq/GeneralInfo - JythonWiki\\\"](https://wiki.python.org/jython/JythonFaq/GeneralInfo).\\n\\n[\\\"Package org.python.core\\\"](https://www.javadoc.io/doc/org.python\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}         }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":5    }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":6,"content_block":{"type":"server_tool_use","id":"srvtoolu_01AijKLL2iDMSeTbZVtRiFpr","name":"code_execution","input":{},"caller":{"type":"direct"}}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":""}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"import json\\nres"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":" ="}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":" json.loads(r)"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"\\nfor i,x in enumer"}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"ate(res):\\n    print("}         }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"i, x['title'], x"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"['url'], x.get('"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"page_age'))\\n    c"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"=x['content']\\n    import"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":" re\\n    for m in re."}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"finditer(r'(3"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"\\\\.1"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"\\\\d("}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"\\\\"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":".\\\\d+)?)',"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":" c["}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":":3"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"000]):\\n        p"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"ass\\n    print(c[:"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"400].replace(\\\"\\\\n\\\""}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":",\\\" \\\"))\\n    print('---"}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"')"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":6,"delta":{"type":"input_json_delta","partial_json":"\"}"} }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":6}
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":7,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01AijKLL2iDMSeTbZVtRiFpr","content":{"type":"code_execution_result","stdout":"0 Jython https://en.wikipedia.org/wiki/Jython None\n- Stable release: 2.7.5 / 30 November 2026; 1 day ago  # Write out the current date and the system info  | org.python.core.PyNone | null | | org.python.core.PyObject | java.lang.Object | | org.python.core.PyInteger | int, java.lang.Integer | | org.python.core.PyFloat | double, java.lang.Double | | org.python.core.PyUnicode | java.lang.String | | org.python.core.PyList | java.lang.List | | org.pyth\n---\n1 CPython https://en.wikipedia.org/wiki/CPython None\n- Release: 26 January 1994; 32 years ago - Stable release: 3.15.3 / 8 December 2026; 12 days ago  - Website: www.python.org - Repository: https://github.com/python/cpython  CPython is the  Written in [C](https://en.wikipedia.org/wiki/C_(programming_language)) and Python, CPython is the default and most widely used implementation of the Python language. CPython can be defined as both an  Concurrenc\n---\n2 VPython https://en.wikipedia.org/wiki/VPython None\n- Original author: David Scherer - Release: 2000; 26 years ago - Stable release: 7.5.2 / November 11, 2019; 7 years ago - Written in: C++, Python  - Website: www.vpython.org  [Python programming language](https://en.wikipedia.org/wiki/Python_(programming_language)) with a 3D graphics module called Visual.  [Ruth Chabay](https://en.wikipedia.org/wiki/Ruth_Chabay), Ari Heitner, Ian Peters, and Bruce\n---\n3 CircuitPython https://en.wikipedia.org/wiki/CircuitPython None\n- Release: July 19, 2017; 9 years ago - Stable release: 10.3.2 / 11 November 2026; 17 days ago  - Type: Python implementation  - Website: circuitpython.org  It is a [software](https://en.wikipedia.org/wiki/Software) implementation of the [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) 3 [programming language](https://en.wikipedia.org/wiki/Programming_language), written in [C]\n---\n4 IronPython https://en.wikipedia.org/wiki/IronPython None\n- Release: September 5, 2006; 20 years ago - Stable release: 3.4.2 / December 20, 2024; 23 months ago - Preview release: 3.4.0-beta1 / April 30, 2022; 4 years ago  [Python programming language](https://en.wikipedia.org/wiki/Python_(programming_language)) targeting the [.NET](https://en.wikipedia.org/wiki/.NET) and [Mono](https://en.wikipedia.org/wiki/Mono_(software)) frameworks.  [[7]](./IronPytho\n---\n5 PyPy https://en.wikipedia.org/wiki/PyPy None\n- Release: Mid 2007; 19 years ago - Stable release: 8.0.1 (14 October 2026; 45 days ago)  [/ˈpaɪpaɪ/](https://en.wikipedia.org/wiki/Help:IPA/English)) is an implementation of the [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) [programming language](https://en.wikipedia.org/wiki/Programming_language). [[2]](./PyPy#cite_note-2) PyPy frequently runs much faster than the standar\n---\n6 Nuitka https://en.wikipedia.org/wiki/Nuitka None\n- Stable release: 4.4 / 26 November 2026; 2 days ago  [[3]](./Nuitka#cite_note-:0-3) [[4]](./Nuitka#cite_note-4) Nuitka initially was designed to produce C++ code, but current versions produce C source code using only those features of [C11](https://en.wikipedia.org/wiki/C11_(C_standard_revision)) that are shared by [C++03](https://en.wikipedia.org/wiki/C++03), enabling further compilation to a bi\n---\n7 Python (programming language) https://en.wikipedia.org/wiki/Python_(programming_language) None\n- Stable release: 3.15.3 / 8 December 2026; 10 days ago - Preview release: 3.16.0a2 / 10 November 2026; 38 days ago  - Website: python.org  - CPython, PyPy, MicroPython, CircuitPython, IronPython, Jython, Stackless Python  Python is a  [[40]](./Python_(programming_language)#cite_note-42) As of December 2026 [[update]](https://en.wikipedia.org/w/index.php?title=Python_(programming_language)&action=\n---\n8 PyScript https://en.wikipedia.org/wiki/PyScript None\n- Stable release: 2026.7.3 / 29 July 2026; 29 days ago  - Python  [framework](https://en.wikipedia.org/wiki/Software_framework) for running [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) scripts in a [web browser](https://en.wikipedia.org/wiki/Web_browser).  PyScript is a [TypeScript](https://en.wikipedia.org/wiki/TypeScript) [library](https://en.wikipedia.org/wiki/Library_(\n---\n9 Python Source Releases https://www.python.org/downloads/source/ 446 days ago\nStable Releases: **Python 3.13.13 - April 7, 2026** · Download Gzipped source tarball · Download XZ compressed source tarball · Python 3.14.4 - April 7, 2026  # Python Source Releases ## Stable Releases - Python 3.14.11 - Dec. 8, 2026  - Python 3.13.18 - Oct. 25, 2026  - Python 3.15.2 - Oct. 25, 2026  - Python 3.14.9 - Oct. 21, 2026  - Python 3.11.17 - Oct. 1, 2026  - Python 3.14.8 - Sept. 30, 202\n---\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}       }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":7               }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":8,"content_block":{"type":"thinking","thinking":"","signature":""}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":8,"delta":{"type":"thinking_delta","thinking":""}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":8,"delta":{"type":"signature_delta","signature":"CAQSmAYKEAgkGAI4AUIIdGhpbmtpbmcSDIo16FfaFUUOcmZHkRoMyiUWrFlP6c24a3c0IjDjWmxZJJECnnrRH0VQYs9PE0GcD0r99Xg/JspV/VCaOl3kyjoJrXp2SCB3pejwC5sqtQUDP4Xe8vGQr2XbGhrh5mtiDExGnx5vPIdl7BNeKZVCl/K23B6GY60/v4HhGXI5/zfP7tzHzDeJmmA0MmMP0+FMPhalkhRjYKqKPw3n+rMMFUuhInJTDVdeNWLDG5ZGMS1YRObvuELEHxH43j2IwiljJzsKl4HPkmWhsONjpqeJz8CxheDsndxtRNT6Yu8KL3bC4wBjul91FJ5l/vPpzA2Nsh4Akq930cql4zbaC3zE7Pr+qq/iFLYMTxwDAarqjxXAmgwU11lt3Q/L1VLWDtuSnHn3rUnjmbDLEpn3ZwujY5qZOpNXSK0TxQSWEpwPU+BXBNdVARLW+OtMFILKz7Nhrq6PMcJO8HW2KiodN6N54FKSuskm4BFEWtFSMcABSho9BvF/VTUfOf457Tr5F7cOHBrHywFCFvUe2ZwtukKhJmSO0rMWTAMZj0ABLqzgVRm/b+WaINnZulK8aN1x+mKU7kVrq4uthu92lE6CNASHbnrNtTAz0xglHEEidrIOFNsKzPVLKMrU8Cf5aS2raeQUDNBEj7Qvq9euc4MZwkiBjWW4bvy5doKu3kGQnjnm1YKUEDBGc1Lz+Psvrr3Eq+yqIrTTn80rBqeqZIs2yS2RMw5JcbgqfDpjz09sCF3Eh2pVhJZ09zJARRkc/3A4VyE+9R/euWVQOGs2eM8z6kzmhjfQFe2vTBIX+fdJzPjZYrwS314/os70nssAw/AdzlgKsGRv2h3p40OKVxbwG5IfrcotLqJBjPrpV/BK+8KMZr0y20Wq2SRsfNq7GBvq61xHjarqOABcNfsO+1ytyMS3k7+I8wsNWtDNZV+jCBPQVYX8WtYRfo75OXRjX5DJhnnYmjCIKBDFSUtoLTb86tNhyR85OHNYpkX0skbJItiqam2qPT5rpA8BwTk0vFPSycKrWcZfXkgYAQ=="}          }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":8          }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":9,"content_block":{"type":"server_tool_use","id":"srvtoolu_018JH8qRuDiFtcM6UTtPKGBK","name":"code_execution","input":{},"caller":{"type":"direct"}}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":""}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"print("}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"res[9]['content']["}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":":1500"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"])\\nc"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"=res[1]['content']"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"\\ni=c.find('3"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":".15'"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"); print(c[i-200"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":":i+300])"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":9,"delta":{"type":"input_json_delta","partial_json":"\"}"}       }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":9              }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":10,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_018JH8qRuDiFtcM6UTtPKGBK","content":{"type":"code_execution_result","stdout":"Stable Releases: **Python 3.13.13 - April 7, 2026** · Download Gzipped source tarball · Download XZ compressed source tarball · Python 3.14.4 - April 7, 2026\n\n# Python Source Releases\n## Stable Releases\n- Python 3.14.11 - Dec. 8, 2026\n\n- Python 3.13.18 - Oct. 25, 2026\n\n- Python 3.15.2 - Oct. 25, 2026\n\n- Python 3.14.9 - Oct. 21, 2026\n\n- Python 3.11.17 - Oct. 1, 2026\n\n- Python 3.14.8 - Sept. 30, 2026\n\n- Python 3.11.16 - Aug. 12, 2026\n\n- Python 3.13.15 - Aug. 5, 2026\n\n- Python 3.14.6 - June 10, 2026\n\n- Python 3.14.5 - May 10, 2026\n\n- Python 3.13.13 - April 7, 2026\n  - Download Gzipped source tarball\n  - Download XZ compressed source tarball\n- Python 3.14.4 - April 7, 2026\n  - Download Gzipped source tarball\n  - Download XZ compressed source tarball\n\n- Python 3.10.20 - March 3, 2026\n\n- Python 3.14.3 - Feb. 3, 2026\n\n- Python 3.13.11 - Dec. 5, 2025\n\n- Python 3.9.25 - Oct. 31, 2025\n\n- Python 3.10.19 - Oct. 9, 2025\n\n- Python 3.12.12 - Oct. 9, 2025\n\n- Python 3.13.7 - Aug. 14, 2025\n\n- Python 3.11.13 - June 3, 2025\n\n- Python 3.9.23 - June 3, 2025\n\n- Python 3.10.18 - June 3, 2025\n  - Download Gzipped source tarball\n  - Download XZ compressed source tarball\n- Python 3.13.4 - June 3, 2025\n  - Download Gzipped source tarball\n  - Download XZ compressed source tarball\n- Python 3.12.11 - June 3, 2025\n  - Download Gzipped source tarball\n\n- Python 3.9.22 - April 8, 2025\n\n- Python 3.12.10 - April 8, 2025\n\n- Python 3.12.9 - Feb. 4, 2025\n\n- Python 3.13.1 - Dec. 3, 2024\n\n- Python 3.9.21 - Dec. 3, 20\n\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}      }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":10          }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":11,"content_block":{"type":"thinking","thinking":"","signature":""}         }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":11,"delta":{"type":"thinking_delta","thinking":""}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":11,"delta":{"type":"signature_delta","signature":"CAQSvAgKEAgkGAI4AUIIdGhpbmtpbmcSDA1UWzW6BAEvaQx3HxoMWvzDN2HdDkfe5ewwIjAjQlTTM/+oki7N6orLDqexpjtXtdVabBjaWJjug6O/YnSVzfPzKojVBVRg2xyQWhcq2QfqWa+rkZp7LgzGa9R5kT59LNFF1jkC8bxhNOMyeS+pUs+RhJy0xkEL45oYEqGlqotMbk7+ilgpuKdCTasF9frIloCjA7ziseb0gHIvQxRxhfMaIYJZ8sMbEMS8ifYKrTf+32dqe8SkA8h8H99/FKqm7TJVQUlWdcX1//oSyI7hFJ+cuwI5HcFxT/T+NvV5rGat807B1Y99nYxwX2mnKdPKngXgfh2GLvDIoTZ3OyaLpNXrE2PsFMv2ro4nSsCQxEfSit2xis24usY9FZjKquCduq7j/RK8M9djbUj7Tw1FMuTmn7HtvB1dw4auCr0P3rVjTAqgj57jaw3DwzXYzvU0ukXMc7xhilrvEquxvgrDdPuCUJC+9G2mrb1Msdg1mvDVjHx0Ufs5IFGzb9c3VdG8At0UqakyvpXJjwxJMA8118g/SwKnumJPvC9YTf601lRVHDk3baOVdwodi9gtpBWejF8xOT6JHuUVUuCxMWVDkHYkseGUTMQ2ZYWt4YkMxkCEK+faY2ZU8PJIlj/dXpMIEB3i5pDu2wxVYNMbmI3Iym9vKcYBoIj/kTEBNEVvVzOXd8bzWxm2KyVqd/3GPw2otcFAX+gy8w4yZkCGpDHCgdHcz2oBjH4Tt74buIZswVdRKOg92WS5TSsan6ZdUH+4Uoh2Iqt9sZ/56AvAnY2xSgFIg8vqhhz8HLmFFLKSZlvhemTWZZjRN2R7GEOX0t0b8Lu5fGIE9fxiKQbLKidFgughnwNfWcccsasDWRco+7sXTHff3Iba1gPITsHS55FXZ5fZY7yld9zFmyI+98ZXwoC3TPA42k6qUsm+uVlcQgcag3hzAibB7wz1GF7qtgbNxnt1KQcD0w85UFMgp5ETrohyrGYsurZ02A8i//MHTR1nAlfE8UHlopk0nTSLJHxBFzMSzvPKrgnwP+AORYkn5q3JjOkvk6fv8eQrvwUw53g1i7x90G8zagk9dV2++np7UH89HAakwSVkOeF+H31D6K9UhNLUm8JS7Y0fpOhDmW35FmK2jOJsIEk8GDDEKjYOIjYH7VmZuLe41ScxlReAu+NwZRMdJXK4x1YXX6zyS3e/kvBeOTybMpCrGx0Jxz4G4Y/ld7koluto5dCqyCo+IvB4aoOgZLd3gdYFYrOP4xpLhaIqTEnc1HaCkVuh+N//Xx1b1rBWDykikPmuy32VJbTX496TuFP6CqwHJ4vcxuk4+XVFnsUEDJw/fWKZCDUFGUKeC8BOVZstGff2fYfiIZRBaa1ca84tjWOEKsyikziAbHqpycBc1TqUI6xeWz338vJDtsiy0PNkGAE="}    }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":11}
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":12,"content_block":{"type":"text","text":""}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"<compaction><summary>I"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" searched the"}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" web for the current stable CP"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ython release."} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" The sources"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" partly dis"}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"agree,"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" so verify"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" before upg"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"rading."}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"\n\n- **W"}         }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ikipedia"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" (CPython"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" and Python p"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ages):** These"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" list the stable release"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" as **3.15"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".3, dated"}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" 8 December "}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"2026**. The"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" Python page also l"}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ists a preview release"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":", 3.16"}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".0a2, d"}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ated 10 November "}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"2026.\n- **"}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"python.org \"Python"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" Source Rele"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ases\" page:"}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"** The search sn"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"apshot is"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" partly incon"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"sistent."}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" The newest ent"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ries are 3"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".14.11 "}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"(Dec "}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"8, 2026"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"), 3.13"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".18 ("} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"Oct 25,"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" 2026) and "}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"3.15.2 "}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"(Oct 25"}         }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":", 2026). It"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" doesn't show "}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"3.15.3."}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" The snapshot also"}         }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" has stale items, such"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" as a header mentio"}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ning 3.13."}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"13 and "}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"3.14."}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"4 from April"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" 2026."}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" It may be out of"}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" date or only partly"}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" captured.\n-"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" **Takea"}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"way:** The "}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"3.15 series"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" is the newest st"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"able line. The lat"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"est 3."}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"15 patch"}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" is 3."}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"15.3 "}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"per Wik"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ipedia,"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" or 3."}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"15.2 "}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"per the python."}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"org snapsh"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ot. The newest"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" patch releases of"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" older lines are"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" 3.14"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".11, 3"}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".13.18 "}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"and 3.11"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".17. Other"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" lines (3."}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"12, 3."}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"10 and 3"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":".9) appear"}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" only with older dates"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":", so check their support"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" status."}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"\n- **"}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"Caveat"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":":** I cou"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ldn't open"} }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" python.org's"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" main downloads"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" page directly."}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" Check https://"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"www.python."}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"org/downlo"}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ads/ to"}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" confirm the ex"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"act latest patch"}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" version. If you want"}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" maximum stability"}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" or third-party package"}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" compatibility,"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" 3.14."}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"x or 3."}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"13.x is a"}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" more conservative cho"}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"ice than the newest"}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":" 3.15."}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"x.</summary"}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":12,"delta":{"type":"text_delta","text":"></compaction>"}     }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":12 }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":{"id":"container_01Q3FS6dN3BdJGyo3GuNSwbH","expires_at":"2026-12-29T16:10:22.757636Z"}},"usage":{"input_tokens":40214,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1175,"output_tokens_details":{"thinking_tokens":172},"server_tool_use":{"web_search_requests":1,"web_fetch_requests":0}}           }
+
+        event: message_stop
+        data: {"type":"message_stop"    }
+
+  recorded_at: 2026-12-29T15:10:28.200506+00:00
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "472"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: I am checking which CPython release to upgrade to.
+            type: text
+        - role: assistant
+          content:
+          - text: I can help with that.
+            type: text
+        - role: user
+          content:
+          - text: Reply with OK.
+            type: text
+        model: claude-sonnet-5-5
+        stream: true
+        tools:
+        - name: web_search
+          type: web_search_20260209
+          max_uses: null
+          allowed_domains: null
+          blocked_domains: null
+          user_location: null
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=139
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-79ff95f924aa7f266af590baa6ffd899-47599d712f38e504-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CiWEJWwStrw2vaYj7iBK7","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":5998,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":5,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}            }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}               }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK."}   }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0             }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":5998,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5,"output_tokens_details":{"thinking_tokens":0}}       }
+
+        event: message_stop
+        data: {"type":"message_stop"  }
+
+  recorded_at: 2026-12-29T15:10:28.902322+00:00

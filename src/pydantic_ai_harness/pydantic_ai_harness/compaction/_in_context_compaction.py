@@ -13,7 +13,7 @@ from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
-from pydantic_ai._request_settings import sent_request_settings
+from pydantic_ai._request_settings import merge_request_settings, sent_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_attribution import record_usage
 from pydantic_ai._usage_reservations import RequestReservation
@@ -230,6 +230,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
     instruction and the record are new tokens. The compacted history is the standing system prompt and a
     request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart] holding the summary, sent as historical
     context rather than instructions, with the quotes framed as data, followed by the turn being answered.
+    `model_settings` overrides the conversation's settings for the record request alone.
 
     It's opt-in, and it's only cheaper while the prompt cache is warm. Letting the model answer in text can change
     the request beyond the instruction: under tool output it no longer forces a tool call, which Anthropic counts as
@@ -271,6 +272,14 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
     max_quote_chars: int = 400
     """How long a kept quote, and its tool name or path, can be; a longer one is cut, with a `[...]` marker."""
 
+    model_settings: ModelSettings | None = None
+    """Settings for the record request alone, such as `max_tokens`, `timeout` or `tool_choice`.
+
+    They're merged over the conversation's settings, `extra_headers` header by header, so a setting not named here
+    stays the conversation's. A `tool_choice` that forces a call is relaxed like the conversation's, and the settings
+    the run's capabilities add with `resolve_model_settings` still come last.
+    """
+
     id: str | None = 'in_context_compaction'
     """Fixed by default, like the other compaction strategies': two resolve to one, the later's settings kept."""
 
@@ -305,7 +314,13 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         if record is None:
             _count_unused(ctx, response)
             model_name = request.conversation_request.model.model_name
-            error = UnexpectedModelBehavior(f'{model_name!r} returned no compaction record with a `<summary>`.')
+            message = f'{model_name!r} returned no compaction record with a `<summary>`.'
+            if response.finish_reason == 'length':
+                message = (
+                    f'The compaction record from {model_name!r} was cut off at the output token limit. Raise '
+                    '`max_tokens` in `InContextCompaction(model_settings=...)`.'
+                )
+            error = UnexpectedModelBehavior(message)
             if is_manual(request.reason):
                 raise error
             record_failed_compaction(
@@ -386,7 +401,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         sent = model.prepare_messages(
             _with_instruction(_without_record_lookalikes(prefix), instruction, ctx.conversation_id), parameters
         )
-        settings = _text_settings(conversation.settings, parameters)
+        settings = _text_settings(merge_request_settings(conversation.settings, self.model_settings), parameters)
         # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
         # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
         limits = request_step_usage_limits(ctx)
