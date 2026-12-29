@@ -19,6 +19,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     RunContext,
     SystemPromptPart,
@@ -28,8 +29,10 @@ from pydantic_ai import (
     UserPromptPart,
     capture_run_messages,
 )
+from pydantic_ai.capabilities import Capability, Hooks
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.run import AgentRunResult
+from pydantic_ai.toolsets import FunctionToolset
 
 # The three ways a run starts with calls to run:
 # - `deferred`: `deferred_tool_results` approve the call.
@@ -43,6 +46,7 @@ PATHS: tuple[ResumePath, ...] = get_args(ResumePath)
 class Shop:
     path: ResumePath
     on_change: Literal['rewrite', 'append'] = 'rewrite'
+    dynamic: bool = True
     quote: int = 40
     needs_approval: bool = True
     steps_after_resume: int = 0
@@ -55,7 +59,7 @@ class Shop:
     def __post_init__(self) -> None:
         self.agent = Agent(FunctionModel(self.model), deps_type=type(None), output_type=[str, DeferredToolRequests])
 
-        @self.agent.system_prompt(dynamic=True, on_change=self.on_change)
+        @self.agent.system_prompt(dynamic=self.dynamic, on_change=self.on_change)
         def current_quote() -> str:
             self.prompt_runs += 1
             if self.prompt_fails:
@@ -122,6 +126,94 @@ def system_prompts(messages: list[ModelMessage]) -> list[str]:
         for part in message.parts
         if isinstance(part, SystemPromptPart)
     ]
+
+
+def message_shape(messages: list[ModelMessage]) -> list[tuple[str, list[tuple[str, object]]]]:
+    """Which messages and parts there are, leaving out system prompt text, timestamps and ids."""
+    return [
+        (
+            type(message).__name__,
+            [
+                (type(part).__name__, part.content if isinstance(part, ToolReturnPart | UserPromptPart) else None)
+                for part in message.parts
+            ],
+        )
+        for message in messages
+    ]
+
+
+@pytest.mark.moves_cache_prefix(reason='a rewrite-mode dynamic system prompt changes the start of the history')
+@pytest.mark.parametrize('path', PATHS)
+async def test_resumed_run_has_the_same_messages_as_without_the_rerun(path: ResumePath):
+    """A static system prompt isn't re-run, so it shows which messages the run has without the re-run."""
+    results: dict[bool, AgentRunResult[str | DeferredToolRequests]] = {}
+    for dynamic in (False, True):
+        shop = Shop(path, dynamic=dynamic, steps_after_resume=1)
+        results[dynamic] = await shop.resume(await shop.history())
+
+    static, rerun = results[False], results[True]
+    assert message_shape(rerun.all_messages()) == message_shape(static.all_messages())
+    assert message_shape(rerun.new_messages()) == message_shape(static.new_messages())
+    assert system_prompts(rerun.new_messages()) == []
+    assert system_prompts(rerun.all_messages()) == ['QUOTE=25']
+
+
+@pytest.mark.moves_cache_prefix(reason='a rewrite-mode dynamic system prompt changes the start of the history')
+@pytest.mark.parametrize('path', ['deferred', 'unprocessed'])
+async def test_resumed_run_recording_an_unload_has_the_same_messages(path: Literal['deferred', 'unprocessed']):
+    """An unload queued in `before_run` is recorded ahead of the resumed calls, before the prompt is re-run."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'orders'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('record_order', {}, tool_call_id='order')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def resume(dynamic: bool) -> AgentRunResult[str | DeferredToolRequests]:
+        quote = 40
+        toolset = FunctionToolset[None]()
+
+        # The unload refuses the call, so it never runs.
+        @toolset.tool_plain(requires_approval=True)
+        def record_order() -> str:  # pragma: no cover
+            return 'recorded'
+
+        orders = Capability[None](id='orders', description='Orders.', toolsets=[toolset], defer_loading=True)
+        hooks = Hooks[None]()
+        resuming = False
+
+        @hooks.on.before_run
+        async def revoke(ctx: RunContext[None]) -> None:
+            if resuming:
+                ctx.unload_capability('orders')
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[orders, hooks],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.system_prompt(dynamic=dynamic)
+        def current_quote() -> str:
+            return f'QUOTE={quote}'
+
+        paused = await agent.run('Order two.')
+        quote, resuming = 25, True
+        results = DeferredToolResults(approvals={'order': True}) if path == 'deferred' else None
+        history = paused.all_messages()
+        return await agent.run(message_history=history, deferred_tool_results=results)
+
+    static, rerun = await resume(False), await resume(True)
+
+    assert message_shape(rerun.all_messages()) == message_shape(static.all_messages())
+    assert message_shape(rerun.new_messages()) == message_shape(static.new_messages())
+    assert [type(part).__name__ for part in rerun.new_messages()[0].parts] == snapshot(
+        ['CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart']
+    )
+    assert system_prompts(rerun.all_messages()) == ['QUOTE=25']
 
 
 @pytest.mark.moves_cache_prefix(reason='a rewrite-mode dynamic system prompt changes the start of the history')
@@ -211,3 +303,48 @@ async def test_failing_prompt_keeps_results_of_calls_that_ran():
     assert isinstance(last, ModelRequest)
     assert [part.content for part in last.parts if isinstance(part, ToolReturnPart)] == ['recorded']
     assert not any(isinstance(part, UserPromptPart) for part in last.parts)
+
+
+@pytest.mark.parametrize('history_has_prompt', [True, False])
+async def test_resume_calls_validation_context_factory_no_earlier(history_has_prompt: bool):
+    """Registering a dynamic system prompt doesn't call the factory again ahead of the resumed tool.
+
+    With no part of that prompt in the history, it doesn't call it again at all.
+    """
+
+    async def factory_calls(dynamic_prompt: bool) -> tuple[int, int]:
+        calls: list[None] = []
+        calls_at_tool: list[int] = []
+
+        def validation_context(ctx: RunContext[None]) -> None:
+            calls.append(None)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), deps_type=type(None), validation_context=validation_context)
+
+        def current_quote() -> str:
+            return 'QUOTE=40'
+
+        if dynamic_prompt:
+            agent.system_prompt(dynamic=True)(current_quote)
+
+        @agent.tool_plain
+        def record_order() -> str:
+            calls_at_tool.append(len(calls))
+            return 'recorded'
+
+        parts: list[ModelRequestPart] = [UserPromptPart('Order two.')]
+        if history_has_prompt:
+            parts.insert(0, SystemPromptPart('QUOTE=40', dynamic_ref=current_quote.__qualname__))
+        await agent.run(
+            message_history=[
+                ModelRequest(parts=parts),
+                ModelResponse(parts=[ToolCallPart('record_order', {}, tool_call_id='order')]),
+            ]
+        )
+        return calls_at_tool[0], len(calls)
+
+    at_tool, total = await factory_calls(dynamic_prompt=False)
+    assert await factory_calls(dynamic_prompt=True) == (at_tool, total + history_has_prompt)

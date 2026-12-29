@@ -2394,12 +2394,19 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         Asked before any of them runs, or anything else a durable engine records: a run recorded before the re-run
         was added replays without it.
         """
-        if not self.system_prompt_dynamic_functions:
+        if not any(
+            isinstance(part, _messages.SystemPromptPart) and part.dynamic_ref in self.system_prompt_dynamic_functions
+            for message in ctx.state.message_history
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+        ):
             return {}
         from .durable_exec._base import DYNAMIC_PROMPTS_AFTER_RESUMED_CALLS_PATCH
         from .durable_exec._patches import replay_patched
 
-        if not await replay_patched(build_run_context(ctx), DYNAMIC_PROMPTS_AFTER_RESUMED_CALLS_PATCH):
+        # The patch check needs no validation context, so don't call the user's factory for it ahead of the tools.
+        run_context = build_run_context(ctx, for_teardown=True)
+        if not await replay_patched(run_context, DYNAMIC_PROMPTS_AFTER_RESUMED_CALLS_PATCH):
             return {}
         return self.system_prompt_dynamic_functions
 

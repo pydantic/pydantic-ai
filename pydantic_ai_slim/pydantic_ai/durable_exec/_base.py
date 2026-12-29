@@ -449,7 +449,8 @@ DYNAMIC_PROMPTS_AFTER_RESUMED_CALLS_PATCH = 'pydantic_ai:dynamic_prompts_after_r
 
 That's a run resumed with `deferred_tool_results`, or from a history that ends in unprocessed tool calls or a pause for
 them. A history recorded before sent the old prompt text in the request that follows those calls, so its replay keeps
-it. Asked through `replay_patched` before any of the calls run, only when the agent has dynamic system prompts.
+it. Asked through `replay_patched` before any of the calls run, only when the history has a part from one of the agent's
+dynamic system prompts.
 """
 
 SKIP_ALREADY_HELD_AT_END_PATCH = 'pydantic_ai:skip_already_held_at_end'
