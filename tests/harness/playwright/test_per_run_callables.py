@@ -576,7 +576,7 @@ class TestMultiTenantCallables:
 
         assert 'storage_state' not in repr(PlaywrightBrowser[None](storage_state=state_fn))
 
-    def test_callable_egress_policy_subclass_stays_static(self) -> None:
+    async def test_callable_egress_policy_subclass_stays_static(self) -> None:
         class CallablePolicy(EgressPolicy):
             def __call__(self, *args: object) -> EgressPolicy:
                 raise AssertionError('must stay static')  # pragma: no cover
@@ -584,9 +584,9 @@ class TestMultiTenantCallables:
         static_pol = CallablePolicy(allowed_domains=['example.com'])
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
         assert PlaywrightBrowserSession(policy=static_pol).policy is static_pol
-        assert 'Allowed domains: example.com' in (
-            PlaywrightBrowser[None](policy=static_pol).get_instructions()(ctx) or ''
-        )
+        resolved = await PlaywrightBrowser[None](policy=static_pol).for_run(ctx)
+        assert resolved.policy is static_pol
+        assert 'Allowed domains: example.com' in (resolved.get_instructions()(ctx) or '')
 
     async def test_instructions_expose_resolved_tenant_domains_after_for_run(self) -> None:
         def state(ctx: RunContext[str]) -> StorageState | None:
