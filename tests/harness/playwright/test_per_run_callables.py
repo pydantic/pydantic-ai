@@ -14,9 +14,6 @@ from dataclasses import dataclass
 
 import anyio
 import pytest
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from playwright.async_api import (
     Error as PlaywrightError,
     ProxySettings,
@@ -33,10 +30,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.playwright import (
     EgressPolicy,
-    EgressRequest,
     PlaywrightBrowser,
     PlaywrightBrowserSession,
-    PlaywrightBrowserToolset,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -409,7 +404,7 @@ class TestMultiTenantCallables:
         assert counts == {'cdp': 1, 'state': 1, 'policy': 1}
         assert cm.chromium.connected == ['http://localhost:9222']
 
-        scounts = {'cdp': 0, 'state': 0, 'policy': 0}
+        scounts = {'cdp': 0, 'state': 0}
 
         async def scdp() -> str:
             scounts['cdp'] += 1
@@ -421,24 +416,16 @@ class TestMultiTenantCallables:
             await asyncio.sleep(0)
             return _STORAGE_STATE
 
-        async def spolicy() -> EgressPolicy:
-            scounts['policy'] += 1
-            await asyncio.sleep(0)
-            return EgressPolicy(allowed_domains=['example.com'])
-
-        async with PlaywrightBrowserSession(cdp_url=scdp, storage_state=sstate, policy=spolicy) as session:
-            p1, p2, d1, d2 = await asyncio.gather(
-                session.ensure_page(),
-                session.ensure_page(),
-                session.decide(EgressRequest(url='https://example.com/', kind='navigation')),
-                session.decide(EgressRequest(url='https://other.test/', kind='navigation')),
-            )
-            assert p1 is p2 and d1 is None and d2 == 'domain not in allowed_domains'
-        assert scounts == {'cdp': 1, 'state': 1, 'policy': 1}
+        async with PlaywrightBrowserSession(
+            cdp_url=scdp, storage_state=sstate, policy=EgressPolicy(allowed_domains=['example.com'])
+        ) as session:
+            p1, p2 = await asyncio.gather(session.ensure_page(), session.ensure_page())
+            assert p1 is p2
+        assert scounts == {'cdp': 1, 'state': 1}
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     @pytest.mark.parametrize('policy_mode', ['allowed_domains', 'policy'])
-    async def test_deferred_loading_resolves_lazily_and_resets_on_reload(
+    async def test_deferred_loading_keeps_storage_state_lazy_and_resets_on_reload(
         self, monkeypatch: pytest.MonkeyPatch, policy_mode: str
     ) -> None:
         cm = _install_stub_driver(monkeypatch, body='tenant page')
@@ -465,8 +452,10 @@ class TestMultiTenantCallables:
                 storage_state=resolve_state, policy=resolve_policy, defer_loading=True, description='Browser.'
             )
         )
+        # Idle deferred run resolves policy in `for_run`, never calls `storage_state` or launches Chromium.
         await Agent(TestModel(call_tools=[]), deps_type=str, capabilities=[cap]).run('idle', deps='acme')
-        assert calls == [] and cm.entries == 0
+        assert calls == ['policy:acme'] and cm.entries == 0
+        calls.clear()
 
         model = _scripted_model(
             [
@@ -484,7 +473,7 @@ class TestMultiTenantCallables:
 
         @agent.tool_plain
         def check_lazy() -> str:
-            lazy_count.append(len(calls))
+            lazy_count.append(sum(1 for c in calls if c.startswith('state:')))
             return 'ok'
 
         @agent.tool
@@ -495,7 +484,7 @@ class TestMultiTenantCallables:
         res = await agent.run('go', deps='acme')
         ret = _returns(res)
         assert lazy_count == [0]
-        assert calls == ['policy:acme', 'state:acme', 'policy:acme', 'state:acme']
+        assert calls == ['policy:acme', 'state:acme', 'state:acme']
         assert cm.entries == 2 and cm.exited
         assert 'URL: https://acme.example/' in ret['ok']
         assert ret['blocked'].startswith('Error: domain not in allowed_domains:')
@@ -555,7 +544,6 @@ class TestMultiTenantCallables:
                 'storage_state',
             ),
             ('browser', {'policy': 'bad'}, 'EgressPolicy'),
-            ('session', {'policy': 'bad'}, 'EgressPolicy'),
         ],
     )
     def test_construction_guards_with_callables(self, target: str, kwargs: dict[str, object], match: str) -> None:
@@ -590,31 +578,33 @@ class TestMultiTenantCallables:
             PlaywrightBrowser[None](policy=static_pol).get_instructions()(ctx) or ''
         )
 
-    def test_get_instructions_is_cache_stable_for_dynamic_egress(self) -> None:
-        def domains(ctx: RunContext[str]) -> list[str]:
-            raise AssertionError  # pragma: no cover
-
+    async def test_instructions_expose_resolved_tenant_domains_after_for_run(self) -> None:
         def state(ctx: RunContext[str]) -> StorageState | None:
-            raise AssertionError  # pragma: no cover
+            raise AssertionError('storage_state must stay lazy')  # pragma: no cover
 
         def cdp(ctx: RunContext[str]) -> str:
-            raise AssertionError  # pragma: no cover
+            raise AssertionError('cdp_url must stay lazy')  # pragma: no cover
 
-        def pol(ctx: RunContext[str]) -> EgressPolicy:
-            raise AssertionError  # pragma: no cover
+        seen: dict[str, str] = {}
 
-        ctx_a = RunContext(deps='a', model=TestModel(), usage=RunUsage())
-        ctx_b = RunContext(deps='b', model=TestModel(), usage=RunUsage())
-        for cap in (
-            PlaywrightBrowser[str](allowed_domains=domains, storage_state=state, cdp_url=cdp),
-            PlaywrightBrowser[str](policy=pol),
-        ):
-            t_a, t_b = cap.get_instructions()(ctx_a), cap.get_instructions()(ctx_b)
-            assert t_a is not None and t_a == t_b and 'application-defined network policy' in t_a
-        static_text = PlaywrightBrowser[str](allowed_domains=['example.com'], storage_state=state).get_instructions()(
-            ctx_a
+        def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert info.instructions is not None
+            key = 'a' if 'a.example' in info.instructions else 'b'
+            seen[key] = info.instructions
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(capture),
+            deps_type=str,
+            capabilities=[
+                PlaywrightBrowser[str](
+                    allowed_domains=lambda ctx: [f'{ctx.deps}.example'], storage_state=state, cdp_url=cdp
+                )
+            ],
         )
-        assert static_text is not None and 'Allowed domains: example.com' in static_text
+        await asyncio.gather(agent.run('hi', deps='a'), agent.run('hi', deps='b'))
+        assert 'Allowed domains: a.example' in seen['a'] and 'b.example' not in seen['a']
+        assert 'Allowed domains: b.example' in seen['b'] and 'a.example' not in seen['b']
 
     async def test_storage_state_none_is_frozen_across_launch_retries(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _install_stub_driver(monkeypatch, launch_error=PlaywrightError('not ready'))
@@ -631,11 +621,11 @@ class TestMultiTenantCallables:
                     await session.ensure_page()
         assert state_calls == 1
 
-    async def test_resolver_timeouts_are_not_cached_and_report_launch_timeout(
+    async def test_storage_state_timeout_is_not_cached_and_session_reentry_reresolves(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _install_stub_driver(monkeypatch, body='loaded')
-        s_attempts = p_attempts = 0
+        cm = _install_stub_driver(monkeypatch, body='loaded')
+        s_attempts = 0
 
         async def flaky_state() -> StorageState | None:
             nonlocal s_attempts
@@ -644,101 +634,22 @@ class TestMultiTenantCallables:
                 await asyncio.Event().wait()
             return _STORAGE_STATE
 
-        async def flaky_policy() -> EgressPolicy:
-            nonlocal p_attempts
-            p_attempts += 1
-            if p_attempts == 1:
-                await asyncio.Event().wait()
-            return EgressPolicy(allowed_domains=['example.com'])
-
         async with PlaywrightBrowserSession(storage_state=flaky_state, launch_timeout_ms=1) as session:
             with pytest.raises(PlaywrightTimeoutError, match='Timeout 1ms'):
                 await session.ensure_page()
             await session.ensure_page()
         assert s_attempts == 2
 
-        async with PlaywrightBrowserSession(policy=flaky_policy, launch_timeout_ms=1) as session:
-            toolset = PlaywrightBrowserToolset[None](session=session, navigation_timeout_ms=5000)
-            first = await toolset.navigate('https://example.com/', timeout_ms=2000)
-            assert isinstance(first, str) and 'timed out after 1ms' in first
-            second = await toolset.navigate('https://example.com/')
-            assert isinstance(second, str) and 'URL: https://example.com/' in second
-        assert p_attempts == 2
-
-    async def test_session_reentry_reresolves_policy_and_storage_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        cm = _install_stub_driver(monkeypatch)
         run_num = 0
         session = PlaywrightBrowserSession(
-            policy=lambda: EgressPolicy(allowed_domains=[f'run{run_num}.example']),
             storage_state=lambda: {
                 'cookies': [{'name': 'r', 'value': str(run_num), 'domain': 'example.com', 'path': '/'}]
             },
         )
-        assert session.policy.allowed_domains == []
         for i in (1, 2):
             run_num = i
             async with session:
                 await session.ensure_page()
-                assert session.policy.allowed_domains == [f'run{i}.example']
                 assert cm.chromium.browsers[-1].contexts[0].storage_state == {
                     'cookies': [{'name': 'r', 'value': str(i), 'domain': 'example.com', 'path': '/'}]
                 }
-
-    async def test_session_policy_remains_assignable(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _install_stub_driver(monkeypatch)
-        replacement = EgressPolicy(allowed_domains=['static.example'])
-        session = PlaywrightBrowserSession(policy=lambda: EgressPolicy(allowed_domains=['never.example']))
-        session.policy = replacement
-        async with session:
-            assert await session.decide(EgressRequest(url='https://static.example/', kind='navigation')) is None
-            assert (
-                await session.decide(EgressRequest(url='https://other.example/', kind='navigation'))
-                == 'domain not in allowed_domains'
-            )
-
-    async def test_navigate_error_span_scoped_to_policy_resolver_exceptions(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
-        tracer = provider.get_tracer('test')
-
-        # Dynamic policy resolver raising Exception records an error span.
-        def failing_policy() -> EgressPolicy:
-            raise UserError('boom')
-
-        err_session = PlaywrightBrowserSession(policy=failing_policy)
-        err_session.tracer = tracer
-        async with err_session:
-            with pytest.raises(UserError, match='boom'):
-                await PlaywrightBrowserToolset[None](session=err_session).navigate('https://example.com/')
-        spans = exporter.get_finished_spans()
-        assert len(spans) == 1 and spans[0].attributes is not None
-        assert spans[0].attributes['browser.action'] == 'navigate' and spans[0].attributes['browser.outcome'] == 'error'
-
-        # Cancellation during policy resolution is not recorded as a browser error span.
-        exporter.clear()
-
-        def cancelling_policy() -> EgressPolicy:
-            raise asyncio.CancelledError
-
-        cancel_session = PlaywrightBrowserSession(policy=cancelling_policy)
-        cancel_session.tracer = tracer
-        async with cancel_session:
-            with pytest.raises(asyncio.CancelledError):
-                await PlaywrightBrowserToolset[None](session=cancel_session).navigate('https://example.com/')
-        assert exporter.get_finished_spans() == ()
-
-        # Static policy decide() exceptions do not open a navigate error span.
-        static_session = PlaywrightBrowserSession(policy=EgressPolicy(allowed_domains=['example.com']))
-        static_session.tracer = tracer
-
-        async def exploding_decide(request: EgressRequest) -> str | None:
-            raise RuntimeError('dns boom')
-
-        monkeypatch.setattr(static_session, 'decide', exploding_decide)
-        async with static_session:
-            with pytest.raises(RuntimeError, match='dns boom'):
-                await PlaywrightBrowserToolset[None](session=static_session).navigate('https://example.com/')
-        assert exporter.get_finished_spans() == ()

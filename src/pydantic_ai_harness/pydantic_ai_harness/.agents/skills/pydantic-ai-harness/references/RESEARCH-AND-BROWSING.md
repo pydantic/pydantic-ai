@@ -394,13 +394,13 @@ Fields: `headless=True`, `allowed_domains=None` (exact host plus subdomains), `p
 either), `chromium_sandbox=True`, `auto_install_chromium=False`, `storage_state=None` (Playwright
 cookies + localStorage object, for logged-in runs), `cdp_url=None` (attach to a running Chromium).
 `cdp_url`, `storage_state`, `allowed_domains`, and `policy` also take a sync or async function of
-the run context: they resolve lazily on the first browser tool call and are frozen for the run; a
-timeout is a tool error and is retried, an exception ends the run, and invalid values fail closed
-with `UserError` (`cdp_url` rejects `None` or blank strings, `allowed_domains` returning `[]`
-denies everything, `storage_state` allows `None`). When `allowed_domains` or `policy` is a
-function, the instructions show a fixed generic notice; `from_spec` stays static-only. For
-`cdp_url`, the capability only disconnects, so the app deletes what the function created (record
-it on `ctx.deps`). `cdp_context='default'` reuses
+the run context: `allowed_domains` and `policy` resolve once per run in `for_run` so instructions
+name the run's actual domains, while `cdp_url` and `storage_state` resolve lazily on the first
+browser tool call (bounded by `navigation_timeout_ms`; timeouts are retried as tool errors).
+Invalid values fail closed with `UserError` (`cdp_url` rejects `None` or blank strings,
+`allowed_domains` returning `[]` denies everything, `storage_state` allows `None`); `from_spec`
+stays static-only. For `cdp_url`, the capability only disconnects, so the app deletes what the
+function created (record it on `ctx.deps`). `cdp_context='default'` reuses
 sign-ins and tabs instead of creating a `'new'` context. It requires a CDP endpoint and excludes
 `storage_state`. The agent can act as every signed-in account, so attach it to a profile dedicated
 to the agent, never an everyday browser, and set `allowed_domains` for untrusted pages. Only

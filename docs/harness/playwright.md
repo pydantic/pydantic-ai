@@ -432,17 +432,17 @@ agent = Agent(
 ```
 
 For rules beyond an allowlist, pass `policy=lambda ctx: EgressPolicy(...)`
-instead of `allowed_domains`. Each function is resolved lazily on the first
-browser tool call of a run under the session's launch lock and frozen for that
-run (`navigation_timeout_ms` bounds async functions only; make a function async
-if it performs I/O). A `storage_state` function may return `None` for an
-unauthenticated context and fails closed with `UserError` on any non-`dict`
-non-`None` value. `cdp_url`, `allowed_domains`, and `policy` functions all fail
-closed with `UserError` if they return `None` or an invalid value (a blank
-string for `cdp_url`; return `[]` from `allowed_domains` to deny all domains).
-When `allowed_domains` or `policy` is a function, the capability's system
-instructions use a fixed, cache-stable notice rather than invoking the function
-before the run browses.
+instead of `allowed_domains`. `allowed_domains` and `policy` resolve once per
+run in `for_run` so the capability's system instructions reflect the run's
+actual egress policy upfront (and run even with `defer_loading=True`).
+`cdp_url` and `storage_state` resolve lazily on the first browser tool call of
+a run under the session's launch lock (`navigation_timeout_ms` bounds async
+calls; make a function async if it performs I/O). A `storage_state` function
+may return `None` for an unauthenticated context and fails closed with
+`UserError` on any non-`dict` non-`None` value. `cdp_url`, `allowed_domains`,
+and `policy` functions all fail closed with `UserError` if they return `None`
+or an invalid value (a blank string for `cdp_url`; return `[]` from
+`allowed_domains` to deny all domains).
 
 ## Lifecycle
 
