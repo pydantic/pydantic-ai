@@ -1300,7 +1300,7 @@ async def test_openrouter_google_nested_schema(allow_model_requests: None, openr
     assert [(r.provider_details or {}).get('is_byok') for r in responses] == [True, True]
     # With BYOK, OpenRouter's `cost` is only its own fee (waived here), and the upstream provider bills the inference
     # to the user's key: `usage.cost` counts both.
-    assert [(r.provider_details or {}).get('cost') for r in responses] == [None, None]
+    assert [(r.provider_details or {}).get('cost') for r in responses] == [0.0, 0.0]
     assert [(r.provider_details or {}).get('upstream_inference_cost') for r in responses] == snapshot(
         [0.0003253, 0.0002265]
     )
