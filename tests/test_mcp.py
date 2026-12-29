@@ -5274,6 +5274,9 @@ class TestLoadMCPToolsets:
                         'X-Set-Braces': '${MCP_TEST_TOKEN:-http://localhost/{tenant}}',
                         'X-Set-Nested': '${MCP_TEST_TOKEN:-${MCP_TEST_UNSET}}',
                         'X-Set-Ref-After-Braces': '${MCP_TEST_TOKEN:-{x}${MCP_TEST_UNSET}}',
+                        'X-Set-Unbalanced-Brace': '${MCP_TEST_TOKEN:-{x}',
+                        # A known limit: the lone `{` of the default is balanced by the last `}` of the string.
+                        'X-Set-Lone-Brace-In-Json': '{"mode":"${MCP_TEST_TOKEN:-{}","port":"${MCP_TEST_TOKEN}"}',
                     },
                 },
                 # `args` is the list-valued field, so it covers expansion inside a list.
@@ -5299,6 +5302,8 @@ class TestLoadMCPToolsets:
             'X-Set-Braces': 'secret-value',
             'X-Set-Nested': 'secret-value',
             'X-Set-Ref-After-Braces': 'secret-value',
+            'X-Set-Unbalanced-Brace': 'secret-value',
+            'X-Set-Lone-Brace-In-Json': '{"mode":"secret-value',
         }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
 
