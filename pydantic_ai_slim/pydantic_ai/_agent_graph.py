@@ -2374,9 +2374,12 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
 
         await _record_unloads_before_resumed_calls(ctx)
 
+        appended = await self._reevaluate_dynamic_prompts(messages, build_run_context(ctx))
+
         # Skip ModelRequestNode and go directly to CallToolsNode
         return CallToolsNode[DepsT, NodeRunEndT](
             last_model_response,
+            _appended_system_prompts=appended,
             tool_call_results=tool_call_results,
             tool_call_metadata=deferred_tool_results.metadata or None,
             tool_call_answered_by=deferred_tool_results.answered_by or None,
@@ -7478,6 +7481,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     )
     _wrapped_events_run_context: RunContext[DepsT] | None = field(default=None, init=False, repr=False)
     """The run context `_wrapped_events_iterator` was wrapped with, current while it's advanced or closed."""
+    _appended_system_prompts: Sequence[_messages.SystemPromptPart] = field(default=(), kw_only=True)
+
     _next_node: ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]] | None = field(
         default=None, init=False, repr=False
     )
@@ -7916,6 +7921,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             final_result = output_final_result[0]
             self._next_node = self._handle_final_result(ctx, final_result, output_parts)
         else:
+            output_parts.extend(self._appended_system_prompts)
             # Add user prompt if provided, after all tool return parts
             if self.user_prompt is not None:
                 output_parts.append(_messages.UserPromptPart(self.user_prompt))
