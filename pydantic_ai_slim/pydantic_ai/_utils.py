@@ -1575,8 +1575,9 @@ def is_text_like_media_type(media_type: str) -> bool:
     Returns True for `text/*`, JSON, XML, YAML and TOML, and the `+json` and `+xml` structured syntax suffixes.
     `+yaml` types aren't included: see `has_yaml_structured_suffix`.
     """
-    # Media types may carry parameters (RFC 2045); classify on the bare type.
-    media_type = media_type.split(';', 1)[0].strip()
+    # Media types may carry parameters and their type/subtype tokens are case-insensitive (RFC 2045);
+    # classify on the bare, lower-cased type.
+    media_type = media_type.split(';', 1)[0].strip().lower()
     return (
         media_type.startswith('text/')
         or media_type == 'application/json'
@@ -1590,12 +1591,12 @@ def is_text_like_media_type(media_type: str) -> bool:
 
 
 def has_yaml_structured_suffix(media_type: str) -> bool:
-    """Check if a media type has the `+yaml` structured syntax suffix (RFC 9512), ignoring its parameters.
+    """Check if a media type has the `+yaml` structured syntax suffix (RFC 9512), ignoring its case and parameters.
 
     `is_text_like_media_type` doesn't include these types, so only the adapters that call this inline them as text:
     https://github.com/pydantic/pydantic-ai/issues/13925.
     """
-    return media_type.split(';', 1)[0].strip().endswith('+yaml')
+    return media_type.split(';', 1)[0].strip().lower().endswith('+yaml')
 
 
 _INLINED_FILE_ATTRIBUTE_ESCAPES = str.maketrans(

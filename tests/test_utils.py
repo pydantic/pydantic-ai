@@ -1686,6 +1686,8 @@ def test_has_yaml_structured_suffix() -> None:
     assert has_yaml_structured_suffix('application/openapi+yaml; charset=utf-8') is True
     assert has_yaml_structured_suffix('application/yaml') is False
     assert has_yaml_structured_suffix('application/ld+json') is False
+    # Type and subtype tokens are case-insensitive (RFC 2045 section 5.1).
+    assert has_yaml_structured_suffix('Application/OpenAPI+YAML; charset=utf-8') is True
 
 
 def test_replace_no_init() -> None:
