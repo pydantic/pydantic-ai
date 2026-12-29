@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
@@ -452,8 +453,8 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
-MergedState: TypeAlias = 'dict[str, tuple[int, Any]]'
-"""What a tool call wrote back to the run's state: by state key, the write's place in that state's history, and its value.
+MergedState: TypeAlias = 'dict[str, tuple[int, Any, Any]]'
+"""What a tool call wrote back to the run's values: by state key, when it wrote, the value it started from, and its value.
 
 Built-in types only, so a recording that holds it loads in a version that doesn't read it.
 """
@@ -539,8 +540,8 @@ class CapabilityStateValues:
         self._successors: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
         # Each `for_run` copy, with the instance it was made from, which names its `tool_access='copy'` values.
         self._namers: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
-        # How many times a tool call has written back each (capability, state) pair.
-        self._merge_counts: dict[tuple[int, int], int] = {}
+        # What calls that didn't run again had written back, held until `apply_held_merges`.
+        self._held_merges: list[MergedState] = []
         self._closed = False
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
@@ -587,7 +588,7 @@ class CapabilityStateValues:
 
     @contextmanager
     def logging_merges(self) -> Generator[MergedState]:
-        """Collect what tool calls inside this block write back to the run's values, for `replay_merges`.
+        """Collect what tool calls inside this block write back to the run's values, for `hold_merges`.
 
         For a tool call whose recorded result a durable engine returns on recovery without running it again, while the
         run that gets it starts from values the call never changed.
@@ -600,17 +601,33 @@ class CapabilityStateValues:
         finally:
             _MERGE_LOG.set(previous)
 
-    def replay_merges(self, root_capability: AbstractCapability[Any], merged: MergedState) -> None:
-        """Make the writes `logging_merges` collected from a call that isn't running again.
+    def hold_merges(self, merged: MergedState) -> None:
+        """Hold what `logging_merges` collected from a call that isn't running again, for `apply_held_merges`.
 
-        Unlike `apply_writes`, there's no conflict check: each write already passed one. Recorded results can arrive in
-        another order than the calls wrote back in, so a write older than the value the run holds is skipped.
+        Held rather than applied as each result arrives, so a call running alongside, whose result wasn't recorded,
+        starts from the same values whichever finishes first.
         """
-        for key, (count, value) in merged.items():
+        self._held_merges.append(merged)
+
+    def apply_held_merges(self, root_capability: AbstractCapability[Any]) -> None:
+        """Make the held writes, in the order they were first made, leaving alone state written since.
+
+        Unlike `apply_writes`, this never raises for a conflict: a state that a call running again has already changed
+        keeps that call's value.
+        """
+        held, self._held_merges = self._held_merges, []
+        history: dict[str, list[tuple[int, Any, Any]]] = {}
+        for merged in held:
+            for key, write in merged.items():
+                history.setdefault(key, []).append(write)
+        for key, writes in history.items():
             capability, state = self._resolve(root_capability, key)
-            pair = (id(self._handle(capability)), id(state))
-            if count > self._merge_counts.get(pair, 0):
-                self._merge_counts[pair] = count
+            start = value = state._dump(self.get(capability, state))  # pyright: ignore[reportPrivateUsage]
+            for _, base, written in sorted(writes, key=lambda write: write[0]):
+                # A write from `start` again means its call never saw the writes before it, such as after two crashes.
+                if state._same_value(base, value) or state._same_value(base, start):  # pyright: ignore[reportPrivateUsage]
+                    value = written
+            if not state._same_value(value, start):  # pyright: ignore[reportPrivateUsage]
                 self.set(capability, state, state._load(value))  # pyright: ignore[reportPrivateUsage]
 
     @contextmanager
@@ -759,11 +776,8 @@ class CapabilityStateValues:
         for key, copy, value in copies.changes():
             self._merge(copy.capability, copy.state, copy.base, copy.value)
             # A call made by another call writes to that call's copies, which its own write back covers.
-            if self._open_scope() is None:
-                pair = (id(self._handle(copy.capability)), id(copy.state))
-                count = self._merge_counts[pair] = self._merge_counts.get(pair, 0) + 1
-                if log is not None and log[0] is self:
-                    log[1][key] = (count, value)
+            if log is not None and log[0] is self and self._open_scope() is None:
+                log[1][key] = (time.time_ns(), copy.base, value)
 
     def _resolve(
         self, root_capability: AbstractCapability[Any], key: str

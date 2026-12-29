@@ -839,7 +839,7 @@ class UnitSideEffects:
     state key. The container writes each change back unless the run's value changed since the unit started."""
 
     merged_state: Annotated[MergedState, Field(exclude_if=lambda merged: not merged)] = field(
-        default_factory=dict[str, 'tuple[int, Any]']
+        default_factory=dict[str, 'tuple[int, Any, Any]']
     )
     """What a tool call that had the run's own values wrote back to them, for a replay that doesn't run it again.
 

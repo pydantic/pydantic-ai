@@ -778,6 +778,23 @@ def failed_unit_side_effects(error: BaseException) -> Any | None:
     return None
 
 
+def carry_merged_state(error: Exception, merged: MergedState) -> None:
+    """Carry `merged` on the error a tool call's unit raises, such as for `ModelRetry`, with what else it carries."""
+    if not merged:
+        return
+    payload = error.__dict__.get(FAILED_UNIT_SIDE_EFFECTS_KEY)
+    effects = UnitSideEffects() if payload is None else JSON_CODEC.load(UnitSideEffects, payload)
+    if (payload := _failed_unit_payload(replace(effects, merged_state=merged))) is not None:
+        setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, payload)
+
+
+def failed_unit_merged_state(error: Exception) -> MergedState:
+    """What `carry_merged_state` put on `error`, left there for `failed_unit_side_effects` to take."""
+    if (payload := error.__dict__.get(FAILED_UNIT_SIDE_EFFECTS_KEY)) is None:
+        return {}
+    return JSON_CODEC.load(UnitSideEffects, payload).merged_state
+
+
 def load_failed_unit_side_effects(payload: Any) -> UnitSideEffects:
     """The messages and events a `failed_unit_side_effects` payload holds.
 
