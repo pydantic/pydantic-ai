@@ -527,24 +527,33 @@ async def test_a_failed_claim_of_a_healthy_sandbox_is_retryable(cluster: FakeClu
     await probe.aclose()
 
 
+_NO_SANDBOX_NAMED = pytest.mark.parametrize('status', [{}, {'sandbox': {}}], ids=['no-key', 'empty'])
+
+
 @pytest.mark.parametrize('reason', [reason for reason in _FINAL_CLAIM_REASONS if reason != 'ClaimExpired'])
-async def test_a_failed_claim_that_names_no_sandbox_is_retryable(cluster: FakeCluster, reason: str) -> None:
+@_NO_SANDBOX_NAMED
+async def test_a_failed_claim_that_names_no_sandbox_is_retryable(
+    cluster: FakeCluster, reason: str, status: dict[str, object]
+) -> None:
     probe = KubernetesSandboxBackend(warm_pool='pool')
     await probe.run(['true'])
     sandbox_id = _sandboxd(cluster, probe.ref).sandbox_id
     cluster.claim_ready[sandbox_id] = reason
-    cluster.unbound_claims.add(sandbox_id)
+    cluster.unbound_claims[sandbox_id] = status
     with pytest.raises(SandboxClaimFailedError, match=f'terminal reason {reason}'):
         await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
     await probe.aclose()
 
 
-async def test_an_expired_claim_that_names_no_sandbox_is_unavailable(cluster: FakeCluster) -> None:
+@_NO_SANDBOX_NAMED
+async def test_an_expired_claim_that_names_no_sandbox_is_unavailable(
+    cluster: FakeCluster, status: dict[str, object]
+) -> None:
     probe = KubernetesSandboxBackend(warm_pool='pool')
     await probe.run(['true'])
     sandbox_id = _sandboxd(cluster, probe.ref).sandbox_id
     cluster.claim_ready[sandbox_id] = 'ClaimExpired'
-    cluster.unbound_claims.add(sandbox_id)
+    cluster.unbound_claims[sandbox_id] = status
     with pytest.raises(WorkspaceUnavailableError, match='terminal reason ClaimExpired'):
         await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
     await probe.aclose()

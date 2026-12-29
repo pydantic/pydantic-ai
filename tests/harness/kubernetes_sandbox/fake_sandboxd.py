@@ -377,8 +377,8 @@ class FakeCluster:
         A Sandbox that is not listed has no `Ready` condition."""
         self.claim_ready: dict[str, str | None] = {}
         """The reason on the claim of each listed Sandbox, where the claim lags the Sandbox's own in `ready`."""
-        self.unbound_claims: set[str] = set()
-        """The Sandboxes whose claim's status names no Sandbox."""
+        self.unbound_claims: dict[str, dict[str, object]] = {}
+        """The Sandboxes whose claim's status names no Sandbox, with what the status holds in place of the name."""
         self.failed_pod_policies: dict[str, str] = {}
         """The `spec.failedPodPolicy` of each listed Sandbox; the field is left out of the others."""
         self.delete_error: Exception | None = None
@@ -501,8 +501,7 @@ class FakeK8sHelper:
             return None
         conditions = self.cluster.ready_conditions(self.cluster.claim_reasons(), sandboxd.sandbox_id)
         status: dict[str, object] = {'conditions': conditions}
-        if sandboxd.sandbox_id not in self.cluster.unbound_claims:
-            status['sandbox'] = {'name': sandboxd.sandbox_id}
+        status.update(self.cluster.unbound_claims.get(sandboxd.sandbox_id, {'sandbox': {'name': sandboxd.sandbox_id}}))
         return {'metadata': {'name': name}, 'status': status}
 
     async def resolve_sandbox_name(self, claim_name: str, namespace: str, timeout: int) -> str:

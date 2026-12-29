@@ -181,7 +181,7 @@ class _Condition(BaseModel):
 
 
 class _BoundSandbox(BaseModel):
-    name: str
+    name: str | None = None
 
 
 class _Status(BaseModel):
@@ -552,7 +552,7 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
             claim = _SandboxResource.model_validate(
                 await client.k8s_helper.get_sandbox_claim(claim_name, namespace) or {}
             )
-            if bound := claim.status.sandbox:
+            if (bound := claim.status.sandbox) and bound.name:
                 if self._gone_reason(await client.k8s_helper.get_sandbox(bound.name, namespace)) is None:
                     raise
             elif claim.status.ready_reason != 'ClaimExpired':
