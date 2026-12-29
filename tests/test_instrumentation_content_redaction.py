@@ -1376,8 +1376,19 @@ async def test_no_content_reaches_telemetry_from_a_realtime_instruction_source_i
 
     # Only the trace changes: what the provider is sent is what an uninstrumented session sends.
     assert traced.last_instructions == plain.last_instructions
+    assert traced.last_instructions is not None and 'Follow the skill.' in traced.last_instructions
     assert traced.last_tools == plain.last_tools
     check(exporter, include_content, {'content_id'})
+    # The id is in the deferred catalog too, so the instruction source is checked by itself.
+    recorded = [
+        json.loads(value)
+        for span in exporter.get_finished_spans()
+        if isinstance(value := (span.attributes or {}).get('model_request_parameters'), str)
+    ]
+    assert recorded
+    source_id = SECRETS['content_id'] if include_content else '[REDACTED]'
+    for parameters in recorded:
+        assert f'capability:{source_id}' in [part.get('id') for part in parameters['instruction_parts']]
 
 
 @pytest.mark.parametrize('include_content', [True, False])
