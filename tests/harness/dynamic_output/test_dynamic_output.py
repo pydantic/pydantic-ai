@@ -44,6 +44,7 @@ from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, Bubbl
 from pydantic_ai_harness.dynamic_output import OutputModelError, OutputModelStore
 from tests.conftest import try_import
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
+from tests.harness.test_tool_span_arguments import pending_probe_arguments
 
 with try_import() as imports_successful:
     import datamodel_code_generator
@@ -1992,3 +1993,10 @@ class TestDynamicOutput:
         # The author call came from the journal: the store has the one version, still inactive.
         records = await anyio.to_thread.run_sync(store.list_all)
         assert [(r.name, r.version, r.status) for r in records] == [('grading', 1, 'inactive')]
+
+
+async def test_pending_tool_span_has_the_arguments(tmp_path: Path) -> None:
+    """`DynamicOutput` only passes tool arguments on, so the pending span keeps them."""
+    capabilities = [LocalWorkspace(tmp_path), DynamicOutput[None](directory=tmp_path / 'outputs')]
+
+    assert await pending_probe_arguments(capabilities) == ['{"value":1}']

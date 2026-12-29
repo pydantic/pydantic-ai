@@ -22,7 +22,6 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import (
     BackgroundTools,
     CapabilityCreation,
-    DynamicOutput,
     Freehand,
     PlanMode,
     RequireVerification,
@@ -74,7 +73,6 @@ def probe(value: int) -> str:
 BUILDS: dict[str, Build] = {
     'BackgroundTools': lambda _: [BackgroundTools[None]()],
     'CapabilityCreation': lambda root: [LocalWorkspace(root), CapabilityCreation[None](directory=root / 'authored')],
-    'DynamicOutput': lambda root: [LocalWorkspace(root), DynamicOutput[None](directory=root / 'outputs')],
     'Freehand': lambda root: [LocalWorkspace(root), Freehand[None]()],
     'Permissions': lambda _: [Permissions[None]()],
     'PlanMode': lambda _: [PlanMode[None]()],
@@ -86,19 +84,24 @@ BUILDS: dict[str, Build] = {
 }
 
 
-@pytest.mark.parametrize('name', BUILDS)
-async def test_pending_tool_span_has_the_arguments(name: str, tmp_path: Path) -> None:
+async def pending_probe_arguments(capabilities: Sequence[AbstractCapability[Any]]) -> list[object]:
+    """The arguments on the pending `probe` span of a run beside `capabilities`."""
     starts = _RecordStarts()
     agent = Agent(
         FunctionModel(_call_probe),
         output_type=[str, DeferredToolRequests],
         tools=[probe],
-        capabilities=[_instrumentation(starts), *BUILDS[name](tmp_path)],
+        capabilities=[_instrumentation(starts), *capabilities],
     )
 
     await agent.run('go')
 
-    assert starts.arguments == ['{"value":1}']
+    return starts.arguments
+
+
+@pytest.mark.parametrize('name', BUILDS)
+async def test_pending_tool_span_has_the_arguments(name: str, tmp_path: Path) -> None:
+    assert await pending_probe_arguments(BUILDS[name](tmp_path)) == ['{"value":1}']
 
 
 async def test_pending_tool_span_of_a_limited_delegate_has_the_arguments() -> None:
