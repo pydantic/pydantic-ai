@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -29,6 +29,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     CapabilityState,
+    CombinedCapability,
     Hooks,
     SetToolMetadata,
     Toolset,
@@ -1188,17 +1189,38 @@ async def test_dbos_recovery_leaves_the_state_of_a_call_that_is_running_alone(
     assert state == (['a'], [])
 
 
+ToolsOnly = Literal['wrapped', 'wrapper-around-group', 'wrapper-inside-group', 'not-registered', 'key-shared']
+
+
+def _register(case: ToolsOnly, capability: copy_state.Notes) -> list[AbstractCapability[None]]:
+    if case == 'wrapped':
+        return [WrapperCapability(capability)]
+    if case == 'wrapper-around-group':
+        return [WrapperCapability(WrapperCapability(CombinedCapability([capability, Hooks[None]()])))]
+    if case == 'wrapper-inside-group':
+        return [WrapperCapability(CombinedCapability([WrapperCapability(capability), Hooks[None]()]))]
+    if case == 'key-shared':
+        return [capability, copy_state.Notes()]
+    return []
+
+
 @pytest.mark.parametrize(
-    'registered,expected',
-    [pytest.param(True, ['a', 'b'], id='wrapped'), pytest.param(False, list[str](), id='not-registered')],
+    'case,expected',
+    [
+        pytest.param('wrapped', ['a', 'b'], id='wrapped'),
+        pytest.param('wrapper-around-group', ['a', 'b'], id='wrapper-around-group'),
+        pytest.param('wrapper-inside-group', ['a', 'b'], id='wrapper-inside-group'),
+        pytest.param('not-registered', list[str](), id='not-registered'),
+        pytest.param('key-shared', list[str](), id='key-shared'),
+    ],
 )
-async def test_dbos_recovery_of_state_only_the_tools_read(dbos: DBOS, registered: bool, expected: list[str]) -> None:
+async def test_dbos_recovery_of_state_only_the_tools_read(dbos: DBOS, case: ToolsOnly, expected: list[str]) -> None:
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
 
-    The capability is registered inside a `WrapperCapability`, or not at all, and nothing but the skipped tools read
-    it before the recovery restores what they changed.
+    Nothing but the skipped tools reads the capability before the recovery restores what they changed. It is inside
+    wrappers, not registered, or shares its state's key with another capability of the run.
     """
-    capability = copy_state.Notes(id='wrapped')
+    capability = copy_state.Notes(id=None if case == 'key-shared' else 'wrapped')
     crashes: list[bool] = [True]
     ended: list[list[str]] = []
 
@@ -1217,22 +1239,20 @@ async def test_dbos_recovery_of_state_only_the_tools_read(dbos: DBOS, registered
         ended.append(sorted(capability.notes(ctx)))
         return result
 
-    capabilities: list[AbstractCapability[None]] = [
-        InMemoryProvider('tools_only', in_unit=lambda: DBOS.step_id is not None).capability(),
-        Hooks(after_run=after_run),
-        DBOSDurability[None](),
-    ]
-    if registered:
-        capabilities.append(WrapperCapability(capability))
     agent = Agent(
         FunctionModel(model),
-        name=f'dbos_tools_only_state_{registered}',
+        name=f'dbos_tools_only_state_{case}',
         deps_type=type(None),
         tools=[change],
-        capabilities=capabilities,
+        capabilities=[
+            InMemoryProvider('tools_only', in_unit=lambda: DBOS.step_id is not None).capability(),
+            Hooks(after_run=after_run),
+            DBOSDurability[None](),
+            *_register(case, capability),
+        ],
     )
 
-    @DBOS.workflow(name=f'tools_only_state_{registered}')
+    @DBOS.workflow(name=f'tools_only_state_{case}')
     async def tools_only_state() -> str:
         return (await agent.run('go')).output
 
