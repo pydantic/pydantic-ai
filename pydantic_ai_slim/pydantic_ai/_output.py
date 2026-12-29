@@ -12,7 +12,7 @@ from types import FunctionType, MethodType, NoneType
 from typing import TYPE_CHECKING, Any, Generic, Literal, NewType, Self, cast, get_args, get_origin, overload
 
 import pydantic_core
-from pydantic import BaseModel, Json, TypeAdapter, ValidationError, create_model
+from pydantic import BaseModel, Json, RootModel, TypeAdapter, ValidationError, create_model
 from pydantic._internal import _generics
 from pydantic_core import (
     ErrorDetails,
@@ -1125,9 +1125,20 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
         json_schema_type_adapter: TypeAdapter[Any]
         validation_type_adapter: TypeAdapter[Any]
         unwrapped_output = _utils.unwrap_annotated(output)
+        # The adapter and schema of an output that is used unwrapped.
+        unwrapped: tuple[TypeAdapter[Any], dict[str, Any]] | None = None
         if _utils.is_model_like(unwrapped_output):
             # Model detection unwraps `Annotated`; Pydantic needs the original metadata-bearing annotation.
-            json_schema_type_adapter = validation_type_adapter = TypeAdapter(output)  # pyright: ignore[reportArgumentType]
+            adapter: TypeAdapter[Any] = TypeAdapter(output)  # pyright: ignore[reportArgumentType]
+            # Rendered once, so that a `json_schema_extra` callback runs once.
+            schema = adapter.json_schema(schema_generator=GenerateToolJsonSchema)
+            # A `RootModel` generates its root's schema, which needn't be an object, so it may need wrapping.
+            if not issubclass(unwrapped_output, RootModel) or _utils.is_object_json_schema(schema):
+                unwrapped = adapter, schema
+
+        if unwrapped:
+            json_schema_type_adapter, raw_json_schema = unwrapped
+            validation_type_adapter = json_schema_type_adapter
         else:
             self.outer_typed_dict_key = 'response'
             output_type: type[OutputDataT] = cast(type[OutputDataT], output)
@@ -1146,13 +1157,13 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
                 {'response': output_type | Json[output_type]},  # pyright: ignore[reportInvalidTypeForm]
             )
             validation_type_adapter = TypeAdapter(response_validation_typed_dict)
+            raw_json_schema = json_schema_type_adapter.json_schema(schema_generator=GenerateToolJsonSchema)
 
         # Really a PluggableSchemaValidator, but it's API-compatible. The model chose the value, so a `FileUrl` in it
         # gets the `force_download` that `sanitize_messages` gives one a client submits.
         self.validator = _function_schema.resetting_file_url_force_download(
             cast(SchemaValidator, validation_type_adapter.validator)
         )
-        raw_json_schema = json_schema_type_adapter.json_schema(schema_generator=GenerateToolJsonSchema)
         # `Annotated[Model, Field(...)]` renders as a `$ref` to the model with the annotation's own keywords (`title`,
         # `description`, `examples`, ...) beside it, so keep them when `check_object_json_schema` swaps the `$ref`
         # for the model's own schema.

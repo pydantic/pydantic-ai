@@ -8,12 +8,21 @@ from __future__ import annotations as _annotations
 import warnings
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
 from typing import TYPE_CHECKING, Annotated, Any, Concatenate, Literal, Self, Union, cast, get_args, get_origin
 
-from pydantic import ConfigDict, Secret, SecretBytes, SecretStr, TypeAdapter, ValidationError, types as pydantic_types
+from pydantic import (
+    ConfigDict,
+    RootModel,
+    Secret,
+    SecretBytes,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    types as pydantic_types,
+)
 from pydantic._internal import _decorators, _generate_schema, _generics
 from pydantic._internal._config import ConfigWrapper
 from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
@@ -35,6 +44,7 @@ from ._utils import (
     is_call_ctx,
     is_list,
     is_model_like,
+    is_object_json_schema,
     is_str_dict,
     run_in_executor,
     takes_run_context,
@@ -406,19 +416,18 @@ def function_schema(
 
     core_config = config_wrapper.core_config(None)
 
-    schema, single_field_name, single_arg_name, single_arg_keys = _build_schema(
-        schema_context.fields, schema_context.var_kwargs_schema, core_config
+    schema, schema_validator, json_schema, single_field_name, single_arg_name, single_arg_keys = (
+        _build_parameters_schema(
+            function,
+            sig.parameters,
+            schema_context,
+            schema_generator,
+            config_wrapper,
+            core_config,
+            resets_file_url_force_download=resets_file_url_force_download,
+        )
     )
-    schema = gen_schema.clean_schema(schema)
     parameter_fields, definitions = _cleaned_fields(schema)
-    schema_validator = _schema_validator(
-        schema,
-        function,
-        core_config,
-        config_wrapper.plugin_settings,
-        resets_file_url_force_download=resets_file_url_force_download,
-    )
-    json_schema = schema_generator().generate(schema)
     revalidator = _by_name_revalidator(
         schema,
         function,
@@ -1241,6 +1250,67 @@ def _build_schema(
         extras_schema=var_kwargs_schema,
     )
     return td_schema, single_field_name, None, None
+
+
+def _build_parameters_schema(
+    function: Callable[..., Any],
+    parameters: Mapping[str, Parameter],
+    schema_context: _FunctionSchemaContext,
+    schema_generator: type[GenerateJsonSchema],
+    config_wrapper: ConfigWrapper,
+    core_config: core_schema.CoreConfig,
+    *,
+    resets_file_url_force_download: bool,
+) -> tuple[core_schema.CoreSchema, SchemaValidator, dict[str, Any], str | None, str | None, set[str] | None]:
+    """Build the parameters' core schema, their validator, and the JSON schema `schema_generator` makes of them.
+
+    The validator is compiled first, as a custom `schema_generator` may edit the core schema it is given.
+
+    A `RootModel` generates its root's schema, which needn't be an object. Only the generated schema can tell, so a
+    single `RootModel` argument whose schema isn't one is built again, wrapped like any other type.
+
+    Returns:
+        The core schema, validator and JSON schema, followed by the single field name, single arg name and single arg
+        model keys that `_build_schema` returns.
+    """
+    schema, single_field_name, single_arg_name, single_arg_keys = _build_schema(
+        schema_context.fields, schema_context.var_kwargs_schema, core_config
+    )
+    schema = schema_context.gen_schema.clean_schema(schema)
+    validator = _schema_validator(
+        schema,
+        function,
+        core_config,
+        config_wrapper.plugin_settings,
+        resets_file_url_force_download=resets_file_url_force_download,
+    )
+    json_schema = schema_generator().generate(schema)
+
+    if (
+        single_arg_name is not None
+        and issubclass(schema_context.type_hints[single_arg_name], RootModel)
+        and not is_object_json_schema(json_schema)
+    ):
+        # Build the field again, as `schema_generator` may have edited the one it was given.
+        wrapped_context = replace(
+            schema_context,
+            gen_schema=_generate_schema.GenerateSchema(config_wrapper),
+            fields={},
+            positional_fields=[],
+        )
+        _add_field(wrapped_context, parameters[single_arg_name], schema_context.type_hints[single_arg_name])
+        wrapped_context.fields[single_arg_name].setdefault('metadata', {})['is_model_like'] = False
+        return _build_parameters_schema(
+            function,
+            parameters,
+            wrapped_context,
+            schema_generator,
+            config_wrapper,
+            core_config,
+            resets_file_url_force_download=resets_file_url_force_download,
+        )
+
+    return schema, validator, json_schema, single_field_name, single_arg_name, single_arg_keys
 
 
 @dataclass

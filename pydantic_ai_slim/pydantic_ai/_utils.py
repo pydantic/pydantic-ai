@@ -297,6 +297,17 @@ def check_object_json_schema(schema: JsonSchemaValue) -> ObjectJsonSchema:
         raise UserError('Schema must be an object')
 
 
+def is_object_json_schema(schema: JsonSchemaValue) -> bool:
+    """Check if `check_object_json_schema` accepts a JSON schema."""
+    from .exceptions import UserError
+
+    try:
+        check_object_json_schema(schema)
+    except UserError:
+        return False
+    return True
+
+
 def contains_ref(node: JsonValue) -> bool:
     """Whether a `$ref` appears anywhere in `node`."""
     if isinstance(node, dict):
