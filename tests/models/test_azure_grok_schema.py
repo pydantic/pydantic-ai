@@ -916,3 +916,150 @@ async def test_azure_grok_root_ref_definition_wins_over_its_siblings(
         'properties': {'x': {'type': 'string'}},
         'description': 'Sibling description',
     }
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                '$ref': '#/$defs/Node',
+                'properties': {'x': {'type': 'string'}},
+                'additionalProperties': {'$ref': '#/properties/x'},
+                '$defs': {'Node': {'type': 'object', 'properties': {'x': {'type': 'string'}}}},
+            },
+            id='pointer-into-sibling',
+        ),
+        pytest.param(
+            {
+                '$ref': '#/$defs/Node',
+                'properties': {'x': {'default': 'x'}},
+                '$defs': {'Node': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}},
+            },
+            id='sibling-default',
+        ),
+        pytest.param(
+            {
+                '$ref': '#/$defs/Node',
+                'properties': {'x': {'description': 'Label'}},
+                '$defs': {'Node': {'type': 'object', 'properties': {'x': {'type': 'string'}}}},
+            },
+            id='description-only-property',
+        ),
+    ],
+)
+async def test_azure_grok_root_ref_without_dropped_definition(
+    allow_model_requests: None, request_capture: RequestCapture, schema: dict[str, JsonValue]
+):
+    """Where no `$ref` is left to a definition that inlining dropped, the root definition is sent as written.
+
+    Not a VCR test: the claim is about the request.
+    """
+    definitions = schema['$defs']
+    assert isinstance(definitions, dict)
+    node = definitions['Node']
+    assert isinstance(node, dict)
+
+    for sent in (await _sent_tool_schemas(request_capture, schema)).values():
+        assert isinstance(sent, dict)
+        assert sent['properties'] == node['properties']
+
+
+async def test_azure_grok_root_ref_with_dropped_definition_and_siblings(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """The inlined root definition's keys win over the same keys beside the root `$ref`, and the other siblings stay.
+
+    Not a VCR test: the claim is about the request.
+    """
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/$defs/Node',
+        'properties': {'x': {'description': 'Label'}},
+        'description': 'Sibling description',
+        '$defs': {
+            'Node': {'type': 'object', 'properties': {'x': {'type': 'string'}, 'inner': {'$ref': '#/$defs/Inner'}}},
+            'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+        },
+    }
+
+    sent = await _sent_tool_schemas(request_capture, schema)
+
+    assert sent == snapshot(
+        {
+            True: {
+                'type': 'object',
+                'properties': {
+                    'x': {'type': 'string'},
+                    'inner': {
+                        'type': 'object',
+                        'properties': {'value': {'type': 'integer'}},
+                        'additionalProperties': False,
+                        'required': ['value'],
+                    },
+                },
+                'description': 'Sibling description',
+                'additionalProperties': False,
+                'required': ['x', 'inner'],
+            },
+            False: {
+                'type': 'object',
+                'properties': {
+                    'x': {'type': 'string'},
+                    'inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+                },
+                'description': 'Sibling description',
+            },
+            None: {
+                'type': 'object',
+                'properties': {
+                    'x': {'type': 'string'},
+                    'inner': {
+                        'type': 'object',
+                        'properties': {'value': {'type': 'integer'}},
+                        'additionalProperties': False,
+                    },
+                },
+                'description': 'Sibling description',
+                'additionalProperties': False,
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize('siblings', [{}, {'description': 'Sibling description'}], ids=['alone', 'with-sibling'])
+async def test_azure_grok_kept_definition_root_ref_with_dropped_definition(
+    allow_model_requests: None, request_capture: RequestCapture, siblings: dict[str, JsonValue]
+):
+    """A definition kept for a `$ref` under `not` stays, and the root has no `$ref` left to one that inlining dropped.
+
+    Not a VCR test: the claim is about the request.
+    """
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/$defs/Node',
+        **siblings,
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'properties': {
+                    'x': {'type': 'string', 'not': {'$ref': '#/$defs/Node'}},
+                    'inner': {'$ref': '#/$defs/Inner'},
+                },
+            },
+            'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+        },
+    }
+
+    sent = (await _sent_tool_schemas(request_capture, schema))[False]
+
+    assert isinstance(sent, dict)
+    definitions = sent.pop('$defs')
+    assert isinstance(definitions, dict)
+    assert 'Node' in definitions
+    assert sent == {
+        'type': 'object',
+        **siblings,
+        'properties': {
+            'x': {'type': 'string', 'not': {'$ref': '#/$defs/Node'}},
+            'inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+        },
+    }
