@@ -25,7 +25,7 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
 from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_all
-from pydantic_ai._utils import replace_no_init
+from pydantic_ai._utils import cost_precision, replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -2929,9 +2929,12 @@ def _remaining_limits(usage: RunUsage, limits: UsageLimits) -> UsageLimits:
         return None if limit is None else max(limit - used, 0)
 
     cost = limits.cost_limit
+    if cost is not None:
+        with cost_precision():
+            cost = max(cost - (usage.cost or 0), Decimal(0))
     return replace(
         limits,
-        cost_limit=None if cost is None else max(cost - (usage.cost or 0), Decimal(0)),
+        cost_limit=cost,
         request_limit=left(limits.request_limit, usage.requests + reserved_requests(usage)),
         tool_calls_limit=left(limits.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)),
         input_tokens_limit=left(limits.input_tokens_limit, usage.input_tokens),
@@ -2958,7 +2961,8 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
 
     cost = parent.cost_limit
     if child.cost_limit is not None:
-        absolute_cost = (usage.cost or 0) + child.cost_limit
+        with cost_precision():
+            absolute_cost = (usage.cost or 0) + child.cost_limit
         cost = absolute_cost if cost is None else min(cost, absolute_cost)
     return UsageLimits(
         request_limit=limit(parent.request_limit, child.request_limit, usage.requests + reserved_requests(usage)),

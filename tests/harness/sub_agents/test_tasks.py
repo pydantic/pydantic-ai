@@ -10,7 +10,7 @@ import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from stat import S_IMODE
 from unittest.mock import Mock
@@ -68,6 +68,7 @@ from pydantic_ai_harness.sub_agents import (
     is_task_report,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._replay_model import ReplayModel
 from tests.harness.conftest import CountingModel, IsDatetime, IsStr
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
@@ -2369,6 +2370,30 @@ async def test_child_cost_budget_counts_from_the_spend_at_launch() -> None:
             await parent.run('go', conversation_id='root', usage=usage)
             (record,) = owner.records.values()
             assert record.outcome == 'ok'
+
+
+async def test_child_cost_budget_stays_exact_under_lowered_decimal_precision() -> None:
+    # The child may add 0.001 to the 1.006 spent at launch, and its response costs 0.002.
+    owner = DelegationTasks()
+
+    response = ModelResponse(parts=[TextPart('evidence')], usage=RequestUsage(cost=Decimal('0.002')))
+    child = Agent(ReplayModel([response]), deps_type=object, name='worker')
+    usage = RunUsage(cost=Decimal('1.006'))
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(cost_limit=Decimal('0.001')))],
+                        agent_folders=None,
+                    )
+                ],
+            )
+            with localcontext(prec=3):
+                await parent.run('go', conversation_id='root', usage=usage)
+            (record,) = owner.records.values()
+            assert record.outcome == 'budget'
 
 
 async def test_child_tool_call_budget_counts_from_the_calls_approved_at_launch() -> None:

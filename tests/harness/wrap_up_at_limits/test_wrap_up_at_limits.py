@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -376,6 +376,29 @@ class TestWrapUpAtLimits:
         assert sorted(looked_up) == ['a1', 'a2', 'b1', 'b2']
         assert result.usage.cost == Decimal('0.03')
         assert wrap_ups(result.new_messages()) == [(DEFAULT_WRAP_UP_PROMPT, 'cost_limit')]
+
+    async def test_cost_projection_stays_exact_under_lowered_decimal_precision(self) -> None:
+        model = _Researcher()
+
+        def priced(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return replace(model(messages, info), usage=RequestUsage(cost=Decimal('0.001')))
+
+        agent = Agent(FunctionModel(priced), capabilities=[WrapUpAtLimits()])
+
+        @agent.tool_plain
+        def look_up(topic: str) -> str:
+            return topic
+
+        with localcontext(prec=3):
+            # After two responses, 1.002 spent and a final pair of 0.002 pass the limit of 1.0035.
+            result = await agent.run(
+                'Research',
+                usage=RunUsage(cost=Decimal('1')),
+                usage_limits=UsageLimits(cost_limit=Decimal('1.0035')),
+            )
+
+        assert wrap_ups(result.new_messages()) == [(DEFAULT_WRAP_UP_PROMPT, 'cost_limit')]
+        assert result.usage.cost == Decimal('1.003')
 
     async def test_timeout_wraps_up_when_a_step_and_a_final_response_do_not_fit(self) -> None:
         model = _Researcher(_Clock(model_seconds=5))

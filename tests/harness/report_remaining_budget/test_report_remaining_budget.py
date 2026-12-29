@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 from inline_snapshot import snapshot
@@ -94,6 +94,20 @@ Budget remaining:
 """,
             ]
         )
+
+    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+    @pytest.mark.parametrize(
+        ('cost_limit', 'remaining'),
+        [(Decimal('1'), '$0.99'), (Decimal('2000'), '$1999.99')],
+        ids=['not-rounded-up', 'more-digits-than-the-caller-precision'],
+    )
+    async def test_remaining_cost_stays_exact_under_lowered_decimal_precision(
+        self, cost_limit: Decimal, remaining: str
+    ):
+        agent = _agent(_model(RequestUsage(cost=Decimal('0.00004'))), ReportRemainingBudget())
+        with localcontext(prec=3):
+            result = await agent.run('go', usage_limits=UsageLimits(request_limit=None, cost_limit=cost_limit))
+        assert _reports(result.all_messages())[-1] == f'Budget remaining:\n- this run: {remaining}'
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_reports_spend_budgets_by_window(self):

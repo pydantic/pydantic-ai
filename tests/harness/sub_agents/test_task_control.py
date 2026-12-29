@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -2257,6 +2257,22 @@ class TestSubAgentWorker:
         for deadline in deadlines:
             assert deadline is not None
             assert before + timedelta(seconds=599) <= deadline <= after + timedelta(seconds=600)
+
+    async def test_a_remote_task_gets_the_exact_remaining_cost_under_lowered_decimal_precision(self) -> None:
+        transport = InMemoryTransport()
+        worker = SubAgentWorker(agents={'remote': child()}, transport=transport, deps=None)
+        parent, recorder = remote_parent(
+            transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with serving(worker):
+                with localcontext(prec=3):
+                    await parent.run(
+                        'Go.', usage=RunUsage(cost=Decimal('0.00004')), usage_limits=UsageLimits(cost_limit=Decimal(1))
+                    )
+        [assigned] = recorder.of(TaskAssignedEvent)
+        assert assigned.usage_limits is not None
+        assert assigned.usage_limits.cost_limit == Decimal('0.99996')
 
     async def test_a_worker_that_reaches_the_deadline_fails_the_task(self) -> None:
         # A worker whose clock runs ahead reaches the deadline first: the delegating model didn't stop the task, so
