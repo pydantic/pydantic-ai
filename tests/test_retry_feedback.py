@@ -1322,6 +1322,40 @@ async def test_field_errors_keep_a_repeated_value_that_is_not_the_first_input():
     )
 
 
+async def test_missing_errors_from_different_objects_each_keep_their_input():
+    """A `missing` error drops its `input` only when it equals the first `missing` one's.
+
+    Not a VCR test: it pins how a hand-raised `ValidationError` is rendered; the model is a `FunctionModel`.
+    """
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('check', {})])
+        return ModelResponse(parts=[TextPart('understood')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def check() -> str:
+        raise ValidationError.from_exception_data(
+            'check',
+            [
+                {'type': 'missing', 'loc': ('a',), 'input': {'x': 1}},
+                {'type': 'missing', 'loc': ('b',), 'input': {'x': 2}},
+            ],
+        )
+
+    result = await agent.run('go')
+
+    retried = message_part(result.all_messages(), ToolReturnPart, message_index=2)
+    assert retried.content == snapshot(
+        [
+            {'type': 'missing', 'loc': ['a'], 'msg': 'Field required', 'input': {'x': 1}},
+            {'type': 'missing', 'loc': ['b'], 'msg': 'Field required', 'input': {'x': 2}},
+        ]
+    )
+
+
 async def test_an_unrendered_feedback_part_reaching_a_model_directly_raises():
     """`prepare_messages` is where a `RetryFeedbackPart` becomes something a model can send, so a
     direct `Model.request()` that skipped it gets told to run it — mirroring the same contract for
