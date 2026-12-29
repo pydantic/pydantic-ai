@@ -447,7 +447,18 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
     parameters = ModelRequestParameters(native_tools=[CodeExecutionTool()])
     serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
     assert isinstance(serialized, str)
-    assert json.loads(serialized) == serialize_any(parameters)
+    # Inference ignores the field's exclusion, so it's the one key dropped by hand.
+    assert {**json.loads(serialized), '_telemetry_content_capability_ids': []} == serialize_any(parameters)
+
+
+@pytest.mark.usefixtures('native_tool_type_without_schema')
+@pytest.mark.parametrize('include_content', [True, False])
+def test_content_ids_field_is_not_exported_by_inference(include_content: bool) -> None:
+    """Serialization by inference ignores the field's exclusion, so the set of content ids is dropped by hand."""
+    parameters = ModelRequestParameters(_telemetry_content_capability_ids={SECRETS['content_id']})
+    serialized = model_request_parameters_attributes(parameters, include_content=include_content)
+    assert '_telemetry_content_capability_ids' not in str(serialized)
+    assert SECRETS['content_id'] not in str(serialized)
 
 
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:

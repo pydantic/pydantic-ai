@@ -705,6 +705,10 @@ def model_request_parameters_attributes(
     model_request_parameters: ModelRequestParameters, *, include_content: bool = True
 ) -> dict[str, AttributeValue]:
     serialized = _serialize_model_request_parameters(model_request_parameters)
+    if isinstance(serialized, dict):
+        # Serialization by inference ignores `Field(exclude=True)`.
+        serialized = cast('dict[str, Any]', serialized)
+        serialized.pop('_telemetry_content_capability_ids', None)
     if not include_content:
         serialized = _redact_model_request_parameters(
             serialized,
@@ -1330,11 +1334,10 @@ def _redact_model_request_parameters(serialized_parameters: Any, content_ids: Se
         entry.pop('description', None)
         if entry['id'] in content_ids:
             entry['id'] = '[REDACTED]'
-    if 'deferred_capability_ids' in parameters:
-        parameters['deferred_capability_ids'] = [
-            '[REDACTED]' if identity in content_ids else identity
-            for identity in cast('list[str]', parameters['deferred_capability_ids'])
-        ]
+    parameters['deferred_capability_ids'] = [
+        '[REDACTED]' if identity in content_ids else identity
+        for identity in cast('list[str]', parameters['deferred_capability_ids'])
+    ]
     return parameters
 
 
