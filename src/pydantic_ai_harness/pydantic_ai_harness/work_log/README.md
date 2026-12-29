@@ -55,7 +55,7 @@ Each entry is one tool call, one model reply, or one piece of model thinking:
   Text is stored as it is. Structured results are stored as indented JSON, one field per line, so
   `read_work_log` pages them by line and `pattern` matches a field; a value holding something with
   no JSON form, such as a type, is stored as compact JSON with that part as its `repr`. Files are not
-  logged: each becomes a `[<media type> content not logged]` line.
+  logged: each becomes a `[<media type> content not logged]` line. An argument with no JSON form of its own is encoded as on the tool span: `bytes` that aren't UTF-8 as base64, and a type as its `str()`.
 - **Failures.** A `ModelRetry` is logged with the outcome `retried` and the retry message. Any
   other exception is logged as `failed`, with its type only, and is still raised; a tool
   wrapped by [`ReportToolErrors`](../report_tool_errors/) is logged as `failed` with the message it
