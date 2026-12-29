@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 import re
+import runpy
 import shutil
 import ssl
 import subprocess
@@ -102,6 +103,7 @@ from .realtime_connections import InferredConnection
 with try_import() as imports_successful:
     # We check whether pydantic_ai_examples is importable as a proxy for whether all extras are installed, as some docs examples require them
     import pydantic_ai_examples  # pyright: ignore[reportUnusedImport] # noqa: F401
+    from mcp.types import ElicitRequestURLParams
 
     from pydantic_evals.online import OnlineEvalConfig
     from pydantic_evals.reporting import EvaluationReport
@@ -788,6 +790,40 @@ def test_lint_examples_shares_worker_result(
     assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
     assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
     lint.assert_called_once_with([example], mocker.ANY)
+
+
+@pytest.mark.parametrize(('answer', 'action'), [('y', 'accept'), ('n', 'decline'), ('', 'decline')])
+async def test_mcp_client_example_url_elicitation(
+    answer: str,
+    action: str,
+    tmp_path: Path,
+    env: TestEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """The `elicitation_handler` in `docs/mcp/client.md` shows a URL and accepts it only with consent.
+
+    The example calls `input()`, so `test_docs_examples` doesn't run it: this calls its handler with `input()` replaced.
+    """
+    env.set('OPENAI_API_KEY', 'testing')
+    file = tmp_path / 'client_example.py'
+    file.write_text(resolve_model_aliases(code_examples['client_example.py'].source), encoding='utf-8')
+    handle_elicitation = runpy.run_path(str(file))['handle_elicitation']
+
+    url = 'https://example.com/authorize?state=42'
+    shown_before_asking: list[str] = []
+
+    def answer_prompt(prompt: str) -> str:
+        shown_before_asking.append(capsys.readouterr().out)
+        return answer
+
+    monkeypatch.setattr('builtins.input', answer_prompt)
+    params = ElicitRequestURLParams(message='Authorize the booking', url=url, elicitation_id='42')
+    result = await handle_elicitation(params.message, None, params, None)
+
+    assert result.action == action
+    assert result.content is None
+    assert shown_before_asking == [f'\nAuthorize the booking\n{url}\n']
 
 
 @pytest.mark.parametrize('example', list(find_filter_examples()))
