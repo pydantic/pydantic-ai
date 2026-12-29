@@ -544,8 +544,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 if not isinstance(self._graph_run.next_task, ErrorMarker):
                     raise exceptions.UserError(
                         "This `AgentRun` can't be advanced: an earlier step was interrupted by a timeout or "
-                        'cancellation that was caught inside `agent.iter()`, or the `agent.iter()` block has exited. '
-                        'Start a new run.'
+                        'cancellation that was caught, or its `agent.iter()` block has exited. Start a new run.'
                     ) from None
             return self._task_to_node(task)
         finally:

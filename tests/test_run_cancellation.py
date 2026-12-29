@@ -3689,7 +3689,8 @@ async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
         assert await node() == 'ran'
 
 
-def _agent_with_tool(capabilities: list[AbstractCapability] | None = None) -> Agent:
+def _agent_with_tool(capabilities: list[AbstractCapability] | None = None) -> Agent[None, str]:
+    """An agent whose model calls a single `lookup` tool that returns `found`."""
     agent = Agent(TestModel(), capabilities=capabilities)
 
     @agent.tool_plain

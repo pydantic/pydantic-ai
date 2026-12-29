@@ -1970,7 +1970,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Override to inspect or modify nodes before execution, inspect or modify
         the returned next node, call `handler` multiple times (retry), or
-        return a different node to redirect graph progression.
+        return a different node to redirect graph progression. Once your own timeout or cancellation
+        has interrupted the node's execution and you've caught it, calling `handler` again can raise
+        [`UserError`][pydantic_ai.exceptions.UserError].
 
         Note: this hook fires however the run is driven -- [`agent.run()`][pydantic_ai.agent.AbstractAgent.run],
         [`agent.run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream], an
