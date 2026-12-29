@@ -20,9 +20,10 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any
+from typing import IO
 
 import anyio
 from azure.containerapps.sandbox.aio import SandboxClient, SandboxGroupClient
@@ -96,7 +97,8 @@ class FakeSandboxState:
     """One sandbox in the fake group."""
 
     id: str
-    create_kwargs: dict[str, Any]
+    create_kwargs: dict[str, object]
+    labels: dict[str, str] = field(default_factory=dict[str, str])
     state: str = 'Running'
     # Optional sequence of states yielded on successive `get()` calls before settling on `state`.
     pending_states: list[str] = field(default_factory=list[str])
@@ -149,13 +151,15 @@ class FakeAzure:
     def add(self, state: str = 'Running', *, pending_states: list[str] | None = None) -> str:
         """Add a sandbox created elsewhere, and return its id."""
         sandbox_id = f'sbx-{uuid.uuid4().hex[:12]}'
-        self.sandboxes[sandbox_id] = FakeSandboxState(sandbox_id, {}, state, pending_states=list(pending_states or ()))
+        self.sandboxes[sandbox_id] = FakeSandboxState(
+            sandbox_id, {}, state=state, pending_states=list(pending_states or ())
+        )
         return sandbox_id
 
     def group(self) -> FakeGroupClient:
         return FakeGroupClient(self)
 
-    def group_factory(self, endpoint: str, credential: object, **kwargs: Any) -> FakeGroupClient:
+    def group_factory(self, endpoint: str, credential: object, **kwargs: object) -> FakeGroupClient:
         """Stands in for `SandboxGroupClient` where the backend builds one from the environment."""
         self.raise_queued('SandboxGroupClient')
         return FakeGroupClient(self, endpoint=endpoint, credential=credential, settings=kwargs)
@@ -184,7 +188,7 @@ class FakeGroupClient(SandboxGroupClient):
         *,
         endpoint: str = 'https://management.fake.azuredevcompute.io',
         credential: object = None,
-        settings: dict[str, Any] | None = None,
+        settings: dict[str, object] | None = None,
     ) -> None:
         self._fake = fake
         self.endpoint = endpoint
@@ -194,29 +198,34 @@ class FakeGroupClient(SandboxGroupClient):
         self.close_calls = 0
         fake.groups.append(self)
 
-    async def create_sandbox(self, **kwargs: Any) -> SandboxClient:
+    async def create_sandbox(self, *, labels: dict[str, str] | None = None, **kwargs: object) -> SandboxClient:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('create_sandbox')
         sandbox_id = f'sbx-{uuid.uuid4().hex[:12]}'
+        recorded = dict(kwargs)
+        if labels is not None:
+            recorded['labels'] = labels
         self._fake.sandboxes[sandbox_id] = FakeSandboxState(
-            sandbox_id, kwargs, pending_states=list(self._fake.initial_states)
+            sandbox_id,
+            recorded,
+            labels=dict(labels) if labels is not None else {},
+            pending_states=list(self._fake.initial_states),
         )
         return self.get_sandbox_client(sandbox_id)
 
-    def get_sandbox_client(self, sandbox_id: str, **kwargs: Any) -> FakeSandboxClient:
+    def get_sandbox_client(self, sandbox_id: str, **kwargs: object) -> FakeSandboxClient:
         return FakeSandboxClient(self._fake, sandbox_id, group=self)
 
-    def list_sandboxes(self, *, labels: dict[str, str] | None = None, **kwargs: Any) -> Any:
-        async def _iter() -> Any:
+    def list_sandboxes(self, *, labels: dict[str, str] | None = None, **kwargs: object) -> AsyncIterator[Sandbox]:  # pyright: ignore[reportIncompatibleMethodOverride]
+        async def _iter() -> AsyncIterator[Sandbox]:
             self._fake.raise_queued('list_sandboxes')
             for state in self._fake.sandboxes.values():
-                sbx_labels: dict[str, str] = state.create_kwargs.get('labels') or {}
-                if not labels or all(sbx_labels.get(k) == v for k, v in labels.items()):
+                if not labels or all(state.labels.get(k) == v for k, v in labels.items()):
                     yield Sandbox({'id': state.id, 'state': state.state})
 
         return _iter()
 
-    async def delete_sandbox(self, sandbox_id: str, **kwargs: Any) -> None:
+    async def delete_sandbox(self, sandbox_id: str, **kwargs: object) -> None:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('delete_sandbox')
         state = self._fake.sandboxes.pop(sandbox_id, None)
@@ -257,13 +266,13 @@ class FakeSandboxClient(SandboxClient):
             )
             raise http_error(409, f'(SandboxNotRunning) {detail}\nCode: SandboxNotRunning\nMessage: {detail}')
 
-    async def get(self, **kwargs: Any) -> Sandbox:
+    async def get(self, **kwargs: object) -> Sandbox:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('get')
         state = self._state()
         return Sandbox({'id': state.id, 'state': state.state})
 
-    async def ensure_running(self, *, timeout: int = 300, **kwargs: Any) -> None:
+    async def ensure_running(self, *, timeout: int = 300, **kwargs: object) -> None:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('ensure_running')
         state = self._state()
@@ -278,7 +287,7 @@ class FakeSandboxClient(SandboxClient):
             raise RuntimeError(f"Sandbox {state.id} is in '{reported}' state and cannot be resumed.")
         raise RuntimeError(f"Sandbox {state.id} is in unexpected state '{reported}'.")
 
-    async def exec(self, command: str, *, working_directory: str | None = None, **kwargs: Any) -> ExecResult:
+    async def exec(self, command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
         self._running('exec')
         state = self._state()
         env = {**os.environ, _MARKER: self._sandbox_id}
@@ -324,7 +333,7 @@ class FakeSandboxClient(SandboxClient):
                 state.running.discard(scope)
         raise ResourceNotFoundError(message=f'sandbox {self._sandbox_id} not found')
 
-    async def read_file(self, path: str, *, container_name: str | None = None, **kwargs: Any) -> bytes:
+    async def read_file(self, path: str, *, container_name: str | None = None, **kwargs: object) -> bytes:
         await anyio.lowlevel.checkpoint()
         self._running('read_file')
         try:
@@ -340,7 +349,7 @@ class FakeSandboxClient(SandboxClient):
         create_dirs: bool = True,
         mode: str | None = None,
         container_name: str | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> None:
         await anyio.lowlevel.checkpoint()
         self._running('write_file')

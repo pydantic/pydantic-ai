@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -47,27 +47,30 @@ def test_repr_hides_the_command_environment() -> None:
 
 
 @pytest.mark.parametrize(
-    ('arguments', 'message'),
+    ('build', 'message'),
     [
-        ({'working_dir': 'relative'}, 'working_dir'),
-        ({'disk': ''}, 'disk'),
-        ({'disk_id': ' '}, 'disk_id'),
-        ({'snapshot_id': ''}, 'snapshot_id'),
-        ({'cpu': ''}, 'cpu'),
-        ({'memory': ' '}, 'memory'),
-        ({'disk': 'ubuntu', 'disk_id': 'image-1'}, 'at most one'),
-        ({'snapshot_id': 'snap-1', 'cpu': '2000m'}, 'Cannot combine `snapshot_id`'),
-        ({'snapshot_id': 'snap-1', 'idle_timeout': 600}, 'Cannot combine `snapshot_id`'),
-        ({'idle_timeout': 0}, 'idle_timeout'),
-        ({'auto_suspend_mode': 'Hibernate'}, 'auto_suspend_mode'),
-        ({'env': {'A=B': 'x'}}, 'env'),
-        ({'authority': {'~/repo': 'none'}}, 'authority'),
-        ({'defer_loading': True}, 'defer_loading'),
+        (lambda: AzureContainerAppsSandbox(working_dir='relative'), 'working_dir'),
+        (lambda: AzureContainerAppsSandbox(disk=''), 'disk'),
+        (lambda: AzureContainerAppsSandbox(disk_id=' '), 'disk_id'),
+        (lambda: AzureContainerAppsSandbox(snapshot_id=''), 'snapshot_id'),
+        (lambda: AzureContainerAppsSandbox(cpu=''), 'cpu'),
+        (lambda: AzureContainerAppsSandbox(memory=' '), 'memory'),
+        (lambda: AzureContainerAppsSandbox(disk='ubuntu', disk_id='image-1'), 'at most one'),
+        (lambda: AzureContainerAppsSandbox(snapshot_id='snap-1', cpu='2000m'), 'Cannot combine `snapshot_id`'),
+        (lambda: AzureContainerAppsSandbox(snapshot_id='snap-1', idle_timeout=600), 'Cannot combine `snapshot_id`'),
+        (lambda: AzureContainerAppsSandbox(idle_timeout=0), 'idle_timeout'),
+        (
+            lambda: AzureContainerAppsSandbox(auto_suspend_mode='Hibernate'),  # pyright: ignore[reportArgumentType]
+            'auto_suspend_mode',
+        ),
+        (lambda: AzureContainerAppsSandbox(env={'A=B': 'x'}), 'env'),
+        (lambda: AzureContainerAppsSandbox(authority={'~/repo': 'none'}), 'authority'),
+        (lambda: AzureContainerAppsSandbox(defer_loading=True), 'defer_loading'),
     ],
 )
-def test_bad_arguments_fail_where_they_are_written(arguments: dict[str, Any], message: str) -> None:
+def test_bad_arguments_fail_where_they_are_written(build: Callable[[], object], message: str) -> None:
     with pytest.raises(UserError, match=message):
-        AzureContainerAppsSandbox(**arguments)
+        build()
 
 
 def test_authority_mapping_and_deprecated_path_authority() -> None:
@@ -84,17 +87,25 @@ def test_authority_mapping_and_deprecated_path_authority() -> None:
 
 
 def test_from_spec_builds_the_same_capability() -> None:
-    arguments: dict[str, Any] = {
-        'disk_id': 'image-1',
-        'cpu': '2000m',
-        'memory': '4096Mi',
-        'idle_timeout': 600,
-        'auto_suspend_mode': 'Disk',
-        'working_dir': '/work',
-        'env': {'A': 'b'},
-        'authority': 'user',
-    }
-    assert AzureContainerAppsSandbox.from_spec(**arguments) == AzureContainerAppsSandbox(**arguments)
+    assert AzureContainerAppsSandbox.from_spec(
+        disk_id='image-1',
+        cpu='2000m',
+        memory='4096Mi',
+        idle_timeout=600,
+        auto_suspend_mode='Disk',
+        working_dir='/work',
+        env={'A': 'b'},
+        authority='user',
+    ) == AzureContainerAppsSandbox(
+        disk_id='image-1',
+        cpu='2000m',
+        memory='4096Mi',
+        idle_timeout=600,
+        auto_suspend_mode='Disk',
+        working_dir='/work',
+        env={'A': 'b'},
+        authority='user',
+    )
 
 
 def test_a_ref_from_another_provider_is_not_supplied() -> None:

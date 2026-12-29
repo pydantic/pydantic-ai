@@ -8,7 +8,7 @@ import shutil
 import types
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -54,7 +54,7 @@ async def _assert_process_terminated(pid: int) -> None:
 
 # Minimal in-memory transport double for testing the real `SandboxGroupClient` pipeline.
 class _StubCredential:  # pragma: lax no cover
-    async def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+    async def get_token(self, *scopes: str, **kwargs: object) -> AccessToken:
         return AccessToken('test-token', 9_999_999_999)
 
     async def close(self) -> None:
@@ -117,7 +117,7 @@ class _StubResponse(AsyncHttpResponse):  # pragma: lax no cover
     def text(self, encoding: str | None = None) -> str:
         return self._body.decode(encoding or 'utf-8', errors='replace')
 
-    def json(self) -> Any:
+    def json(self) -> object:
         return json.loads(self._body.decode('utf-8'))
 
     def raise_for_status(self) -> None:
@@ -132,13 +132,13 @@ class _StubResponse(AsyncHttpResponse):  # pragma: lax no cover
     async def __aenter__(self) -> _StubResponse:
         return self
 
-    async def __aexit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         pass
 
-    async def iter_bytes(self, **kwargs: Any) -> AsyncIterator[bytes]:
+    async def iter_bytes(self, **kwargs: object) -> AsyncIterator[bytes]:
         yield self._body
 
-    async def iter_raw(self, **kwargs: Any) -> AsyncIterator[bytes]:
+    async def iter_raw(self, **kwargs: object) -> AsyncIterator[bytes]:
         yield self._body
 
 
@@ -148,7 +148,7 @@ class _StubTransport(AsyncHttpTransport[HttpRequest, AsyncHttpResponse]):  # pra
         self._handler = handler
         self.requests: list[HttpRequest] = []
 
-    async def send(self, request: HttpRequest, **kwargs: Any) -> AsyncHttpResponse:
+    async def send(self, request: HttpRequest, **kwargs: object) -> AsyncHttpResponse:
         self.requests.append(request)
         status, body = self._handler(request)
         return _StubResponse(request, status, body)
@@ -162,7 +162,7 @@ class _StubTransport(AsyncHttpTransport[HttpRequest, AsyncHttpResponse]):  # pra
     async def __aenter__(self) -> _StubTransport:
         return self
 
-    async def __aexit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         pass
 
 
@@ -186,12 +186,13 @@ class TestCreate:
         )
         await backend.working_dir()
         assert backend.ref is not None
-        kwargs = fake_azure.sandboxes[backend.ref.id].create_kwargs
+        state = fake_azure.sandboxes[backend.ref.id]
+        kwargs = state.create_kwargs
         assert kwargs['disk'] == 'ubuntu'
         assert (kwargs['cpu'], kwargs['memory']) == ('2000m', '4096Mi')
         assert (kwargs['auto_suspend_seconds'], kwargs['auto_suspend_mode']) == (900, 'Disk')
         assert kwargs['retry_total'] == 0
-        assert kwargs['labels']['pydantic-ai-create'].startswith('pydantic-ai-')
+        assert state.labels['pydantic-ai-create'].startswith('pydantic-ai-')
         await backend.aclose()
 
         for expected in (
@@ -210,20 +211,29 @@ class TestCreate:
             await b.aclose()
 
     @pytest.mark.parametrize(
-        ('kwargs', 'match'),
+        ('build', 'match'),
         [
-            ({'disk': 'ubuntu', 'snapshot_id': 'snap-1'}, 'at most one of'),
-            ({'disk_id': ''}, 'disk_id'),
-            ({'snapshot_id': 'snap-1', 'cpu': '2000m'}, 'Cannot combine `snapshot_id`'),
-            ({'snapshot_id': 'snap-1', 'auto_suspend_mode': 'Disk'}, 'Cannot combine `snapshot_id`'),
-            ({'idle_timeout': 0}, 'idle_timeout'),
-            ({'idle_timeout': True}, 'idle_timeout'),
-            ({'auto_suspend_mode': 'Hibernate'}, 'auto_suspend_mode'),
+            (lambda: AzureContainerAppsSandboxBackend(disk='ubuntu', snapshot_id='snap-1'), 'at most one of'),
+            (lambda: AzureContainerAppsSandboxBackend(disk_id=''), 'disk_id'),
+            (
+                lambda: AzureContainerAppsSandboxBackend(snapshot_id='snap-1', cpu='2000m'),
+                'Cannot combine `snapshot_id`',
+            ),
+            (
+                lambda: AzureContainerAppsSandboxBackend(snapshot_id='snap-1', auto_suspend_mode='Disk'),
+                'Cannot combine `snapshot_id`',
+            ),
+            (lambda: AzureContainerAppsSandboxBackend(idle_timeout=0), 'idle_timeout'),
+            (lambda: AzureContainerAppsSandboxBackend(idle_timeout=True), 'idle_timeout'),
+            (
+                lambda: AzureContainerAppsSandboxBackend(auto_suspend_mode='Hibernate'),  # pyright: ignore[reportArgumentType]
+                'auto_suspend_mode',
+            ),
         ],
     )
-    def test_invalid_create_options_are_refused(self, kwargs: dict[str, Any], match: str) -> None:
+    def test_invalid_create_options_are_refused(self, build: Callable[[], object], match: str) -> None:
         with pytest.raises(ValueError, match=match):
-            AzureContainerAppsSandboxBackend(**kwargs)
+            build()
 
     async def test_creating_sandbox_waits_for_running(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
@@ -303,8 +313,8 @@ class TestCreate:
         group = fake_azure.group()
         real_create = group.create_sandbox
 
-        async def create_then_timeout(**kwargs: object) -> NoReturn:
-            await real_create(**kwargs)
+        async def create_then_timeout(*, labels: dict[str, str] | None = None, **kwargs: object) -> NoReturn:
+            await real_create(labels=labels, **kwargs)
             raise TimeoutError('lost reply')
 
         # 1. Durable replay through core `execute_call(..., create_token=...)` on two fresh backends.
@@ -331,8 +341,8 @@ class TestCreate:
         b_stalled = AzureContainerAppsSandboxBackend(client=group)
         before_count = len(fake_azure.sandboxes)
 
-        async def create_then_stall(**kwargs: object) -> NoReturn:
-            await real_create(**kwargs)
+        async def create_then_stall(*, labels: dict[str, str] | None = None, **kwargs: object) -> NoReturn:
+            await real_create(labels=labels, **kwargs)
             await anyio.sleep_forever()
             assert False
 
@@ -622,9 +632,9 @@ class TestClient:
             g = orig_create_sandbox(endpoint, credential, **kwargs)
             orig = g.create_sandbox
 
-            async def delayed(**kw: object) -> SandboxClient:
+            async def delayed(*, labels: dict[str, str] | None = None, **kw: object) -> SandboxClient:
                 await release.wait()
-                return await orig(**kw)
+                return await orig(labels=labels, **kw)
 
             g.create_sandbox = delayed
             return g
@@ -730,11 +740,11 @@ class TestCommands:
         real_exec = sandbox.exec
         captured_launch: list[str] = []
 
-        async def slow_launch(command: str, **kwargs: Any) -> ExecResult:
+        async def slow_launch(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
             if not captured_launch:
                 captured_launch.append(command)
                 await anyio.sleep_forever()
-            return await real_exec(command, **kwargs)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
 
         monkeypatch.setattr(sandbox, 'exec', slow_launch)
         marker = fake_azure.root / 'late_launch_ran'
@@ -788,8 +798,8 @@ class TestCommands:
         sandbox = await backend.get_sandbox()
         real_exec = sandbox.exec
 
-        async def corrupt_stop(command: str, **kwargs: Any) -> ExecResult:
-            res = await real_exec(command, **kwargs)
+        async def corrupt_stop(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
+            res = await real_exec(command, working_directory=working_directory, **kwargs)
             if ': > "$D/stop"' in command:
                 return ExecResult(exit_code=0, stdout='aGk=\nnot base64!\n', stderr='', execution_time_ms=0)
             return res
@@ -811,8 +821,10 @@ class TestCommands:
         sandbox = await backend.get_sandbox()
         real_exec = sandbox.exec
 
-        async def report_over_limit_done(command: str, **kwargs: Any) -> ExecResult:
-            res = await real_exec(command, **kwargs)
+        async def report_over_limit_done(
+            command: str, *, working_directory: str | None = None, **kwargs: object
+        ) -> ExecResult:
+            res = await real_exec(command, working_directory=working_directory, **kwargs)
             if 'head -c 32 "$D/rc"' in command and res.stdout.strip().startswith('done '):
                 return ExecResult(exit_code=0, stdout='done 0 200 0\n', stderr='', execution_time_ms=0)
             return res
@@ -829,10 +841,10 @@ class TestCommands:
         assert live_raised.value.stdout == 'y' * 10
 
         # A 409 while fetching the preview still raises WorkspaceOutputLimitError (never leaks NotRunningError).
-        async def fail_preview(command: str, **kwargs: Any) -> ExecResult:
+        async def fail_preview(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
             if 'head -c 10 ' in command:
                 raise http_error(409, 'sandbox is not running')
-            return await real_exec(command, **kwargs)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
 
         monkeypatch.setattr(sandbox, 'exec', fail_preview)
         with pytest.raises(WorkspaceOutputLimitError) as no_preview:
@@ -866,20 +878,22 @@ class TestCommands:
             http_error(503, 'retry'),
         ]
 
-        async def flaky_wait(command: str, **kwargs: Any) -> ExecResult:
+        async def flaky_wait(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
             if 'head -c 32 "$D/rc"' in command and injected:
                 raise injected.pop(0)
-            return await real_exec(command, **kwargs)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
 
         monkeypatch.setattr(sandbox, 'exec', flaky_wait)
         assert (await backend.run(['echo', 'ok'])).stdout == 'ok\n'
         assert not injected
 
         # Persistent 409 during wait raises public WorkspaceError (never private NotRunningError).
-        async def persistent_409_wait(command: str, **kwargs: Any) -> ExecResult:
+        async def persistent_409_wait(
+            command: str, *, working_directory: str | None = None, **kwargs: object
+        ) -> ExecResult:
             if 'head -c 32 "$D/rc"' in command:
                 raise http_error(409, 'sandbox is not running')
-            return await real_exec(command, **kwargs)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
 
         monkeypatch.setattr(sandbox, 'exec', persistent_409_wait)
         with pytest.raises(WorkspaceError, match='stopped while the command was running'):
@@ -934,12 +948,18 @@ class TestCommands:
             (ExecResult(exit_code=0, stdout='what?\n', stderr='', execution_time_ms=0), 'Unexpected answer'),
         ):
 
-            async def bad_wait(command: str, _res: Exception | ExecResult = fake_result, **kwargs: Any) -> ExecResult:
+            async def bad_wait(
+                command: str,
+                _res: Exception | ExecResult = fake_result,
+                *,
+                working_directory: str | None = None,
+                **kwargs: object,
+            ) -> ExecResult:
                 if 'head -c 32 "$D/rc"' in command:
                     if isinstance(_res, Exception):
                         raise _res
                     return _res
-                return await real_exec(command, **kwargs)
+                return await real_exec(command, working_directory=working_directory, **kwargs)
 
             monkeypatch.setattr(sandbox, 'exec', bad_wait)
             with pytest.raises(WorkspaceError, match=match):
@@ -948,10 +968,10 @@ class TestCommands:
         # Pre-PID supervisor death (`starting` past `_STARTUP_TIMEOUT`) fails instead of polling forever.
         monkeypatch.setattr(f'{_COMMANDS}._STARTUP_TIMEOUT', 0.0)
 
-        async def stuck_starting(command: str, **kwargs: Any) -> ExecResult:
+        async def stuck_starting(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
             if 'head -c 32 "$D/rc"' in command:
                 return ExecResult(exit_code=0, stdout='starting\n', stderr='', execution_time_ms=0)
-            return await real_exec(command, **kwargs)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
 
         monkeypatch.setattr(sandbox, 'exec', stuck_starting)
         with pytest.raises(WorkspaceError, match='did not publish its process identity'):
@@ -1182,8 +1202,8 @@ class TestFiles:
         # File deleted between probe and `read_file` on a running sandbox raises FileNotFoundError.
         real_read = sandbox.read_file
 
-        async def vanish_on_read(path: str, **kwargs: Any) -> bytes:
-            return await real_read(str(fake_azure.root / 'vanished'), **kwargs)
+        async def vanish_on_read(path: str, *, container_name: str | None = None, **kwargs: object) -> bytes:
+            return await real_read(str(fake_azure.root / 'vanished'), container_name=container_name, **kwargs)
 
         sandbox.read_file = vanish_on_read
         with pytest.raises(FileNotFoundError):

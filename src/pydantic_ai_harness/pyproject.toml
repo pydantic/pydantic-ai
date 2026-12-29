@@ -92,7 +92,8 @@ boxd = ["boxd>=0.3.3,<0.4"]
 # AgentCore Code Interpreter is plain boto3; this range matches `pydantic-ai-slim[bedrock]`.
 bedrock-agentcore = ["boto3>=1.42.63,<2"]
 # The Azure Container Apps Sandbox SDK requires Python 3.13 and is a community preview; 1.0.0b2 is the release the
-# backend is verified against. `azure-identity` builds the default credential when no client is passed.
+# backend is verified against. `azure-identity` builds the default credential when no client is passed; >=1.15 matches
+# `azure-containerapps-sandbox`'s own dependency floor.
 azure-container-apps = [
     "azure-containerapps-sandbox>=1.0.0b2,<1.1 ; python_version >= '3.13'",
     "azure-identity>=1.15 ; python_version >= '3.13'",

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
-from typing import Any
+from typing import ParamSpec
 
 import anyio
 import pytest
@@ -164,13 +164,18 @@ class TestLiveAzureContainerAppsSandboxBackend(WorkspaceBackendSuite):  # pragma
         create_sandbox = live_client.create_sandbox
         created: list[str] = []
 
-        async def lose_the_response(**kwargs: Any) -> SandboxClient:
-            created.append((await create_sandbox(**kwargs)).sandbox_id)
-            raise ServiceResponseError('response lost')
+        _P = ParamSpec('_P')
+
+        def wrap_create(fn: Callable[_P, Awaitable[SandboxClient]]) -> Callable[_P, Awaitable[SandboxClient]]:
+            async def lose_the_response(*args: _P.args, **kwargs: _P.kwargs) -> SandboxClient:
+                created.append((await fn(*args, **kwargs)).sandbox_id)
+                raise ServiceResponseError('response lost')
+
+            return lose_the_response
 
         backend = fresh_backend()
         assert isinstance(backend, AzureContainerAppsSandboxBackend)
-        monkeypatch.setattr(live_client, 'create_sandbox', lose_the_response)
+        monkeypatch.setattr(live_client, 'create_sandbox', wrap_create(create_sandbox))
         try:
             with pytest.raises(ServiceResponseError):
                 await backend.exists('/')
