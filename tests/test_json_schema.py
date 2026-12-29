@@ -5,6 +5,7 @@ from __future__ import annotations as _annotations
 import json
 import re
 import sys
+from collections.abc import Container
 from copy import deepcopy
 from typing import Any
 
@@ -19,6 +20,7 @@ from pydantic_ai._json_schema import (
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
+    definition_key,
     resolve_json_pointer,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -2200,6 +2202,42 @@ def test_inline_defs_second_pass_copies_do_not_grow_with_the_nesting_depth():
         return len(copies)
 
     assert count_copies(5) == count_copies(50)
+
+
+def test_inline_defs_finding_the_definitions_that_lead_to_a_changed_one_grows_with_their_number(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A chain of definitions is followed once, not once per link.
+
+    Unit test: how often the walk hashes a definition's name isn't visible in a request.
+    """
+    hashes: list[int] = []
+
+    class Name(str):
+        def __hash__(self) -> int:
+            hashes.append(1)
+            return str.__hash__(self)
+
+    def counted_definition_key(ref: str, names: Container[str]) -> str:
+        return Name(definition_key(ref, names))
+
+    monkeypatch.setattr('pydantic_ai._json_schema.definition_key', counted_definition_key)
+
+    def count_hashes(length: int) -> int:
+        defs: dict[str, JsonSchema] = {
+            'D0': {'type': 'object', 'properties': {'self': {'$ref': '#/$defs/D0'}, 'n': {'minimum': 0}}}
+        }
+        for index in range(1, length):
+            refs = {'self': {'$ref': f'#/$defs/D{index}'}, 'previous': {'$ref': f'#/$defs/D{index - 1}'}}
+            defs[f'D{index}'] = {'type': 'object', 'properties': refs}
+        props: JsonSchema = {f'p{index}': {'$ref': f'#/$defs/D{index}'} for index in range(length)}
+        hashes.clear()
+        _DropMinimumTransformer(
+            {'type': 'object', 'properties': {**props, 'guard': {'not': {'$ref': '#/$defs/D0'}}}, '$defs': defs}
+        ).walk()
+        return len(hashes)
+
+    assert count_hashes(160) < 6 * count_hashes(40)
 
 
 @pytest.mark.parametrize(('type_', 'keyword'), [('object', 'propertyNames'), ('array', 'contains')])

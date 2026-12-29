@@ -594,18 +594,24 @@ class JsonSchemaTransformer(ABC):
         """
         differing = {name for name in defs if self._walked_defs[name][2]}
         # A transformed copy that `$ref`s a changed definition instead of inlining it counts none of its changes.
-        targets = {
-            name: {definition_key(ref, self.defs) for ref in definition_refs(schema)} for name, schema in defs.items()
-        }
-        while leading := {name for name, refs in targets.items() if name not in differing and refs & differing}:
+        referrers: dict[str, list[str]] = {}
+        for name, schema in defs.items():
+            for ref in definition_refs(schema):
+                referrers.setdefault(definition_key(ref, self.defs), []).append(name)
+        pending = list(differing)
+        while pending:
+            leading = set(referrers.get(pending.pop(), ())) - differing
             differing |= leading
+            pending.extend(leading)
         aliases: dict[str, str] = {}
+        taken: set[str] = set()
         for name in kept:
             if name in differing:
                 alias = f'{name}_as_written'
-                while alias in self.defs or alias in aliases.values():
+                while alias in self.defs or alias in taken:
                     alias = f'{alias}_as_written'
                 aliases[name] = alias
+                taken.add(alias)
         return aliases
 
     def _root_ref_and_key(self, defs: Mapping[str, JsonSchema], handled: JsonSchema) -> tuple[str | None, str]:
