@@ -129,6 +129,17 @@ def _invalid_schema(path: str, what: str, value: Any) -> NoReturn:
     raise UserError(f'Invalid JSON Schema at `{path or "<root>"}`: {what}, got {value!r}')
 
 
+def _snapshot(schema: JsonSchema) -> dict[str, object]:
+    """`schema` with its containers and direct subschemas copied, and everything below them shared.
+
+    Comparing two of these stops at the shared objects, which compare by identity, so it doesn't grow with the depth.
+    """
+    copied: dict[str, object] = {
+        key: value.copy() if isinstance(value, dict | list) else value for key, value in schema.items()
+    }
+    return map_subschemas(copied, lambda _, member: member if isinstance(member, bool) else dict(member))
+
+
 def _check_schema_shape(node: Any, path: str = '') -> None:
     """Raise `UserError` naming the offending node if `node` is not shaped like the JSON Schema the transformers read."""
     # Draft 2020-12, section 4.3: "A JSON Schema MUST be an object or a boolean."
@@ -739,10 +750,14 @@ class JsonSchemaTransformer(ABC):
         return self._transform_counting_changes(schema)
 
     def _transform_counting_changes(self, schema: JsonSchema) -> JsonSchema:
-        """`transform()`, counting in `_transform_changes` a node it changed."""
-        before = deepcopy(schema)
+        """`transform()`, counting in `_transform_changes` a node it changed.
+
+        Comparing with a deep copy would cost the whole subtree at every node, so only what `_snapshot` copies is
+        compared as values. An in-place change further down, which no built-in transformer makes, isn't counted.
+        """
+        before = _snapshot(schema)
         transformed = self.transform(schema)
-        if transformed != before:
+        if _snapshot(transformed) != before:
             self._transform_changes += 1
         return transformed
 

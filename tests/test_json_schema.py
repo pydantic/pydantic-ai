@@ -2175,6 +2175,33 @@ def test_inline_defs_keeps_as_written_a_definition_that_refs_a_transformed_one_w
     assert not validator.is_valid({'guard': {'y': {'n': 1}}})
 
 
+def test_inline_defs_second_pass_copies_do_not_grow_with_the_nesting_depth():
+    """Telling whether `transform()` changed a node doesn't copy what is nested below it.
+
+    Unit test: how many copies the walk makes isn't visible in a request.
+    """
+    copies: list[int] = []
+
+    class Leaf:
+        def __deepcopy__(self, memo: dict[int, object]) -> Leaf:
+            copies.append(1)
+            return Leaf()
+
+    def count_copies(depth: int) -> int:
+        nested: JsonSchema = {'type': 'string', 'default': Leaf()}
+        for _ in range(depth):
+            nested = {'type': 'object', 'additionalProperties': nested}
+        node: JsonSchema = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
+        refs: JsonSchema = {'node': {'$ref': '#/$defs/Node'}, 'guard': {'not': {'$ref': '#/$defs/Node'}}}
+        copies.clear()
+        InlineDefsJsonSchemaTransformer(
+            {'type': 'object', 'properties': {'deep': nested, **refs}, '$defs': {'Node': node}}
+        ).walk()
+        return len(copies)
+
+    assert count_copies(5) == count_copies(50)
+
+
 @pytest.mark.parametrize(('type_', 'keyword'), [('object', 'propertyNames'), ('array', 'contains')])
 @pytest.mark.parametrize('value', [True, False])
 def test_boolean_extra_subschemas_round_trip(type_: str, keyword: str, value: bool):
