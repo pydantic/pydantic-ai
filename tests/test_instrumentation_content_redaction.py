@@ -25,10 +25,10 @@ import base64
 import inspect
 import json
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import httpx
 import httpx2
@@ -87,6 +87,7 @@ from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, Unexp
 from pydantic_ai.images import ImageGenerationSettings, InstrumentedImageGenerationModel, TestImageGenerationModel
 from pydantic_ai.messages import (
     BinaryContent,
+    CompactionRecord,
     DataCapabilityPart,
     ImportedSource,
     InstructionCapabilityPart,
@@ -123,6 +124,10 @@ from pydantic_ai.workspaces import (
 from .conftest import try_import
 from .manifests import assert_classified
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
+
+if TYPE_CHECKING:
+    # Only a type checker sees this name, so an annotation naming it can't be resolved at runtime.
+    from decimal import Decimal
 
 with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
@@ -399,6 +404,78 @@ class _StrRaises:
         raise RuntimeError('no text')
 
 
+def _circular_dict() -> dict[str, object]:
+    value: dict[str, object] = {'data': int}
+    value['self'] = value
+    return value
+
+
+def _circular_list() -> list[object]:
+    value: list[object] = [_HidesField(data=int)]
+    value.append(value)
+    return value
+
+
+class _Holds(BaseModel, extra='allow'):
+    data: object
+    held: object = None
+
+
+class _HidesFieldInSet(BaseModel, frozen=True):
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+class _HidesFieldIf(BaseModel):
+    data: object = int
+    hidden: str = Field(default='SENTINEL-excluded', exclude_if=lambda _: True)
+
+
+@dataclass
+class _HidesFieldStandardDataclass:
+    data: object = int
+    hidden: Annotated[str, Field(exclude=True)] = 'SENTINEL-excluded'
+
+
+@dataclass
+class _HidesFieldByDefault:
+    data: object = int
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+@dataclass(slots=True)
+class _SlotsDataclass:
+    data: object
+
+
+@dataclass
+class _UnresolvedDataclass:
+    data: Decimal | None = None
+
+
+@dataclass
+class _HidesFieldBesideUnresolved(_UnresolvedDataclass):
+    hidden: Annotated[str, Field(exclude=True)] = 'SENTINEL-excluded'
+
+
+@dataclass
+class _UserToolDefinition(ToolDefinition):
+    pass
+
+
+@dataclass
+class _HidesFieldToolDefinition(ToolDefinition):
+    hidden: Annotated[str, Field(exclude=True)] = 'SENTINEL-excluded'
+
+
+class _ReadsInSerializer(BaseModel):
+    data: object = int
+    items: object
+
+    @field_serializer('items')
+    def read(self, items: Iterable[object]) -> list[object]:
+        return list(items)
+
+
 def _traced() -> tuple[InstrumentationSettings, InMemorySpanExporter]:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
@@ -438,42 +515,90 @@ async def _recorded_final_result(value: object) -> object:
 
 
 @pytest.mark.parametrize(
-    'value,expected',
+    'value',
     [
-        pytest.param(_HidesField(data='text'), snapshot({'value': {'data': 'text'}}), id='serializable-model'),
-        pytest.param(_HidesField(data=int), snapshot("{'value': {'data': \"<class 'int'>\"}}"), id='model'),
-        pytest.param([_HidesField(data=int)], snapshot("{'value': [{'data': \"<class 'int'>\"}]}"), id='model-in-list'),
+        pytest.param(_HidesField(data=int), id='top-level'),
+        pytest.param([_HidesField(data=int)], id='list'),
+        pytest.param({'inner': ((_HidesField(data=int),),)}, id='dict-and-tuples'),
+        pytest.param({_HidesFieldInSet(), int}, id='set'),
+        pytest.param(frozenset({_HidesFieldInSet(), int}), id='frozenset'),
+        pytest.param({_HidesFieldInSet(): int}, id='dict-key'),
+        pytest.param(_Holds(data=int, held=[_HidesField(data=1)]), id='nested-in-model'),
+        pytest.param(_Holds.model_validate({'data': int, 'extra': _HidesField(data=1)}), id='model-extra'),
+        pytest.param(_HidesFieldIf(), id='exclude-if'),
+        pytest.param(_HidesFieldDataclass(data=int), id='pydantic-dataclass'),
+        pytest.param(_HidesFieldStandardDataclass(), id='dataclass-annotated'),
+        pytest.param(_HidesFieldByDefault(), id='dataclass-default'),
+        pytest.param(_SlotsDataclass([_HidesField(data=int)]), id='slots-dataclass'),
+        pytest.param(_HidesField(data=b'\xff'), id='non-utf8-bytes'),
+        pytest.param(_circular_model(), id='circular-model'),
+        pytest.param(_circular_list(), id='circular-list'),
+        pytest.param(_DumpRaises(), id='dump-raises'),
+        pytest.param([_HidesFieldBesideUnresolved(), int], id='beside-unresolved-annotation'),
+        pytest.param([_HidesFieldToolDefinition(name='lookup'), int], id='subclass-of-framework-type'),
         pytest.param(
-            {'inner': _HidesField(data=int)},
-            snapshot("{'value': {'inner': {'data': \"<class 'int'>\"}}}"),
-            id='model-in-dict',
+            [ToolDefinition(name='lookup', metadata={'held': _HidesField(data=1)}), int], id='in-framework-type'
         ),
-        pytest.param(
-            _HidesFieldDataclass(data=int), snapshot("{'value': {'data': \"<class 'int'>\"}}"), id='dataclass'
-        ),
-        pytest.param(
-            _MasksInJson(), snapshot("{'value': {'data': \"<class 'int'>\", 'token': '***'}}"), id='json-only-mask'
-        ),
-        pytest.param(_HidesField(data=b'\xff'), snapshot('Unable to serialize: dict'), id='non-utf8-bytes-in-model'),
-        pytest.param({'raw': b'\xff'}, snapshot({'value': {'raw': '_w=='}}), id='non-utf8-bytes'),
-        pytest.param(
-            {'raw': b'\xff', 'kind': int},
-            snapshot("{'value': {'raw': '_w==', 'kind': \"<class 'int'>\"}}"),
-            id='non-utf8-bytes-beside-type',
-        ),
-        pytest.param(_circular_model(), snapshot('Unable to serialize: dict'), id='circular-model'),
-        pytest.param(_PlainObject(), snapshot("{'value': 'PlainObject()'}"), id='plain-object'),
-        pytest.param(_DumpRaises(), snapshot('Unable to serialize: dict'), id='dump-raises'),
     ],
 )
-async def test_unserializable_value_is_recorded_without_excluded_fields(value: object, expected: object) -> None:
-    assert await _recorded_run_metadata(value) == expected
+async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type(value: object) -> None:
+    assert await _recorded_run_metadata(value) == 'Unable to serialize: dict'
 
 
-async def test_unserializable_value_is_recorded_as_its_str_and_a_held_object_as_its_repr() -> None:
+@pytest.mark.parametrize(
+    'value',
+    [
+        pytest.param(_PlainObject(), id='plain-object'),
+        pytest.param([ValueError('boom')], id='exception-in-list'),
+        pytest.param(_Holds(data=int), id='model-holding-type'),
+        pytest.param(_Holds(data=b'\xff'), id='non-utf8-bytes-in-model'),
+        pytest.param(_MasksInJson(), id='repr-false-field'),
+        pytest.param(_circular_dict(), id='circular-dict'),
+        pytest.param([int, iter([1, 2])], id='iterator-after-type'),
+        pytest.param([_UnresolvedDataclass(), int], id='unresolved-annotation'),
+        pytest.param([ModelRequestParameters(function_tools=[ToolDefinition(name='lookup')]), int], id='parameters'),
+        pytest.param([BinaryContent(b'audio', media_type='audio/wav'), int], id='media-part'),
+        pytest.param([_UserToolDefinition(name='lookup'), int], id='subclass-adding-no-field'),
+        pytest.param(
+            [
+                CompactionRecord(
+                    part=CompactionPart(content='summary'),
+                    handler='handler',
+                    reason='manual',
+                    model_name='model',
+                    provider_name='provider',
+                    part_message_index=0,
+                    part_index=0,
+                    messages_before=1,
+                    messages_after=1,
+                    kept_from=0,
+                    replaced=[],
+                ),
+                int,
+            ],
+            id='compaction-record',
+        ),
+    ],
+)
+async def test_unserializable_value_without_excluded_fields_is_recorded_as_its_str(value: object) -> None:
+    recorded = await _recorded_run_metadata(value)
+
+    assert recorded == str({'value': value})
+    assert 'SENTINEL' not in str(recorded)
+
+
+async def test_unserializable_value_itself_is_recorded_as_its_str() -> None:
     assert await _recorded_final_result(ValueError('boom')) == snapshot('boom')
-    assert await _recorded_final_result([ValueError('boom')]) == snapshot('["ValueError(\'boom\')"]')
-    assert await _recorded_final_result(_StrRaises()) == snapshot('Unable to serialize: _StrRaises')
+    assert await _recorded_final_result([ValueError('boom')]) == snapshot("[ValueError('boom')]")
+    assert await _recorded_final_result(_StrRaises()) == snapshot('Unable to serialize: no text')
+
+
+async def test_recording_an_unserializable_value_does_not_run_its_serializers() -> None:
+    items = iter([1, 2])
+
+    await _recorded_run_metadata(_ReadsInSerializer(items=items))
+
+    assert list(items) == [1, 2]
 
 
 async def _run_image_generation(value: list[object]) -> None:
@@ -544,18 +669,15 @@ async def _recorded_embedding_settings(value: object) -> object:
 
 
 async def test_embedding_settings_are_recorded_without_excluded_fields() -> None:
-    assert await _recorded_embedding_settings(_HidesField(data=int)) == snapshot(
-        "{'custom': {'data': \"<class 'int'>\"}}"
-    )
+    assert await _recorded_embedding_settings(_HidesField(data=int)) == snapshot('Unable to serialize: dict')
 
 
 @pytest.mark.parametrize('first', [int, b'\xff'], ids=['type', 'non-utf8-bytes'])
 async def test_recording_embedding_settings_does_not_consume_their_iterator(first: object) -> None:
     items = iter([1, 2])
 
-    recorded = await _recorded_embedding_settings([first, items])
+    await _recorded_embedding_settings([first, items])
 
-    assert recorded == snapshot('Unable to serialize: dict')
     assert list(items) == [1, 2]
 
 

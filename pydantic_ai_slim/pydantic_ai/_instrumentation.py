@@ -6,11 +6,12 @@ import sys
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from decimal import Decimal
 from functools import lru_cache, partial
+from inspect import getattr_static, ismemberdescriptor
 from types import MethodType, ModuleType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast, get_type_hints
 from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
@@ -26,9 +27,11 @@ from opentelemetry.trace import (
     get_current_span,
 )
 from opentelemetry.util.types import AttributeValue
-from pydantic import ConfigDict, JsonValue, PydanticUserError, TypeAdapter
+from pydantic import BaseModel, ConfigDict, JsonValue, PydanticUserError, TypeAdapter
+from pydantic.dataclasses import is_pydantic_dataclass
+from pydantic.fields import FieldInfo
 from pydantic_core import PydanticSerializationError, to_json
-from typing_extensions import TypedDict
+from typing_extensions import Format, TypedDict, TypeIs, get_annotations
 
 from pydantic_graph._utils import get_traceparent
 
@@ -553,28 +556,128 @@ def serialize_any(value: Any) -> str:
         return serialize_unserializable(value)
 
 
-def serialize_unserializable(value: Any) -> str:
-    """The text recorded for a value that can't be dumped as JSON.
+def serialize_unserializable(value: object) -> str:
+    """The text recorded for a value that can't be dumped as JSON: its `str()`, or only its type.
 
-    `str(value)` would print a model's `Field(exclude=True)` fields. A JSON dump leaves them out and runs the model's
-    JSON serializers, turning only what has no JSON form into text: the value itself as its `str()` and an object it
-    holds as its `repr()`, as `str(value)` would. The result stays a string, so content redaction withholds it.
+    `str(value)` prints the fields a model or dataclass leaves out of its own dump, so a value holding one is recorded
+    as its type. Pydantic AI's own excluded fields only shape the wire format, so they don't count. The value is never
+    dumped again: a dump can drain iterators and run serializers. Only dicts, lists, tuples, sets, models and
+    dataclasses are looked into, so an object of any other class that holds such a model is still recorded as its
+    `str()`. A standard library dataclass field excluded in an annotation that can't be resolved isn't found either.
     """
     try:
-        # That dump would drain a one-shot iterator. A Python-mode dump only wraps one, so it serves as the check.
-        # Its text is never recorded, as it skips JSON-only serializers.
-        if 'SerializationIterator(' not in str(ANY_ADAPTER.dump_python(value, warnings=False)):
-            return str(
-                _BASE64_ANY_ADAPTER.dump_python(
-                    value,
-                    mode='json',
-                    warnings=False,
-                    fallback=lambda item: str(item) if item is value else repr(item),
-                )
-            )
+        if _holds_excluded_field(value):
+            return f'Unable to serialize: {type(value).__name__}'
     except Exception:
-        pass
-    return f'Unable to serialize: {type(value).__name__}'
+        return f'Unable to serialize: {type(value).__name__}'
+    try:
+        return str(value)
+    except Exception as e:
+        return f'Unable to serialize: {e}'
+
+
+_Container: TypeAlias = 'dict[object, object] | list[object] | tuple[object, ...] | set[object] | frozenset[object]'
+
+
+def _is_container(value: object) -> TypeIs[_Container]:
+    return isinstance(value, dict | list | tuple | set | frozenset)
+
+
+def _holds_excluded_field(value: object) -> bool:
+    """Whether `value` holds a model or dataclass with an excluded field that isn't Pydantic AI's own.
+
+    Reads only stored values, so no iterator is advanced and no property, serializer, `__str__` or `__repr__` runs.
+    """
+    pending: list[object] = [value]
+    seen: set[int] = set()
+    declaring: dict[type, bool] = {}
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        cls = type(item)
+        if isinstance(item, BaseModel) or is_dataclass(cls):
+            if cls not in declaring:
+                declaring[cls] = _declares_excluded_field(cls)
+            if declaring[cls]:
+                return True
+        pending += _stored_values(item)
+    return False
+
+
+def _stored_values(value: object) -> list[object]:
+    """The objects `value` stores, if it's a container, a model or a dataclass.
+
+    Every one of them stays alive with `value`, so their ids stay unique while it's walked.
+    """
+    if isinstance(value, BaseModel):
+        return [
+            object.__getattribute__(value, '__dict__'),
+            object.__getattribute__(value, '__pydantic_extra__'),
+        ]
+    cls = type(value)
+    if is_dataclass(cls):
+        stored = [getattr_static(value, field.name, None) for field in fields(cls)]
+        return [item.__get__(value) if ismemberdescriptor(item) else item for item in stored]
+    if not _is_container(value):
+        return []
+    # The base classes' methods, so that a subclass's own `__iter__` or `items` doesn't run.
+    if isinstance(value, dict):
+        return [*dict[object, object].keys(value), *dict[object, object].values(value)]
+    if isinstance(value, list):
+        return [*list[object].__iter__(value)]
+    if isinstance(value, tuple):
+        return [*tuple[object, ...].__iter__(value)]
+    if isinstance(value, set):
+        return [*set[object].__iter__(value)]
+    return [*frozenset[object].__iter__(value)]
+
+
+def _declares_excluded_field(cls: type[object]) -> bool:
+    """Whether the model or dataclass `cls` has an excluded field declared outside Pydantic AI."""
+    standard = False
+    declared: list[tuple[str, object]] = []
+    if issubclass(cls, BaseModel):
+        declared += cls.__pydantic_fields__.items()
+        declared += cls.__pydantic_computed_fields__.items()
+    elif is_pydantic_dataclass(cls):
+        declared += cls.__pydantic_fields__.items()
+    elif is_dataclass(cls):
+        # A standard library dataclass declares exclusion in `Annotated` or as the field's default.
+        standard = True
+        declared += [(field.name, field.default) for field in fields(cls)]
+    for name, info in declared:
+        owner = _declaring_class(cls, name)
+        if owner.__module__.split('.', 1)[0] == 'pydantic_ai':
+            continue
+        if _is_excluded(info) or (standard and _is_excluded(_annotated_field(owner, name))):
+            return True
+    return False
+
+
+def _declaring_class(cls: type, name: str) -> type:
+    return next(
+        (base for base in cls.__mro__ if name in get_annotations(base, format=Format.FORWARDREF)),
+        # A computed field is a method, which no class annotates.
+        next((base for base in cls.__mro__ if name in base.__dict__), cls),
+    )
+
+
+def _annotated_field(cls: type, name: str) -> FieldInfo | None:
+    """What the annotation of field `name` on `cls` declares, or `None` if it can't be resolved."""
+    module = sys.modules.get(cls.__module__)
+    try:
+        # One field at a time, so that a name only a type checker can see doesn't hide the other fields.
+        holder = type('_Field', (), {'__annotations__': {name: get_annotations(cls, format=Format.FORWARDREF)[name]}})
+        hints = get_type_hints(holder, vars(module) if module else {}, dict(vars(cls)), include_extras=True)
+        return FieldInfo.from_annotation(hints[name])
+    except Exception:
+        return None
+
+
+def _is_excluded(field: object) -> bool:
+    return getattr(field, 'exclude', None) is True or getattr(field, 'exclude_if', None) is not None
 
 
 def serialize_tool_args(args: Mapping[str, object]) -> dict[str, JsonValue]:
