@@ -448,6 +448,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 usd=usd,
                 priced=priced,
                 failed_attempt=failed_attempt,
+                provider_name=response.provider_name,
                 budgets=tuple(
                     SpendBudgetStatus(
                         name=status.budget.name,

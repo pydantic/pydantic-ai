@@ -44,5 +44,7 @@ class SpendRecordedEvent(CapabilityEvent, namespace=SPEND_LIMITS_EVENTS, name='r
     failed_attempt: bool = False
     """Whether this is a response a `FallbackModel` or the `ModelFallback` capability rejected, not one the agent acted on.
 
-    Such a response was billed, so it is recorded with its own event; `model` and `usage` are the attempt's.
+    Such a response was billed, so it is recorded with its own event; `model`, `provider_name` and `usage` are the attempt's.
     """
+    provider_name: str | None = None
+    """The provider that served the response, when the response names one."""

@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, cast
 
+import pydantic
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -18,7 +19,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import NoOpTracer, Tracer
 
-from pydantic_ai import Agent, UsageLimitUnavailableWarning, capture_run_messages
+from pydantic_ai import Agent, CapabilityEvent, UsageLimitUnavailableWarning, capture_run_messages
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -2402,6 +2403,35 @@ class TestFallbackAttempts:
         assert buffer is not None
         events = [event for event in buffer if isinstance(event, SpendRecordedEvent)]
         assert [(event.model, event.failed_attempt) for event in events] == [('gpt-4o-mini', True), ('gpt-4.1', False)]
+
+    @pytest.mark.parametrize('answer_provider', ['openai-codex', None])
+    async def test_an_event_names_the_provider_that_served_its_response(self, answer_provider: str | None):
+        guard = SpendLimits(budgets=[Budget(window='total')], price=lambda r: Decimal('1'))
+        ctx = _guard_ctx(guard)
+        response = replace(
+            _response(model_name='gpt-4o-mini', provider_name=answer_provider), failed_attempts=[_attempt()]
+        )
+        await _record(guard, ctx=ctx, response=response)
+
+        buffer = ctx._event_stream_buffer  # pyright: ignore[reportPrivateUsage]
+        assert buffer is not None
+        events = [event for event in buffer if isinstance(event, SpendRecordedEvent)]
+        assert [(event.model, event.provider_name, event.failed_attempt) for event in events] == [
+            ('gpt-4o-mini', 'openai', True),
+            ('gpt-4o-mini', answer_provider, False),
+        ]
+
+    def test_an_event_recorded_without_a_provider_name_still_loads(self):
+        adapter = pydantic.TypeAdapter(CapabilityEvent)
+        recorded = adapter.dump_python(
+            SpendRecordedEvent(model='gpt-4.1', usage=RequestUsage(), usd=Decimal('1'), priced=True, budgets=()),
+            mode='json',
+        )
+        del recorded['provider_name']
+
+        loaded = adapter.validate_python(recorded)
+        assert isinstance(loaded, SpendRecordedEvent)
+        assert loaded.provider_name is None
 
     async def test_an_attempt_without_a_price_uses_the_cost_core_calculated(self):
         """`price` declining falls through to the cost core put on the attempt, then to the registry."""
