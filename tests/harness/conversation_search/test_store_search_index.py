@@ -758,13 +758,9 @@ async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
     [e1, _] = await _save(unindexed, 'race-chat', _turn('racing_otter ' + ('r' * 70_000), 'ok'), scope='ada')
     before_count = await indexed_fixture.count_search_rows()
     orig_get = indexed_fixture.media_store.get
-    deleted_once = False
 
     async def delete_mid_media_load(uri: str, *, context: MediaContext = MediaContext()) -> bytes:
-        nonlocal deleted_once
-        if not deleted_once:
-            deleted_once = True
-            await indexed_fixture.delete_entry_raw(e1.id)
+        await indexed_fixture.delete_entry_raw(e1.id)
         return await orig_get(uri, context=context)
 
     monkeypatch.setattr(indexed_fixture.media_store, 'get', delete_mid_media_load)
@@ -985,9 +981,7 @@ async def test_indexed_candidate_and_stage2_caps(
     # When limit=2 and the first 50 loaded conversations vanish between Stage 1 and Stage 2, Stage 2 stops at 50 loads.
     async def drop_vanished(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:
         loaded_ids.append(conversation_id)
-        if conversation_id.startswith('vanished-'):
-            return None
-        return await real_load(conversation_id, scope=scope)
+        return None
 
     monkeypatch.setattr(store, 'load_entries', drop_vanished)
     loaded_ids.clear()

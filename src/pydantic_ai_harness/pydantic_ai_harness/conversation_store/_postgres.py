@@ -720,7 +720,11 @@ class PostgresConversationStore(ConversationStore):
             try:
                 message = await load_message(str(raw_message), media_store=self._media_store)
             except (ValueError, ValidationError, OSError) as error:
-                _logger.warning('Indexing unreadable entry %s as empty during search reindex: %s', entry_id, error)
+                _logger.warning(
+                    'Indexing unreadable entry %s as empty during search reindex (%s).',
+                    entry_id,
+                    type(error).__name__,
+                )
                 unreadable_rows.append(
                     IndexedEntryRow(
                         entry_id=str(entry_id), created_at=None, run_id=None, doc_len=0, tokens='', unique_tokens=[]
