@@ -16,6 +16,7 @@ from pydantic_ai.embeddings import KnownEmbeddingModelName
 from pydantic_ai.images import KnownImageGenerationModelName
 from pydantic_ai.models import known_model_names
 from pydantic_ai.realtime import KnownRealtimeModelName
+from pydantic_ai.speech import KnownSpeechModelName
 from pydantic_ai.transcription import KnownTranscriptionModelName
 
 from .docs_model_aliases import (
@@ -49,6 +50,7 @@ EXEMPT_PAGES = {
     'realtime/xai.md': 'documents Grok Voice model names',
     'image-generation.md': 'the size tables differ per image model',
     'transcription.md': 'documents model-specific behavior (`verbose_json` on `whisper-1`, multi-language on `gpt-transcribe`)',
+    'speech.md': 'documents model-specific TTS behavior (`sse` default on `gpt-4o-mini-tts*`, `tts-1` character billing, Gemini TTS versions)',
 }
 EXEMPT_DIRS = {
     'examples/': 'example pages describe apps whose code names its models',
@@ -70,6 +72,7 @@ _KINDS = {
         ('image', KnownImageGenerationModelName),
         ('embedding', KnownEmbeddingModelName),
         ('transcription', KnownTranscriptionModelName),
+        ('speech', KnownSpeechModelName),
     )
 }
 # Models the providers serve that Pydantic AI doesn't list as known yet; drop each once it does.

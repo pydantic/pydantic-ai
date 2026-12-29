@@ -12,6 +12,11 @@ import httpx2
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import _model_errors
+from pydantic_ai._adapter_helpers import (
+    merge_headers as merge_headers,
+    validate_extra_body as validate_extra_body,
+    warn_unsupported_setting as warn_unsupported_setting,
+)
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import (
     AudioUrl,
@@ -49,7 +54,6 @@ else:
         _HttpxTimeoutException = _UnusedHttpError
 
 _MEDIA_TYPE_RE = re.compile(r'^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$')
-_EXTRA_BODY_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 _ResponseT = TypeVar('_ResponseT')
 
@@ -139,15 +143,6 @@ def warn_dropped_languages(model_name: str, *, stacklevel: int = 3) -> None:
     )
 
 
-def warn_unsupported_setting(model_name: str, setting: str, *, stacklevel: int = 3) -> None:
-    """Emit a bounded per-model `UnsupportedSettingWarning` for an unsupported setting."""
-    warnings.warn(
-        f'The `{setting}` setting is not supported by model {model_name!r} and will be ignored.',
-        UnsupportedSettingWarning,
-        stacklevel=stacklevel,
-    )
-
-
 def warn_unsupported_common_settings(
     model_name: str,
     settings: TranscriptionSettings,
@@ -166,16 +161,6 @@ def warn_unsupported_common_settings(
         warn_unsupported_setting(model_name, 'timestamps', stacklevel=stacklevel + 1)
     elif isinstance(timestamps, str) and timestamps not in granularities:
         warn_unsupported_setting(model_name, f'timestamps={timestamps!r}', stacklevel=stacklevel + 1)
-
-
-def merge_headers(base: Mapping[str, str], extra: Mapping[str, str] | None) -> dict[str, str]:
-    """Merge `extra` headers onto `base` case-insensitively so overrides replace default headers."""
-    if not extra:
-        return dict(base)
-    override_lower = {k.lower() for k in extra}
-    merged = {k: v for k, v in base.items() if k.lower() not in override_lower}
-    merged.update(extra)
-    return merged
 
 
 def merge_extra_query(
@@ -232,27 +217,6 @@ def resolve_single_language(
     if len(languages) > 1:
         warn_dropped_languages(model_name, stacklevel=stacklevel + 1)
     return languages[0]
-
-
-def validate_extra_body(
-    extra_body: object,
-    *,
-    forbidden: Collection[str] = (),
-    forbidden_error: str | None = None,
-) -> dict[str, object] | None:
-    """Validate an `extra_body` mapping and reject reserved request keys."""
-    if extra_body is None:
-        return None
-    try:
-        extra_dict = _EXTRA_BODY_ADAPTER.validate_python(extra_body)
-    except ValidationError as e:
-        raise UserError(f'`extra_body` must be a dict with string keys: {e}') from e
-    if overlapping := set(forbidden) & extra_dict.keys():
-        if forbidden_error is not None:
-            raise UserError(forbidden_error)
-        keys = ', '.join(f'`{k}`' for k in sorted(overlapping))
-        raise UserError(f'Cannot set {keys} via `extra_body`; pass `model` and `audio` directly.')
-    return extra_dict
 
 
 def serialize_form_value(value: object) -> str:

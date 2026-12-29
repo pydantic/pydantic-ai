@@ -184,6 +184,14 @@ class UsageBase:
     not priced, and is typed `dict[str, int]` while these durations are fractional.
     """
 
+    input_characters: Annotated[int, Field(exclude_if=lambda value: value == 0)] = 0
+    """Number of input characters billed, for models priced per character (such as text-to-speech).
+
+    Matches `genai-prices`'s `input_characters` unit so character-billed models (like OpenAI `tts-1` /
+    `tts-1-hd` and ElevenLabs TTS) price directly from `RequestUsage`. Excluded from serialized output
+    when zero so existing message history snapshots are unchanged.
+    """
+
     details: Annotated[
         dict[str, int],
         # `details` can not be `None` any longer, but we still want to support deserializing model responses stored in a DB before this was changed
@@ -292,6 +300,8 @@ class UsageBase:
             details['cache_audio_read_tokens'] = self.cache_audio_read_tokens
         if self.output_audio_tokens:
             details['output_audio_tokens'] = self.output_audio_tokens
+        if self.input_characters:
+            details['input_characters'] = self.input_characters
         prefix = 'gen_ai.usage.details.'
         for key, value in details.items():
             # Never emit a `details` entry whose name collides with a first-class token attribute: the

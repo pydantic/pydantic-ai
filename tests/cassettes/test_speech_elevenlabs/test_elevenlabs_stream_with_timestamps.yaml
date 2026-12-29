@@ -1,0 +1,68 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/stream/with-timestamps?output_format=mp3_22050_32
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "45"
+      content-type:
+      - application/json
+      host:
+      - api.elevenlabs.io
+    body:
+      type: json
+      content:
+        text: Hi.
+        model_id: eleven_flash_v2_5
+  response:
+    status: 200
+    headers:
+      access-control-allow-headers:
+      - "*"
+      access-control-allow-methods:
+      - POST, PATCH, OPTIONS, DELETE, GET, PUT
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        request-id, history-item-id, character-cost, regeneration-count,
+        generation-info, current-concurrent-requests, maximum-concurrent-requests,
+        quality-check-attempts, quality-check-passed, quality-check-failure-reason
+      access-control-max-age:
+      - "600"
+      alt-svc:
+      - h3=":443"; ma=2592000
+      character-cost:
+      - "1"
+      content-type:
+      - application/json
+      current-concurrent-requests:
+      - "1"
+      history-item-id:
+      - wpZaRoMoKGQZZYhaLHfp
+      maximum-concurrent-requests:
+      - "10"
+      strict-transport-security:
+      - max-age=1800;
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Language, Accept-Encoding
+      workspace-concurrent-requests:
+      - "1"
+    body:
+      type: text
+      content: |+
+        {"audio_base64": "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", "alignment": {"characters": ["H", "i", "."], "character_start_times_seconds": [0.0, 0.151, 0.36], "character_end_times_seconds": [0.151, 0.36, 0.65]}, "normalized_alignment": {"characters": [" ", "H", "i", ".", " "], "character_start_times_seconds": [0.0, 0.035, 0.151, 0.36, 0.488], "character_end_times_seconds": [0.035, 0.151, 0.36, 0.488, 0.65]}, "quality_check": null}
+
+        {"audio_base64": "//NCxGAUOZ6qXnpKNNRbTl2QkqSwxhTGT2RGHloNs+e5mf3svWx2k1XGkSolJngKSoliEAKEUjR+WLNVpuaZZlFWVHVlDpYkcCgm5BMMduLmqbzPhvISTonR/Hk9jIapTSRJYVKqW06V//NAxGsTgZ54eHpK1U2ZyjRmy6q2MBALBWADCbajywJNAMBoHQJgkGhUiFTZCzG6ldSl78bQ5scWwU34K/ICm4L0LSSYCkXsSRSfDqChENCwldz0JkTRGLGljMO1e3172UXr330UX6//80LEeBOBbkQIeNLp2LJNK+oU7dOnFGn2LKjEC2hjljUIUG2CZSgQAwQfSRg2dFUrULqPnhYWJtdPEribkjxYKBYBra1rCUMsrPWGsBNIsvrCJM+l7KQwnO2VDqbXrW1kAS3dQWJNfWn/80DEhg9wOiwUekwAHvegwoQGuKcr1QOGBBABMXMNhFBMvGIDigSamWpax4/IPW86cUtJ5aqytUAMQPSDQWYqeUdHp0oEprqLajA+xqsgnJb2FFta5EoxdRNr9t/vvdtQw1weWpEg6P/zQsSjEugqFMLAzACjlLcq7V8nR7VbmbG0/+j/8a/5Rn+j7f/1KgA0AowgMuwMqP1Z8dCenbOrbCR95Qr7FzPSdvCQq2fgjkp1ImSzCkvDLXM7J8tp0jL6hkhTny70kkfWVmr2cfvDJf/zQMSzEdgiFCJ5hAD0kUgspQHWc0X/LfQoRORF86TFoQZm0ocrfL9jJDFkzijqOXgXS+SQe3GZDF1YkKpFpufXW0NFSwidPvr8yrVDkzuSkZl8jrA1tfTNbv5HzqnozkSMWhFk5WyF//NCxMYKCApSXhgGAFIVeEXDP/N+pndMQ9YruR/t5HWC3ecRELZ0z13nfP+z7zmxIhIeMKqUtqyewQYEL0elaZZZ7QQRgwymT+0XdZyNC0KR647wqDAZxgFJgIDqEZBygDHLVBsol8DL//NAxPkY02IJQsJGBF7S4xY7e9zdxwYK1hJrWi592WfZN0FEqsGE3ip1YLrWYO0cQ/DMPs01GTDAKCOJIDAshOlztIzb4hJyGzSDmRb3IivIkMxyBa5lGihifFWKwo1A2v3NQVjh51//80LE8BeCrhAqekYBcX3F9r8GnRXdv3lv/E2/dv92lPvM/8Lfpm9F2lNmuevyL4FFEOJgAMAY2HECIiojkQRFcJQlBVgoMFWRIyWBnER4GjwlDSwVg0eBoOiUNCEFSwdKg1BVwhOg0FT/80DE7hYoxhAAwYY4FXgrUeLPhrUHRM8Su5GCyzv7eIpGVO5Y9LPBWJXHqg7KnQViJUxBTUUzLjEwMVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/zQsTwF0DeDAB6RjFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/zQMTvFyBh+AJjDChVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV", "alignment": null, "normalized_alignment": null, "quality_check": null}
+
+  recorded_at: 2026-12-22T08:54:57.986013+00:00

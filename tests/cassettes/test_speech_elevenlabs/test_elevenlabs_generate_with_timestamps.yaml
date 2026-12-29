@@ -1,0 +1,101 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/with-timestamps?output_format=mp3_22050_32
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "45"
+      content-type:
+      - application/json
+      host:
+      - api.elevenlabs.io
+    body:
+      type: json
+      content:
+        text: Hi.
+        model_id: eleven_flash_v2_5
+  response:
+    status: 200
+    headers:
+      access-control-allow-headers:
+      - "*"
+      access-control-allow-methods:
+      - POST, PATCH, OPTIONS, DELETE, GET, PUT
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        request-id, history-item-id, character-cost, regeneration-count,
+        generation-info, current-concurrent-requests, maximum-concurrent-requests,
+        quality-check-attempts, quality-check-passed, quality-check-failure-reason
+      access-control-max-age:
+      - "600"
+      alt-svc:
+      - h3=":443"; ma=2592000
+      character-cost:
+      - "1"
+      content-type:
+      - application/json
+      current-concurrent-requests:
+      - "1"
+      history-item-id:
+      - O9PK3hbS0iaKOHjyqIeS
+      maximum-concurrent-requests:
+      - "10"
+      strict-transport-security:
+      - max-age=1800;
+      transfer-encoding:
+      - chunked
+      tts-latency-ms:
+      - "108"
+      vary:
+      - Accept-Language
+      workspace-concurrent-requests:
+      - "1"
+    body:
+      type: json
+      content:
+        audio_base64: >-
+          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bq26eZA4oTlR/Zlkv5YlFdiNBguocGDF2mTMbc1eM6/nsqw5RLHGDWfabMdqhS9SQVakpfNfP+zEgKWKyv////y3LLzv3AaZ+cCJEK3lJQxlPWULwHgpTCZmWxqVNacFiMP/80DEaxO5lp5+eMz0DjU1vCOyllTQpK2s1xyWG4cXCwq2IVCwamwTatayy5AGp1vuW/+/K/TVQUGpQWFF/hT+/qoUCO9cELGCSrApGHnTfxPZq78sCEFTzV0qJ5na5pVBI3JJ66mHTP/zQsR3FBFSUBDIUwUWnqV43psravdCikB1qVgas8pakgY+hKn3uoFoPFhCmLVetFjN7nOFKV1EYs6+yRYQijlUhJx5ufJ1ROUEUjxBfQHcBzyGKEDL1l4tqExEqGVCmpR6hSIGxTKpCv/zQMSCF9jeIADLDHB+VeJSdSaqUbPIv6/Dar6X1vvwjRCHyR4Sl5fBy63iOER3KGniZTYg+1x++UM9LhPbMlL1Pu5LDE/vrRa1Z1yH8r47idoeBSD8qSo1hTUFvAHRdxBY9JWnBUOo//NCxH0Z+s4YLMJGKYWmHio56iQGsoBgsLzakreoZB0LFn0piomofnmm2nxlRIdyjHDxQw1UDSArZf7Z7ayg857Tq78F6wIIXIAOhDhGAfaoAJVD6JyQCecELGAmt74VcElJF+Uf3Qrj//NAxHETgDIg7MPMAMcQSh61zSmLEaEMYrFdbNa/ekVsY7ZbHscPsjmUO7kPXU84sjUNZWuRVj5JaDOAYlOBFhMBRUYavtnnJ7E9vJfz3/O7xUW1mdqa+3++9S0f/5233XSK1SEC6fr/80LEfhHYMiBCfhIATV6PV5aAgHDh5GAhUmoDCBTFwMWNDGCxVIXUTeiDhwmB7YAYLITUTegiLFUhdRMf/266xnnTCrIo7tYj/VulN/QqDkpKWyA0JRJgwEKPA0DRUFXlXZY8usNSP7b/80DEkgxQIjBUe9AAWqPW/LHv9Nf/Ev/yoSrDVEt+JXKDv1hqIhSVgyssBy4WSIiipwuURmDKIhLB8oXICc0hIipw6pNhlpVY6ULoDZMKSJVJNRGwyiVWTSXQNtIVlUk1JsMolVk0l//zQsS7EUheDAR5gjCDbSFYqcOqI2GUSqyaS6Bt4SFhYl//////8WFhZALCwsJDYSFm1UxBTUUzLjEwMVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/zQMTRDMAiJF4wxABVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NCxPkZyZDUUhmSJFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV
+        alignment:
+          characters:
+          - H
+          - i
+          - '.'
+          character_start_times_seconds:
+          - 0.0
+          - 0.139
+          - 0.383
+          character_end_times_seconds:
+          - 0.139
+          - 0.383
+          - 0.604
+        normalized_alignment:
+          characters:
+          - " "
+          - H
+          - i
+          - '.'
+          - " "
+          character_start_times_seconds:
+          - 0.0
+          - 0.046
+          - 0.139
+          - 0.383
+          - 0.464
+          character_end_times_seconds:
+          - 0.046
+          - 0.139
+          - 0.383
+          - 0.464
+          - 0.604
+        quality_check: null
+  recorded_at: 2026-12-22T08:54:57.321593+00:00

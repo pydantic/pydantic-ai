@@ -932,6 +932,30 @@ def test_usage_pydantic_core_serialization_subclass():
     )
 
 
+def test_usage_input_characters_serialization_and_arithmetic():
+    """Pure arithmetic and serialization on `input_characters` -- no model request to record."""
+    from pydantic import TypeAdapter
+
+    adapter = TypeAdapter(RequestUsage)
+    empty = RequestUsage()
+    assert 'input_characters' not in adapter.dump_python(empty)
+    assert 'gen_ai.usage.details.input_characters' not in empty.opentelemetry_attributes()
+
+    a = RequestUsage(input_characters=10)
+    b = RequestUsage(input_characters=5)
+    assert adapter.dump_python(a)['input_characters'] == 10
+    assert (a + b).input_characters == 15
+    a.incr(b)
+    assert a.input_characters == 15
+    assert a.opentelemetry_attributes() == {'gen_ai.usage.details.input_characters': 15}
+
+    run_usage = RunUsage()
+    run_usage.incr(RequestUsage(input_characters=10))
+    run_usage.incr(RequestUsage(input_characters=5))
+    assert run_usage.input_characters == 15
+    assert run_usage.opentelemetry_attributes() == {'gen_ai.usage.details.input_characters': 15}
+
+
 def test_cache_hit_ratio():
     """Pure arithmetic on usage fields -- no model request to record."""
     assert RequestUsage(input_tokens=1000, cache_read_tokens=900).cache_hit_ratio == 0.9

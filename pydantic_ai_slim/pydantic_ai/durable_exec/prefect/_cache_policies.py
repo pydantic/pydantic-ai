@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.usage import UsageBase
 
 from ._request_settings import dispatched_request_settings
 
@@ -370,6 +371,9 @@ def _excluded_fields(obj: object, *, message_fields: frozenset[str]) -> frozense
         # Derived from `deferred_capability_ids`, which stays in the key: a run that gains a deferred capability still
         # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.
         excluded_fields |= {'may_add_deferred_tools'}
+    elif isinstance(obj, UsageBase) and obj.input_characters == 0:
+        # Excluded when zero to match `UsageBase.input_characters`'s `exclude_if` and preserve pre-field cache keys.
+        excluded_fields |= {'input_characters'}
     return excluded_fields | _unset_newer_fields(obj)
 
 

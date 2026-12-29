@@ -263,6 +263,12 @@ from .profiles import (
 )
 from .run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult
 from .settings import ModelSettings, ToolChoice, ToolOrOutput
+from .speech import (
+    SpeechGenerator,
+    SpeechModel,
+    SpeechResult,
+    SpeechSettings,
+)
 from .template import TemplateStr
 from .tools import (
     AgentNativeTool,
@@ -336,6 +342,11 @@ __all__: tuple[str, ...] = (
     'TranscriptionModel',
     'TranscriptionSettings',
     'TranscriptionResult',
+    # speech
+    'SpeechGenerator',
+    'SpeechModel',
+    'SpeechSettings',
+    'SpeechResult',
     # concurrency
     'AbstractConcurrencyLimiter',
     'AnyConcurrencyLimit',

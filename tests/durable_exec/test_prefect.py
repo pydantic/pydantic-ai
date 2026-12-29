@@ -3531,6 +3531,21 @@ def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():
     assert key_for(replace(response, pricing_provider='doubleword')) != key_for(response)
 
 
+def test_cache_policy_keeps_nonzero_input_characters_in_the_key():
+    """Zero `input_characters` stays out of the key; a non-zero count stays in.
+
+    A unit test of `compute_key`: a recorded run can't show that a key matches one computed before the field existed.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(usage: RequestUsage) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': usage}, flow_parameters={})
+
+    assert key_for(RequestUsage()) == snapshot('f48185510d770cb9e4f8a316e70165a6')
+    assert key_for(RequestUsage(input_characters=5)) != key_for(RequestUsage())
+
+
 def test_cache_policy_keys_leave_out_a_responses_request_timing():
     """A response's `request_timestamp` and `duration` vary per run like its `timestamp`, so they stay out of the key.
 

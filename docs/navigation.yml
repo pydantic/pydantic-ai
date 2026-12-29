@@ -251,6 +251,11 @@ navigation:
         slug: "guides/transcription"
         aliases:
           - "transcription"
+      - page: "Speech Synthesis"
+        path: "speech.md"
+        slug: "guides/speech"
+        aliases:
+          - "speech"
   - section: "Capabilities"
     slug: ""
     contents:
@@ -1641,6 +1646,11 @@ navigation:
             aliases:
               - "settings"
               - "api/settings"
+          - page: "speech"
+            path: "api/speech.md"
+            slug: "api/pydantic-ai/speech"
+            aliases:
+              - "api/speech"
           - page: "template"
             path: "api/template.md"
             slug: "api/pydantic-ai/template"
