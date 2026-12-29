@@ -313,7 +313,7 @@ class ToolArgsTrace:
             return call.args_as_json_str()
         if isinstance(model, _Changed):
             return safe_to_json(REDACTED).decode()
-        return safe_to_json(_project(_model_json(call), raw_diff, model)).decode()
+        return safe_to_json(_project(_model_json(call), raw_diff, model, parameters=True)).decode()
 
     def masked_arguments(self, call: ToolCallPart) -> str:
         """The model's arguments as JSON, with `'[REDACTED]'` for each value a hook changed or removed."""
@@ -327,7 +327,7 @@ class ToolArgsTrace:
             return call.args_as_json_str()
         if isinstance(model, _Changed):
             return safe_to_json(REDACTED).decode()
-        masked = _project(_model_json(call), raw_diff, model)
+        masked = _project(_model_json(call), raw_diff, model, parameters=True)
         baseline, validated_diff = _unwrap_single_parameter(masked, self._baseline, validated_diff)
         # Unwrapping a single model parameter leaves its fields, which are not the tool's parameters.
         parameters = baseline is self._baseline

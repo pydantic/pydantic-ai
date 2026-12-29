@@ -551,6 +551,27 @@ def test_a_converted_parameter_is_not_marked_beside_a_changed_parameter():
     assert masked(trace, {'day': '2026-01-01', 'url': 'u'}) == {'day': '2026-01-01', 'url': REDACTED}
 
 
+def test_a_python_value_is_not_marked_beside_a_parameter_a_validation_hook_changed():
+    day = date(2026, 1, 1)
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'day': day, 'url': 'x'})
+    trace.validated({'day': day, 'url': 'x'})
+    trace.hooks_validated({'day': day, 'url': 'x'})
+    trace.executing({'day': day, 'url': 'x'}, handed_over=True)
+
+    assert masked(trace, {'day': day, 'url': 'u'}) == {'day': '2026-01-01', 'url': REDACTED}
+
+
+def test_a_python_value_is_not_marked_in_a_rejected_call_beside_a_changed_parameter():
+    day = date(2026, 1, 1)
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'day': day, 'url': 'x'})
+
+    call = ToolCallPart('tool', {'day': day, 'url': 'u'})
+
+    assert json.loads(trace.masked_rejected_arguments(call)) == {'day': '2026-01-01', 'url': REDACTED}
+
+
 @pytest.mark.parametrize('depth', [2, 20])
 def test_a_nested_list_is_checked_for_lining_up_only_once(monkeypatch: pytest.MonkeyPatch, depth: int):
     """Checking again at every level would cost the depth times the size."""

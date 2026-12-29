@@ -422,6 +422,7 @@ def session_permissions(
     # each pass the same remaining budget.
     one_at_a_time = anyio.Lock()
 
+    # This and what it calls must not edit the call's arguments: the pending tool span keeps them.
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
         if is_monty_cell(ctx):
             return True
