@@ -1573,7 +1573,8 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 `'closest'` ancestors of this join.
             takes_ctx: Whether the reducer is called with a [`ReducerContext`][pydantic_graph.join.ReducerContext]
                 first. `None` infers it from the reducer's signature: exactly two parameters is a plain reducer, any
-                other count a context reducer.
+                other count a context reducer. A reducer whose signature can't be read, such as the built-ins `max` and
+                `min`, is called as a plain reducer, so one that wants the context needs `takes_ctx=True`.
 
         Returns:
             A [`Join`][pydantic_graph.join.Join] node to connect into the graph

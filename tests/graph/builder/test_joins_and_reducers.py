@@ -357,6 +357,20 @@ async def test_join_infers_a_context_injecting_decorator_by_default():
     assert await _run_two_parallel_values_through(with_deps(sum_with_deps), deps='deps') == 3
 
 
+@pytest.mark.parametrize(('reducer', 'expected'), [(max, 2), (min, 0)])
+async def test_join_reducer_without_readable_signature_is_plain(reducer: Any, expected: int):
+    assert await _run_two_parallel_values_through(reducer) == expected
+
+
+async def test_join_context_reducer_without_readable_signature_declared_with_takes_ctx_true():
+    @functools.wraps(max)
+    def sum_with_deps(ctx: ReducerContext[None, str], current: int, value: int) -> int:
+        assert ctx.deps == 'deps'
+        return current + value
+
+    assert await _run_two_parallel_values_through(sum_with_deps, takes_ctx=True, deps='deps') == 3
+
+
 async def test_reduce_list_extend():
     """Test reduce_list_extend that extends a list with iterables"""
     from pydantic_graph.join import reduce_list_extend
