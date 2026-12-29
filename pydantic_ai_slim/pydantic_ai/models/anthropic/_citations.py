@@ -183,7 +183,11 @@ def map_citations(
         excerpts = [citation.cited_text] if citation.cited_text else []
         if isinstance(citation, BetaCitationsWebSearchResultLocation):
             sources.append(WebCitationSource(url=citation.url, title=citation.title, excerpts=excerpts))
-        elif isinstance(citation, BetaCitationCharLocation) and (url := fetched_page_url(citation, fetched_pages)):
+        elif (
+            isinstance(citation, BetaCitationCharLocation)
+            and not citation.file_id
+            and (url := fetched_page_url(citation, fetched_pages))
+        ):
             sources.append(WebCitationSource(url=url, title=citation.document_title, excerpts=excerpts))
         elif isinstance(
             citation,
