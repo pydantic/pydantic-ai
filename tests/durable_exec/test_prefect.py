@@ -941,8 +941,16 @@ async def test_prefect_flow_retry_of_a_resumed_run_keeps_the_approved_tool_cache
     tool_calls = 0
     flow_attempts = 0
     quote = 40
+    sent_prompts: list[str] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent_prompts.extend(
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart)
+        )
         return ModelResponse(parts=[TextPart('done')])
 
     agent = Agent(FunctionModel(respond), name='prefect_resumed_prompt', capabilities=[PrefectDurability()])
@@ -978,6 +986,7 @@ async def test_prefect_flow_retry_of_a_resumed_run_keeps_the_approved_tool_cache
     assert await run_flow() == 'done'
     assert flow_attempts == 2
     assert tool_calls == 1
+    assert sent_prompts == ['QUOTE=40', 'QUOTE=25']
 
 
 @pytest.mark.parametrize('where', ['tool-task', 'user-task', 'flow-code'])
