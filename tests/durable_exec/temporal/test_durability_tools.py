@@ -3836,12 +3836,18 @@ _operation_beside_tool_agent = Agent(
 )
 
 
+_operation_beside_tool_seen: list[str] = []
+"""The totals each execution of `OperationBesideToolWorkflow` ended with, replays included."""
+
+
 @workflow.defn
 class OperationBesideToolWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         usage = (await _operation_beside_tool_agent.run(prompt)).usage
-        return f'{usage.requests=} {usage.input_tokens=} {usage.tool_calls=}'
+        totals = f'{usage.requests=} {usage.input_tokens=} {usage.tool_calls=}'
+        _operation_beside_tool_seen.append(totals)
+        return totals
 
 
 @pytest.mark.parametrize(
@@ -3871,8 +3877,10 @@ async def test_durability_counts_both_an_operation_and_the_tool_call_that_finish
         assert await handle.result() == expected
         history = await handle.fetch_history()
 
+    _operation_beside_tool_seen.clear()
     await Replayer(
         workflows=[OperationBesideToolWorkflow],
         plugins=[PydanticAIPlugin()],
         workflow_runner=UnsandboxedWorkflowRunner(),
     ).replay_workflow(history)
+    assert _operation_beside_tool_seen == [expected]
