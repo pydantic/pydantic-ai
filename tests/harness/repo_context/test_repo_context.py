@@ -5357,16 +5357,24 @@ class TestLoadOnce:
         assert ('realpath', './AGENTS.md') in workspace.calls
 
     @pytest.mark.parametrize(
-        'signalled',
+        ('filenames', 'signalled'),
         [
-            [('realpath', './app/AGENTS.md')],
-            [('realpath', '.')],
-            [('read_bytes', './app/.gitmodules'), ('stat', './app/AGENTS.md'), ('realpath', './app/AGENTS.md')],
+            (['AGENTS.md', '.github/rules.md'], [('realpath', './app/AGENTS.md')]),
+            (['AGENTS.md', '.github/rules.md'], [('realpath', '.')]),
+            (['.github/rules.md'], [('realpath', '.')]),
+            (
+                ['AGENTS.md', '.github/rules.md'],
+                [('read_bytes', './app/.gitmodules'), ('stat', './app/AGENTS.md'), ('realpath', './app/AGENTS.md')],
+            ),
         ],
-        ids=['unneeded-call', 'needed-call', 'several-calls'],
+        ids=['unneeded-call', 'needed-call', 'call-not-asked-ahead', 'several-calls'],
     )
     async def test_a_durable_engines_signal_ends_the_load(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signalled: list[tuple[str, str]]
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        filenames: list[str],
+        signalled: list[tuple[str, str]],
     ) -> None:
         """An error an engine suspends a run with goes straight out, even from a call the load turns out not to need.
 
@@ -5387,7 +5395,7 @@ class TestLoadOnce:
         backend = LocalWorkspaceBackend(working_dir=root / 'app')
         workspace = _LoadLog(Workspace(backend), root, errors={call: Suspend('suspended') for call in signalled})
         with pytest.raises(Suspend):
-            await self._load(monkeypatch, workspace, RepoContext(filenames=['AGENTS.md', '.github/rules.md']))
+            await self._load(monkeypatch, workspace, RepoContext(filenames=filenames))
         assert [workspace.calls.count(call) for call in signalled] == [1] * len(signalled)
 
     async def test_a_cancelled_load_leaves_no_call_running(
