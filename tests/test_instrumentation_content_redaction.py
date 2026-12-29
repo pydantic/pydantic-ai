@@ -453,12 +453,17 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
 
 @pytest.mark.usefixtures('native_tool_type_without_schema')
 @pytest.mark.parametrize('include_content', [True, False])
-def test_content_ids_field_is_not_exported_by_inference(include_content: bool) -> None:
+async def test_content_ids_field_is_not_exported_by_inference(include_content: bool) -> None:
     """Serialization by inference ignores the field's exclusion, so the set of content ids is dropped by hand."""
-    parameters = ModelRequestParameters(_telemetry_content_capability_ids={SECRETS['content_id']})
-    serialized = model_request_parameters_attributes(parameters, include_content=include_content)
-    assert '_telemetry_content_capability_ids' not in str(serialized)
-    assert SECRETS['content_id'] not in str(serialized)
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(
+        TestModel(call_tools=[]),
+        capabilities=[DeferredContentIdCapability(), Instrumentation(settings=settings)],
+    )
+    await agent.run('go')
+
+    check(exporter, include_content, {'content_id'})
+    assert '_telemetry_content_capability_ids' not in str([span.attributes for span in exporter.get_finished_spans()])
 
 
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:
