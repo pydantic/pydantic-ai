@@ -321,7 +321,8 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         """Validate the inline polling bounds."""
-        if not math.isfinite(self.poll_interval) or self.poll_interval <= 0:
+        # A comparison, not `math.isfinite`, which raises `OverflowError` on an `int` too large for a float.
+        if not 0 < self.poll_interval < math.inf:
             raise ValueError(f'poll_interval must be positive, got {self.poll_interval}')
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError(f'timeout must be positive, got {self.timeout}')

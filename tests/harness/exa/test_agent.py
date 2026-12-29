@@ -424,6 +424,10 @@ class TestExaAgent:
         with pytest.raises(ValueError, match=message):
             ExaAgent[None](poll_interval=poll_interval, timeout=timeout)
 
+    def test_poll_interval_too_large_for_float_accepted(self) -> None:
+        """`execution='external'` never converts the interval to a float, so any positive `int` is valid."""
+        assert ExaAgent[None](execution='external', poll_interval=10**400).poll_interval == 10**400
+
     @pytest.mark.parametrize('cancel_error', [None, httpx.ConnectError('connection refused')])
     async def test_cancelled_inline_polling_cancels_the_exa_run(self, cancel_error: Exception | None) -> None:
         runs = _CancellableRuns(cancel_error=cancel_error)
