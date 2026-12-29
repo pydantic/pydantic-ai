@@ -9,17 +9,31 @@ caller-owned one; what only a real server shows is covered by
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import anyio
+import anyio.to_thread
 import pytest
+from pydantic import BaseModel, Field
 
-from pydantic_ai import BinaryImage, Conversation, ModelRequest, UserPromptPart
-from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationRecord
+from pydantic_ai import BinaryImage, Conversation, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.conversation_store import (
+    ConversationConflict,
+    ConversationEntry,
+    ConversationRecord,
+    ConversationStore,
+)
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import StatePart, TextPart, ToolCallPart, ToolReturnPart, UserSource
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource, SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
-from pydantic_ai_harness.media import PostgresConnection
+from pydantic_ai_harness.media import FileMediaStore, MediaContext, PostgresConnection
+from pydantic_ai_harness.step_persistence import SqliteStepStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._postgres_sqlite import SqliteConnection, SqlitePool
 from tests.harness.conversation_store._contract import Backend, ConversationStoreContract
@@ -530,4 +544,495 @@ async def test_postgres_on_a_caller_connection_looks_for_its_tables_on_every_cal
     await first.read_record('unknown')
     await second.read_record('unknown')
     assert sum('to_regclass' in statement for statement in pool.statements) == 2
+    pool.close()
+
+
+_MAX_INDEXED_CHARS = 32_768
+_MAX_TOKEN_BYTES = 256
+
+
+def _search_turn(
+    prompt: str,
+    reply: str,
+    *,
+    run_id: str | None = None,
+    timestamp: datetime | None = None,
+) -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart(prompt)], run_id=run_id, timestamp=timestamp),
+        ModelResponse(parts=[TextPart(reply)], run_id=run_id, timestamp=timestamp or datetime(2026, 8, 4, tzinfo=UTC)),
+    ]
+
+
+async def _save_entries(
+    store: ConversationStore,
+    conversation_id: str,
+    messages: list[ModelMessage],
+    *,
+    scope: str | None = None,
+) -> list[ConversationEntry]:
+    return await store.save(Conversation(conversation_id=conversation_id, messages=messages), scope=scope)
+
+
+@dataclass
+class _IndexedStoreFixture:
+    kind: Literal['sqlite_file', 'sqlite_conn', 'postgres']
+    store: SqliteConversationStore | PostgresConversationStore
+    unindexed_store: SqliteConversationStore | PostgresConversationStore
+    count_search_rows: Callable[[], Awaitable[int]]
+    mark_version_stale: Callable[[], Awaitable[None]]
+    delete_entry_raw: Callable[[str], Awaitable[None]]
+    corrupt_entry_message: Callable[[str], Awaitable[None]]
+    read_indexed_tokens: Callable[[str], Awaitable[str]]
+    media_store: FileMediaStore
+
+
+def _make_sqlite_file_index_fixture(tmp_path: Path, media_store: FileMediaStore) -> _IndexedStoreFixture:
+    db_path = tmp_path / 'indexed.db'
+    store = SqliteConversationStore(database=db_path, media_store=media_store, search_index=True)
+    unindexed = SqliteConversationStore(database=db_path, media_store=media_store, search_index=False)
+
+    async def count_rows() -> int:
+        with closing(sqlite3.connect(db_path)) as conn:
+            return int(conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone()[0])
+
+    async def mark_stale() -> None:
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute('UPDATE conversation_entry_search SET version = 0')
+            conn.commit()
+
+    async def delete_entry_raw(entry_id: str) -> None:
+        def _delete() -> None:
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute('DELETE FROM conversation_entries WHERE id = ?', (entry_id,))
+                conn.commit()
+
+        await anyio.to_thread.run_sync(_delete)
+
+    async def corrupt_entry_message(entry_id: str) -> None:
+        def _corrupt() -> None:
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute(
+                    'UPDATE conversation_messages SET message = ? '
+                    'WHERE sha256 = (SELECT sha256 FROM conversation_entries WHERE id = ?)',
+                    ('{corrupt json', entry_id),
+                )
+                conn.commit()
+
+        await anyio.to_thread.run_sync(_corrupt)
+
+    async def read_indexed_tokens(entry_id: str) -> str:
+        with closing(sqlite3.connect(db_path)) as conn:
+            row = conn.execute(
+                'SELECT tokens FROM conversation_entry_search WHERE entry_id = ?', (entry_id,)
+            ).fetchone()
+            assert row is not None
+            return str(row[0])
+
+    return _IndexedStoreFixture(
+        'sqlite_file',
+        store,
+        unindexed,
+        count_rows,
+        mark_stale,
+        delete_entry_raw,
+        corrupt_entry_message,
+        read_indexed_tokens,
+        media_store,
+    )
+
+
+def _make_sqlite_conn_index_fixture(conn: sqlite3.Connection, media_store: FileMediaStore) -> _IndexedStoreFixture:
+    store = SqliteConversationStore(connection=conn, media_store=media_store, search_index=True)
+    unindexed = SqliteConversationStore(connection=conn, media_store=media_store, search_index=False)
+
+    async def count_rows() -> int:
+        return int(conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone()[0])
+
+    async def mark_stale() -> None:
+        conn.execute('UPDATE conversation_entry_search SET version = 0')
+
+    async def delete_entry_raw(entry_id: str) -> None:
+        await anyio.to_thread.run_sync(conn.execute, 'DELETE FROM conversation_entries WHERE id = ?', (entry_id,))
+
+    async def corrupt_entry_message(entry_id: str) -> None:
+        await anyio.to_thread.run_sync(
+            conn.execute,
+            'UPDATE conversation_messages SET message = ? '
+            'WHERE sha256 = (SELECT sha256 FROM conversation_entries WHERE id = ?)',
+            ('{corrupt json', entry_id),
+        )
+
+    async def read_indexed_tokens(entry_id: str) -> str:
+        row = conn.execute('SELECT tokens FROM conversation_entry_search WHERE entry_id = ?', (entry_id,)).fetchone()
+        assert row is not None
+        return str(row[0])
+
+    return _IndexedStoreFixture(
+        'sqlite_conn',
+        store,
+        unindexed,
+        count_rows,
+        mark_stale,
+        delete_entry_raw,
+        corrupt_entry_message,
+        read_indexed_tokens,
+        media_store,
+    )
+
+
+def _make_postgres_index_fixture(pool: SqlitePool, media_store: FileMediaStore) -> _IndexedStoreFixture:
+    store = PostgresConversationStore(pool, table='app', media_store=media_store, search_index=True)
+    unindexed = PostgresConversationStore(pool, table='app', media_store=media_store, search_index=False)
+
+    async def count_rows() -> int:
+        return await pool.count_rows('app_conv_entry_search')
+
+    async def mark_stale() -> None:
+        pool.db.execute('UPDATE app_conv_entry_search SET version = 0')
+
+    async def delete_entry_raw(entry_id: str) -> None:
+        async with pool.acquire() as connection:
+            await connection.execute('DELETE FROM app_conv_entries WHERE id = $1', entry_id)
+
+    async def corrupt_entry_message(entry_id: str) -> None:
+        async with pool.acquire() as connection:
+            await connection.execute(
+                'UPDATE app_conv_messages SET message = $1 '
+                'WHERE sha256 = (SELECT sha256 FROM app_conv_entries WHERE id = $2)',
+                '{corrupt json',
+                entry_id,
+            )
+
+    async def read_indexed_tokens(entry_id: str) -> str:
+        async with pool.acquire() as connection:
+            val = await connection.fetchval('SELECT tokens FROM app_conv_entry_search WHERE entry_id = $1', entry_id)
+            assert val is not None
+            return str(val)
+
+    return _IndexedStoreFixture(
+        'postgres',
+        store,
+        unindexed,
+        count_rows,
+        mark_stale,
+        delete_entry_raw,
+        corrupt_entry_message,
+        read_indexed_tokens,
+        media_store,
+    )
+
+
+@pytest.fixture(params=['sqlite_file', 'sqlite_conn', 'postgres'])
+def indexed_store_fixture(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[_IndexedStoreFixture]:
+    media_store = FileMediaStore(tmp_path / 'media')
+    if request.param == 'sqlite_file':
+        yield _make_sqlite_file_index_fixture(tmp_path, media_store)
+        return
+    if request.param == 'sqlite_conn':
+        conn = sqlite3.connect(':memory:', check_same_thread=False)
+        try:
+            yield _make_sqlite_conn_index_fixture(conn, media_store)
+        finally:
+            conn.close()
+        return
+    pool = SqlitePool()
+    try:
+        yield _make_postgres_index_fixture(pool, media_store)
+    finally:
+        pool.close()
+
+
+async def test_opt_in_default_creates_no_search_tables_and_refuses_reindex(tmp_path: Path) -> None:
+    sqlite_store = SqliteConversationStore(database=tmp_path / 'plain.db')
+    await _save_entries(sqlite_store, 'c1', _search_turn('hello', 'world'))
+    with closing(sqlite3.connect(tmp_path / 'plain.db')) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert 'conversation_entry_search' not in tables
+    assert 'conversation_entry_search_fts' not in tables
+    with pytest.raises(UserError, match=r'reindex_search\(\)` requires'):
+        await sqlite_store.reindex_search()
+
+    pool = SqlitePool()
+    pg_store = PostgresConversationStore(pool, table='plain')
+    await _save_entries(pg_store, 'c1', _search_turn('hello', 'world'))
+    pg_tables = {row[0] for row in pool.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert 'plain_conv_entry_search' not in pg_tables
+    with pytest.raises(UserError, match=r'reindex_search\(\)` requires'):
+        await pg_store.reindex_search()
+    pool.close()
+
+
+async def test_indexed_externalized_large_text_and_caps(indexed_store_fixture: _IndexedStoreFixture) -> None:
+    store = indexed_store_fixture.store
+    # Large text > 64 KiB (triggers MediaStore externalization) with searchable terms before and after _MAX_INDEXED_CHARS,
+    # a NUL byte between adjacent words, and an over-256-byte token.
+    overlong_token = 'x' * (_MAX_TOKEN_BYTES + 10)
+    early_text = f'prefix_narwhal\x00after_nul {overlong_token} ' + ('pad ' * 100)
+    late_text = 'z' * (_MAX_INDEXED_CHARS + 50_000) + ' suffix_unreachable_walrus'
+    [big_user_entry, _] = await _save_entries(store, 'big', _search_turn(early_text + late_text, 'ok'), scope='ada')
+
+    # Word-boundary truncation: a word spanning the 32,768-char rendered cut is dropped (not indexed as a fragment),
+    # while a word ending right before the cut is kept.
+    prefix_len = len('User: ')
+    split_pad = 'a ' * ((_MAX_INDEXED_CHARS - prefix_len) // 2 - 2)
+    split_msg = split_pad + 'splitboundaryword'
+    [split_user_entry, _] = await _save_entries(store, 'split-cut', _search_turn(split_msg, 'ok'), scope='ada')
+
+    exact_pad = 'a' * (_MAX_INDEXED_CHARS - prefix_len - 5)
+    exact_msg = exact_pad + ' tail after_cut_token'
+    await _save_entries(store, 'exact-cut', _search_turn(exact_msg, 'ok'), scope='ada')
+
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    found = await source.search('prefix_narwhal', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in found] == ['big']
+    after_nul = await source.search('after_nul', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in after_nul] == ['big']
+    assert (
+        await source.search('prefix_narwhalafter_nul', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    assert (
+        await source.search('suffix_unreachable_walrus', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        == []
+    )
+    assert await source.search(overlong_token, conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert overlong_token not in (await indexed_store_fixture.read_indexed_tokens(big_user_entry.id)).split()
+    # At 32,768 rendered chars, the first 4 chars of `splitboundaryword` (`spli`) cross the cut and must be dropped.
+    assert await source.search('spli', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert 'spli' not in (await indexed_store_fixture.read_indexed_tokens(split_user_entry.id)).split()
+    assert await source.search('splitboundaryword', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+    assert [
+        m.conversation_id
+        for m in await source.search('tail', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    ] == ['exact-cut']
+    assert await source.search('after_cut_token', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+
+async def test_indexed_excludes_pydantic_excluded_fields_in_tool_return(
+    indexed_store_fixture: _IndexedStoreFixture,
+) -> None:
+    """ToolReturnPart Pydantic models with `Field(exclude=True)` must not leak into the search index."""
+
+    class RedactedPayload(BaseModel):
+        public_note: str
+        hidden_secret: str = Field(exclude=True)
+
+    store = indexed_store_fixture.store
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('run check')]),
+        ModelResponse(parts=[ToolCallPart('inspect', {})]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    'inspect',
+                    RedactedPayload(public_note='visible_otter_marker', hidden_secret='classified_unicorn_secret'),
+                )
+            ]
+        ),
+        ModelResponse(parts=[TextPart('done')]),
+    ]
+    await _save_entries(store, 'redacted', messages, scope='ada')
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+
+    public_hits = await source.search(
+        'visible_otter_marker', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert [m.conversation_id for m in public_hits] == ['redacted']
+    secret_hits = await source.search(
+        'classified_unicorn_secret', conversation_id=None, run_id=None, limit=5, context_lines=0
+    )
+    assert secret_hits == []
+
+
+async def test_reindex_backfill_pagination_partial_coverage_and_racing_delete(
+    indexed_store_fixture: _IndexedStoreFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = indexed_store_fixture.store
+    unindexed = indexed_store_fixture.unindexed_store
+
+    # Write >200 entries with search_index=False (including a >64 KiB text part to exercise MediaStore restore)
+    # to test both pagination and partial-index fallback.
+    big_legacy = 'legacy_mammoth ' + ('m' * 70_000)
+    await _save_entries(unindexed, 'legacy-big', _search_turn(big_legacy, 'ok', run_id='r-legacy'), scope='ada')
+    for i in range(105):
+        await _save_entries(
+            unindexed, f'legacy-{i}', _search_turn(f'legacy item {i}', 'ok', run_id='r-legacy'), scope='ada'
+        )
+
+    await _save_entries(store, 'fresh', _search_turn('fresh_lynx', 'ok', run_id='r-fresh'), scope='ada')
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+
+    with pytest.warns(UserWarning, match=r'reindex_search\(\)'):
+        partial = await source.search('legacy_mammoth', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in partial] == ['legacy-big']
+    assert partial.searched_messages == partial.total_messages == 214
+
+    with pytest.warns(UserWarning, match=r'reindex_search\(\)'):
+        partial_run = await source.search(
+            'fresh_lynx', conversation_id=None, run_id='r-fresh', limit=5, context_lines=0
+        )
+    assert [m.conversation_id for m in partial_run] == ['fresh']
+    assert partial_run.searched_messages == 2
+
+    # Backfill everything via reindex_search(); verify pagination (>200 rows) and idempotency.
+    assert await store.reindex_search() == 212
+    assert await store.reindex_search() == 0
+
+    full = await source.search('legacy_mammoth', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in full] == ['legacy-big']
+    assert full.searched_messages == full.total_messages == 214
+
+    # Stale index version rows are refreshed by reindex_search() (including any StatePart rows).
+    await _save_entries(
+        unindexed,
+        'legacy-state',
+        [
+            ModelRequest(
+                parts=[StatePart(key='k', content='backfilled_state_term', source=UserSource(), on_change='rewrite')]
+            ),
+            ModelResponse(parts=[TextPart('ok')]),
+        ],
+        scope='ada',
+    )
+    assert await store.reindex_search() == 2
+    assert [
+        m.conversation_id
+        for m in await source.search(
+            'backfilled_state_term', conversation_id=None, run_id=None, limit=5, context_lines=0
+        )
+    ] == ['legacy-state']
+
+    await indexed_store_fixture.mark_version_stale()
+    assert await store.reindex_search() == 216
+
+    # Unreadable entry (corrupt stored JSON) is logged and indexed as an empty current-version tombstone so backfill
+    # finishes cleanly and does not permanently force every search back to the scan path.
+    [bad_entry] = await _save_entries(
+        unindexed, 'bad-chat', [ModelRequest(parts=[UserPromptPart('corrupt_me')])], scope='ada'
+    )
+    await _save_entries(unindexed, 'good-chat', [ModelRequest(parts=[UserPromptPart('still_valid_ibis')])], scope='ada')
+    await indexed_store_fixture.corrupt_entry_message(bad_entry.id)
+    assert await store.reindex_search() == 2
+    assert await store.reindex_search() == 0
+    good_hits = await source.search('still_valid_ibis', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in good_hits] == ['good-chat']
+    assert await source.search('corrupt_me', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+    # Racing delete during reindex_search(): deleting an externalized entry while MediaStore restores it must not resurrect it or fail.
+    [e1, _] = await _save_entries(
+        unindexed, 'race-chat', _search_turn('racing_otter ' + ('r' * 70_000), 'ok'), scope='ada'
+    )
+    before_count = await indexed_store_fixture.count_search_rows()
+    orig_get = indexed_store_fixture.media_store.get
+
+    async def delete_mid_media_load(uri: str, *, context: MediaContext = MediaContext()) -> bytes:
+        await indexed_store_fixture.delete_entry_raw(e1.id)
+        return await orig_get(uri, context=context)
+
+    monkeypatch.setattr(indexed_store_fixture.media_store, 'get', delete_mid_media_load)
+    written = await store.reindex_search()
+    assert written == 1
+    assert await indexed_store_fixture.count_search_rows() == before_count + 1
+    monkeypatch.setattr(indexed_store_fixture.media_store, 'get', orig_get)
+
+
+async def test_reindex_only_unreadable_gap_keeps_index_active(indexed_store_fixture: _IndexedStoreFixture) -> None:
+    """A store whose only unindexed entry is corrupt stays on the indexed path after `reindex_search()`."""
+    store = indexed_store_fixture.store
+    unindexed = indexed_store_fixture.unindexed_store
+    await _save_entries(store, 'healthy', _search_turn('healthy_puffin_marker', 'ok'), scope='ada')
+    [bad_entry] = await _save_entries(
+        unindexed, 'corrupt', [ModelRequest(parts=[UserPromptPart('broken')])], scope='ada'
+    )
+    await indexed_store_fixture.corrupt_entry_message(bad_entry.id)
+
+    assert await store.reindex_search() == 1
+    assert await store.reindex_search() == 0
+
+    # `filterwarnings = ["error"]` guarantees no fallback UserWarning is emitted.
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    hits = await source.search('healthy_puffin_marker', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    assert [m.conversation_id for m in hits] == ['healthy']
+
+
+async def test_unindexed_writer_delete_cleans_up_search_index(tmp_path: Path) -> None:
+    # SQLite: AFTER DELETE trigger cleans up even when an unindexed store deletes.
+    db_path = tmp_path / 'cleanup.db'
+    indexed_sqlite = SqliteConversationStore(database=db_path, search_index=True)
+    plain_sqlite = SqliteConversationStore(database=db_path, search_index=False)
+    await _save_entries(indexed_sqlite, 'gone', _search_turn('temporary_fox', 'bye'), scope='ada')
+    await plain_sqlite.delete('gone', scope='ada')
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute('SELECT count(*) FROM conversation_entry_search').fetchone() == (0,)
+    source = ConversationStoreHistorySource(indexed_sqlite, conversation_scope='ada')
+    assert await source.search('temporary_fox', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+    # Postgres (SqlitePool with FK enforcement): ON DELETE CASCADE cleans up when an unindexed store deletes.
+    pool = SqlitePool()
+    pool.db.execute('PRAGMA foreign_keys = ON')
+    indexed_pg = PostgresConversationStore(pool, table='clean', search_index=True)
+    plain_pg = PostgresConversationStore(pool, table='clean', search_index=False)
+    await _save_entries(indexed_pg, 'gone', [ModelRequest(parts=[UserPromptPart('temporary_fox')])], scope='ada')
+    assert await pool.count_rows('clean_conv_entry_search') == 1
+    await plain_pg.delete('gone', scope='ada')
+    assert await pool.count_rows('clean_conv_entry_search') == 0
+    pool.close()
+
+
+async def test_sqlite_conversation_search_index_coexists_with_step_store_fts(tmp_path: Path) -> None:
+    """`SqliteConversationStore(search_index=True)` and `SqliteIndexedHistorySource` share one DB without table collisions."""
+    db_path = tmp_path / 'shared.db'
+    conv_store = SqliteConversationStore(database=db_path, search_index=True)
+    step_store = SqliteStepStore(database=db_path)
+    step_source = SqliteIndexedHistorySource(step_store)
+
+    await _save_entries(conv_store, 'c1', _search_turn('coexist_badger', 'ok'), scope='ada')
+    conv_source = ConversationStoreHistorySource(conv_store, conversation_scope='ada')
+    assert [
+        m.conversation_id
+        for m in await conv_source.search('coexist_badger', conversation_id=None, run_id=None, limit=5, context_lines=0)
+    ] == ['c1']
+    assert await step_source.search('coexist_badger', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+
+
+async def test_postgres_caller_connection_search_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = SqlitePool()
+    async with pool.acquire() as connection:
+        store = PostgresConversationStore(connection=connection, table='caller', search_index=True)
+        await _save_entries(store, 'c1', _search_turn('caller_conn_ferret', 'ok'), scope='ada')
+        await _save_entries(
+            store,
+            'c2',
+            [ModelRequest(parts=[StatePart(key='k', content='caller_state_stoat', source=UserSource())])],
+            scope='ada',
+        )
+        source = ConversationStoreHistorySource(store, conversation_scope='ada')
+        hits = await source.search('caller_conn_ferret', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        assert [m.conversation_id for m in hits] == ['c1']
+
+        # Simulate a concurrent delete committing under READ COMMITTED between the matching-state query and the
+        # upward owner walk on a caller-owned connection: the vanished entry must be skipped instead of raising KeyError.
+        orig_fetch = connection.fetch
+
+        async def drop_chain_owners(query: str, *args: object) -> Sequence[Sequence[object]]:
+            if 'chain (conversation_id, updated_at' in query:
+                return []
+            return await orig_fetch(query, *args)
+
+        monkeypatch.setattr(connection, 'fetch', drop_chain_owners)
+        assert (
+            await source.search('caller_state_stoat', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+        )
+
+        # Simulate an entry vanishing between Stage 1 and Stage 2's owning_conversations lookup.
+        async def drop_down_owners(query: str, *args: object) -> Sequence[Sequence[object]]:
+            if 'WITH RECURSIVE down' in query:
+                return []
+            return await orig_fetch(query, *args)
+
+        monkeypatch.setattr(connection, 'fetch', drop_down_owners)
+        assert (
+            await source.search('caller_conn_ferret', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+        )
     pool.close()

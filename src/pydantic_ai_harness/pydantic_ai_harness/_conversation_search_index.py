@@ -95,8 +95,8 @@ class IndexedSearchBackend(Protocol):
         entry_ids: Sequence[str],
         *,
         scope: str | None,
-    ) -> dict[str, list[str]]:
-        """Map each `entry_id` to its live in-scope owning conversation ids, newest updated first."""
+    ) -> dict[str, str]:
+        """Map each `entry_id` to its newest live in-scope owning conversation id."""
         ...  # pragma: no cover
 
 

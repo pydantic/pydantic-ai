@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import sqlite3
@@ -91,16 +92,14 @@ CREATE INDEX IF NOT EXISTS conversation_branches_entry ON conversation_branches 
 _logger = logging.getLogger(__name__)
 
 
-def _detect_fts5() -> bool:
+@functools.cache
+def _fts5_available() -> bool:
     try:
         with closing(sqlite3.connect(':memory:')) as conn:
             return bool(conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
     except sqlite3.OperationalError:  # pragma: no cover
         return False
 
-
-_FTS5_AVAILABLE = _detect_fts5()
-"""Read once at import so enabling `search_index=True` inside an event loop does no SQLite work."""
 
 _SEARCH_SCHEMA = (
     'CREATE TABLE IF NOT EXISTS conversation_entry_search ('
@@ -248,7 +247,7 @@ class SqliteConversationStore(ConversationStore):
             raise ValueError(
                 "`database=':memory:'` is not supported; pass `connection=sqlite3.connect(':memory:', ...)`"
             )
-        if search_index and not _FTS5_AVAILABLE:  # pragma: no cover
+        if search_index and not _fts5_available():  # pragma: no cover
             raise UserError('`SqliteConversationStore(search_index=True)` requires SQLite with FTS5 enabled.')
         self._database = Path(database) if database is not None else None
         self._connection = connection
@@ -703,10 +702,10 @@ class _SqliteSearchBackend:
         entry_ids: Sequence[str],
         *,
         scope: str | None,
-    ) -> dict[str, list[str]]:
+    ) -> dict[str, str]:
         return await anyio.to_thread.run_sync(self._sync_owning_conversations, entry_ids, scope)
 
-    def _sync_owning_conversations(self, entry_ids: Sequence[str], scope: str | None) -> dict[str, list[str]]:
+    def _sync_owning_conversations(self, entry_ids: Sequence[str], scope: str | None) -> dict[str, str]:
         assert entry_ids
         scope_filter = ' WHERE r.scope = ?' if scope is not None else ''
         args: list[object] = [json.dumps(list(entry_ids))]
@@ -723,9 +722,9 @@ class _SqliteSearchBackend:
                 'ORDER BY r.updated_at DESC, r.conversation_id DESC',
                 args,
             ).fetchall()
-        owners: dict[str, list[str]] = {}
+        owners: dict[str, str] = {}
         for target_id, conversation_id in rows:
-            owners.setdefault(str(target_id), []).append(str(conversation_id))
+            owners.setdefault(str(target_id), str(conversation_id))
         return owners
 
 

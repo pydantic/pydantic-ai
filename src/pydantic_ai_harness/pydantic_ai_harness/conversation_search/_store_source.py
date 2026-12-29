@@ -302,7 +302,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         for offset in range(0, len(ranked_ids), batch_size):
             batch = ranked_ids[offset : offset + batch_size]
             owners = (
-                {entry_id: [conversation_id] for entry_id in batch}
+                {entry_id: conversation_id for entry_id in batch}
                 if conversation_id is not None
                 else await backend.owning_conversations(batch, scope=scope)
             )
@@ -329,7 +329,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         self,
         backend: IndexedSearchBackend,
         batch: Sequence[str],
-        owners: dict[str, list[str]],
+        owners: dict[str, str],
         *,
         matches: list[HistoryMatch],
         terms: frozenset[str],
@@ -345,10 +345,10 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         for entry_id in batch:
             if entry_id in shown_entries:
                 continue
-            match = await self._match_entry_from_owners(
+            match = await self._match_entry_from_owner(
                 backend,
                 entry_id,
-                owners.get(entry_id, ()),
+                owners.get(entry_id),
                 terms=terms,
                 scope=scope,
                 conversation_id=conversation_id,
@@ -364,11 +364,11 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             if len(matches) == limit:
                 return
 
-    async def _match_entry_from_owners(
+    async def _match_entry_from_owner(
         self,
         backend: IndexedSearchBackend,
         entry_id: str,
-        owner_ids: Sequence[str],
+        conv_id: str | None,
         *,
         terms: frozenset[str],
         scope: str | None,
@@ -380,27 +380,25 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         max_stage2: int,
     ) -> HistoryMatch | None:
         # Match the scan path's Forks rule: each shared entry belongs only to the newest in-scope conversation holding it.
-        for conv_id in owner_ids[:1]:
-            if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
-                continue
-            prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
-            if prepared is None:
-                continue
-            min_start = await self._unclaimed_window_start(
-                backend,
-                prepared,
-                entry_id,
-                conv_id,
-                scope=scope,
-                conversation_id=conversation_id,
-                context_lines=context_lines,
-            )
-            match = await anyio.to_thread.run_sync(
-                _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines, min_start
-            )
-            if match is not None:
-                return match
-        return None
+        if conv_id is None:
+            return None
+        if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
+            return None
+        prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
+        if prepared is None:
+            return None
+        min_start = await self._unclaimed_window_start(
+            backend,
+            prepared,
+            entry_id,
+            conv_id,
+            scope=scope,
+            conversation_id=conversation_id,
+            context_lines=context_lines,
+        )
+        return await anyio.to_thread.run_sync(
+            _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines, min_start
+        )
 
     async def _unclaimed_window_start(
         self,
@@ -422,7 +420,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         prefix_owners = await backend.owning_conversations(prefix_ids, scope=scope)
         for offset, prefix_id in enumerate(prefix_ids):
             newest = prefix_owners.get(prefix_id)
-            if newest and newest[0] != conv_id:
+            if newest is not None and newest != conv_id:
                 start = max(start, max(0, pos - context_lines) + offset + 1)
         return start
 

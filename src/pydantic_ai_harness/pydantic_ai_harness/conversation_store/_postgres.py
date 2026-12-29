@@ -1115,7 +1115,7 @@ class _PostgresSearchBackend:
         entry_ids: Sequence[str],
         *,
         scope: str | None,
-    ) -> dict[str, list[str]]:
+    ) -> dict[str, str]:
         assert entry_ids
         await self._ensure_schema()
         args: list[object] = [list(entry_ids)]
@@ -1134,9 +1134,9 @@ class _PostgresSearchBackend:
                 'ORDER BY r.updated_at DESC, r.conversation_id DESC',
                 *args,
             )
-        owners: dict[str, list[str]] = {}
+        owners: dict[str, str] = {}
         for target_id, conversation_id in rows:
-            owners.setdefault(str(target_id), []).append(str(conversation_id))
+            owners.setdefault(str(target_id), str(conversation_id))
         return owners
 
 
