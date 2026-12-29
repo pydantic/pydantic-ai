@@ -5563,8 +5563,8 @@ async def test_agent_conversation_id_surfaces_on_iter_and_async_stream() -> None
 def test_agent_conversation_id_surfaces_on_sync_stream() -> None:
     """`conversation_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', conversation_id='conv-sync-stream')
-    assert result.conversation_id == 'conv-sync-stream'
+    with agent.run_stream_sync('hi', conversation_id='conv-sync-stream') as result:
+        assert result.conversation_id == 'conv-sync-stream'
 
 
 async def test_agent_run_result_conversation_id_property() -> None:
@@ -5658,8 +5658,8 @@ async def test_after_model_request_fresh_response_stamps_call_tools_node() -> No
 def test_agent_run_id_surfaces_on_sync_stream() -> None:
     """`run_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', run_id='run-sync-stream')
-    assert result.run_id == 'run-sync-stream'
+    with agent.run_stream_sync('hi', run_id='run-sync-stream') as result:
+        assert result.run_id == 'run-sync-stream'
 
 
 async def test_agent_run_result_run_id_property() -> None:
@@ -12683,7 +12683,7 @@ def test_construction_toolsets_ignores_overrides():
     workflow or flow. This unit test pins the list arithmetic itself: what `override` and a
     `@agent.toolset` each do to the two lists, wrapper unwrapping, and the plain-`AbstractAgent`
     fallback. The end-to-end rejection they enable there is covered by the durability corpora:
-    `tests/durable_exec/temporal/test_durability.py`, `tests/durable_exec/test_dbos.py`, and
+    `tests/durable_exec/temporal/test_durability_tools.py`, `tests/durable_exec/test_dbos.py`, and
     `tests/durable_exec/test_prefect.py`.
     """
     registered = FunctionToolset(id='registered')
@@ -13146,18 +13146,17 @@ def test_set_mcp_sampling_model():
     assert server2.sampling_model is server1.sampling_model
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_explicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13170,18 +13169,17 @@ async def test_explicit_context_manager():
             assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_implicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13190,12 +13188,12 @@ async def test_implicit_context_manager():
         assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 def test_parallel_mcp_calls():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
@@ -13210,9 +13208,7 @@ def test_parallel_mcp_calls():
         else:
             return ModelResponse(parts=[TextPart('finished')])
 
-    server = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), init_timeout=READINESS_WAIT_TIMEOUT
-    )
+    server = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     agent = Agent(FunctionModel(call_tools_parallel), toolsets=[server])
     result = agent.run_sync('call tools in parallel')
     assert result.output == snapshot('finished')
@@ -15383,17 +15379,16 @@ def test_agent_native_tools_runtime_vs_agent_level():
     )
 
     # Runtime tool with same unique ID should override agent-level tool
-    with pytest.raises(Exception, match='TestModel does not support built-in tools'):
-        agent.run_sync(
-            'Hello',
-            capabilities=[
-                NativeTool(WebSearchTool(search_context_size='high')),
-                NativeTool(MCPServerTool(id='example', url='https://mcp.example.com/mcp')),
-                NativeTool(
-                    MCPServerTool(id='github', url='https://mcp.githubcopilot.com/mcp', authorization_token='token')
-                ),
-            ],
-        )
+    agent.run_sync(
+        'Hello',
+        capabilities=[
+            NativeTool(WebSearchTool(search_context_size='high')),
+            NativeTool(MCPServerTool(id='example', url='https://mcp.example.com/mcp')),
+            NativeTool(
+                MCPServerTool(id='github', url='https://mcp.githubcopilot.com/mcp', authorization_token='token')
+            ),
+        ],
+    )
 
     assert model.last_model_request_parameters is not None
     assert model.last_model_request_parameters.native_tools == snapshot(
@@ -15425,10 +15420,7 @@ def test_agent_override_native_tools_replaces_agent_level_tools():
     model = TestModel()
     agent = Agent(model=model, capabilities=[NativeTool(WebSearchTool())])
 
-    with (
-        agent.override(native_tools=[CodeExecutionTool()]),
-        pytest.raises(UserError, match='TestModel does not support built-in tools'),
-    ):
+    with agent.override(native_tools=[CodeExecutionTool()]):
         agent.run_sync('Hello')
 
     assert model.last_model_request_parameters is not None
@@ -15440,10 +15432,7 @@ def test_agent_override_native_tools_preserves_runtime_additive_tools():
     model = TestModel()
     agent = Agent(model=model, capabilities=[NativeTool(WebSearchTool())])
 
-    with (
-        agent.override(native_tools=[CodeExecutionTool()]),
-        pytest.raises(UserError, match='TestModel does not support built-in tools'),
-    ):
+    with agent.override(native_tools=[CodeExecutionTool()]):
         agent.run_sync(
             'Hello',
             capabilities=[NativeTool(MCPServerTool(id='example', url='https://mcp.example.com/mcp'))],
@@ -15473,8 +15462,8 @@ def test_agent_rejects_conflicting_agent_level_native_tool_ids():
 def test_agent_allows_identical_agent_level_native_tools():
     """Identical duplicates within a layer are allowed and collapsed by the model-layer dedup.
 
-    Unit test rather than VCR: it pins the `native_tools` request parameters ahead of the
-    `TestModel` pre-request guard, which no cassette would reliably catch.
+    Unit test rather than VCR: it pins the `native_tools` request parameters, which no
+    cassette would reliably catch.
     """
     model = TestModel()
     agent = Agent(
@@ -15485,8 +15474,7 @@ def test_agent_allows_identical_agent_level_native_tools():
         ],
     )
 
-    with pytest.raises(UserError, match='TestModel does not support built-in tools'):
-        agent.run_sync('Hello')
+    agent.run_sync('Hello')
 
     assert model.last_model_request_parameters is not None
     assert model.last_model_request_parameters.native_tools == snapshot(
@@ -15605,8 +15593,8 @@ def test_agent_override_native_tools_preserves_dynamic_capability_tools(instrume
     With `instrument=True`, the Instrumentation capability joins the resolved layers as part of
     the baseline, and must not be attributed to the preserved per-run layer.
 
-    Unit test rather than VCR: it pins the `native_tools` request parameters ahead of the
-    `TestModel` pre-request guard, which no cassette would reliably catch.
+    Unit test rather than VCR: it pins the `native_tools` request parameters, which no
+    cassette would reliably catch.
     """
     model = TestModel()
     agent = Agent(model=model, capabilities=[NativeTool(WebSearchTool())])
@@ -15615,10 +15603,7 @@ def test_agent_override_native_tools_preserves_dynamic_capability_tools(instrume
     def dynamic_cap(ctx: RunContext) -> AbstractCapability:
         return NativeTool(MCPServerTool(id='example', url='https://mcp.example.com/mcp'))
 
-    with (
-        agent.override(native_tools=[CodeExecutionTool()]),
-        pytest.raises(UserError, match='TestModel does not support built-in tools'),
-    ):
+    with agent.override(native_tools=[CodeExecutionTool()]):
         agent.run_sync('Hello', capabilities=[dynamic_cap])
 
     assert model.last_model_request_parameters is not None
@@ -15778,8 +15763,7 @@ async def test_dynamic_native_tool_configured():
 
     user_context = UserContext(location='London')
 
-    with pytest.raises(UserError, match='TestModel does not support built-in tools'):
-        await agent.run('Hello', deps=user_context)
+    await agent.run('Hello', deps=user_context)
 
     assert model.last_model_request_parameters is not None
     tools = model.last_model_request_parameters.native_tools
@@ -15815,8 +15799,7 @@ async def test_mixed_static_and_dynamic_native_tools():
     )
 
     # Case 1: Dynamic tool returns None
-    with pytest.raises(UserError, match='TestModel does not support built-in tools'):
-        await agent.run('Hello', deps=UserContext(location=None))
+    await agent.run('Hello', deps=UserContext(location=None))
 
     assert model.last_model_request_parameters is not None
     tools = model.last_model_request_parameters.native_tools
@@ -15824,8 +15807,7 @@ async def test_mixed_static_and_dynamic_native_tools():
     assert tools[0] == static_tool
 
     # Case 2: Dynamic tool returns a tool
-    with pytest.raises(UserError, match='TestModel does not support built-in tools'):
-        await agent.run('Hello', deps=UserContext(location='Paris'))
+    await agent.run('Hello', deps=UserContext(location='Paris'))
 
     assert model.last_model_request_parameters is not None
     tools = model.last_model_request_parameters.native_tools
@@ -15846,8 +15828,7 @@ async def test_sync_dynamic_tool():
     model = TestModel()
     agent = Agent(model, capabilities=[NativeTool(sync_dynamic_tool)], deps_type=UserContext)
 
-    with pytest.raises(UserError, match='TestModel does not support built-in tools'):
-        await agent.run('Hello', deps=UserContext(location='London'))
+    await agent.run('Hello', deps=UserContext(location='London'))
 
     assert model.last_model_request_parameters is not None
     tools = model.last_model_request_parameters.native_tools
@@ -15861,8 +15842,7 @@ async def test_dynamic_tool_in_run_call():
     model = TestModel()
     agent = Agent(model, deps_type=UserContext)
 
-    with pytest.raises(UserError, match='TestModel does not support built-in tools'):
-        await agent.run('Hello', deps=UserContext(location='Berlin'), capabilities=[NativeTool(prepared_web_search)])
+    await agent.run('Hello', deps=UserContext(location='Berlin'), capabilities=[NativeTool(prepared_web_search)])
 
     assert model.last_model_request_parameters is not None
     tools = model.last_model_request_parameters.native_tools

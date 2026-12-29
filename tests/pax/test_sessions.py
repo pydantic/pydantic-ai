@@ -502,6 +502,62 @@ async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
     assert [part.content for part in last.parts if isinstance(part, UserPromptPart)] == ['next']
 
 
+async def test_esc_while_a_history_replacement_saves_keeps_the_conversation_saveable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#19745: Esc lands once the store's thread committed a `commit_messages` save, as `/compact` makes.
+
+    The session keeps that revision, so its next save isn't refused as changed in another process.
+
+    Not a VCR test: a cassette can't press Esc while the store's worker thread writes; local SQLite state only.
+    """
+    interrupts = Interrupts(signals=False)
+    loop = asyncio.get_running_loop()
+    commit = SqliteSessionStore._save  # pyright: ignore[reportPrivateUsage]
+    armed: list[bool] = []
+
+    def esc_once_committed(
+        store: SqliteSessionStore,
+        expected: int,
+        summary: ConversationSummary,
+        prefix: tuple[int, int],
+        messages: str,
+        text: str,
+        kept_token: str | None,
+        token: str,
+    ) -> ConversationSummary | None:
+        saved = commit(store, expected, summary, prefix, messages, text, kept_token, token)
+        if armed:
+            armed.clear()
+            pressed = threading.Event()
+            loop.call_soon_threadsafe(lambda: (interrupts.cancel(), pressed.set()))
+            pressed.wait()
+        return saved
+
+    monkeypatch.setattr(SqliteSessionStore, '_save', esc_once_committed)
+    session = Session(
+        Agent(TestModel()),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
+    assert session.conversations is not None
+    await session.prompt('hello')
+    replaced = [*session.messages, ModelRequest(parts=[UserPromptPart('compacted')])]
+
+    async def replace_history() -> None:
+        await session.commit_messages(replaced)
+
+    armed.append(True)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert not await interrupts.run(replace_history())
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.summary.revision == session.summary.revision
+    await session.prompt('next')
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.messages == session.messages
+
+
 async def test_persistence_plugin_uses_session_store(tmp_path: Path) -> None:
     session = saved_session(tmp_path)
     host = PluginHost(name='persistence', console=Console(file=StringIO()), settings={}, conversation=session)

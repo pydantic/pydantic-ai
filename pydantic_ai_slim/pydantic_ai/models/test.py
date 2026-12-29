@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import functools
 import itertools
 import math
 import string
@@ -184,7 +185,10 @@ class TestModel(InMemoryBatchModel):
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
-        """TestModel supports all native tools for testing flexibility.
+        """TestModel accepts native tools for testing flexibility.
+
+        They're recorded on `last_model_request_parameters` but never called, so responses
+        contain no native tool calls or results.
 
         `ToolSearchTool` is excluded because TestModel can't emulate provider-native
         tool search. Auto-injected `ToolSearch` capabilities work transparently thanks
@@ -255,9 +259,6 @@ class TestModel(InMemoryBatchModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        if model_request_parameters.native_tools:
-            raise UserError('TestModel does not support built-in tools')
-
         tool_calls = self._get_tool_calls(model_request_parameters)
         output_wrapper = self._get_output(model_request_parameters)
         output_tools = model_request_parameters.output_tools
@@ -503,7 +504,15 @@ def _seed_date(seed: int) -> str:
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
-"""Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped."""
+"""Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped. It also caps the `minLength` a dict key is built for, and the replacement keys tried."""
+
+
+_MAX_KEY_SUBSCHEMAS = 100
+"""Cap on the subschemas visited, and the combinations built, to expand a `propertyNames` schema.
+
+It bounds the expansion, and with it the recursion of `_key_allowed`, which runs only on a schema that expanded in full:
+a cyclic `$ref` never does. Kept small because every combination is as long as the schema has groups."""
+_KeyAlternatives = list[list[dict[str, Any]]]
 
 
 class _StepBudgetExceeded(Exception):
@@ -614,16 +623,19 @@ class _JsonSchemaTestData:
             return self._gen_any(self._merge_all_of(schema, all_of))
         elif ref := schema.get('$ref'):
             return self._ref_gen(ref)
-        elif any_of := schema.get('anyOf'):
-            return self._any_of_gen(any_of)
+        elif schema.get('anyOf'):
+            return self._any_of_gen(schema)
         elif schema.get('oneOf') and 'type' not in schema:
             # a `oneOf` beside a `type` narrows that type, so the `type` drives generation
             return self._one_of_gen(schema)
 
         match schema.get('type'):
             case None:
-                # if there's no type or ref, we can't generate anything
-                return self._char()
+                # if there's no type or ref, we can't generate anything but a string, which still has to fit the length
+                # bounds, as `Any = Field(max_length=1)` produces
+                # a `minLength` of 0 is left out, as it would generate an empty string
+                lengths = {'maxLength': schema.get('maxLength'), 'minLength': schema.get('minLength') or None}
+                return self._str_gen(lengths)
             case [_, *_] as types:
                 # a JSON Schema type list: the seed picks one member, as an `anyOf` does
                 return self._gen_any({**schema, 'type': types[self.seed % len(types)]})
@@ -644,7 +656,7 @@ class _JsonSchemaTestData:
             case type_:
                 raise NotImplementedError(f'Unknown type: {type_}, please submit a PR to extend JsonSchemaTestData!')
 
-    def _resolve_ref(self, ref: str) -> dict[str, Any]:
+    def _resolve_ref(self, ref: str) -> dict[str, Any] | bool:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
         name = ref.removeprefix('#/$defs/')
         if name not in self.defs:
@@ -663,14 +675,17 @@ class _JsonSchemaTestData:
         self._active_refs.add(ref)
         try:
             resolved = self._resolve_ref(ref)
-            if required:
+            if required and not isinstance(resolved, bool):
                 resolved = {**resolved, 'required': [*resolved.get('required', []), *required]}
             return self._gen_any(resolved)
         finally:
             self._active_refs.remove(ref)
 
-    def _any_of_gen(self, any_of: list[dict[str, Any] | bool]) -> Any:
+    def _any_of_gen(self, schema: dict[str, Any]) -> Any:
         """Generate the seeded `anyOf` member, trying other members if it is recursive."""
+        # pydantic puts the length bounds of a `str | int` field beside the `anyOf`, not in its string member
+        lengths = {key: schema[key] for key in ('minLength', 'maxLength') if key in schema}
+        any_of = [{**lengths, **m} if _utils.is_str_dict(m) else m for m in schema['anyOf']]
         selected = self.seed % len(any_of)
         for offset in range(len(any_of)):
             if offset > 0:
@@ -809,6 +824,8 @@ class _JsonSchemaTestData:
             # `minProperties` cannot be reached because the only filler left is recursive, so this object is
             # unproductive like one with an unproductive required key.
             return _RECURSIVE_REF
+        if property_names is None and 'propertyNames' in schema:
+            return self._rename_keys(data, properties, schema['propertyNames'])
         return data
 
     def _add_initial_additional_property(
@@ -830,11 +847,12 @@ class _JsonSchemaTestData:
             self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
     def _usable_property_names(self, property_names: object) -> dict[str, Any] | None:
-        """`propertyNames` to generate keys from, or `None` to keep the legacy key.
+        """`propertyNames` to generate keys from, or `None` to start from the legacy key.
 
         Only schemas generation can honour generate keys: an `enum`, a `const`, or a `format`, directly or
-        through one `$ref` (as Pydantic renders an enum key type). Anything else keeps the legacy key, exactly
-        as before this support existed, so a run that passed with it does not newly crash on a generated key.
+        through one `$ref` (as Pydantic renders an enum key type). `None` means no key is generated up front:
+        `_object_gen` then writes the legacy keys and passes them to `_rename_keys`, which replaces or drops
+        the ones `propertyNames` rejects.
         """
         if not _utils.is_str_dict(property_names):
             return None
@@ -848,6 +866,117 @@ class _JsonSchemaTestData:
         if 'enum' in property_names or 'const' in property_names or 'format' in property_names:
             return property_names
         return None
+
+    def _rename_keys(self, data: dict[str, Any], properties: dict[str, Any], property_names: object) -> dict[str, Any]:
+        """`data` with each rejected additional key renamed if it can be.
+
+        It is dropped instead if the schema offers no key at all, as `false` does.
+        """
+        try:
+            alternatives = self._key_alternatives(property_names, itertools.count(1))
+        except (KeyError, TypeError, _StepBudgetExceeded):
+            # An unresolvable `$ref`, or too large to expand, as a cyclic one is: a partial expansion could reject
+            # a valid key.
+            return data
+        # Overlapping `oneOf` members can rule out every candidate of a huge key space, so only so many are tried.
+        tried = itertools.islice(self._alternative_keys(alternatives), _MAX_GENERATION_STEPS + len(data))
+        keys = (key for key in tried if self._key_allowed(key, property_names, exclusive=True))
+        renamed: dict[str, Any] = {}
+        for name, value in data.items():
+            if name not in properties and not self._key_allowed(name, property_names, exclusive=False):
+                if not alternatives:
+                    continue
+                # With no candidate left, the rejected one stays, so the object keeps its size.
+                unused = (key for key in keys if key not in data and key not in properties and key not in renamed)
+                name = next(unused, name)
+            renamed[name] = value
+        return renamed
+
+    def _key_alternatives(self, schema: object, visits: Iterator[int]) -> _KeyAlternatives:
+        """`schema` as alternative lists of schemas, where a key has to satisfy every schema of one list.
+
+        `oneOf` is read as `anyOf`: these give the candidates, and `_key_allowed` decides which keys are allowed.
+        """
+        if next(visits) > _MAX_KEY_SUBSCHEMAS:
+            raise _StepBudgetExceeded
+        if not _utils.is_str_dict(schema):
+            return [] if schema is False else [[]]
+        alternatives = [[schema]]
+        for group in self._key_groups(schema):
+            branches = [branch for member in group for branch in self._key_alternatives(member, visits)]
+            if len(alternatives) * len(branches) > _MAX_KEY_SUBSCHEMAS:
+                raise _StepBudgetExceeded
+            alternatives = [schemas + branch for schemas in alternatives for branch in branches]
+        return alternatives
+
+    def _key_groups(self, schema: dict[str, Any]) -> list[list[object]]:
+        """The subschema groups of `schema`; a key has to satisfy one member of each."""
+        all_of = schema.get('allOf')
+        groups: list[list[object]] = [[member] for member in all_of] if _utils.is_list(all_of) else []
+        groups.extend(group for keyword in ('anyOf', 'oneOf') if _utils.is_list(group := schema.get(keyword)))
+        if isinstance(ref := schema.get('$ref'), str):
+            groups.append([self._resolve_ref(ref)])
+        return groups
+
+    def _key_allowed(self, key: str, schema: object, *, exclusive: bool) -> bool:
+        """Whether `key` satisfies `schema`, as far as its `const`, `enum`, length bounds, composition and `$ref` go.
+
+        With `exclusive`, a `oneOf` has to be satisfied by exactly one member, else by at least one. Call it only on a
+        schema `_key_alternatives` could expand, which bounds the recursion.
+        """
+        if not _utils.is_str_dict(schema):
+            return schema is not False
+        min_length, max_length = self._finite_bound(schema, 'minLength'), self._finite_bound(schema, 'maxLength')
+        allowed = functools.partial(self._key_allowed, key, exclusive=exclusive)
+        matches = sum(map(allowed, one_of)) if _utils.is_list(one_of := schema.get('oneOf')) else 1
+        return (
+            ('const' not in schema or key == schema['const'])
+            and (not _utils.is_list(enum := schema.get('enum')) or key in enum)
+            and (min_length is None or len(key) >= min_length)
+            and (max_length is None or len(key) <= max_length)
+            and (not _utils.is_list(all_of := schema.get('allOf')) or all(map(allowed, all_of)))
+            and (not _utils.is_list(any_of := schema.get('anyOf')) or any(map(allowed, any_of)))
+            and (matches == 1 if exclusive else matches > 0)
+            and (not isinstance(ref := schema.get('$ref'), str) or allowed(self._resolve_ref(ref)))
+        )
+
+    def _alternative_keys(self, alternatives: _KeyAlternatives) -> Iterator[str]:
+        """Keys satisfying one of the `alternatives`, generated as they are asked for."""
+        for schemas in alternatives:
+            # A generated string can't be made to match a `pattern`.
+            if not any('pattern' in schema for schema in schemas):
+                yield from self._keys_for(schemas)
+
+    def _keys_for(self, schemas: list[dict[str, Any]]) -> Iterator[str]:
+        """Keys satisfying every one of `schemas`."""
+        fixed = [[schema['const']] for schema in schemas if 'const' in schema]
+        fixed += [enum for schema in schemas if _utils.is_list(enum := schema.get('enum'))]
+        for key in fixed[0] if fixed else self._bounded_keys(schemas):
+            if isinstance(key, str) and all(self._key_allowed(key, schema, exclusive=False) for schema in schemas):
+                yield key
+
+    def _bounded_keys(self, schemas: list[dict[str, Any]]) -> Iterator[str]:
+        """Distinct strings within the length bounds of every one of `schemas`, one seed after another."""
+        lower = [bound for s in schemas if (bound := self._finite_bound(s, 'minLength')) is not None]
+        upper = [bound for s in schemas if (bound := self._finite_bound(s, 'maxLength')) is not None]
+        min_length, max_length = max(lower, default=0), min(upper, default=None)
+        # No key is generated for bounds that cross, or for a `minLength` too large to build a key for.
+        if min_length > _MAX_GENERATION_STEPS or (max_length is not None and math.ceil(min_length) > max_length):
+            return
+        # A `minLength` of 1 or less is left out: it would fix the length, leaving fewer distinct keys.
+        lengths = {'minLength': min_length if min_length > 1 else None, 'maxLength': max_length}
+        generated = set[str]()
+        for offset in itertools.count():  # pragma: no branch
+            seed = self.seed
+            self.seed = seed + offset
+            try:
+                key = self._str_gen(lengths)
+            finally:
+                self.seed = seed
+            if key in generated:
+                return
+            generated.add(key)
+            yield key
 
     def _add_generated_property(
         self,
@@ -957,14 +1086,23 @@ class _JsonSchemaTestData:
             if (min_length or 0) <= len(value) <= (len(value) if max_length is None else max_length):
                 return value
 
-        min_len = schema.get('minLength')
-        if min_len is not None:
-            return self._char() * min_len
+        min_len = None if (bound := self._finite_bound(schema, 'minLength')) is None else math.ceil(bound)
+        value = self._char() if min_len is None else self._char() * min_len
+        max_len = self._finite_bound(schema, 'maxLength')
+        if max_len is None or len(value) <= max_len or (min_len or 0) > max_len:
+            return value
 
-        if schema.get('maxLength') == 0:
-            return ''
-
-        return self._char()
+        # From seed `len(_chars)` on, `_char()` is several characters, which can overshoot `maxLength`. Instead, write
+        # the seed in base `len(_chars)`, lowest digit first, and shift every other digit by that lowest one: a seed
+        # below the base still repeats one character, and no other seed within the length's range gets the same string.
+        rest = self.seed
+        lowest = rest % len(_chars)
+        chars: list[str] = []
+        for index in range(int(max_len) if min_len is None else min_len):
+            rest, digit = divmod(rest, len(_chars))
+            shift = lowest if index else 0
+            chars.append(_chars[(digit + shift) % len(_chars)])
+        return ''.join(chars)
 
     def _int_gen(self, schema: dict[str, Any]) -> int:
         """Generate an integer from a JSON Schema integer."""

@@ -199,7 +199,23 @@ Then capabilities that shape the run without adding tools:
 
 7. A private [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) at 70% of the
    model's context window, or of 200,000 tokens when the model's window is unknown, and
-   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`(min_clear_fraction=0.25)`, the only capability that serves that threshold. To avoid rewriting the prompt cache for a few results, it waits until clearing old results frees at least a quarter of the history's estimated tokens. Past 90% of the window it clears whatever it can, using 200,000 tokens when the model's window is unknown, as the threshold does. A summarizer next to `Coder` keeps its own threshold, even when `ClearToolResults` declines.
+   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`(min_clear_fraction=0.25)`, the only capability that serves that threshold.
+
+   It waits until clearing old results frees at least a quarter of the history's estimated tokens, so it doesn't
+   rewrite the prompt cache for a few results. Past 90% of the window it clears whatever it can, using
+   200,000 tokens when the model's window is unknown, as the threshold does. With `Coder` alone, it also serves
+   every other compaction request: another threshold's, a manual compaction such as a `/compact` command, and one
+   the model asks for.
+
+   When you bind another compaction strategy next to `Coder`, such as a summarizer with a threshold of its own,
+   that strategy takes over those other requests and keeps its own threshold. A deferred strategy takes over once
+   it's loaded. `ClearToolResults` still clears at its own threshold and when a request overflowed the model's
+   context window.
+
+   Order decides what happens when that strategy declines. Listed after `Coder`, it gets the request and
+   `ClearToolResults` doesn't clear in its place. Listed before `Coder`, it's asked first and `ClearToolResults`
+   clears where it declines. On the `fallback` of a threshold scoped to another strategy that declined,
+   `ClearToolResults` clears unless a strategy outside that threshold's scope is listed after `Coder`.
 8. A private [`ToolOutputLimits`](tool-output-limits.md) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
@@ -464,7 +480,7 @@ the model should plan around its budget.
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
 | Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain before `Coder`. Only `Coder`'s `ClearToolResults` serves its private 70% threshold. At a threshold both can serve, the first handler to compact wins. If you list the chain after `Coder`, it runs only when `ClearToolResults` declines:
+To compact like Pax, bind the chain next to `Coder`, before or after it. Only `Coder`'s `ClearToolResults` serves its private 70% threshold, and the chain gets the 85% threshold first either way, so it compacts there even while `Coder` has old tool results to clear. Listed before `Coder`, as here, the chain also gets old tool results cleared where it declines:
 
 ```python
 from pydantic_ai import Agent

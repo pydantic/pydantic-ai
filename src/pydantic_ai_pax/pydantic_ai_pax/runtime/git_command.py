@@ -47,8 +47,18 @@ def git_options(*, hooks: bool = False) -> tuple[str, ...]:
     Clean and smudge `filter.<driver>.*` drivers are intentionally left enabled so Git LFS repositories keep
     working; this is hardening for Pax's automatic Git calls, not a guarantee that repository config cannot
     run programs.
+
+    `safe.bareRepository=explicit` makes Git 2.38 or newer use a bare repository only when `--git-dir` or `GIT_DIR`
+    names it; older Git ignores it.
     """
-    options = ('-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false')
+    options = (
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'log.showSignature=false',
+        '-c',
+        'safe.bareRepository=explicit',
+    )
     if not hooks:
         return (*options, '-c', f'core.hooksPath={os.devnull}')
     return options

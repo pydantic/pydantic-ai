@@ -9,13 +9,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness._workspace import require_workspace
-from pydantic_ai_harness.pydantic_ai_docs._toolset import PydanticAIDocsToolset, PydanticAIDocsTopic
+from pydantic_ai_harness.pydantic_ai_docs._toolset import (
+    CONFINED_READS_PATCH,
+    PydanticAIDocsToolset,
+    PydanticAIDocsTopic,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
@@ -92,6 +96,14 @@ class PydanticAIDocs(AbstractCapability[AgentDepsT]):
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two under one `id` are one docs source stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
+
+    def durable_traits(self) -> DurableTraits:
+        """The replay patch for confining local reads, so a durable run recorded before it replays without the lookups."""
+        return DurableTraits(replay_patches=(CONFINED_READS_PATCH,))
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # Asked on every engine, since any can run the tool in workflow code when it's set to `durable=False`.
+        return self._resolved_local_path() is not None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PydanticAIDocs[AgentDepsT]:
         """Return a fresh per-run cache so workspace-local content cannot cross runs."""

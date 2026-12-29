@@ -18,6 +18,9 @@ class RenamedToolset(WrapperToolset[AgentDepsT]):
 
     name_map: dict[str, str]
 
+    def _lists_without_user_functions(self) -> bool:
+        return type(self) is RenamedToolset and self.wrapped._lists_without_user_functions()
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         original_to_new_name_map = {v: k for k, v in self.name_map.items()}
         original_tools = await super().get_tools(with_tool_name_layer(ctx, original_to_new_name_map))

@@ -93,7 +93,7 @@ async def test_a_coder_run_records_coder_with_its_members(tmp_path: Path) -> Non
                             {'id': 'sub_agents', 'defer_loading': False, 'active': True}
                         ],
                         'pydantic_ai_harness.compaction.ClearToolResults': [
-                            {'id': '<clear_tool_results:*>', 'defer_loading': False, 'active': True}
+                            {'id': 'coder_clear_tool_results', 'defer_loading': False, 'active': True}
                         ],
                         'pydantic_ai_harness.tool_output_limits.ToolOutputLimits': [
                             {'id': 'coder_tool_output_limits', 'defer_loading': False, 'active': True}
@@ -151,7 +151,9 @@ async def test_a_coder_run_without_content_records_only_chosen_ids(tmp_path: Pat
                         'pydantic_ai_harness.sub_agents.SubAgents': [
                             {'id': 'sub_agents', 'defer_loading': False, 'active': True}
                         ],
-                        'pydantic_ai_harness.compaction.ClearToolResults': [{'defer_loading': False, 'active': True}],
+                        'pydantic_ai_harness.compaction.ClearToolResults': [
+                            {'id': 'coder_clear_tool_results', 'defer_loading': False, 'active': True}
+                        ],
                         'pydantic_ai_harness.tool_output_limits.ToolOutputLimits': [
                             {'id': 'coder_tool_output_limits', 'defer_loading': False, 'active': True}
                         ],

@@ -26,13 +26,16 @@ It drives the public `CDPBrowser` surface through scripted agent runs against lo
 - dialogs are dismissed, so `alert` and `confirm` do not block the page,
 - a screenshot comes back as image content,
 - a command that never answers times out, and the tab answers the next one,
-- a WebSocket to a host the policy refuses never reaches it, and one to an allowed host connects and echoes.
+- a WebSocket to a host the policy refuses never reaches it, and one to an allowed host connects and echoes,
+- WebRTC and WebTransport, from a page, its frames, a popup and workers, send nothing to a host the policy refuses,
+- a `mailto:` link opens no desktop app (Linux only, with stand-ins for the `xdg-*` launchers).
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -49,7 +52,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness import _browser_egress as egress_module, _browser_proxy as proxy_module
-from pydantic_ai_harness.cdp_browser import CDPBrowser, EgressPolicy
+from pydantic_ai_harness.cdp_browser import CDPBrowser, EgressPolicy, _toolset as toolset_module
 
 _SECRET = 'cdp-browser-smoke-secret'
 _PROFILE_PREFIX = 'pydantic-ai-chrome-'
@@ -417,6 +420,115 @@ async def _check_websocket_guard() -> None:
         print('WebSocket to a refused host blocked ok (control connected and echoed)')
 
 
+class _Datagrams(asyncio.DatagramProtocol):
+    """Counts the UDP packets it gets, by the protocol that sent them."""
+
+    def __init__(self) -> None:
+        self.seen: set[str] = set()
+
+    def datagram_received(self, data: bytes, addr: tuple[str | int, int]) -> None:
+        self.seen.add('WebRTC' if data[4:8] == b'\x21\x12\xa4\x42' else 'WebTransport')
+
+
+async def _check_udp_apis() -> None:
+    """WebRTC's STUN packets and WebTransport's QUIC ones reach a refused host only when nothing refuses it."""
+    transport, datagrams = await asyncio.get_running_loop().create_datagram_endpoint(
+        _Datagrams, local_addr=('127.0.0.1', 0)
+    )
+    port = transport.get_extra_info('sockname')[1]
+    rtc = (
+        f"self.p = new RTCPeerConnection({{iceServers: [{{urls: 'stun:127.0.0.1:{port}'}}]}});"
+        "p.createDataChannel('x'); p.createOffer().then(o => p.setLocalDescription(o));"
+    )
+    web_transport = f"self.t = new WebTransport('https://127.0.0.1:{port}/');"
+    worker = f'new Worker(URL.createObjectURL(new Blob([{web_transport!r}])))'
+    routes: dict[str, Route] = {
+        '/': ('text/html', b'<title>udp</title>'),
+        '/rtc': ('text/html', f'<script>{rtc}</script>'.encode()),
+        '/transport': ('text/html', f'<script>{web_transport}</script>'.encode()),
+        '/worker.js': ('text/javascript', web_transport.encode()),
+        '/nested.js': ('text/javascript', b"new Worker('/worker.js')"),
+    }
+    frame = "document.body.append(Object.assign(document.createElement('iframe'), {{src: '{}', sandbox: '{}'}}))"
+    scripts = {
+        'WebRTC': [
+            rtc,
+            frame.format('/rtc', 'allow-scripts allow-same-origin'),
+            frame.format('/rtc', 'allow-scripts'),
+            "open('/rtc')",
+        ],
+        'WebTransport': [
+            web_transport,
+            frame.format('/transport', 'allow-scripts allow-same-origin'),
+            frame.format('/transport', 'allow-scripts'),
+            "open('/transport')",
+            worker,
+            "new Worker('/worker.js')",
+            "new Worker('/nested.js')",
+            "new SharedWorker('/worker.js')",
+        ],
+    }
+    refuses = EgressPolicy(allowed_domains=['localhost'], block_private_addresses=False)
+    async with await _serve('127.0.0.1', routes) as server:
+        for api, sources in scripts.items():
+            for script in sources:
+                for policy, expected in ((refuses, set[str]()), (EgressPolicy(block_private_addresses=False), {api})):
+                    datagrams.seen.clear()
+                    # Chrome blocks a popup no click asked for, so the script runs as if one had.
+                    params: dict[str, object] = {'expression': script, 'userGesture': True}
+                    run: tuple[str, dict[str, object]] = (
+                        'browser_cdp',
+                        {'method': 'Runtime.evaluate', 'params': params},
+                    )
+                    wait = _evaluate('new Promise(r => setTimeout(r, 1000))')
+                    server.hits.clear()
+                    results = await _run_tools(
+                        CDPBrowser[object](chrome_sandbox=_SANDBOX, policy=policy),
+                        [_navigate(f'http://localhost:{server.port}/'), run, wait],
+                    )
+                    assert datagrams.seen == expected, (script, policy, datagrams.seen)
+                    # The page loaded, and so did the frame, popup or worker script it asked for.
+                    assert len(results) == 3 and '/' in server.hits, results
+                    assert all(path in server.hits for path in routes if f"'{path}'" in script), (script, server.hits)
+    transport.close()
+    print('WebRTC and WebTransport to a refused host sent nothing ok (controls reached it)')
+
+
+async def _check_desktop_app_links() -> None:
+    """A `mailto:` link reaches the desktop's launcher only without the profile preferences that block it."""
+    if sys.platform != 'linux':
+        print('desktop app links SKIPPED (Chrome finds the launcher on `PATH` only on Linux)')
+        return
+    path, preferences = os.environ['PATH'], toolset_module.GUARD_PREFERENCES
+    with tempfile.TemporaryDirectory() as directory:
+        opened = Path(directory) / 'opened'
+        for name in ('xdg-email', 'xdg-open', 'xdg-settings', 'xdg-mime'):
+            launcher = Path(directory) / name
+            launcher.write_text(f'#!/bin/sh\ncase "$1" in mailto:*) echo "$1" >> {opened};; esac\n')
+            launcher.chmod(0o755)
+        os.environ['PATH'] = f'{directory}{os.pathsep}{path}'
+        try:
+            async with await _serve('127.0.0.1', {'/': ('text/html', b'<title>mail</title>')}) as server:
+                for blocks in (True, False):
+                    if not blocks:
+                        toolset_module.GUARD_PREFERENCES = {}
+                    results = await _run_tools(
+                        CDPBrowser[object](chrome_sandbox=_SANDBOX, block_private_addresses=False),
+                        [
+                            _navigate(f'http://127.0.0.1:{server.port}/'),
+                            _evaluate("location.href = 'mailto:a@b.test'; 0"),
+                            _evaluate('new Promise(r => setTimeout(r, 1500))'),
+                            _evaluate('location.href'),
+                        ],
+                    )
+                    assert opened.exists() != blocks, (blocks, results)
+                    assert ('chrome-error://' in results[-1]) == blocks, (blocks, results)
+        finally:
+            os.environ['PATH'] = path
+            toolset_module.GUARD_PREFERENCES = preferences
+    print('mailto: link opened no desktop app ok (control opened it)')
+
+
 async def _main() -> None:
     await _check_navigate_and_teardown()
     await _check_private_address_block()
@@ -426,6 +538,8 @@ async def _main() -> None:
     await _check_other_targets()
     await _check_page_behavior()
     await _check_websocket_guard()
+    await _check_udp_apis()
+    await _check_desktop_app_links()
     print('all checks passed')
 
 

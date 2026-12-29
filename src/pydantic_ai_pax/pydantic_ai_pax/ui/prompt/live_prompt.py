@@ -119,7 +119,7 @@ class LivePrompt:
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
         selected: Callable[[Callable[[], Sequence[SelectedSpan]]], None] = lambda _: None,
-        shell_workspace: Callable[[], tuple[str, bool]] = lambda: ('this folder', True),
+        shell_workspace: Callable[[], tuple[str, bool | None]] = lambda: ('this folder', True),
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
@@ -135,7 +135,7 @@ class LivePrompt:
         except over a notice when the callback returns `True`.
         `full_screen` takes the whole terminal from the start; otherwise the panel starts compact and grows.
         `shell_workspace` returns `(name, is_local)` for where a `!` line runs, read on every paint of a `!` draft;
-        `is_local` decides whether `!!`, which needs this terminal, reads as available.
+        `is_local` decides whether `!!`, which needs this terminal, reads as available; `None` means nothing runs.
         """
         self.console = console
         self.commands = commands
@@ -890,20 +890,19 @@ class LivePrompt:
             self.stop_editing()
 
     def _chord(self, key: str) -> bool:
-        """Consume a chord prefix or its completion; any other second key acts on its own."""
-        if key in self.chords:
-            self.notice = self.chords[key]()
+        """Run a key's own action, its chord with the key before it, or both start a chord and act, as Ctrl+X does.
+
+        A second key that completes no chord acts on its own.
+        """
+        prefix, self._chord_prefix = self._chord_prefix, ''
+        if prefix and (action := self.chords.get(f'{prefix} {key}')) is not None:
+            self.notice = action()
             return True
-        if self._chord_prefix:
-            chord, self._chord_prefix = f'{self._chord_prefix} {key}', ''
-            if chord in self.chords:
-                self.notice = self.chords[chord]()
-                return True
-            return False
         if any(chord.startswith(f'{key} ') for chord in self.chords):
             self._chord_prefix = key
-            return True
-        return False
+        if (action := self.chords.get(key)) is not None:
+            self.notice = action()
+        return action is not None or bool(self._chord_prefix)
 
     def accept(self, *, follow_up: bool = False, keep_position: bool = False) -> None:
         """Accept a completion, route a pending question, or steer or queue the nonempty draft."""
@@ -1305,7 +1304,15 @@ class LivePrompt:
             return muted + status + '─' * max(0, width - visible_length(status)) + reset
         workspace_raw, is_local = self.shell_workspace()
         workspace = ' '.join(terminal_text(workspace_raw, keep='').split())
-        if interactive and not is_local:
+        if is_local is None:
+            head = '─ shell mode (terminal)' if interactive else '─ shell mode'
+            candidates = [
+                f'{workspace} is not available · Backspace to exit',
+                f'{workspace} is not available',
+                'not available here',
+                '',
+            ]
+        elif interactive and not is_local:
             head = '─ shell mode (terminal)'
             candidates = [
                 f'not available in {workspace} · Backspace to exit',

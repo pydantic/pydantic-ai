@@ -16,10 +16,15 @@ from termflow.tui.layout import truncate
 from pydantic_ai_pax.config.input_bindings import KeyboardLabels
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.control_hints import ControlHints, scrolled_hint
+from pydantic_ai_pax.ui.prompt.code_pan import ELLIPSIS, CodeRow, CodeRun
 from pydantic_ai_pax.ui.prompt.prompt_selection import (
     LEFT,
+    MOTION,
     WHEEL_DOWN,
+    WHEEL_LEFT,
+    WHEEL_RIGHT,
     WHEEL_UP,
+    MouseReport,
     PaintedLink,
     Selection,
     cells_text,
@@ -64,6 +69,18 @@ _PAGE_DOWN = ControlHints(context='transcript').hint('page-down').keys
 TRANSCRIPT_KEYS = frozenset({*_PAGE_UP, *_PAGE_DOWN, 'mouse'})
 """Decoded keys that scroll the transcript or select painted text rather than act as widget input."""
 WHEEL_ROWS = 3
+WHEEL_COLUMNS = 4
+ARROW_COLUMNS = 8
+"""Cells one click on a code block's scrollbar arrow pans."""
+_PAN_STEPS = {
+    (WHEEL_LEFT, False): -WHEEL_COLUMNS,
+    (WHEEL_LEFT, True): -WHEEL_COLUMNS,
+    (WHEEL_UP, True): -WHEEL_COLUMNS,
+    (WHEEL_RIGHT, False): WHEEL_COLUMNS,
+    (WHEEL_RIGHT, True): WHEEL_COLUMNS,
+    (WHEEL_DOWN, True): WHEEL_COLUMNS,
+}
+"""Cells each wheel button, with or without Shift, pans the code under it."""
 
 
 def open_in_browser(url: str) -> None:
@@ -139,6 +156,10 @@ class PromptSurface(io.StringIO):
 
         Read when the frame paints, since output before the next paint can change the rows.
         """
+        self._code_rows: dict[int, CodeRow] = {}
+        """The panned code and scrollbars in the frame, by row, for a selection or a pan."""
+        self._thumb: tuple[CodeRun, int] | None = None
+        """The scrollbar whose thumb the left button holds, and where in the thumb it was pressed."""
         self._hint_on_transcript = False
         """Whether the scroll hint covers the last transcript row, as when no editor rule is pinned."""
         self._select_pinned = False
@@ -157,6 +178,7 @@ class PromptSurface(io.StringIO):
         """Repaint every cell next frame."""
         with self._lock:
             self._previous = None
+            self._thumb = None
             self.selection.clear()
 
     @contextmanager
@@ -273,7 +295,7 @@ class PromptSurface(io.StringIO):
         self._paint_soon()
 
     def transcript_key(self, key: str, data: str = '') -> str | None:
-        """Page, wheel, select, or click a URL for one of `TRANSCRIPT_KEYS`; return the text a selection copied.
+        """Page, wheel, pan code, select, or click a URL for one of `TRANSCRIPT_KEYS`; return the text a selection copied.
 
         Reporting the wheel stops most terminals from selecting text themselves, so a left-button
         drag, double-click, or triple-click highlights cells here and its release copies them to the
@@ -285,10 +307,7 @@ class PromptSurface(io.StringIO):
             self.scroll(self.page if key in _PAGE_UP else -self.page)
             return None
         report = mouse_report(data)
-        if report is None:
-            return None
-        if report.button in (WHEEL_UP, WHEEL_DOWN):
-            self.scroll(WHEEL_ROWS if report.button == WHEEL_UP else -WHEEL_ROWS)
+        if report is None or self._wheel(report):
             return None
         with self._lock:
             clicked = report.released and report.button == LEFT and self.selection.held and self.selection.head is None
@@ -297,6 +316,7 @@ class PromptSurface(io.StringIO):
                     self._frame,
                     rows=self._frame.height if self._select_pinned else self._transcript_rows,
                     joins=self._selection_joins(),
+                    code=self._code_rows,
                 )
                 if text.strip():
                     copy_text(text, output=self.output)
@@ -307,6 +327,62 @@ class PromptSurface(io.StringIO):
                 self._dirty = True
         self._paint_soon()
         return None
+
+    def _wheel(self, report: MouseReport) -> bool:
+        """Scroll the transcript or pan code for `report`; `False` for one that does neither, such as a drag over text."""
+        with self._lock:
+            panned = self._hold_thumb(report) or self._pan(report)
+        if panned:
+            self._paint_soon()
+        elif report.button in (WHEEL_UP, WHEEL_DOWN):
+            self.scroll(WHEEL_ROWS if report.button == WHEEL_UP else -WHEEL_ROWS)
+        else:
+            return False
+        return True
+
+    def _hold_thumb(self, report: MouseReport) -> bool:
+        """Drag the scrollbar thumb the left button holds, or let go of it; `False` when `report` is not about it."""
+        if self._thumb is None or report.button not in (LEFT, LEFT | MOTION):
+            return False
+        run, grab = self._thumb
+        if report.button == LEFT | MOTION:
+            run.drag_to(report.cell[1] - grab)
+            self._dirty = True
+            return True
+        self._thumb = None
+        # A press here means the release was lost, so it starts over.
+        return report.released
+
+    def _pan(self, report: MouseReport) -> bool:
+        """Pan the code block under `report`; `False` for a report that pans nothing.
+
+        A sideways wheel, or Shift with a vertical one, pans over the code or its scrollbar, and the left
+        button on the scrollbar pans as `_press_bar` says.
+        """
+        row, column = report.cell
+        code = self._code_rows.get(row) if row < self._transcript_rows - self._hint_on_transcript else None
+        step = _PAN_STEPS.get((report.button, report.shift), 0)
+        if code is None:
+            return report.button in (WHEEL_LEFT, WHEEL_RIGHT)  # A sideways wheel moves nothing else.
+        if code.line is None and report.button == LEFT and not report.released:
+            self._press_bar(code.run, column)
+        elif step:
+            code.run.scroll_to(code.run.offset + step)
+        else:
+            return False
+        self.selection.clear()
+        self._dirty = True
+        return True
+
+    def _press_bar(self, run: CodeRun, column: int) -> None:
+        """Step on an arrow; elsewhere hold the thumb, moving it under the pointer first."""
+        if direction := run.arrow(column):
+            run.scroll_to(run.offset + direction * ARROW_COLUMNS)
+            return
+        if column not in run.thumb:
+            run.drag_to(column - len(run.thumb) // 2)
+        # At an end of the track the thumb can stop short of the pointer.
+        self._thumb = (run, max(0, min(column - run.thumb.start, len(run.thumb) - 1)))
 
     def selected_spans(self) -> list[SelectedSpan]:
         """For each assistant text part under the selection, the part and the selected range of its source.
@@ -321,6 +397,7 @@ class PromptSurface(io.StringIO):
             span = self.selection.span(self._frame, rows=self._transcript_rows, joins=joins)
             if not span:
                 return []
+            whole = self.selection.whole(span)
             span = widen(self._frame, span, rows=self._transcript_rows, joins=joins, within=in_word)
             shown = self.view.shown[: self._transcript_rows]
             frame_rows: dict[int, list[int]] = {}
@@ -338,7 +415,9 @@ class PromptSurface(io.StringIO):
                 )
                 found = source_span(
                     part.content,
-                    selected=cells_text(self._frame, range(start, stop), joins=joins),
+                    selected=cells_text(
+                        self._frame, range(start, stop), joins=joins, code=self._code_rows, whole=whole
+                    ),
                     preceding=preceding,
                 )
                 if found is not None:
@@ -352,10 +431,14 @@ class PromptSurface(io.StringIO):
         above = self.transcript.rows(item, width=self.view.width)[:row]
         wraps = self.transcript.continued(item, width=self.view.width)
         decoder = TranscriptDecoder()
-        preceding = [decoder.decode_line(text).plain for text in above]
+        preceding: list[str] = []
+        for index, text in enumerate(above):
+            code = self.transcript.code_row(item, index, width=self.view.width)
+            line = decoder.decode_line(text) if code is None or code.line is None else code.line.text
+            preceding.append(line.plain)
         flags = list(wraps[: len(above)])
         if through.stop > through.start:
-            preceding.append(cells_text(frame, through, joins=joins))
+            preceding.append(cells_text(frame, through, joins=joins, code=self._code_rows, whole=through))
             flags.append(wraps[len(above)] if len(above) < len(wraps) else False)
         return flow_rows(preceding, flags)
 
@@ -365,9 +448,11 @@ class PromptSurface(io.StringIO):
 
     def _url_at(self, cell: tuple[int, int]) -> str | None:
         assert self._frame is not None
-        return link_at(self._links, cell) or url_at(
-            self._frame, cell, rows=self._transcript_rows - self._hint_on_transcript, joins=self._joins
-        )
+        if (link := link_at(self._links, cell)) is not None:
+            return link
+        url = url_at(self._frame, cell, rows=self._transcript_rows - self._hint_on_transcript, joins=self._joins)
+        # A code line's edge can cut a URL, leaving an incomplete address.
+        return None if url is not None and ELLIPSIS in url and cell[0] in self._code_rows else url
 
     def _paint_soon(self) -> None:
         """Paint once the event loop finishes the current callback, or now outside one.
@@ -449,9 +534,10 @@ class PromptSurface(io.StringIO):
     def _paint_inner(self, *, modes: bool = False) -> None:
         width, height = self._geometry()
         moved = self._inline_moved(width=width, height=height)
+        self.transcript.pan_code = self.full_screen or moved
         if not self.full_screen and not moved and self._paint_compact(modes=modes, width=width, height=height):
             return
-        self.full_screen = True
+        self.full_screen = self.transcript.pan_code = True
         parts: list[str] = []
         if not self._screen:
             if self._modes:
@@ -478,9 +564,13 @@ class PromptSurface(io.StringIO):
         self._hint_on_transcript = self.view.anchor is not None and _show_scrolled_hint(
             frame, top=bottom, keyboard=self.keyboard_labels()
         )
-        self._joins, self._transcript_rows = self.view.joins(), bottom
+        self._joins, self._transcript_rows, self._code_rows = self.view.joins(), bottom, self.view.code_rows
         self.selection.highlight(
-            frame, rows=height if self._select_pinned else bottom, joins=self._selection_joins(), previous=self._frame
+            frame,
+            rows=height if self._select_pinned else bottom,
+            joins=self._selection_joins(),
+            previous=self._frame,
+            code=self._code_rows,
         )
         parts.append(render_diff(self._previous, frame))
         self._previous = self._frame = frame
@@ -495,8 +585,7 @@ class PromptSurface(io.StringIO):
     def _paint_compact(self, *, modes: bool, width: int, height: int) -> bool:
         """Paint the inline panel, or print a released one, unless it has to move to the alternate screen."""
         if not self._rows:
-            self._print_released(width=width, height=height)
-            return True
+            return self._print_released(width=width, height=height)
         pinned = _fit(self._rows, height)
         if (shown := self._unprinted(width=width, limit=height - len(pinned))) is None:
             return False
@@ -536,17 +625,20 @@ class PromptSurface(io.StringIO):
         self._painted_at = self.clock()
         self._painted_as = (width, height, theme.name())
 
-    def _print_released(self, *, width: int, height: int) -> None:
+    def _print_released(self, *, width: int, height: int) -> bool:
         """Print the completed transcript into scrollback while nothing is pinned, and paint only an unfinished line.
 
         A command run meanwhile may write to the terminal itself, so no more rows stay than that line,
         which a later erase would count; a progress line such as a `!` command's dots still shows.
         """
+        tail = self.transcript.rows(self.transcript.end, width=width) if self._partial else ()
+        if len(tail) >= height:
+            # A repaint cannot erase rows that scrolled off, and tmux saves a screen erased from its top row to history.
+            return False
         parts = [erase + INLINE_OFF] if (erase := self._erase_inline()) else []
         if printed := self.transcript.printed(width=width):
             parts.append(printed.replace('\n', '\r\n') if self.output.isatty() else printed)
-        if self._partial:
-            tail = self.transcript.rows(self.transcript.end, width=width)
+        if tail:
             parts.append('\x1b[?2026h' + INLINE_ON + '\r\n'.join(f'{row}\x1b[0m' for row in tail) + '\x1b[?2026l')
             self._inline_rows = len(tail)
         if parts:
@@ -555,6 +647,7 @@ class PromptSurface(io.StringIO):
         self._dirty = False
         self._painted_at = self.clock()
         self._painted_as = (width, height, theme.name())
+        return True
 
     def _erase_inline(self) -> str:
         """Return to the inline panel's first row and clear it and everything below, the whole screen after `clear`, or nothing."""

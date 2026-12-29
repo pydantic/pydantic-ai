@@ -10,6 +10,7 @@ from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, Unexpe
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._handler import TRIGGER_FIELDS, reject_trigger_fields, traced_compaction
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 _BACKGROUND_REMOVED = (
     '`FallbackCompaction` no longer takes `background_start`: background compaction was removed. Compact between '
@@ -23,7 +24,7 @@ _BACKGROUND_REMOVED = (
     unset={**dict.fromkeys(('background_start', *TRIGGER_FIELDS)), 'fallback_context_window': DEFAULT_CONTEXT_WINDOW},
 )
 @dataclass
-class FallbackCompaction(AbstractCapability[AgentDepsT]):
+class FallbackCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Try compaction strategies in order: the first one that compacts wins, and one that raises falls back.
 
     When compaction is requested, each strategy's `compact_history` is asked in turn. One that returns

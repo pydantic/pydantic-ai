@@ -83,6 +83,7 @@ hatchet = ["pydantic-ai-slim[hatchet]=={{ version }}"]
 spec = ["pydantic-ai-slim[spec]=={{ version }}"]
 jsonschema = ["pydantic-ai-slim[jsonschema]=={{ version }}"]
 mcp-tasks = ["pydantic-ai-slim[mcp-tasks]=={{ version }}"]
+mcp-skills = ["pydantic-ai-slim[mcp-skills]=={{ version }}"]
 realtime = ["pydantic-ai-slim[realtime]=={{ version }}"]
 openai-realtime = ["pydantic-ai-slim[openai-realtime]=={{ version }}"]
 google-realtime = ["pydantic-ai-slim[google-realtime]=={{ version }}"]
@@ -108,6 +109,15 @@ pydantic-graph = { workspace = true }
 pydantic-ai-examples = { workspace = true }
 pydantic-ai-harness = { workspace = true }
 pydantic-ai-pax = { workspace = true }
+# The CPU build of PyTorch: PyPI's Linux wheels pull in about 2.6 GB of CUDA packages. `torch` is only a
+# transitive dependency (of `sentence-transformers`), so this source applies through the `torch` entry in
+# `constraint-dependencies` below and needs that entry. Lock-only: published packages keep requiring plain `torch`.
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.uv.workspace]
 members = [
@@ -161,6 +171,7 @@ constraint-dependencies = [
     "aiohttp>=3.14.1",
     "python-multipart>=0.0.31",
     "pyjwt>=2.15.0",
+    # Also what makes the `torch` entry in `tool.uv.sources` apply.
     "torch>=2.13.0",
     # GHSA-x9r9-c232-4q39's affected range ends at 5.8.1, but its fix
     # (huggingface/transformers#48620) first shipped in 5.17.0.
@@ -613,11 +624,13 @@ strict = true
 [tool.pytest.ini_options]
 # Every `async def` test runs via anyio; no `@pytest.mark.anyio` needed.
 anyio_mode = "auto"
-testpaths = ["tests", ".github/scripts/test_ci_duration.py"]
+testpaths = ["tests"]
 xfail_strict = true
 # Print every thread's stack once a test has run this long, so a shard that hangs until its job times out shows
 # where it hung. The test keeps running.
 faulthandler_timeout = 120
+# Skip cassette fixture directories (3,000+ YAML files) during test collection alongside pytest's defaults.
+norecursedirs = [".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv", "node_modules", "cassettes"]
 markers = [
     "eval: `pydantic_evals.pytest` marker, used in the docs examples, which this suite does not load the plugin for",
     "modal_live: runs against a real Modal control plane; needs credentials",

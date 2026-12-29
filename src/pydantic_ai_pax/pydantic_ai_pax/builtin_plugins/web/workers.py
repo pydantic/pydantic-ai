@@ -18,6 +18,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     history_items,
 )
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
+from pydantic_ai_pax.ui.rendering.tool_output import escape_unprintable
 
 
 def task_entry(task: TaskInfo) -> TaskEntry:
@@ -35,7 +36,7 @@ def task_entry(task: TaskInfo) -> TaskEntry:
         background=task.background,
         backgroundable=task.backgroundable,
         resumable=task.resumable,
-        activity=task.activity,
+        activity=escape_unprintable(task.activity),
         usage=Usage(
             input_tokens=task.usage.input_tokens, output_tokens=task.usage.output_tokens, requests=task.usage.requests
         ),

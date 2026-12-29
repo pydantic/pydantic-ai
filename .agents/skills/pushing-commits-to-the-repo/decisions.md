@@ -46,7 +46,7 @@ Stage 2 lists, Stage 2 wins.
   PR's scope or a follow-up's, two PRs from one author on one issue.
 - A call the repo's stated philosophy leaves ambiguous, including a bot's debatable reasoning. Give
   the bot's claim and your evidence.
-- Provisioning a PR agent cannot do itself, such as credentials or a live recording. Park only the
+- Provisioning you cannot do yourself, such as credentials or a live recording. Park only the
   blocked step.
 - Wording of instruction text (docs, tracked skills, `AGENTS.md`): get the maintainer's sign-off
   before the PR opens.
@@ -55,7 +55,7 @@ Stage 2 lists, Stage 2 wins.
 
 ## Scope: fold, split or stop
 
-These rules bound what joins a PR after it opens. PR size is not the measure: a PR grows only along
+These rules bound what joins a PR after it opens and, under the bundle step in [bundle.md](bundle.md), before its first push. PR size is not the measure: a PR grows only along
 its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-commits-to-the-repo`
 → "After you push — the loop" instead.
 
@@ -90,7 +90,9 @@ its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-co
   Fix the first regression any review finds: the pre-push review, a bot, or a human. The second time
   any review finds one, stop fixing and bring the PR to the maintainer with what it now changes
   against its issue, the regressions, and three options: narrow it to the reported case, split it,
-  or close it. Two rounds of regressions mean the approach is wrong.
+  or close it. When the maintainer picks close, keep the issue open, post the regressions on it as
+  the constraints a new approach must meet, and add `parked:needs-new-approach`. Two rounds of
+  regressions mean the approach is wrong.
 - Documented non-fix. When the maintainer decides a reproduced defect is not worth fixing, land the
   reason in the repo: a docstring or comment at the decision point, and a test that pins the current
   behavior and states the reason. Close the issue through that PR. An issue comment alone does not
@@ -98,6 +100,37 @@ its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-co
 - `TestModel` generated values follow `pydantic_ai_slim/pydantic_ai/models/AGENTS.md` →
   "`TestModel`", which overrides the value floor, the fold conditions and the stop rule above. Fold
   such a gap at Stage 1.
+
+### Before the first push: bundle related small items
+
+Add a candidate only when every condition below holds:
+
+- You can finish it before the first push.
+- For a runtime item, you can state the shared root cause in one sentence.
+- For a runtime item, it meets the value floor and the fold conditions in this section.
+- For an issue you did not already own, it has an obvious fix or maintainer guidance on the acceptable solution.
+- The PR stays within `size: M`, 10 changed files and 5 items.
+
+Set `base` to the merge base of HEAD and the fetched target branch: `base=$(git merge-base <target> HEAD)`.
+Check the size with `git diff --no-renames --numstat "$base" | jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {filename: .[2], additions: (.[0] | tonumber? // 0), deletions: (.[1] | tonumber? // 0)})' | bash .github/scripts/pr_size.sh "$base"`.
+Claim each added issue as your setup requires.
+Assign yourself to each added issue that has no assignee.
+Write a failing regression test for each runtime item before its fix.
+Move the commits of an added PR onto this branch.
+Close that PR with a link to this PR once this PR opens, when your manager, or the maintainer when you have none, decides to close it.
+Never hold a ready PR to wait for an item.
+Never add another author's open PR.
+
+Title the PR with one imperative sentence that names the shared topic or root cause.
+A PR in a cluster also keeps the `[<name>] ` prefix from [PR clusters](open-the-pr.md#pr-clusters).
+Write one `Closes #<issue>` line per issue.
+Give each item one short paragraph in the opening explanation.
+
+Split an item into its own PR when it holds the PR more than 24 hours past the other items.
+Split an item into its own PR when "Group new work by topic" calls for it.
+Split an item into its own PR when a review finds a regression in it.
+Fix that regression in the split PR.
+When you split an item, remove its commits and its `Closes #` line from this PR, then reopen its original PR or open a new one for it.
 
 ## Build only what will open
 

@@ -1043,6 +1043,18 @@ def test_check_installed_says_how_to_install_the_claude_agent_sdk(monkeypatch: p
         model_catalog.check_installed('claude-agent:claude-opus-5-5')
 
 
+@pytest.mark.parametrize(('tool', 'pip'), [(False, True), (True, False)], ids=['pip', 'uv-tool'])
+def test_sdk_hint_offers_pip_only_outside_a_uv_tool_install(
+    monkeypatch: pytest.MonkeyPatch, tool: bool, pip: bool
+) -> None:
+    """A `uv tool` environment has no `pip`, and a `pip` on `PATH` installs into another Python."""
+    from pydantic_ai_pax.cli import self_update
+
+    monkeypatch.setattr(self_update, 'running', lambda: self_update.Installed(version='1.0.0', tool=tool))
+    assert claude_code.sdk_hint().startswith('Run /login claude-agent to install it')
+    assert ('pip install' in claude_code.sdk_hint()) is pip
+
+
 def test_check_installed_refuses_an_sdk_sign_in_would_replace(monkeypatch: pytest.MonkeyPatch) -> None:
     from pydantic_ai_pax.models import model_catalog
 

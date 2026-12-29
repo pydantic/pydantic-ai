@@ -256,7 +256,7 @@ def _huggingface_chunk(chunk: Chunk) -> ChatCompletionStreamOutput:
 
 def _huggingface_model(chunks: Sequence[Chunk]) -> Model:
     client = MockHuggingFace.create_stream_mock([_huggingface_chunk(chunk) for chunk in chunks])
-    return HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=client, api_key='x'))
+    return HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=client))
 
 
 ModelFactory = Callable[[Sequence[Chunk]], Model]

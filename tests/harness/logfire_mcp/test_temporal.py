@@ -35,7 +35,11 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from .._mcp_server import MCPServer
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), ignore_source_reads_left_open]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-logfire-mcp'),
+    ignore_source_reads_left_open,
+]
 
 TEMPORAL_PORT = 7246  # avoid conflict with the code_mode and spend suites
 TASK_QUEUE = 'pydantic-ai-harness-logfire-mcp-queue'

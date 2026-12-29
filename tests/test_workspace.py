@@ -761,6 +761,54 @@ async def test_shell_symlink_write_is_atomic_and_preserves_target_mode(tmp_path:
 
 
 @posix_only
+@pytest.mark.parametrize(
+    ('size', 'lose_after', 'keep'),
+    [
+        pytest.param(150 * 1024, 1, None, id='first-chunk-removed'),
+        pytest.param(150 * 1024, 3, None, id='several-chunks-removed'),
+        pytest.param(150 * 1024, 4, 0, id='emptied'),
+        # A multiple of 4 characters, so what is left is valid base64.
+        pytest.param(40 * 1024, 1, 1024, id='only-chunk-cut'),
+    ],
+)
+async def test_shell_write_refuses_a_staged_file_that_lost_data(
+    tmp_path: Path, size: int, lose_after: int, keep: int | None
+) -> None:
+    """A machine that restarts between two commands can lose what the earlier ones staged."""
+
+    class LosingBackend(RunOnlyWorkspaceBackend):
+        chunks = 0
+
+        async def run(
+            self,
+            command: str | Sequence[str],
+            *,
+            shell: bool = False,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            result = await super().run(command, shell=shell, env=env, timeout=timeout)
+            if isinstance(command, str) and "printf '%s'" in command:
+                self.chunks += 1
+                if self.chunks == lose_after:
+                    (staged,) = [path async for path in anyio.Path(tmp_path).glob('.pydantic-ai-*')]
+                    if keep is None:
+                        await staged.unlink()
+                    else:
+                        await anyio.to_thread.run_sync(os.truncate, staged, keep)
+            return result
+
+    target = tmp_path / 'data.bin'
+    target.write_bytes(b'original')
+    backend = LosingBackend(LocalWorkspaceBackend(tmp_path))
+    with pytest.raises(WorkspaceError, match='lost part of the data'):
+        await Workspace(backend).write_bytes('data.bin', os.urandom(size))
+    assert backend.chunks >= lose_after
+    assert target.read_bytes() == b'original'
+    assert [path.name for path in tmp_path.iterdir()] == ['data.bin']
+
+
+@posix_only
 @pytest.mark.parametrize('cleanup_fails', [False, True])
 async def test_shell_write_preserves_the_original_error_when_cleanup_fails(tmp_path: Path, cleanup_fails: bool) -> None:
     cleanup_attempted = False

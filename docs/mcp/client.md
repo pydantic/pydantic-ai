@@ -449,9 +449,13 @@ The instructions are read each time the toolset connects, which by default is on
 
 A toolset for a server URL that you don't give an `id` takes the URL's hostname as its `id`, as in `toolset:localhost`, with `-` in place of the `:`s of an IPv6 address. Only an `id` you choose is stamped as the `toolset_id` of the server's tool definitions, and [durable execution](../durable_execution/overview.md) doesn't accept a derived one: name the toolset with `id=` there. If two toolsets would take the same hostname, as for two servers on one host, neither keeps it for its instructions, which then rewrite the prefix as plain text, with a warning suggesting a distinct `id=` for each. A stdio or in-process server without an `id` has nothing to key its instructions by either, so pass `id=` to append them.
 
+## Server skills
+
+A server can publish [skills](https://modelcontextprotocol.io/extensions/skills/overview) next to its tools. The [`MCP`](../capabilities/mcp.md#server-skills) capability offers them to the model with `include_skills=True`, each as a deferred capability the model loads.
+
 ## Tool metadata
 
-MCP tools can include metadata that provides additional information about the tool's characteristics, which can be useful when [filtering tools][pydantic_ai.toolsets.FilteredToolset]. The `meta` and `annotations` fields can be found on the `metadata` dict on the [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] object that's passed to filter functions, and the tool's output schema (if any) is available as the `return_schema` field.
+MCP tools can include metadata that provides additional information about the tool's characteristics, which can be useful when [filtering tools][pydantic_ai.toolsets.FilteredToolset]. The `meta` and `annotations` fields can be found on the `metadata` dict on the [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] object that's passed to filter functions, and the tool's output schema (if any) is available as the `return_schema` field. When a server wraps a value such as a string or list in a `{"result": ...}` object, `return_schema` describes the value inside it, which is what a call to the tool returns. The schema keeps the wrapper when the object may carry other keys (a schema without `additionalProperties` counts as allowing none), or a `$ref` points into it.
 
 [`MCPToolset`][pydantic_ai.mcp.MCPToolset] additionally exposes a `task: bool` flag indicating whether the toolset will use [task-augmented execution](#background-tasks) for the tool. For tools where task support is optional, this reflects the `prefer_tasks` setting.
 
@@ -978,7 +982,7 @@ from typing import Any
 
 from fastmcp.client.elicitation import ElicitResult
 from fastmcp.client.transports import StdioTransport
-from mcp.types import ElicitRequestFormParams, ElicitRequestParams
+from mcp.types import ElicitRequestParams, ElicitRequestURLParams
 
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
@@ -993,8 +997,15 @@ async def handle_elicitation(
     """Handle elicitation requests from MCP server."""
     print(f'\n{message}')
 
+    if isinstance(params, ElicitRequestURLParams):
+        # Show the full URL and get consent. Accepting means the user agreed to open it.
+        print(params.url)
+        if input('Will you open this URL? (y/n): ').lower() == 'y':
+            return ElicitResult(action='accept')
+        return ElicitResult(action='decline')
+
     # On FastMCP 3 (MCP SDK v1), this field is `params.requestedSchema`.
-    if not isinstance(params, ElicitRequestFormParams) or not params.requested_schema:
+    if not params.requested_schema:
         response = input('Response: ')
         return ElicitResult(action='accept', content={'response': response})
 

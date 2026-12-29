@@ -160,7 +160,7 @@ with try_import() as anthropic_available:
     )
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from .models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as openai_available:
     from openai.types.responses import (

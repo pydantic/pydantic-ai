@@ -5,9 +5,11 @@ They test the capture tooling rather than model behavior, so no recording applie
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import importlib.util
 import json
+import logging
 import os
 import random
 import re
@@ -943,9 +945,9 @@ def test_tool_hooks():
         return n
 
     agent.run_sync('add')
-    # Outside a run, the call on `Rewrites` itself is the outermost.
-    call = ToolCallPart('add', tool_call_id='direct')
-    asyncio.run(Rewrites().before_tool_execute(None, call=call, tool_def=None, args={{'n': 0}}))
+    # Outside a run, the call on `Rewrites` itself is the outermost. `asyncio.run()` would orphan `run_sync`'s loop.
+    hook, call = Rewrites().before_tool_execute, ToolCallPart('add', tool_call_id='direct')
+    asyncio.get_event_loop().run_until_complete(hook(None, call=call, tool_def=None, args={{'n': 0}}))
 
 
 def call_once(tool_name):
@@ -1501,9 +1503,21 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunCaptur
             pytester.makepyfile(test_run_results=RUN_RESULTS.format(text=text))
         else:
             pytester.makepyfile(test_streams=STREAMS.format(text=text), test_requests=REQUESTS.format(text=text))
-        return pytester.runpytest_inprocess(
+
+        def open_event_loops() -> weakref.WeakSet[asyncio.AbstractEventLoop]:
+            return weakref.WeakSet(
+                loop
+                for loop in gc.get_objects()
+                if isinstance(loop, asyncio.AbstractEventLoop) and not loop.is_closed()
+            )
+
+        loops_before = open_event_loops()
+        result = pytester.runpytest_inprocess(
             '-p', 'no:cacheprovider', '-p', 'tests.refactor_capture', f'{CAPTURE_OPTION}={capture_dir}', *args
         )
+        left_open = [loop for loop in open_event_loops() if loop not in loops_before]
+        assert not left_open, f'the inner session left event loops open: {left_open}'
+        return result
 
     return run
 
@@ -3396,14 +3410,21 @@ def test_capture_records_only_the_tool_metadata_json_can_write(run: RunCapture, 
 
 
 @pytest.fixture(scope='module')
-def prefect_imported() -> None:
-    """Import the Prefect integration before `pytester` snapshots `sys.modules`, so its teardown keeps the Prefect modules.
+def durable_engines_imported() -> None:
+    """Import the Prefect and DBOS integrations before `pytester` snapshots `sys.modules`, so its teardown
+    keeps their modules.
 
     Prefect registers metrics in `prometheus_client`'s process-wide registry when it is imported. That registry
     outlives the teardown whenever `prometheus_client` was imported before the snapshot, as collecting another test
     module can do, so importing Prefect again in the same process would raise `Duplicated timeseries`.
+
+    DBOS imports `sqlalchemy.orm`, which registers types in `sqlalchemy.inspection`. If only `sqlalchemy` was imported
+    before the snapshot, the teardown drops `sqlalchemy.orm` but keeps that registry, so importing DBOS again would
+    raise `Type <class 'object'> is already registered`. Importing only `dbos` here isn't enough: its registry would
+    outlive the teardown and refuse the integration's `DBOSAgent` the second time.
     """
     importlib.import_module('pydantic_ai.durable_exec.prefect')
+    importlib.import_module('pydantic_ai.durable_exec.dbos')
 
 
 @pytest.mark.skipif(
@@ -3412,9 +3433,9 @@ def prefect_imported() -> None:
 )
 # `DBOS` is one instance per process, which the DBOS test modules launch once per module on their worker.
 @pytest.mark.xdist_group(name='dbos')
-@pytest.mark.usefixtures('prefect_imported')
+@pytest.mark.usefixtures('durable_engines_imported')
 def test_capture_records_durable_names_workflows_and_cache_keys(
-    run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ):
     """Each name `pydantic_ai.durable_exec` registers, each Temporal workflow run's commands and DBOS workflow's
     operations, and each `compute_key` call on a Prefect cache policy.
@@ -3434,6 +3455,12 @@ def test_capture_records_durable_names_workflows_and_cache_keys(
     Compared with a capture of the Temporal and cache key tests carrying other text, the summary counts each durable
     kind and its targets, and lists the tests whose durable records changed.
     """
+    # `DBOS()` adds a console handler to the process-wide `dbos` logger when it has none. Added in an inner session, it
+    # holds that session's captured stderr, which is closed when the session ends, and the next `DBOS()` in this process
+    # would raise flushing it. So the inner sessions add to a copy of the handlers, which the teardown drops.
+    dbos_logger = logging.getLogger('dbos')
+    monkeypatch.setattr(dbos_logger, 'handlers', dbos_logger.handlers.copy())
+
     run(tmp_path, durable=True).assert_outcomes(passed=4)
 
     records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]

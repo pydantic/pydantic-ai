@@ -30,6 +30,35 @@ def absolute_program(
     return None
 
 
+def shadowing_program(
+    name: str, *, environ: Mapping[str, str] = os.environ, windows: bool = os.name == 'nt'
+) -> str | None:
+    """The executable a `PATH` entry the working directory controls would run for `name` first, else `None`.
+
+    POSIX `execvp` searches every `PATH` entry in order, so the first entry holding `name` is what the OS runs. When
+    that entry is relative or empty, such as `.`, or absolute but inside the working directory (compared as
+    canonical paths, as the harness bubblewrap launcher compares them), a file planted there would run instead of an
+    installed program. This returns it, so a caller that starts `name` by bare name can refuse instead. On Windows a
+    bare name is found in the working directory first, which `working_directory_program` already refuses, so this
+    returns `None` there.
+    """
+    if windows:
+        return None
+    working_dir = os.path.realpath(os.curdir)
+    for directory in environ.get('PATH', '').split(os.pathsep):
+        candidate = os.path.join(directory or os.curdir, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate if _working_directory_controls(directory, working_dir) else None
+    return None
+
+
+def _working_directory_controls(directory: str, working_dir: str) -> bool:
+    """Whether the `PATH` entry `directory` is relative or empty, or inside the canonical `working_dir`."""
+    if not os.path.isabs(directory):
+        return True
+    return os.path.commonpath([os.path.realpath(directory), working_dir]) == working_dir
+
+
 def taskkill_path() -> str:
     """Resolve `taskkill.exe` in the system directory, never through the working directory."""
     return ntpath.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'taskkill.exe')
