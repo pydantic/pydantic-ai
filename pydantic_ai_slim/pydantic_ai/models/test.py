@@ -1117,10 +1117,12 @@ class _JsonSchemaTestData:
         if minimum is not None and maximum is not None:
             if minimum == maximum:
                 return minimum
+            if (multiple := self._seeded_multiple(schema, minimum, maximum)) is not None:
+                return multiple
             span = maximum - minimum
-            # Only a schema without any exclusive key, even an ignored one, reaches its maximum. Letting exclusive
-            # ranges reach it too would change the values existing snapshots pin for them.
-            if 'exclusiveMinimum' not in schema and 'exclusiveMaximum' not in schema and span > 0:
+            # Both bounds are values the schema allows, so count the maximum too. A span below zero means no integer
+            # satisfies the bounds.
+            if span > 0:
                 span += 1
             return minimum + self.seed % span
         elif minimum is not None:
@@ -1128,6 +1130,20 @@ class _JsonSchemaTestData:
         elif maximum is not None:
             return maximum - self.seed
         return self.seed
+
+    def _seeded_multiple(self, schema: dict[str, Any], minimum: int, maximum: int) -> int | None:
+        """The seed's pick among the schema's `multipleOf` multiples in a range, or `None` when it has none.
+
+        Rounding each value of the range to a multiple afterwards gives neighbouring seeds the same one, which a
+        unique array can't use.
+        """
+        step = self._finite_bound(schema, 'multipleOf')
+        if step is None or step <= 0:
+            return None
+        # The integer multiples of a fractional step p/q in lowest terms are the multiples of p.
+        unit = step if isinstance(step, int) else Fraction(step).numerator
+        first, last = -(-minimum // unit), maximum // unit
+        return (first + self.seed % (last - first + 1)) * unit if first <= last else None
 
     def _number_gen(self, schema: dict[str, Any]) -> float:
         """Generate a float from a JSON Schema number."""

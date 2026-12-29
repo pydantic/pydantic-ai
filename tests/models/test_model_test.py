@@ -32,6 +32,7 @@ from pydantic import (
     ValidationError,
     create_model,
 )
+from pydantic.fields import FieldInfo
 from typing_extensions import TypeForm
 
 from pydantic_ai import (
@@ -1045,6 +1046,62 @@ def test_int_uses_strictest_bounds():
     )
 
 
+@pytest.mark.parametrize('seed', range(3))
+def test_int_two_value_exclusive_set_output(seed: int) -> None:
+    """A unique array needing both values of an exclusive integer range validates, as its inclusive form does."""
+
+    class Slots(BaseModel):
+        slots: Annotated[set[Annotated[int, Field(gt=0, lt=3)]], Field(min_length=2)]
+
+    result = Agent(TestModel(seed=seed), output_type=Slots).run_sync('Give both slots')
+
+    assert result.output.slots == {1, 2}
+
+
+@pytest.mark.parametrize('seed', range(3))
+def test_int_three_value_exclusive_set_output(seed: int) -> None:
+    class Slots(BaseModel):
+        slots: Annotated[set[Annotated[int, Field(gt=0, lt=4)]], Field(min_length=3)]
+
+    result = Agent(TestModel(seed=seed), output_type=Slots).run_sync('Give every slot')
+
+    assert result.output.slots == {1, 2, 3}
+
+
+@pytest.mark.parametrize(
+    'bounds,expected',
+    [
+        pytest.param(Field(gt=-7, lt=-1, multiple_of=2), {-6, -4, -2}, id='exclusive'),
+        pytest.param(Field(ge=1, le=6, multiple_of=2), {2, 4, 6}, id='inclusive'),
+    ],
+)
+def test_int_multiple_of_unique_set_output(bounds: FieldInfo, expected: set[int]) -> None:
+    """A unique array needing every multiple in an integer range gets each of them once, at any seed."""
+
+    class Slots(BaseModel):
+        slots: Annotated[set[Annotated[int, bounds]], Field(min_length=3)]
+
+    for seed in range(4):
+        result = Agent(TestModel(seed=seed), output_type=Slots).run_sync('Give every multiple')
+        assert result.output.slots == expected
+
+
+@pytest.mark.parametrize(
+    'bounds,expected',
+    [
+        pytest.param({'exclusiveMinimum': 0, 'exclusiveMaximum': 1}, snapshot([1, 1, 1]), id='empty'),
+        pytest.param({'exclusiveMinimum': 5, 'exclusiveMaximum': 2}, snapshot([6, 2, 3]), id='contradictory'),
+        pytest.param({'minimum': 1, 'maximum': 3, 'multipleOf': 5}, snapshot([1, 2, 3]), id='no_multiple'),
+    ],
+)
+def test_int_unsatisfiable_range(bounds: dict[str, int], expected: list[int]) -> None:
+    """No integer satisfies these schemas, so no value is valid, but generating must not crash.
+
+    Calls the generator directly because argument validation would reject every value.
+    """
+    assert [_JsonSchemaTestData({'type': 'integer', **bounds}, seed=seed).generate() for seed in range(3)] == expected
+
+
 def test_narrow_exclusive_bounds_tool_args():
     """An agent tool with `Field(ge=0, lt=1)`-style parameters runs without errors."""
 
@@ -1615,6 +1672,13 @@ def test_int_hand_written_bounds_tool_args() -> None:
         'null_bound': {'type': 'integer', 'minimum': None, 'maximum': 3},
         'draft4_exclusive': {'type': 'integer', 'minimum': -5, 'maximum': 0, 'exclusiveMinimum': False},
         'huge': {'type': 'integer', 'minimum': 0, 'maximum': 10**400},
+        # Pydantic rejects a fractional `multipleOf` on an `int`. Its integer multiples here are those of 3.
+        'fractional_step': {
+            'type': 'array',
+            'uniqueItems': True,
+            'minItems': 3,
+            'items': {'type': 'integer', 'minimum': 1, 'maximum': 9, 'multipleOf': 1.5},
+        },
     }
     schema = {'type': 'object', 'properties': properties, 'required': list(properties)}
     tool = Tool.from_schema(
@@ -1633,6 +1697,7 @@ def test_int_hand_written_bounds_tool_args() -> None:
                 'null_bound': 3,
                 'draft4_exclusive': -5,
                 'huge': 0,
+                'fractional_step': [3, 6, 9],
             }
         ]
     )
@@ -1696,7 +1761,7 @@ def test_different_content_input(content: AudioUrl | VideoUrl | ImageUrl | Binar
 
 
 def test_int_inclusive_upper_bound_reachable():
-    """Plain inclusive integer ranges reach their ceiling, and the ranges here with an exclusive key don't."""
+    """Integer ranges reach their ceiling, whether their bounds are inclusive or exclusive."""
 
     class MyOutput(BaseModel):
         integer: Annotated[int, Field(ge=2, le=5)]
@@ -1717,7 +1782,7 @@ def test_int_inclusive_upper_bound_reachable():
             output.number,
         )
         for output in outputs
-    ] == snapshot([(2, 2, 2, 2, 2.0), (3, 3, 3, 3, 3.0), (4, 4, 4, 2, 4.0), (5, 5, 2, 3, 2.0)])
+    ] == snapshot([(2, 2, 2, 2, 2.0), (3, 3, 3, 3, 3.0), (4, 4, 4, 4, 4.0), (5, 5, 5, 2, 2.0)])
 
     def generated_values(minimum: float, maximum: float, seeds: list[int]) -> list[Any]:
         schema = {
