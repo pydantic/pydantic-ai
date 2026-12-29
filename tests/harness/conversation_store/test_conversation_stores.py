@@ -1196,6 +1196,10 @@ async def test_indexed_stores_are_garbage_collected(tmp_path: Path) -> None:
     assert await sqlite_source.search('gc_term', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
     sqlite_ref = weakref.ref(sqlite_store)
     del sqlite_source, sqlite_store
+    # `anyio` reuses the most recently idle worker thread (LIFO), so awaiting `gc.collect` on a worker
+    # guarantees that thread has cleared the previous call's `func`/`args` locals before collecting.
+    await anyio.to_thread.run_sync(gc.collect)
+    assert sqlite_ref() is None
 
     pool = SqlitePool()
     try:
@@ -1204,15 +1208,7 @@ async def test_indexed_stores_are_garbage_collected(tmp_path: Path) -> None:
         assert await pg_source.search('gc_term', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
         pg_ref = weakref.ref(pg_store)
         del pg_source, pg_store
-
-        # `anyio.WorkerThread.run` deletes its `func`/`args` locals right after waking the event loop,
-        # so wait briefly if the worker thread has not yet finished that cleanup on a busy runner.
-        gc.collect()
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while sqlite_ref() is not None or pg_ref() is not None:
-                await anyio.sleep(0.005)
-                gc.collect()
-        assert sqlite_ref() is None
+        await anyio.to_thread.run_sync(gc.collect)
         assert pg_ref() is None
     finally:
         pool.close()
