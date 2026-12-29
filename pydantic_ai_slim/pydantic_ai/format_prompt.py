@@ -101,14 +101,12 @@ class _ToXml:
     none_str: str
     include_field_info: Literal['once'] | bool
     # a map of Pydantic and dataclasses Field paths to their metadata:
-    # the `id()` of the class and the name that identify the field, and its info
-    _fields_info: dict[tuple[str, ...], tuple[tuple[int, str], FieldInfo | ComputedFieldInfo]] = field(
-        default_factory=dict[tuple[str, ...], tuple[tuple[int, str], FieldInfo | ComputedFieldInfo]]
+    # the class and the name that identify the field, and its info
+    _fields_info: dict[tuple[str, ...], tuple[tuple[type, str], FieldInfo | ComputedFieldInfo]] = field(
+        default_factory=dict[tuple[str, ...], tuple[tuple[type, str], FieldInfo | ComputedFieldInfo]]
     )
     # keep track of fields we have extracted attributes from
-    _included_fields: set[tuple[int, str]] = field(default_factory=set[tuple[int, str]])
-    # keeps classes alive while rendering, so that no `id()` is reused
-    _classes: list[type] = field(default_factory=list[type])
+    _included_fields: set[tuple[type, str]] = field(default_factory=set[tuple[type, str]])
     # keep track of class names for dataclasses and Pydantic models, that occur in lists
     _element_names: dict[tuple[str, ...], str] = field(default_factory=dict[tuple[str, ...], str])
     # flag for parsing dataclasses and Pydantic models once
@@ -239,24 +237,22 @@ class _ToXml:
 
     def _parse_dataclass(self, value: DataclassInstance, path: tuple[str, ...]) -> None:
         self._element_names[path] = value.__class__.__name__
-        self._classes.append(value.__class__)
         for dataclass_field in fields(value):
             new_path = (*path, dataclass_field.name)
             if self.include_field_info and dataclass_field.metadata:
                 attributes = {k: v for k, v in dataclass_field.metadata.items() if k in self._FIELD_ATTRIBUTES}
                 if attributes:
-                    field_id = (id(value.__class__), dataclass_field.name)
+                    field_id = (value.__class__, dataclass_field.name)
                     self._fields_info[new_path] = (field_id, FieldInfo(**attributes))
             self._parse_data_structures(getattr(value, dataclass_field.name), new_path)
 
     def _parse_model(self, value: BaseModel, path: tuple[str, ...]) -> None:
         self._element_names[path] = value.__class__.__name__
-        self._classes.append(value.__class__)
         for model_fields in (value.__class__.model_fields, value.__class__.model_computed_fields):
             for name, info in model_fields.items():
                 new_path = (*path, name)
                 if self.include_field_info and (isinstance(info, ComputedFieldInfo) or not info.exclude):
-                    self._fields_info[new_path] = ((id(value.__class__), name), info)
+                    self._fields_info[new_path] = ((value.__class__, name), info)
                 self._parse_data_structures(getattr(value, name), new_path)
 
     @classmethod

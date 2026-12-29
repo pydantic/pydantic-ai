@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import gc
 from dataclasses import dataclass, field, make_dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -806,14 +805,13 @@ def test_element_names_of_keys_containing_dots():
 
 
 def test_field_info_of_classes_created_while_rendering():
+    # Each class made during rendering gets its own descriptions, though the classes share a name
     class Model(BaseModel):
         text: str
 
         @computed_field
         @property
         def record(self) -> object:
-            # Frees classes that nothing references, so a later one can reuse the `id()` of an earlier one
-            gc.collect()
             return make_dataclass('Record', [('value', int, field(metadata={'description': self.text}))])(1)
 
     assert format_as_xml([Model(text='first'), Model(text='second')], include_field_info='once') == snapshot("""\
