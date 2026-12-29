@@ -68,7 +68,12 @@ def _validate_allowed_domains(raw: object) -> list[str]:
                 '`allowed_domains` callable must return a list of domain strings, '
                 f'got element of type {type(item).__name__}.'
             )
-        domains.append(item)
+        stripped = item.strip()
+        if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+            raise UserError(
+                '`allowed_domains` callable entries must be non-empty hostnames without whitespace or control characters.'
+            )
+        domains.append(stripped)
     return domains
 
 
