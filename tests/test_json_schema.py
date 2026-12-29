@@ -2068,7 +2068,7 @@ def test_strict_bedrock_inlining_keeps_the_root_definition_a_ref_under_not_leads
     assert not validator.is_valid({'n': 1, 'child': {'n': 1}})
 
 
-# needs provider-imports skipif
+@pytest.mark.skipif(not provider_imports_successful(), reason='provider packages not installed')
 @pytest.mark.parametrize('model_name', ['us.zai.glm-5.3', 'minimax.minimax-m2'])
 def test_strict_bedrock_inlining_keeps_what_a_ref_under_not_to_a_recursive_definition_rejects(model_name: str):
     """A recursive definition the walk keeps and transforms stays as written for a `$ref` to it under `not`.
