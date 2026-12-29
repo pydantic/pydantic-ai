@@ -98,10 +98,10 @@ from pydantic_ai.messages import (
     UploadedFile,
     UserSource,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool, FileSearchTool, MCPServerTool
 from pydantic_ai.output import PromptedOutput
@@ -1483,8 +1483,9 @@ async def test_url_derived_mcp_id_in_a_load_record_is_never_recorded(include_con
 @pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 @pytest.mark.parametrize('hook', ['before_model_request', 'prepare_model_request'])
+@pytest.mark.parametrize('instrumented', ['agent', 'nested_model'])
 async def test_url_derived_mcp_ids_are_masked_when_a_hook_rebuilds_the_parameters(
-    hook: str, include_content: bool
+    instrumented: str, hook: str, include_content: bool
 ) -> None:
     """Parameters a hook builds itself don't say which ids are URL-derived or from content; the run still does."""
     server = FastMCP('test', instructions='server guidance')
@@ -1514,10 +1515,14 @@ async def test_url_derived_mcp_ids_are_masked_when_a_hook_rebuilds_the_parameter
         if hook == 'before_model_request'
         else Hooks[object](prepare_model_request=rebuild)
     )
-    agent = Agent(
-        FunctionModel(respond),
-        capabilities=[capability, DeferredContentIdCapability(), hooks, Instrumentation(settings=settings)],
-    )
+    model: Model = FunctionModel(respond)
+    capabilities: list[AbstractCapability[object]] = [capability, DeferredContentIdCapability(), hooks]
+    if instrumented == 'agent':
+        capabilities.append(Instrumentation(settings=settings))
+    else:
+        # A wrapper the agent doesn't unwrap, so the request is traced by the model itself.
+        model = FallbackModel(InstrumentedModel(model, settings))
+    agent = Agent(model, capabilities=capabilities)
     await agent.run('go', message_history=history)
 
     recorded = [dict(span.attributes or {}) for span in exporter.get_finished_spans()]
