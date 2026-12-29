@@ -364,6 +364,28 @@ async def test_direct_request_sends_only_current_instructions(latest_instruction
     assert create_message.call_args.kwargs['system_prompt'] == (latest_instructions or '')
 
 
+async def test_direct_request_after_tool_returns_sends_the_previous_requests_instructions():
+    """A request holding only tool returns has no instructions of its own, so the request before it supplies them."""
+    create_message = AsyncMock(
+        return_value=CreateMessageResult(role='assistant', content=TextContent(type='text', text='ok'), model='test')
+    )
+    model = MCPSamplingModel(fake_session(create_message))
+
+    await model.request(
+        [
+            ModelRequest(parts=[UserPromptPart('1')], instructions='Old.'),
+            ModelResponse(parts=[TextPart('ok')]),
+            ModelRequest(parts=[UserPromptPart('2')], instructions='Current.'),
+            ModelResponse(parts=[ToolCallPart('weather', {'city': 'Paris'}, tool_call_id='one')]),
+            ModelRequest(parts=[ToolReturnPart('weather', 'Sunny', tool_call_id='one')]),
+        ],
+        None,
+        ModelRequestParameters(),
+    )
+
+    assert create_message.call_args.kwargs['system_prompt'] == 'Current.'
+
+
 async def test_direct_prompted_request_keeps_its_instructions():
     """Adding the output schema must not replace the instructions a direct request carries on its `ModelRequest`."""
     create_message = AsyncMock(
