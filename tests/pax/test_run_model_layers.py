@@ -798,3 +798,41 @@ def test_saved_anthropic_effort_body_yields_to_effort_level_thinking(thinking: o
     """
     saved = ModelSettings(extra_body={'output_config': {'effort': 'max'}})
     assert settings_beneath(saved, cast(ModelSettings, {'thinking': thinking})).get('extra_body', {}) == kept
+
+
+@pytest.mark.parametrize(
+    ('own', 'dropped'),
+    [
+        (OpenAIResponsesModelSettings(thinking='high'), 'openai_reasoning_deadline'),
+        (OpenAIResponsesModelSettings(openai_reasoning_deadline='24h'), 'openai_reasoning_effort'),
+    ],
+)
+def test_agent_effort_and_persistent_reasoning_replace_each_other(
+    own: OpenAIResponsesModelSettings, dropped: str
+) -> None:
+    """An agent's own thinking or deadline drops Pax's deadline or effort, which core would refuse beside it.
+
+    Not a VCR test: it pins the `settings_beneath` rule.
+    """
+    pax = OpenAIResponsesModelSettings(openai_reasoning_deadline='24h', openai_reasoning_effort='medium')
+    assert dropped not in settings_beneath(pax, own)
+
+
+@pytest.mark.parametrize(
+    ('model', 'saved'),
+    [
+        ('openai:gpt-6.2-astra', {'openai_persistent_reasoning': True}),
+        ('openai:gpt-6.3-astra', {'openai_persistent_reasoning': True, 'openai_reasoning_effort': 'high'}),
+    ],
+)
+async def test_effort_wins_over_a_persistent_reasoning_deadline(
+    tmp_path: Path, model: str, saved: dict[str, JsonValue]
+) -> None:
+    """A deadline merged beside an effort, as from a chain's or an account's settings, is dropped before the request.
+
+    Not a VCR test: the settings are recorded before any request.
+    """
+    recorder, _ = await run_turn(tmp_path, settings=Settings(model=model), saved={model: saved})
+    settings = recorder.calls[-1][1]
+    assert settings.get('openai_reasoning_effort') in ('medium', 'high')
+    assert settings.get('openai_reasoning_deadline') is None

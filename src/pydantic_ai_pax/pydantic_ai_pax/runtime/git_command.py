@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from fnmatch import fnmatchcase
 
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai_pax.dotenv_loading import DOTENV_VARS_ENV, dotenv_var_names
 from pydantic_ai_pax.models import hosted
 
 
@@ -13,12 +14,18 @@ class GitError(RuntimeError):
 
 
 def without_api_keys(environment: Mapping[str, str]) -> dict[str, str]:
-    """`environment` minus LLM API keys: the agent's commands, and hooks and helpers Git runs, get none."""
+    """`environment` minus LLM API keys and the variables a `.env` set: what commands Pax starts inherit.
+
+    The agent's commands, and hooks and helpers Git runs, get no provider keys and no variable Pax loaded
+    from a `.env`, as `environment`'s `PAX_DOTENV_VARS` names them, nor that variable itself; the `.env` is Pax's
+    own configuration. Variables exported before Pax started pass through.
+    """
     patterns = (*LLM_API_KEY_ENV_PATTERNS, *map(hosted.key_variable, hosted.ENDPOINTS))
+    withheld = dotenv_var_names(environment) | {DOTENV_VARS_ENV}
     return {
         name: value
         for name, value in environment.items()
-        if not any(fnmatchcase(name, pattern) for pattern in patterns)
+        if name not in withheld and not any(fnmatchcase(name, pattern) for pattern in patterns)
     }
 
 
@@ -40,8 +47,18 @@ def git_options(*, hooks: bool = False) -> tuple[str, ...]:
     Clean and smudge `filter.<driver>.*` drivers are intentionally left enabled so Git LFS repositories keep
     working; this is hardening for Pax's automatic Git calls, not a guarantee that repository config cannot
     run programs.
+
+    `safe.bareRepository=explicit` makes Git 2.38 or newer use a bare repository only when `--git-dir` or `GIT_DIR`
+    names it; older Git ignores it.
     """
-    options = ('-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false')
+    options = (
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'log.showSignature=false',
+        '-c',
+        'safe.bareRepository=explicit',
+    )
     if not hooks:
         return (*options, '-c', f'core.hooksPath={os.devnull}')
     return options

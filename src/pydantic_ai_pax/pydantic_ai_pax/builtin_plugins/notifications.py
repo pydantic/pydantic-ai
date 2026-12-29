@@ -57,6 +57,8 @@ class _WaitNotice(AbstractCapability[None]):
 class NotificationsPlugin(Plugin):
     """Notify on completed and failed turns, and before a question or approval picker waits."""
 
+    shapes_context = False
+
     def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
         super().__init__(host, settings)
         # A remote process cannot address the local desktop notification service and falls back to OSC 9.

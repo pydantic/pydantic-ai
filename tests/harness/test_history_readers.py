@@ -30,9 +30,8 @@ _HISTORY_ANNOTATION = re.compile(r'Model(Message|Request|Response)|Part\b')
 _PART_NAMES = {'UserPromptPart', 'TextPart', 'ToolReturnPart', 'user_prompt_text', 'user_prompt_texts'}
 _ROLE_LINE = re.compile(r'^\s*(user|assistant|system|human|ai)\s*:\s*$', re.IGNORECASE)
 
-# `path:function` -> why it is not a reader that hands a history to a model. The `TrajectoryJudge` and the decision
-# model render JSON entries keyed by who spoke, which can't forge a speaker; the judge's goal-pinning clamp has no
-# general `keep` mode (#16538).
+# `path:function` -> why it is not a reader that hands a history to a model. The decision model renders JSON entries
+# keyed by who spoke, which can't forge a speaker.
 READERS: dict[str, str] = {
     'pydantic_ai/_capability_parts.py:_authored_texts': 'finds lowered text again after rendering, not a prompt',
     'pydantic_ai/_capability_parts.py:lowered_text_in_system_voice': 'finds lowered text again after rendering, not a prompt',
@@ -46,23 +45,20 @@ READERS: dict[str, str] = {
     'pydantic_ai/result.py:_output_text': "the model's own output text, validated as output",
     'pydantic_ai/ui/ag_ui/_event_stream.py:_tool_return_content': 'serialized for the UI event stream',
     'pydantic_ai_harness/_message_text.py:user_prompt_text': 'text of one part, a building block',
-    'pydantic_ai_harness/conversation_search/_toolset.py:_format_request_part': 'search excerpt returned to the agent as its own tool output',
+    'pydantic_ai_harness/conversation_search/_toolset.py:_format_request_part': 'search index text, never sent to a model',
     'pydantic_ai_harness/code_mode/_toolset.py:_describe_started_calls': 'names the nested calls a code run started',
     'pydantic_ai_harness/code_mode/_toolset.py:_returned_outcome': 'how one nested call of a code run settled',
     'pydantic_ai_harness/step_persistence/conversations.py:conversation_text': 'stored search text; the namer uses `_naming_transcript`',
     'pydantic_ai_harness/compaction/_relevance_compaction.py:_user_text': 'the user prompts, escaped into the judge prompt',
     'pydantic_ai_harness/compaction/_shared.py:harness_data_origin': "reads a part's origin metadata, no history text",
-    'pydantic_ai_harness/compaction/_summarizing_compaction.py:_request_part_element': '#16538',
+    'pydantic_ai_harness/guardrails/_capability.py:_screened_text': 'the text of one user-level part, for the guard to screen',
     'pydantic_ai_harness/detect_loops/_capability.py:_result_digest': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/detect_loops/_capability.py:_start_part': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/planning/_capability.py:_latest_plan': "reads the agent's own plan from its tool returns",
-    'pydantic_ai_pax/runtime/session_naming.py:_naming_transcript': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/system_reminders/_capability.py:_first_user_text': 'the goal, quoted in a `reminder_goal` element',
     'pydantic_ai_harness/system_reminders/_capability.py:_recent_texts': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/trajectory_judge/_capability.py:_steering_judge': 'names the judge a steering part came from',
     'pydantic_ai_pax/runtime/rewind.py:_context_reason': 'a fixed reason string',
-    # Already one escaped element per part with a role; moving them to the shared helper is #16538.
-    'pydantic_ai_harness/compaction/_summarizing_compaction.py:_response_part_element': '#16538',
     'pydantic_ai_pax/runtime/imported_history.py:final_answer': 'resume text for the user, not a model prompt',
     'pydantic_ai_pax/runtime/rewind.py:_last_response_text': 'rewind text for the user, not a model prompt',
     'pydantic_ai_pax/builtin_plugins/web/protocol.py:tool_result_text': 'rendering for the web UI',
@@ -76,17 +72,19 @@ READERS: dict[str, str] = {
     'pydantic_ai/_token_estimate.py:user_prompt_texts': 'token estimate',
     'pydantic_ai/models/__init__.py:_file_texts': 'the file identifiers and notes to check for lookalikes, not a prompt',
     'pydantic_ai_harness/compaction/_in_context_compaction.py:_tool_names': 'tool names only, no history text',
-    'pydantic_ai_harness/conversation_search/_toolset.py:format_message': 'search excerpt returned to the agent as its own tool output',
+    'pydantic_ai_harness/conversation_search/_toolset.py:format_message': 'search index text; matches render with `render_history_as_data`',
     'pydantic_ai_harness/planning/_capability.py:_nested_plan': "reads the agent's own plan from a tool return's metadata",
     'pydantic_ai_pax/runtime/session.py:_steering_text': 'steering text for the session, not a model prompt',
+    'pydantic_ai_pax/runtime/session.py:_steering_texts': 'held steering text for notices, not a model prompt',
     'pydantic_ai_pax/ui/menus/task_view.py:_part_block': 'rendering for the terminal UI',
+    'pydantic_ai_pax/ui/menus/task_view.py:_settled_output_block': 'rendering for the terminal UI',
 }
 
 # `path:text` -> why a role-prefixed line of that text is not a history handed to a model.
 ROLE_LINES: dict[str, str] = {
-    'pydantic_ai_harness/conversation_search/_toolset.py:User: ': 'search excerpt, returned to the agent as tool output',
-    'pydantic_ai_harness/conversation_search/_toolset.py:System: ': 'search excerpt, returned to the agent as tool output',
-    'pydantic_ai_harness/conversation_search/_toolset.py:Assistant: ': 'search excerpt, returned to the agent as tool output',
+    'pydantic_ai_harness/conversation_search/_toolset.py:User: ': 'search index text, never sent to a model',
+    'pydantic_ai_harness/conversation_search/_toolset.py:System: ': 'search index text, never sent to a model',
+    'pydantic_ai_harness/conversation_search/_toolset.py:Assistant: ': 'search index text, never sent to a model',
     'pydantic_ai_harness/step_persistence/conversations.py:assistant: ': 'stored search text, never a prompt',
     'pydantic_ai_harness/step_persistence/conversations.py:user: ': 'stored search text, never a prompt',
 }

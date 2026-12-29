@@ -24,6 +24,7 @@ with try_import() as dbos_available:
     from dbos import DBOS, DBOSConfig
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 
 pytestmark = [
     pytest.mark.xdist_group(name='dbos'),
@@ -42,8 +43,7 @@ async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]
         'system_database_url': f'sqlite:///{dbos_sqlite_file}',
         'enable_otlp': False,
     }
-    dbos = DBOS(config=dbos_config)
-    DBOS.launch()
+    dbos = launch_dbos(dbos_config)
     try:
         yield dbos
     finally:

@@ -106,6 +106,10 @@ class RunDurability:
         """
         return (spec := self._spec) is not None and 'function' not in spec.wrapped_toolset_kinds
 
+    def is_suspension_error(self, error: BaseException, /) -> bool:
+        """Whether `error` is a control-flow signal the durable engine raises to suspend this run for later resumption."""
+        return (spec := self._spec) is not None and isinstance(error, spec.control_flow_error_types)
+
     @property
     def nondeterminism_error_types(self) -> tuple[type[BaseException], ...]:
         """The errors the engine raises when this code diverges from what it recorded, to let through untouched."""

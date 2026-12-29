@@ -336,8 +336,12 @@ class GoogleInteractionsStreamedResponse(StreamedResponse):
         )
 
     def _map_arguments(self, index: int, delta: gi.ArgumentsDelta) -> Iterable[ModelResponseStreamEvent]:
-        self._arguments.setdefault(index, []).append(delta.arguments or '')
-        if self._steps[index].get('id') in self._server_calls:
+        step = self._steps[index]
+        server_call = step.get('id') in self._server_calls
+        # A client call's arguments stay as streamed, so core can validate them, retry, or report a cut-off call.
+        if server_call or step.get('type') != 'function_call':
+            self._arguments.setdefault(index, []).append(delta.arguments or '')
+        if server_call:
             return ()
         return self._parts_manager.handle_tool_call_delta_events(
             vendor_part_id=index, args=delta.arguments, provider_name=self.provider_name

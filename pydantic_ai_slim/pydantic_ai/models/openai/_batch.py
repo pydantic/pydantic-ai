@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Required, cast
 
-import httpx2
 from openai import APIError, APIStatusError, AsyncOpenAI, Omit
 from openai.types import Batch as OpenAIBatch, responses
 from pydantic import BaseModel, JsonValue, TypeAdapter
@@ -24,7 +23,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import _model_errors
-from ..._utils import is_str_dict
+from ..._utils import is_body_mapping, is_str_dict
 from ...exceptions import UserError
 from ...messages import ModelResponse
 from .. import check_allow_model_requests, get_user_agent
@@ -40,7 +39,7 @@ from .._batch_codec import (
     unrun_error,
 )
 from ..batch import Batch, BatchRequest, BatchResult, BatchResultStatus, BatchStatus, EncodedBatchRequest
-from ._errors import status_error
+from ._errors import TRANSPORT_STATUS_ERRORS, status_error
 from ._responses_model import OpenAIResponsesModel
 from ._settings import OpenAIResponsesModelSettings
 
@@ -147,7 +146,7 @@ async def batch_encode(model: OpenAIResponsesModel, request: BatchRequest) -> En
     # Merged as the SDK merges `extra_body` into the body of a create call.
     body: dict[str, object] = dict(create_params)
     if (extra_body := settings.get('extra_body')) is not None:
-        if not is_str_dict(extra_body):
+        if not is_body_mapping(extra_body):
             raise UserError('OpenAI Batch API `extra_body` must be a mapping with string keys.')
         body.update(extra_body)
     body = {key: value for key, value in body.items() if not isinstance(value, Omit)}
@@ -191,12 +190,12 @@ async def batch_create(model: OpenAIResponsesModel, requests: Sequence[EncodedBa
         batch = await client.batches.create(
             input_file_id=file.id, endpoint=_ENDPOINT, completion_window='24h', extra_headers=headers
         )
-    except (APIStatusError, httpx2.HTTPStatusError) as error:
-        # `openai` lets a status a retrying transport gave up on through unwrapped.
+    except (APIStatusError, *TRANSPORT_STATUS_ERRORS) as error:
+        # `openai` lets a status a retrying transport gave up on through unwrapped, on a legacy `httpx` client too.
         if error.response.status_code < 500:
             # OpenAI refused to create the batch, so nothing reads the file, which it would otherwise keep for 30 days.
             # After a server error or no response, the batch may have been created, so the file is left for it.
-            with suppress(APIError, httpx2.HTTPStatusError):
+            with suppress(APIError, *TRANSPORT_STATUS_ERRORS):
                 await client.files.delete(file.id)
         raise
     _UPLOADED_INPUT_FILES[batch_credential(model), batch.id] = _UploadedInputFile(file.id)
@@ -236,7 +235,7 @@ async def batch_results(model: OpenAIResponsesModel, batch: Batch) -> list[Batch
         if (uploaded := _UPLOADED_INPUT_FILES.get(uploaded_key)) is not None and uploaded.completed:
             del _UPLOADED_INPUT_FILES[uploaded_key]
             # Every request ran, so the input file isn't needed again; OpenAI would otherwise keep it for 30 days.
-            with suppress(APIError, httpx2.HTTPStatusError):
+            with suppress(APIError, *TRANSPORT_STATUS_ERRORS):
                 await client.files.delete(uploaded.file_id)
     else:
         # The output and error files have no line for a request the batch didn't run, so the input file lists them.

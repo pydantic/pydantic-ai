@@ -66,6 +66,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.toolsets._definition_authority import GateWording
+from pydantic_ai.toolsets._definition_gate import gate_tool_name
 
 from .function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 from .provider_capture import CAPTURED_PROVIDERS, CapturedProvider, capture
@@ -325,6 +327,9 @@ WIRE_LOWERED = {
 
 TOOL_DESCRIPTION = '{}-tooldescription'
 
+_GATES = {name: gate_tool_name(name, GateWording()) for name in ('user', 'none')}
+"""The gate tool each lowered capability's tool is offered through, named for the capability's `id`."""
+
 
 @dataclass
 class _Deps:
@@ -356,9 +361,16 @@ def _capability(id: str, prefix: str, *, tool_name: str) -> Capability[_Deps]:
 async def _conversation() -> tuple[list[ModelMessage], ModelRequestParameters]:
     """A run of three capabilities' instructions and tools, and the history it leaves, ready for another request."""
     parameters = ModelRequestParameters()
+    # The lowered capabilities' tools are offered through their gate tools, which name the tool to call.
     calls = [
         ModelResponse(
-            parts=[ToolCallPart(f'bump_{name}', {}, tool_call_id=name) for name in ('operator', 'user', 'none')]
+            parts=[
+                ToolCallPart('bump_operator', {}, tool_call_id='operator'),
+                *(
+                    ToolCallPart(_GATES[name], {'tool_name': f'bump_{name}', 'args_json': '{}'}, tool_call_id=name)
+                    for name in ('user', 'none')
+                ),
+            ]
         )
     ]
 
@@ -410,7 +422,7 @@ def test_the_conversation_holds_every_marker(conversation: tuple[list[ModelMessa
     dumped = json.dumps(pydantic_core.to_jsonable_python(history, fallback=str))
     for marker in (*WIRE_OPERATOR, *WIRE_LOWERED['USER'], *WIRE_LOWERED['NONE']):
         assert marker in dumped, marker
-    assert [tool.name for tool in parameters.function_tools] == ['bump_operator', 'bump_user', 'bump_none']
+    assert [tool.name for tool in parameters.function_tools] == ['bump_operator', _GATES['user'], _GATES['none']]
     assert any(
         isinstance(part, InstructionDeltaPart)
         for message in history
@@ -442,14 +454,6 @@ async def test_no_text_below_operator_reaches_the_system_voice(
     assert {marker: voices for marker, voices in lowered.items() if _HIGH.intersection(voices)} == {}
 
 
-TOOLS_XFAIL = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason='#15747 / #14985: a lowered capability keeps its tool definitions, which reach the model as written',
-)
-
-
-@TOOLS_XFAIL
 @_MOVES_PREFIX
 @pytest.mark.parametrize(('provider', 'inline'), CASES)
 async def test_no_tool_definition_holds_text_below_operator(
@@ -460,5 +464,9 @@ async def test_no_tool_definition_holds_text_below_operator(
 ) -> None:
     history, parameters = conversation
     captured = await capture(provider, history, parameters, ModelProfile(supports_inline_system_prompts=inline))
-    lowered = ('bump_user', 'bump_none', *(TOOL_DESCRIPTION.format(authority) for authority in ('USER', 'NONE')))
+    # The lowered tools' names aren't offered as tools (`test_the_conversation_holds_every_marker`), but the note on
+    # what a tool returned names the tool its `ToolResultSource` gives, so only their descriptions are looked for here.
+    lowered = tuple(TOOL_DESCRIPTION.format(authority) for authority in ('USER', 'NONE'))
     assert [text for text in lowered if 'system' in captured.voices_of(text)] == []
+    # Not vacuous: each lowered tool's description reached the model, as data in its gate's catalog.
+    assert [text for text in lowered if not captured.voices_of(text)] == []

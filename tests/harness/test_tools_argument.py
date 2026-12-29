@@ -7,23 +7,13 @@ from collections.abc import Sequence
 
 import pytest
 
-from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import HarnessDeprecationWarning
-from pydantic_ai_harness.code_mode import CodeModeToolset
 from pydantic_ai_harness.repo_context import RepoContext, RepoContextToolset
 from pydantic_ai_harness.spend_limits import SpendLimits
-from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from tests.conftest import try_import
-
-with try_import() as defender_available:
-    from pydantic_ai_harness.prompt_injection_defender import PromptInjectionDefender
 
 with try_import() as exa_available:
     from pydantic_ai_harness.exa import ExaSearch, ExaSearchToolset
-
-
-def _renamed(owner: str, old: str) -> str:
-    return rf'`{owner}\({old}=\.\.\.\)` has been renamed to `{owner}\(tools=\.\.\.\)`'
 
 
 def _flag(owner: str, flag: str, *tools: str) -> str:
@@ -31,31 +21,6 @@ def _flag(owner: str, flag: str, *tools: str) -> str:
         f'`{owner}({flag}=...)` is deprecated: pass `{owner}(tools={tools!r})` instead. '
         'Update the call; this deprecated argument will be removed in a future release.'
     )
-
-
-def test_tool_output_limits_tool_filter_is_renamed() -> None:
-    with pytest.warns(HarnessDeprecationWarning, match=_renamed('ToolOutputLimits', 'tool_filter')):
-        limits = ToolOutputLimits[None](tool_filter=['a'])
-    assert (limits.tools, limits.tool_filter) == (['a'], None)
-    with pytest.raises(TypeError, match='Pass `tools` only: `tool_filter` is its deprecated name'):
-        ToolOutputLimits[None](tool_filter=['a'], tools=['b'])
-
-
-@pytest.mark.skipif(not defender_available(), reason='stackone-defender not installed')
-def test_prompt_injection_defender_tool_filter_is_renamed() -> None:
-    with pytest.warns(HarnessDeprecationWarning, match=_renamed('PromptInjectionDefender', 'tool_filter')):
-        defender = PromptInjectionDefender[None](tool_filter=['a'])
-    assert (defender.tools, defender.tool_filter) == (['a'], None)
-    with pytest.raises(TypeError, match='Pass `tools` only: `tool_filter` is its deprecated name'):
-        PromptInjectionDefender[None](tool_filter=['a'], tools=['b'])
-
-
-def test_code_mode_toolset_tool_selector_is_renamed() -> None:
-    with pytest.warns(HarnessDeprecationWarning, match=_renamed('CodeModeToolset', 'tool_selector')):
-        toolset = CodeModeToolset[None](wrapped=FunctionToolset(), tool_selector=['a'])
-    assert (toolset.tools, toolset.tool_selector) == (['a'], None)
-    with pytest.raises(TypeError, match='Pass `tools` only: `tool_selector` is its deprecated name'):
-        CodeModeToolset[None](wrapped=FunctionToolset(), tool_selector=['a'], tools=['b'])
 
 
 @pytest.mark.parametrize('no_tools', [[], ()])

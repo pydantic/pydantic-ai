@@ -27,6 +27,7 @@ import traceback
 from collections.abc import Callable, Generator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import pytest
@@ -218,11 +219,7 @@ def pytest_configure(config: pytest.Config) -> None:
     if not hasattr(config, 'workerinput'):
         config.stash[_AGGREGATE_KEY] = aggregate = _SessionAggregate()
         _aggregates.append(aggregate)
-
-
-def pytest_unconfigure(config: pytest.Config) -> None:
-    if (aggregate := config.stash.get(_AGGREGATE_KEY, None)) is not None:
-        _aggregates.remove(aggregate)
+        config.add_cleanup(partial(_aggregates.remove, aggregate))
 
 
 @pytest.hookimpl(tryfirst=True)

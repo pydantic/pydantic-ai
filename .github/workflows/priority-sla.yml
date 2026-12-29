@@ -33,7 +33,9 @@ jobs:
       # The linked pull requests in an issue's timeline.
       pull-requests: read
     outputs:
-      items: ${{ steps.plan.outputs.items }}
+      # GitHub drops a job output whose value contains any secret's value, even by coincidence, so the
+      # list itself reaches `post` as an artifact and this output only says whether it lists anything.
+      has_items: ${{ steps.plan.outputs.items != '' && steps.plan.outputs.items != '[]' }}
       post: ${{ steps.plan.outputs.post }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,12 +64,28 @@ jobs:
           LOGFIRE_TRIAGE_WRITE_TOKEN: ${{ secrets.LOGFIRE_TRIAGE_WRITE_TOKEN }} # zizmor: ignore[secrets-outside-env] -- telemetry write token, in a job that can only read issues.
           LOGFIRE_URL: ${{ vars.LOGFIRE_URL }}
         run: python3 .github/scripts/issue_pr_attention_monitor.py priority-sla
+      - name: Save the list of issues
+        if: ${{ !cancelled() && steps.plan.outputs.items != '' }}
+        env:
+          PRIORITY_SLA_ITEMS: ${{ steps.plan.outputs.items }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/priority-sla"
+          printf '%s' "$PRIORITY_SLA_ITEMS" > "$RUNNER_TEMP/priority-sla/items.json"
+      - name: Upload the list of issues
+        if: ${{ !cancelled() && steps.plan.outputs.items != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: priority-sla-items
+          path: ${{ runner.temp }}/priority-sla/items.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   post:
     needs: [plan]
     # A plan that failed on one issue still lists the others. `post` is written with `items`, so a
-    # plan that wrote neither posts nothing.
-    if: ${{ !cancelled() && needs.plan.outputs.post == 'true' && needs.plan.outputs.items != '[]' }}
+    # plan that wrote neither posts nothing, and an empty list has nothing to post.
+    if: ${{ !cancelled() && needs.plan.outputs.post == 'true' && needs.plan.outputs.has_items == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -89,8 +107,45 @@ jobs:
         # so pip resolves nothing else: this job holds a write-scoped token, so no new release may
         # reach it.
         run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      - name: Download the list of issues
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: priority-sla-items
+          path: ${{ runner.temp }}/priority-sla
+      # The artifact service can list a finalized upload seconds late, and the download step looks only once
+      # (https://github.com/actions/download-artifact/issues/505), so wait and download again before failing.
+      - name: Wait for a list the artifact list missed
+        id: unlisted
+        run: |
+          if [ ! -f "$RUNNER_TEMP/priority-sla/items.json" ]; then
+            echo 'List of issues not listed yet.'
+            echo 'missing=true' >> "$GITHUB_OUTPUT"
+            sleep 30
+          fi
+      - name: Download the list of issues again
+        if: steps.unlisted.outputs.missing == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: priority-sla-items
+          path: ${{ runner.temp }}/priority-sla
+      # `plan` said the list is not empty, so a missing or empty file means it was lost. The post step
+      # validates the list itself.
+      - name: Read the list of issues
+        id: items
+        run: |
+          if [ ! -s "$RUNNER_TEMP/priority-sla/items.json" ]; then
+            echo '::error::The priority-sla-items artifact is missing or empty, so there are no issues to comment on. See the plan job.'
+            exit 1
+          fi
+          {
+            printf 'items='
+            tr -d '\n' < "$RUNNER_TEMP/priority-sla/items.json"
+            printf '\n'
+          } >> "$GITHUB_OUTPUT"
       - name: Post the comments, deciding each issue again first
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PRIORITY_SLA_ITEMS: ${{ needs.plan.outputs.items }}
+          PRIORITY_SLA_ITEMS: ${{ steps.items.outputs.items }}
         run: python3 .github/scripts/issue_pr_attention_monitor.py priority-sla-post

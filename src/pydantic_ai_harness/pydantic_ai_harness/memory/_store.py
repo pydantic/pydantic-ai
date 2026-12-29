@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class MemoryPathEscapeError(ValueError):
-    """A memory path resolves outside its store directory."""
+    """A memory path resolves outside its store directory, or through a symlink inside it."""
 
 
 @dataclass(frozen=True)

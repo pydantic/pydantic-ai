@@ -1,6 +1,11 @@
 --- expected
 +++ actual
-@@ -36,7 +35,0 @@
+@@ -28,3 +28 @@
+-   {
+-    "client_tool_evidence": true
+-   },
++   {},
+@@ -38,7 +35,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",

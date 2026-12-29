@@ -74,6 +74,7 @@ def test_roles_support_raw_terminal_surfaces(name: str, truecolor: bool, monkeyp
         assert theme.color('italic') == 'italic'
         for role in (
             theme.ACCENT,
+            theme.SHELL,
             theme.INFO,
             theme.WARNING,
             theme.ERROR,
@@ -125,7 +126,16 @@ def test_role_and_code_colours_are_readable_on_their_palette(name: str) -> None:
     """Text reaches WCAG AA (4.5:1) on the palette background, or the palette's own text contrast if lower."""
     palette = PALETTES[name]
     floor = min(4.5, _contrast(palette.fg, palette.bg))
-    roles = (theme.ACCENT, theme.INFO, theme.SUCCESS, theme.WARNING, theme.ERROR, theme.MUTED, theme.THINKING)
+    roles = (
+        theme.ACCENT,
+        theme.SHELL,
+        theme.INFO,
+        theme.SUCCESS,
+        theme.WARNING,
+        theme.ERROR,
+        theme.MUTED,
+        theme.THINKING,
+    )
     with theme.use(lambda: name):
         colours = {role: theme.color(role).removeprefix('bold ') for role in roles}
         syntax = theme.syntax_theme()
@@ -268,6 +278,7 @@ async def test_default_theme_reads_on_a_light_background(background: str, monkey
     """Every brand role, in truecolor and as a 256-colour code, and the diff text reach WCAG AA (4.5:1)."""
     roles = (
         theme.ACCENT,
+        theme.SHELL,
         theme.INFO,
         theme.SUCCESS,
         theme.WARNING,
@@ -285,8 +296,11 @@ async def test_default_theme_reads_on_a_light_background(background: str, monkey
         monkeypatch.delenv('COLORTERM', raising=False)
         codes = {role: theme.sgr(role) for role in roles}
     assert len(set(colours.values())) == len(roles)  # Still one colour per role.
+    assert len(set(codes.values())) == len(roles)  # And one 256-colour code per role.
     for role, code in codes.items():
-        colours[f'{role} 256'] = Color.from_ansi(int(code.split(';')[-1].rstrip('m'))).get_truecolor().hex
+        ansi_hex = Color.from_ansi(int(code.split(';')[-1].rstrip('m'))).get_truecolor().hex
+        assert ansi_hex.upper() == colours[role].upper()
+        colours[f'{role} 256'] = ansi_hex
     assert {role: colour for role, colour in colours.items() if _contrast(colour, background) < 4.5} == {}
     painted = _hex_colours(rendered)
     assert (colours[theme.MUTED].upper(), '') in painted and '\x1b[2m' not in rendered  # Inline code, not dim.

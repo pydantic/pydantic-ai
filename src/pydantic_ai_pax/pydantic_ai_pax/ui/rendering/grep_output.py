@@ -39,6 +39,10 @@ class GrepOutput:
         self.show_output = show_output
         self._calls: dict[str, str] = {}
 
+    def discard(self, tool_call_id: str) -> None:
+        """Drop a pending grep call whose result is handled elsewhere, such as a background handoff."""
+        self._calls.pop(tool_call_id, None)
+
     def render(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> bool:
         """Return false for unrelated or unsupported tool calls."""
         if isinstance(event, FunctionToolCallEvent):

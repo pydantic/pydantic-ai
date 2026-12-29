@@ -8,7 +8,11 @@ from weakref import WeakKeyDictionary
 from dbos import DBOS
 from dbos._error import DBOSPatchNondeterminismError
 
-from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH, REFUSE_OUTPUT_WHILE_PENDING_PATCH
+from pydantic_ai.durable_exec._base import (
+    CHILD_WORKFLOW_USAGE_PATCH,
+    REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH,
+    REFUSE_OUTPUT_WHILE_PENDING_PATCH,
+)
 from pydantic_ai.durable_exec._toolset import holds_tool_instance_defaults, listing_tools_before_tool_instance_defaults
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
@@ -167,3 +171,12 @@ async def refuses_output_while_pending(*, in_tool: bool) -> bool:
     if in_tool:
         return _refuses_output_while_pending_patched.get(workflow_context()) is True
     return await patch_taken(REFUSE_OUTPUT_WHILE_PENDING_PATCH)
+
+
+async def refuses_calls_to_withdrawn_tools() -> bool:
+    """Probe the marker for refusing a call to a still-defined tool history records as withdrawn, once per workflow execution.
+
+    Probed when the refusal would first apply, while a response's calls are validated before any of them runs. A
+    probe another step interrupts records nothing, so the workflow runs the call as it did before the patch.
+    """
+    return await patch_taken(REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH)

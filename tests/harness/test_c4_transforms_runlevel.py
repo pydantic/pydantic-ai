@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from pydantic_ai import RunContext
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -21,10 +21,12 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     ToolReturnPart,
 )
-from pydantic_ai_harness.compaction import ResetNoticePart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.compaction import ResetNoticePart, SlidingWindowCompaction
 
+from ..append_only import OneCallPerResponse, drain_events
 from .c4_transforms_runlevel import is_receipt, is_reset_notice, rebuilt, run_with_processor
-from .capability_runs import PROBES, run_native
+from .capability_runs import PROBES, build_lowered, run_native
 from .test_history_transformations import (
     TRANSFORMS,
     Compared,
@@ -86,7 +88,20 @@ async def test_summarizing_replaces_history_with_a_summary(tmp_path: Path) -> No
 
 async def test_the_sliding_window_keeps_the_opening_prompt_and_the_newest_message(tmp_path: Path) -> None:
     """The tool call and its result make way for a receipt naming what was dropped; the first prompt stays."""
-    native, output = await _transformed('sliding_window', tmp_path)
+    calls = PROBES[_PROBE]
+    capabilities, observer = await build_lowered(calls, tmp_path / 'native')
+    run = await Agent(
+        OneCallPerResponse(calls.made).model, deps_type=type(None), capabilities=[*capabilities, observer]
+    ).run('go', event_stream_handler=drain_events)
+    native = NativeRun(run.all_messages(), [], observer.params[-1], name=_PROBE, calls=calls)
+    # Compacted by an agent with the probe's own capabilities: one without the probe's tool would record it as
+    # withdrawn on a request of its own, which the window of one message would keep instead.
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[*capabilities, SlidingWindowCompaction[None](keep_messages=1, receipts=True)],
+    )
+    output = (await agent.compact_history(list(native.messages))).all_messages()
     assert native.messages[0] in output and output[-1] == native.messages[-1]
     assert native.messages[1] not in output and native.messages[2] not in output
     receipts = [

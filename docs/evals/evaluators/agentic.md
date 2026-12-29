@@ -161,7 +161,7 @@ dataset = Dataset(
 
 - `tool_name` (`str`): The tool to inspect.
 - `expected_arguments` (`dict[str, Any]`): Expected argument keys/values.
-- `match_mode` (`Literal['exact', 'subset']`, default `'subset'`):
+- `match_mode` (`Literal['exact', 'subset']`, default `'subset'`): How to compare. In either mode, a boolean never matches a number, at any depth in dicts and lists: `1` does not match `True`.
     - `'subset'` — every expected key/value is present in the actual arguments. Note that this applies only to top-level keys: an expected *value* (including a nested dict) must compare equal to the actual value in full.
     - `'exact'` — deep equality; unexpected keys also fail.
 - `occurrence` (`Literal['first', 'last'] | int`, default `'first'`): Which invocation to inspect if the tool is called multiple times. Integer indexes are 0-based.

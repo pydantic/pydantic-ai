@@ -25,6 +25,9 @@ SUPPORT: Mapping[str, Support] = {
     'BackgroundTools.survives_approval_wait': Support(
         'limited', f'{_NO_IN_FLIGHT}, so no call is in flight across the wait', check=ran_in_foreground, issue=16537
     ),
+    'BackgroundTools.reports_in_call_order': Support(
+        'limited', f'{_NO_IN_FLIGHT}, so the results arrive in call order', check=ran_in_foreground, issue=16537
+    ),
     'BrowserUse': Support(
         'broken',
         "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",

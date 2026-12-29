@@ -164,15 +164,26 @@ class PromptBuffer:
             group='recall',
         )
 
-    def vertical(self, *, backwards: bool, queued: tuple[str, ...] = (), recorded: tuple[str, ...] = ()) -> None:
-        """Move within multiline text before falling back to history recall."""
+    def _floor_position(self, floor: int) -> tuple[int, int]:
+        """The `(row, column)` where `floor` sits within `self.text`."""
+        prefix = self.text[:floor]
+        return prefix.count('\n'), len(prefix.rsplit('\n', 1)[-1])
+
+    def vertical(
+        self, *, backwards: bool, queued: tuple[str, ...] = (), recorded: tuple[str, ...] = (), floor: int = 0
+    ) -> None:
+        """Move within multiline text before falling back to history recall, keeping the cursor at or after `floor`."""
         lines = self.text.split('\n')
         before = self.text[: self.cursor]
         row, column = before.count('\n'), len(before.rsplit('\n', 1)[-1])
+        floor_row, floor_col = self._floor_position(floor)
         target = row + (-1 if backwards else 1)
-        if len(lines) > 1 and 0 <= target < len(lines):
+        if len(lines) > 1 and floor_row <= target < len(lines):
             self._group = None
-            self.cursor = sum(len(line) + 1 for line in lines[:target]) + min(column, len(lines[target]))
+            visual_col = max(0, column - floor_col) if row == floor_row else column
+            minimum_col = floor_col if target == floor_row else 0
+            target_col = min(len(lines[target]), minimum_col + visual_col)
+            self.cursor = sum(len(line) + 1 for line in lines[:target]) + target_col
         else:
             self.recall(backwards=backwards, queued=queued, recorded=recorded)
 
@@ -196,7 +207,7 @@ class PromptBuffer:
             self.replace(matches[index], group='search')
             self.history_index = None
 
-    def edit(self, key: str) -> bool:
+    def edit(self, key: str, *, floor: int = 0) -> bool:
         """Apply an editing key; return false when the owner should handle it."""
         if self.search is not None:
             self.search_key(key)
@@ -207,7 +218,7 @@ class PromptBuffer:
             self._group = None
             self.search_original, self.search = self.text, ''
         elif key in _MOVES:
-            self._move(key)
+            self._move(key, floor=floor)
         elif key in UNDO_KEYS:
             self.undo()
         elif key in REDO_KEYS:
@@ -217,60 +228,69 @@ class PromptBuffer:
         elif key == 'delete':
             self.replace_range(self.cursor, min(len(self.text), self.cursor + 1), '', group='delete')
         elif key in ('ctrl-u', 'ctrl-k', 'ctrl-w', 'alt-backspace'):
-            self._kill(key)
+            self._kill(key, floor=floor)
         elif key in ('up', 'down'):
-            self.vertical(backwards=key == 'up')
+            self.vertical(backwards=key == 'up', floor=floor)
         elif len(key) == 1 and key.isprintable():
             self.insert(key)
         else:
             return False
         return True
 
-    def _move(self, key: str) -> None:
+    def _move(self, key: str, *, floor: int = 0) -> None:
         """Move the cursor; the next change starts a new undo step, even back where the last one ended."""
         self._group = None
         before, after = self.text[: self.cursor], self.text[self.cursor :]
-        if key in ('left', 'right'):
-            self.cursor = max(0, min(len(self.text), self.cursor + (-1 if key == 'left' else 1)))
+        lower = floor if self.cursor >= floor else 0
+        if key == 'left':
+            self.cursor = max(lower, self.cursor - 1)
+        elif key == 'right':
+            self.cursor = min(len(self.text), self.cursor + 1)
         elif key in ('home', 'ctrl-a'):
-            self.cursor = before.rfind('\n') + 1
+            line_start = before.rfind('\n') + 1
+            self.cursor = max(floor, line_start) if self.cursor >= floor and line_start <= floor else line_start
         elif key in ('end', 'ctrl-e'):
             self.cursor += after.find('\n') if '\n' in after else len(after)
         elif key in ('alt-b', 'ctrl-left'):
-            self.cursor = _word_start(before)
+            self.cursor = max(lower, _word_start(before))
         else:
             word = re.search(r'\S(?=\s|$)', after)
             self.cursor += word.end() if word else len(after)
 
-    def _kill(self, key: str) -> None:
+    def _kill(self, key: str, *, floor: int = 0) -> None:
         """Delete everything before the cursor (`ctrl-u`), after it (`ctrl-k`), or the word before it."""
         if key == 'ctrl-k':
             self.replace_range(self.cursor, len(self.text), '')
             return
         start = _word_start(self.text[: self.cursor]) if key in ('ctrl-w', 'alt-backspace') else 0
+        if self.cursor >= floor:
+            start = max(floor, start)
         self.replace_range(start, self.cursor, '')
 
-    def display(self) -> tuple[str, int]:
-        """Fold pasted ranges unless the cursor has entered them to edit."""
+    def display(self, *, skip: int = 0) -> tuple[str, int]:
+        """Fold pasted ranges unless the cursor has entered them to edit, hiding `skip` leading chars."""
         self._pastes = [(start, end) for start, end in self._pastes if not start < self.cursor < end]
         parts: list[str] = []
-        previous, cursor = 0, self.cursor
+        previous, cursor = skip, self.cursor
         for start, end in self._pastes:
-            lines = max(1, len(self.text[start:end].splitlines()))
+            if end <= skip:
+                continue
+            folded_start = max(start, skip)
+            lines = max(1, len(self.text[folded_start:end].splitlines()))
             label = f'[paste {lines} lines]'
-            parts.extend((self.text[previous:start], label))
+            parts.extend((self.text[previous:folded_start], label))
             previous = end
             if self.cursor >= end:
-                cursor += len(label) - (end - start)
+                cursor += len(label) - (end - folded_start)
         parts.append(self.text[previous:])
-        return ''.join(parts), cursor
+        return ''.join(parts), max(0, cursor - skip)
 
-    def rows(self, *, width: int, limit: int) -> list[str]:
+    def rows(self, *, width: int, limit: int, skip: int = 0) -> list[str]:
         """Wrap into terminal cells at word boundaries and keep the nonblinking cursor in view."""
         width = max(1, width)
         rows = ['']
         cells = 0
-        text, cursor = self.display()
+        text, cursor = self.display(skip=skip)
         # Where the last space or tab painted in this row ended, as (row length, cells), so a word
         # that does not fit can move to the next row whole. Painted tabs are one character but four
         # cells, so the cut must be recorded while painting, not derived from the text afterwards.

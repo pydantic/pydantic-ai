@@ -239,11 +239,11 @@ produces. Override `ParameterTransports.prepare_function_call` to return
 looks the tool up again when it wasn't transported and validates the arguments worker-side.
 When you override it, Pydantic AI prepares the arguments of a function tool whose parameters take a
 `Json` value or a secret before your `function_call` transport dumps them: each `Json` value is a JSON
-string again, and each `SecretStr`, `SecretBytes` or `Secret[T]` is its value rather than the
-`'**********'` Pydantic writes in JSON mode, so the tool gets what it would outside a durable engine.
-Your engine then stores those secrets as it stores the arguments; see
-[Secrets in tool arguments](overview.md#secrets-in-tool-arguments), which also covers how secret
-bytes are encoded. Only revalidation turns these
+string again, and each `SecretStr`, `SecretBytes` or `Secret[T]` whose place in the JSON form can be
+matched is its value rather than the `'**********'` Pydantic writes in JSON mode, so the tool gets
+what it would outside a durable engine. Your engine then stores those secrets as it stores the
+arguments; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments), which also covers
+the secrets that stay masked and how secret bytes are encoded. Only revalidation turns these
 values back into the ones the tool takes, so override `prepare_function_call` only to revalidate:
 return `revalidate_function_call`'s result, or call it first.
 Reading a field that wasn't carried raises a `UserError` instead of returning a default that could
@@ -564,10 +564,14 @@ class TestMyEngine(DurableEngineSuite):
       It may still record the operation's inputs and the failure; see
       [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
     - `'broken'`: your engine runs it and gets it wrong; `match` names the symptom, and `issue` the bug tracking it.
+      The cell's other checks still apply: `match` must account for every failure the cell's run shows, and one it
+      doesn't explain fails the cell, naming it.
 - If your engine runs tool calls one at a time, it runs a `BackgroundTools` call in the foreground: the result
-  comes back inline, with no follow-up request, which fails the `BackgroundTools` case. There's no public way yet to
-  declare that limit as `'limited'` ([#17432](https://github.com/pydantic/pydantic-ai/issues/17432)), so declare the
-  cell `'broken'`, with the symptom the suite reports as `match` and that issue as `issue`.
+  comes back inline, with no follow-up request. Return `True` from the `runs_background_in_foreground` fixture, which
+  declares that limit, so the `BackgroundTools` case expects no follow-up; declare nothing else for it, and document
+  the limit for your users. With it, the suite fails the case while `support` declares any `BackgroundTools` cell
+  `'supported'`. Either way, it fails the case when a follow-up came and the fixture says none would, or the other
+  way around, which it can tell when your engine makes the model requests in the test's process.
 - A cell you don't list must be supported. Set `unlisted = 'pending'` to report a failing unlisted cell as an
   expected failure instead, so a case a new release adds doesn't fail your CI until you declare its support.
 - Set `recovery` to a [`Recovery('restart', ...)`][pydantic_ai.durable_exec.conformance.Recovery] if your engine retries a run by running it again from the start, rather

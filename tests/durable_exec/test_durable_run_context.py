@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     GetCoreSchemaHandler,
     Json,
@@ -30,6 +31,7 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     SerializerFunctionWrapHandler,
+    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
@@ -114,6 +116,8 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert ctx.agent is agent
     assert ctx.root_capability is agent.root_capability
     assert ctx.tool_manager is None
+    # Set only on the context `on_deactivate` gets when the run ends, so a durable unit reads `None`, not a refusal.
+    assert ctx.run_error is None
 
     with pytest.raises(UserError, match="'messages' is not available on 'DurableRunContext' inside a durable unit"):
         ctx.messages
@@ -1129,6 +1133,43 @@ async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(ca
             assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
 
 
+class SealedA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+class SealedB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_sends_a_labelled_union_secret_masked(round_trip: bool):
+    """A secret in a `Tag`-labelled union choice is sent masked, with no warning, when every choice is labelled and the
+    argument has no other secret.
+
+    The choices of such a union aren't searched for secrets, so no serializer is built for the parameter, and the
+    JSON form of the dump holds `'**********'`, which is the secret the tool gets. Not a VCR test: no model request
+    is involved.
+    """
+
+    def seal(labeled: Annotated[SealedA, Tag('a')] | Annotated[SealedB, Tag('b')]) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([seal])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['seal']
+    validated = tool.args_validator.validate_python({'labeled': {'kind': 'b', 'key': b'text'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped is validated
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == snapshot({'labeled': {'kind': 'b', 'key': '**********'}})
+
+
 class Referenced(BaseModel):
     token: SecretStr
 
@@ -2114,6 +2155,11 @@ class TextOrBytesSecret(BaseModel):
     token: Secret[str | bytes]
 
 
+class LabelledTextOrBytesSecret(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    token: Secret[Annotated[str, Tag('a')] | Annotated[bytes, Tag('b')]]
+
+
 class OwnSchema(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: StrippedSecret
@@ -2133,6 +2179,10 @@ def secret_subclass_with_a_text_schema(cfg: TextSubclass) -> str:
 
 
 def secret_of_text_or_bytes(mixed: TextOrBytesSecret) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_secret_of_text_or_bytes(mixed: LabelledTextOrBytesSecret) -> str:
     return 'ok'  # pragma: no cover
 
 
@@ -2215,6 +2265,12 @@ SHARED_KEY = SecretBytes(b'text')
             {'mixed': {'token': Secret(b'text')}},
             {'mixed': {'token': b'text'}},
             id='secret-of-text-or-bytes',
+        ),
+        pytest.param(
+            labelled_secret_of_text_or_bytes,
+            {'mixed': {'token': Secret(b'text')}},
+            {'mixed': {'token': b'text'}},
+            id='labelled-secret-of-text-or-bytes',
         ),
         pytest.param(
             secret_subclass_with_its_own_schema,
@@ -2383,6 +2439,96 @@ async def test_dump_json_function_args_encodes_the_secret_bytes_of_a_single_mode
     assert dumped == sent
     shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
     params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+def pick_tag(value: Any) -> str:
+    """A discriminator of the user's own, which picks between choices that read the bytes the same way."""
+    return 'a' if value else 'b'
+
+
+TaggedBytes = Annotated[bytes, Tag('a')] | Annotated[bytes, Tag('b')]
+DiscriminatedBytes = Annotated[TaggedBytes, Discriminator(pick_tag)]
+
+
+class Base64Tagged(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    tagged: Secret[TaggedBytes]
+    discriminated: Secret[DiscriminatedBytes]
+
+
+class HexTagged(BaseModel):
+    model_config = ConfigDict(val_json_bytes='hex')
+    tagged: Secret[TaggedBytes]
+    discriminated: Secret[DiscriminatedBytes]
+
+
+def use_base64_tagged(keys: Base64Tagged) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def use_hex_tagged(keys: HexTagged) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+@pytest.mark.parametrize(
+    'function,sent',
+    [
+        pytest.param(use_base64_tagged, 'dGV4dA==', id='base64'),
+        pytest.param(use_hex_tagged, '74657874', id='hex'),
+    ],
+)
+async def test_dump_json_function_args_encodes_secret_bytes_of_a_labelled_union(
+    function: Callable[..., str], sent: str, round_trip: bool
+):
+    """A `Secret` over a `Tag`-labelled union of bytes, with or without a `Discriminator`, is encoded like `Secret[bytes]`.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(
+        {'keys': {'tagged': Secret(b'text'), 'discriminated': Secret(b'text')}}
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == {'keys': {'tagged': sent, 'discriminated': sent}}
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class BesideLabelled(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    token: Secret[Annotated[str, Tag('a')] | Annotated[int, Tag('b')]]
+    key: SecretBytes
+
+
+def use_beside_labelled(keys: BesideLabelled) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('token', ['t', 1])
+async def test_dump_json_function_args_encodes_secret_bytes_beside_a_labelled_secret_without_bytes(token: str | int):
+    """A `Secret` over a labelled union without bytes doesn't keep the bytes beside it from getting their mode.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([use_beside_labelled])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['use_beside_labelled']
+    validated = tool.args_validator.validate_python({'keys': {'token': Secret(token), 'key': b'text'}})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'keys': {'token': token, 'key': 'dGV4dA=='}}
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('use_beside_labelled', tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert _revealed(revalidated) == _revealed(validated)
 

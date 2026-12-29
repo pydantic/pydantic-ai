@@ -19,7 +19,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -27,6 +27,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 
 from ..conftest import try_import
+from ._request_settings import COUNTED, CountingCompactingModel, compactable_history
 
 with try_import() as imports_successful:
     from prefect import flow
@@ -294,6 +295,76 @@ async def test_nested_runs_with_different_resolved_settings_are_not_served_each_
     assert not any(SECRET in parameters or 's3cret-globex' in parameters for parameters in task_parameters)
     assert SECRET not in recorded
     assert 's3cret-globex' not in recorded
+
+
+@dataclass
+class SeenModels(AbstractCapability[object]):
+    """Notes the model each request is said to go to."""
+
+    models: list[Model]
+
+    async def resolve_model_settings(
+        self, ctx: ModelResolutionContext[object], *, model: Model
+    ) -> ModelSettings | None:
+        self.models.append(model)
+        return None
+
+
+@dataclass
+class CountsAndCompactsInner(AsksInner):
+    """Runs `inner` the same way for every tenant, compacting its history and counting its tokens."""
+
+    async def before_model_request(
+        self, ctx: RunContext[str], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        await self.inner.run(
+            'the same question', message_history=compactable_history(), compact=True, usage_limits=COUNTED
+        )
+        return request_context
+
+
+@pytest.mark.parametrize('credential', [True, False], ids=['credential', 'tenant-header'])
+async def test_token_counts_and_native_compactions_are_sent_and_keyed_on_resolved_settings(credential: bool) -> None:
+    """The tasks that count and compact get each tenant's settings, and are keyed on them like the request's.
+
+    A repeated run's count and request are served from the cache, or sent again when the settings hold a credential. Its
+    compaction is always sent again (https://github.com/pydantic/pydantic-ai/issues/20189).
+    """
+    sent: list[tuple[str, ModelSettings | None]] = []
+    models: list[Model] = []
+    inner_model = CountingCompactingModel(sent)
+    inner = Agent(
+        inner_model,
+        name='prefect_count_and_compact_inner',
+        capabilities=[NativeCompaction(), SeenModels(models), PrefectDurability()],
+    )
+    outer = Agent(
+        _recording_model([]),
+        name='prefect_count_and_compact_outer',
+        deps_type=str,
+        capabilities=[
+            TenantCredentials() if credential else TenantHeader(),
+            CountsAndCompactsInner(inner),
+            PrefectDurability(),
+        ],
+    )
+    flow_run_ids: list[UUID] = []
+
+    @flow
+    async def run_flow() -> list[str]:
+        flow_run_ids.append(_current_flow_run_id())
+        return [(await outer.run('go', deps=tenant)).output for tenant in ('acme', 'globex', 'acme')]
+
+    since = time.time()
+    assert await run_flow() == ['done'] * 3
+    header = 'Authorization' if credential else 'X-Tenant'
+    acme, globex = _SECRETS.values() if credential else _SECRETS
+    kinds = ['compact_messages', 'count_tokens', 'request']
+    expected = [(acme, kinds), (globex, kinds), (acme, kinds if credential else kinds[:1])]
+    assert sent == [(kind, {'extra_headers': {header: value}}) for value, sent_kinds in expected for kind in sent_kinds]
+    assert models == [inner_model] * 9
+    recorded = await _recorded(flow_run_ids[0], since)
+    assert not any(secret in recorded for secret in _SECRETS.values())
 
 
 @dataclass

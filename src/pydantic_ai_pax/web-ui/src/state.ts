@@ -193,9 +193,16 @@ function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
     case 'tool_done':
       return change((item) => ({ ...item, text: message.text, state: message.state }))
     case 'args_delta':
-      return change((item) => ({ ...item, args: item.args + message.text }))
+      return change((item) => ({
+        ...item,
+        args: item.args + message.text,
+        shown_args:
+          message.shown_text === undefined && item.shown_args === undefined
+            ? undefined
+            : (item.shown_args ?? item.args) + (message.shown_text ?? message.text),
+      }))
     case 'tool_args':
-      return change((item) => ({ ...item, args: message.args }))
+      return change((item) => ({ ...item, args: message.args, shown_args: message.shown_args }))
     case 'sub_call':
       return change((item) => ({ ...item, calls: [...item.calls, message.call] }))
     case 'sub_call_output':
@@ -214,6 +221,10 @@ function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
       return change((item) => ({ ...item, exit_code: message.exit_code }))
     case 'diff':
       return change((item) => ({ ...item, diffs: [...item.diffs, message.diff] }))
+    case 'compaction_done':
+      return change((item) => ({ ...item, name: message.name, text: message.text, state: 'done' }))
+    case 'compaction_skipped':
+      return entries.filter((entry) => entry.id !== message.id)
   }
 }
 
@@ -255,6 +266,8 @@ function reduceChat(chat: Chat, message: SessionMessage): Chat {
     case 'sub_call_done':
     case 'shell_done':
     case 'diff':
+    case 'compaction_done':
+    case 'compaction_skipped':
       return { ...chat, entries: applyItem(chat.entries, message) }
     case 'task':
       return taskChanged(chat, message.task)
@@ -272,15 +285,17 @@ function reduceChat(chat: Chat, message: SessionMessage): Chat {
         entries: message.item ? [...chat.entries, message.item] : chat.entries,
       }
     case 'turn_ended': {
-      const entries = chat.entries.map((entry) =>
-        entry.kind === 'tool' && (entry.state === 'running' || entry.calls.some((call) => call.state === 'running'))
-          ? {
-              ...entry,
-              state: entry.state === 'running' ? ('interrupted' as const) : entry.state,
-              calls: entry.calls.map((call) => (call.state === 'running' ? { ...call, state: 'interrupted' as const } : call)),
-            }
-          : entry,
-      )
+      const entries = chat.entries
+        .filter((entry) => !(entry.kind === 'compaction' && entry.state === 'running'))
+        .map((entry) =>
+          entry.kind === 'tool' && (entry.state === 'running' || entry.calls.some((call) => call.state === 'running'))
+            ? {
+                ...entry,
+                state: entry.state === 'running' ? ('interrupted' as const) : entry.state,
+                calls: entry.calls.map((call) => (call.state === 'running' ? { ...call, state: 'interrupted' as const } : call)),
+              }
+            : entry,
+        )
       const summary: TurnSummary = {
         id: nextId('turn'),
         kind: 'turn',

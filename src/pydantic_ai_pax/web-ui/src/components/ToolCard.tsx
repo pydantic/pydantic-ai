@@ -1,5 +1,5 @@
 import { memo, useContext } from 'react'
-import { cell } from '../code'
+import { asShown, cell } from '../code'
 import { basename } from '../format'
 import { OpenCardsContext } from '../openCards'
 import { WorkspaceLinkContext } from '../workspaceLink'
@@ -261,10 +261,11 @@ function liveTail(item: Item): string {
 /** One tool call as a quiet row; open it for the arguments, output, diff, and result. A file change starts open. */
 export const ToolCard = memo(function ToolCard({ item: raw }: { item: Item }) {
   const cards = useContext(OpenCardsContext)
-  const args = parseArgs(raw.args)
-  const attempted = argumentDiffs(raw, args)
+  const shown = { ...asShown(raw), calls: raw.calls.map(asShown) }
+  const args = parseArgs(shown.args)
+  const attempted = argumentDiffs(shown, args)
   // A failed call changed nothing: its row shows no stats and starts closed; open, it shows what it tried.
-  const item = { ...raw, diffs: raw.state === 'error' ? raw.diffs : attempted }
+  const item = { ...shown, diffs: raw.state === 'error' ? raw.diffs : attempted }
   const changed = item.diffs.length > 0
   const open = cards.open.get(raw.id) ?? changed
   const openWorkspace = useContext(WorkspaceLinkContext)
