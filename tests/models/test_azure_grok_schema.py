@@ -11,7 +11,7 @@ from inline_snapshot import snapshot
 from pydantic import Field, JsonValue
 from typing_extensions import TypeAliasType
 
-from pydantic_ai import Agent, NativeOutput
+from pydantic_ai import Agent, NativeOutput, Tool
 
 from ..conftest import RequestCapture, try_import
 
@@ -772,3 +772,60 @@ async def test_azure_grok_tool_schema(
     assert tool_schemas == case.tool_schemas
     if case.native_schema is not None:
         assert native_schemas == case.native_schema
+
+
+async def test_azure_grok_keeps_the_description_beside_a_root_definitions_ref(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """The `description` beside a root `$ref` into `definitions` is sent, not the definition's."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        message = {'role': 'assistant', 'content': 'done'}
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'chatcmpl-test',
+                'object': 'chat.completion',
+                'created': 0,
+                'model': 'grok-4',
+                'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
+            },
+        )
+
+    node: dict[str, JsonValue] = {
+        'type': 'object',
+        'description': 'From the definition.',
+        'properties': {'value': {'type': 'string'}},
+    }
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Node',
+        'description': 'Beside the reference.',
+        'definitions': {'Node': node},
+    }
+    tool = Tool.from_schema(lambda: 'ok', name='save', description='Save a node', json_schema=schema)
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler),
+        event_hooks={'request': list(request_capture.client.event_hooks['request'])},
+    ) as client:
+        provider = AzureProvider(
+            azure_endpoint='https://example.services.ai.azure.com/openai/v1', api_key='test', http_client=client
+        )
+        await Agent(OpenAIChatModel('grok-4', provider=provider), tools=[tool]).run('Say hi.')
+
+    assert request_capture.body('/chat/completions')['tools'] == [
+        {
+            'type': 'function',
+            'function': {
+                'name': 'save',
+                'description': 'Save a node',
+                'parameters': {
+                    'type': 'object',
+                    'description': 'Beside the reference.',
+                    'properties': {'value': {'type': 'string'}},
+                    'definitions': {'Node': {**node, 'additionalProperties': False}},
+                    'additionalProperties': False,
+                },
+            },
+        }
+    ]
