@@ -46,7 +46,7 @@ The capability reaches the cluster with your kubeconfig, or with the pod's servi
 
 ## Set up the cluster
 
-Install agent-sandbox (v1.0.7 or later) with its extensions:
+Install agent-sandbox (v1.0.11 or later) with its extensions:
 
 ```bash
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.11/sandbox-with-extensions.yaml
@@ -305,7 +305,7 @@ sandbox = KubernetesSandbox(
 - A timeout or cancellation kills the command's process group, not the sandbox. A job that detaches with `setsid` may keep running.
 - A background job that keeps the command's output open delays the result by about 5 seconds. Redirect its output to a file; `Shell.start_command` does this for you.
 - A command whose output passes 10 MiB is stopped with `WorkspaceOutputLimitError`. Redirect large output to a file.
-- While a deleted pod is replaced, commands fail with an error durable execution retries. Once a pod has ended and won't be replaced, they raise `WorkspaceUnavailableError`, which durable execution doesn't retry. A `Sandbox` whose `failedPodPolicy` is `Recreate` does replace a failed pod.
+- While a deleted pod is replaced, commands fail with an error durable execution retries. Once a pod has failed or succeeded and won't be replaced, they raise `WorkspaceUnavailableError`, which durable execution doesn't retry. A `Sandbox` whose `failedPodPolicy` is `Recreate` does replace a failed pod.
 - The agent-sandbox SDK needs asyncio. Under Trio, every operation raises `UserError`.
 
 ## Durable execution

@@ -76,7 +76,6 @@ try:
     from k8s_agent_sandbox.async_sandbox import AsyncSandbox
     from k8s_agent_sandbox.async_sandbox_client import AsyncSandboxClient
     from k8s_agent_sandbox.commands.async_command_executor import AsyncCommandExecutor
-    from k8s_agent_sandbox.constants import TERMINAL_CLAIM_READY_REASONS
     from k8s_agent_sandbox.exceptions import (
         SandboxClaimFailedError,
         SandboxNotFoundError,
@@ -542,21 +541,22 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
             raise
 
     async def _resolve_sandbox_of_claim(self, client: AsyncSandboxClient[AsyncSandbox], ref: WorkspaceRef) -> str:
-        """The name of the Sandbox the claim `ref` names binds, unless the claim failed for good."""
+        """The name of the Sandbox the claim `ref` names binds, unless the claim failed and the sandbox is gone."""
         namespace, claim_name = parse_ref(ref)
         try:
             return await client.k8s_helper.resolve_sandbox_name(claim_name, namespace, timeout=_API_SERVER_TIMEOUT)
         except SandboxClaimFailedError as claim_error:
-            # The claim copies its Sandbox's `Ready` condition and can lag it: a `PodFailed` claim may
-            # belong to a pod already being replaced. So for a pod's reason, the Sandbox decides.
+            # The claim copies much of its Sandbox's `Ready` condition and can lag it, and the Sandbox can
+            # recover, so a named Sandbox decides. A claim that names none is gone only if it expired: a
+            # missing name is not a deleted Sandbox.
             claim = _SandboxResource.model_validate(
                 await client.k8s_helper.get_sandbox_claim(claim_name, namespace) or {}
             )
-            if claim.status.ready_reason not in TERMINAL_CLAIM_READY_REASONS - {'PodFailed', 'PodSucceeded'}:
-                bound = claim.status.sandbox
-                found = await client.k8s_helper.get_sandbox(bound.name, namespace) if bound else None
-                if self._gone_reason(found) is None:
+            if bound := claim.status.sandbox:
+                if self._gone_reason(await client.k8s_helper.get_sandbox(bound.name, namespace)) is None:
                     raise
+            elif claim.status.ready_reason != 'ClaimExpired':
+                raise
             raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} is gone: {claim_error}') from claim_error
 
     async def _claim(self, client: AsyncSandboxClient[AsyncSandbox]) -> tuple[WorkspaceRef, AsyncSandbox]:

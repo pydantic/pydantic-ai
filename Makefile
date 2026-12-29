@@ -127,7 +127,7 @@ integration-azure-durable-task: ## Run the harness Azure Durable Task tests (`do
 integration-bubblewrap: ## Run the harness BubblewrapWorkspace tests, those that need a working `bwrap` included (set BWRAP_REQUIRE_LIVE=1 to fail rather than skip them without one)
 	uv run --all-packages --all-extras pytest tests/harness/bubblewrap_sandbox
 .PHONY: integration-kubernetes
-integration-kubernetes: ## Run the harness Kubernetes sandbox tests against real sandboxd (`GOBIN=$$PWD/.bin go install sigs.k8s.io/agent-sandbox/packages/sandboxd/cmd/sandboxd@v1.0.7`, then set SANDBOXD_BIN)
+integration-kubernetes: ## Run the harness Kubernetes sandbox tests against real sandboxd (`GOBIN=$$PWD/.bin go install sigs.k8s.io/agent-sandbox/packages/sandboxd/cmd/sandboxd@v1.0.11`, then set SANDBOXD_BIN)
 	uv run --all-packages --all-extras pytest src/pydantic_ai_harness/integration_tests/kubernetes/test_live_sandboxd.py
 
 # The cluster's credentials go to their own file, even when KUBECONFIG is set, so the current kubectl context is never touched.
