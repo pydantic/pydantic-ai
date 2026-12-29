@@ -2259,6 +2259,7 @@ class TestSubAgentWorker:
             assert before + timedelta(seconds=599) <= deadline <= after + timedelta(seconds=600)
 
     async def test_a_remote_task_gets_the_exact_remaining_cost_under_lowered_decimal_precision(self) -> None:
+        """Not a VCR test: the limit sent over an in-memory transport depends only on an exact local cost."""
         transport = InMemoryTransport()
         worker = SubAgentWorker(agents={'remote': child()}, transport=transport, deps=None)
         parent, recorder = remote_parent(

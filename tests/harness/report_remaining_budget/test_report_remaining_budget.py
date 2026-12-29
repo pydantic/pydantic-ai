@@ -104,6 +104,7 @@ Budget remaining:
     async def test_remaining_cost_stays_exact_under_lowered_decimal_precision(
         self, cost_limit: Decimal, remaining: str
     ):
+        """Not a VCR test: the rounding is in local `Decimal` arithmetic and needs an exact sub-cent cost."""
         agent = _agent(_model(RequestUsage(cost=Decimal('0.00004'))), ReportRemainingBudget())
         with localcontext(prec=3):
             result = await agent.run('go', usage_limits=UsageLimits(request_limit=None, cost_limit=cost_limit))

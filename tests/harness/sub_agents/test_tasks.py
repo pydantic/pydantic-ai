@@ -2373,6 +2373,7 @@ async def test_child_cost_budget_counts_from_the_spend_at_launch() -> None:
 
 
 async def test_child_cost_budget_stays_exact_under_lowered_decimal_precision() -> None:
+    """Not a VCR test: crossing the child's limit needs exact costs that a provider response doesn't control."""
     # The child may add 0.001 to the 1.006 spent at launch, and its response costs 0.002.
     owner = DelegationTasks()
 

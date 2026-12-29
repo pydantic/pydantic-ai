@@ -378,6 +378,7 @@ class TestWrapUpAtLimits:
         assert wrap_ups(result.new_messages()) == [(DEFAULT_WRAP_UP_PROMPT, 'cost_limit')]
 
     async def test_cost_projection_stays_exact_under_lowered_decimal_precision(self) -> None:
+        """Not a VCR test: the projection needs an exact cost per response, which a provider doesn't control."""
         model = _Researcher()
 
         def priced(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
