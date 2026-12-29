@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import gc
 from dataclasses import dataclass, field, make_dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -776,4 +777,56 @@ def test_field_info_of_str_enum_keys():
 <foo>
   <value description="first">1</value>
 </foo>\
+""")
+
+
+def test_element_names_of_keys_containing_dots():
+    A = make_dataclass('First', [('value', int)])
+    B = make_dataclass('Second', [('value', int)])
+    Items = make_dataclass('Items', [('items', list[object])])
+
+    assert format_as_xml({'a.b': Items([A(1)]), 'a': {'b': Items([B(2)])}}) == snapshot("""\
+<a.b>
+  <items>
+    <First>
+      <value>1</value>
+    </First>
+  </items>
+</a.b>
+<a>
+  <b>
+    <items>
+      <Second>
+        <value>2</value>
+      </Second>
+    </items>
+  </b>
+</a>\
+""")
+
+
+def test_field_info_of_classes_created_while_rendering():
+    class Model(BaseModel):
+        text: str
+
+        @computed_field
+        @property
+        def record(self) -> object:
+            # Frees classes that nothing references, so a later one can reuse the `id()` of an earlier one
+            gc.collect()
+            return make_dataclass('Record', [('value', int, field(metadata={'description': self.text}))])(1)
+
+    assert format_as_xml([Model(text='first'), Model(text='second')], include_field_info='once') == snapshot("""\
+<Model>
+  <text>first</text>
+  <record>
+    <value description="first">1</value>
+  </record>
+</Model>
+<Model>
+  <text>second</text>
+  <record>
+    <value description="second">1</value>
+  </record>
+</Model>\
 """)
