@@ -11,7 +11,7 @@ import inspect
 import pkgutil
 import re
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -4498,27 +4498,123 @@ class TestRunWithSpecAdditional:
         assert result.metadata['spec_key'] == 'spec_val'
         assert result.metadata['dynamic'] == 'value'
 
-    async def test_run_with_spec_model_settings_callable_passthrough(self):
-        """Callable model_settings from run() bypasses spec model_settings merge."""
+    @pytest.mark.parametrize('stream', [False, True])
+    async def test_run_with_spec_model_settings_callable_merged(self, stream: bool):
+        """A run's callable `model_settings` merge over the spec's, above the agent's and its capabilities'.
+
+        Not a VCR test: the settings handed to the model are asserted directly, which a cassette wouldn't check.
+        """
+        sent: list[_ModelSettings | None] = []
+        seen: list[dict[str, object]] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            temperature = info.model_settings.get('temperature') if info.model_settings else None
-            max_tokens = info.model_settings.get('max_tokens') if info.model_settings else None
-            return make_text_response(f'temperature={temperature} max_tokens={max_tokens}')
+            sent.append(info.model_settings)
+            return make_text_response('ok')
+
+        async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            sent.append(info.model_settings)
+            yield 'ok'
+
+        class CapabilitySettings(AbstractCapability):
+            def get_model_settings(self) -> _ModelSettings:
+                return _ModelSettings(temperature=0.2, top_p=0.2, presence_penalty=0.2)
+
+        agent = Agent(
+            FunctionModel(model_fn, stream_function=stream_fn),
+            model_settings=_ModelSettings(temperature=0.1, top_p=0.1, seed=1),
+            capabilities=[CapabilitySettings()],
+        )
+        returned = _ModelSettings(max_tokens=100, top_p=0.9)
+
+        def dynamic_settings(ctx: RunContext) -> _ModelSettings:
+            seen.append(dict(ctx.model_settings or {}))
+            return returned
+
+        spec_settings: dict[str, Any] = {'temperature': 0.5, 'top_p': 0.5, 'max_tokens': 50}
+        spec = AgentSpec(model_settings=spec_settings)
+
+        if stream:
+            async with agent.run_stream('hello', spec=spec, model_settings=dynamic_settings) as result:
+                await result.get_output()
+        else:
+            await agent.run('hello', spec=spec, model_settings=dynamic_settings)
+
+        assert seen == [{'temperature': 0.5, 'top_p': 0.5, 'seed': 1, 'presence_penalty': 0.2, 'max_tokens': 50}]
+        assert sent == [{'temperature': 0.5, 'top_p': 0.9, 'seed': 1, 'presence_penalty': 0.2, 'max_tokens': 100}]
+        assert spec.model_settings == {'temperature': 0.5, 'top_p': 0.5, 'max_tokens': 50}
+        assert returned == {'max_tokens': 100, 'top_p': 0.9}
+
+    async def test_run_with_spec_model_settings_callable_per_step(self):
+        """The run's callable is called once per step, may return `None`, and can't change the spec's settings.
+
+        Not a VCR test: the calls to the callable and the settings handed to the model are asserted directly.
+        """
+        sent: list[_ModelSettings | None] = []
+        steps: list[int] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(info.model_settings)
+            if len(sent) == 1:
+                return ModelResponse(parts=[ToolCallPart('noop', {})])
+            return make_text_response('ok')
 
         agent = Agent(FunctionModel(model_fn))
 
-        def dynamic_settings(ctx: RunContext) -> _ModelSettings:
-            return {'temperature': 0.9}
+        @agent.tool_plain
+        def noop() -> str:
+            return 'ok'
 
-        result = await agent.run(
-            'hello',
-            spec={'model_settings': {'max_tokens': 100}},
-            model_settings=dynamic_settings,
-        )
-        # Callable model_settings bypass spec merge — spec model_settings are handled
-        # via the capability layer instead
-        assert 'temperature=0.9' in result.output
+        def dynamic_settings(ctx: RunContext) -> _ModelSettings:
+            steps.append(ctx.run_step)
+            assert ctx.model_settings == {'max_tokens': 100}
+            assert ctx.model_settings is not None
+            ctx.model_settings['max_tokens'] = 1
+            return None  # pyright: ignore[reportReturnType]
+
+        spec = AgentSpec(model_settings={'max_tokens': 100})
+        await agent.run('hello', spec=spec, model_settings=dynamic_settings)
+
+        assert steps == [1, 2]
+        assert sent == [{'max_tokens': 100}, {'max_tokens': 100}]
+        assert spec.model_settings == {'max_tokens': 100}
+
+    async def test_run_with_spec_model_settings_callable_error(self):
+        """An error from the run's callable reaches the caller unchanged.
+
+        Not a VCR test: the run fails before any model request.
+        """
+        agent = Agent(TestModel())
+        error = ValueError('boom')
+
+        def dynamic_settings(ctx: RunContext) -> _ModelSettings:
+            raise error
+
+        with pytest.raises(ValueError) as exc_info:
+            await agent.run('hello', spec={'model_settings': {'max_tokens': 100}}, model_settings=dynamic_settings)
+        assert exc_info.value is error
+
+    @pytest.mark.parametrize('tool_choice', ['required', ['noop']])
+    async def test_run_with_spec_tool_choice_and_callable_model_settings(self, tool_choice: str | list[str]):
+        """A spec `tool_choice` that leaves no way to finish is rejected under a run's callable too.
+
+        Not a VCR test: the run is rejected before any model request.
+        """
+        agent = Agent(TestModel())
+
+        @agent.tool_plain
+        def noop() -> str:
+            return 'ok'  # pragma: no cover
+
+        def dynamic_settings(ctx: RunContext) -> _ModelSettings:
+            return _ModelSettings(tool_choice='auto')
+
+        spec = {'model_settings': {'tool_choice': tool_choice}}
+        with pytest.raises(UserError, match='tool_choice'):
+            await agent.run('hello', spec=spec, model_settings=dynamic_settings)
+
+        # `override(model_settings=...)` drops the spec's settings along with the run's.
+        with agent.override(model_settings={'max_tokens': 100}):
+            await agent.run('hello', spec=spec, model_settings=dynamic_settings)
 
 
 # --- override() with spec: additional field tests ---

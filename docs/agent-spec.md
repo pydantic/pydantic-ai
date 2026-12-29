@@ -93,7 +93,7 @@ Keyword arguments interact with spec fields as follows:
 * **Scalar fields** (`model`, `name`, `end_strategy`, etc.) — the keyword argument overrides the spec value when provided. For retry budgets, the `retries` keyword argument overrides the spec's `retries` value.
 * **`instructions`** — merged: spec instructions come first, then keyword argument instructions.
 * **`capabilities`** — merged: spec capabilities come first, then keyword argument capabilities.
-* **`model_settings`** — merged additively: keyword argument settings override matching spec settings.
+* **`model_settings`** — merged additively: keyword argument settings override matching spec settings. When you pass a `spec` to a run method, `model_settings` given to the run as a callable are merged the same way.
 * **`output_type`** — takes precedence over `output_schema` from the spec.
 
 [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] and [`Agent.from_file`][pydantic_ai.agent.Agent.from_file] construct the class they're called on, so calling either on a subclass of [`Agent`][pydantic_ai.agent.Agent] returns an instance of that subclass. Its `__init__` must accept the keyword arguments these methods pass to it, for example by forwarding `**kwargs` to `super().__init__()`, or the call raises `TypeError`.

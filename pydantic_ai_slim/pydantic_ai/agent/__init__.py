@@ -756,11 +756,20 @@ def _merge_spec_run_arguments(
             instructions = existing
         else:
             instructions = extra
-    # Model settings: merge spec settings under run settings (only static dicts)
+    # Model settings: merge spec settings under run settings, when a run's callable resolves them too
     if resolved.model_settings is not None:
-        if model_settings is None or not callable(model_settings):
+        if callable(model_settings):
+            spec_settings, run_settings = resolved.model_settings, model_settings
+
+            def merged_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
+                # The run's callable sees the spec's settings, as a layer under its own.
+                # A graph run's `ctx.model_settings` is never the realtime type its annotation allows.
+                ctx.model_settings = {**(ctx.model_settings or {}), **spec_settings}  # pyright: ignore[reportAttributeAccessIssue]
+                return spec_settings | (run_settings(ctx) or {})
+
+            model_settings = merged_settings
+        else:
             model_settings = merge_model_settings(resolved.model_settings, model_settings)
-        # If model_settings is a callable, spec model_settings are handled via the capability layer
     # Metadata: merge spec metadata under run metadata
     if resolved.metadata is not None:
         metadata = _merge_spec_metadata(resolved.metadata, metadata)
@@ -819,19 +828,24 @@ def _validate_static_tool_choice(
     model_settings: ModelSettings | None,
     agent_model_settings: AgentModelSettings[AgentDepsT] | None,
     run_model_settings: AgentModelSettings[AgentDepsT] | None,
+    resolved_spec: _ResolvedSpec | None,
     output_toolset: OutputToolset[AgentDepsT] | None,
 ) -> None:
     """Reject a static `tool_choice` that leaves the run no output tool to produce its final response with.
 
     Validated on the static baseline: the model's `model_settings`, then the agent's and the run's static
-    layers. Callable layers (agent-level callable, run-level callable, capability-supplied) may inject
-    `'required'` or `list[str]` per-step and are trusted to adapt across steps.
+    layers. A run spec's settings are static, also under a run's callable. Callable layers
+    (agent-level callable, run-level callable, capability-supplied) may inject `'required'` or `list[str]` per-step
+    and are trusted to adapt across steps.
     """
     baseline_settings = model_settings
     if not callable(agent_model_settings):
         baseline_settings = merge_model_settings(baseline_settings, agent_model_settings)
     if not callable(run_model_settings):
         baseline_settings = merge_model_settings(baseline_settings, run_model_settings)
+    elif resolved_spec is not None:
+        # The run's callable wraps its spec's static settings.
+        baseline_settings = merge_model_settings(baseline_settings, resolved_spec.model_settings)
     if baseline_settings:
         tool_choice = baseline_settings.get('tool_choice')
         if tool_choice == 'required':
@@ -2394,7 +2408,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         agent_model_settings, run_model_settings, agent_model_settings_overridden = self._run_model_settings_layers(
             model_settings
         )
-        _validate_static_tool_choice(model_used.settings, agent_model_settings, run_model_settings, output_toolset)
+        _validate_static_tool_choice(
+            model_used.settings, agent_model_settings, run_model_settings, resolved, output_toolset
+        )
 
         # Resolve instrumentation: an explicit `InstrumentedModel` (passed by the user
         # to `Agent(model=...)`, e.g. by `logfire.instrument_pydantic_ai(model)`) wins,
