@@ -8584,7 +8584,7 @@ async def test_args_validator_with_unreadable_signature_is_called_as_before():
 @pytest.mark.parametrize(
     'args', [pytest.param({'a': 'not-an-int'}, id='validation_error'), pytest.param({'a': 0}, id='model_retry')]
 )
-async def test_retried_call_with_an_empty_tool_call_id_is_answered_under_it(args: dict[str, Any]):
+async def test_retried_call_with_an_empty_tool_call_id_is_answered_under_it(args: dict[str, str | int]):
     """A provider may send `''` as a call id; the retry has to answer that call, not a generated id.
 
     `FunctionModel` rather than a VCR test, to pick the call id.
