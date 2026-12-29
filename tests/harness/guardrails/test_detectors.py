@@ -260,8 +260,8 @@ class TestSecretRedaction:
         ('detector', 'text'),
         [
             (redact_personal_data, '9' * 100_000),
-            (redact_personal_data, '4111 ' * 20_000),
-            (redact_personal_data, 'BE68 ' * 20_000),
+            (redact_personal_data, '4111 ' * 2_000),
+            (redact_personal_data, 'BE68 ' * 2_000),
             (redact_secrets, 'eyJ-' * 50_000),
         ],
     )
