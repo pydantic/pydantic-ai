@@ -190,7 +190,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
             # The run checked its limits for this step's request before this hook, so the describing requests go
             # in front of it: a limit without room for all of them and the request itself stops the run before
             # any is sent.
-            requests = sum(1 for item in pending.values() if _text_media_type(item) is None)
+            requests = sum(1 for item in pending.values() if not _is_inlined_text_document(item))
             if requests:
                 usage_limits.check_before_request(ctx.usage + RunUsage(requests=requests))
 
@@ -215,7 +215,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         """
         from pydantic_ai.agent import Agent
 
-        if isinstance(item, DocumentUrl) and _text_media_type(item) is not None:
+        if _is_inlined_text_document(item):
             return (await download_item(item, data_format='text'))['data'], RunUsage()
 
         agent: Agent[None, str] = Agent(
@@ -302,6 +302,11 @@ def _unaccepted_file(item: object, profile: ModelProfile) -> SendableFile | None
     if isinstance(item, SendableFile) and unsupported_file_input(item, profile) is not None:
         return item
     return None
+
+
+def _is_inlined_text_document(item: SendableFile) -> TypeGuard[DocumentUrl]:
+    """Whether `item` is downloaded and inlined as text rather than described by `fallback_subagent_model`."""
+    return isinstance(item, DocumentUrl) and _text_media_type(item) is not None
 
 
 def _text_media_type(item: SendableFile) -> str | None:
