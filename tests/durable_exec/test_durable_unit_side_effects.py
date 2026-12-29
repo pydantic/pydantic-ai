@@ -1406,6 +1406,10 @@ def test_a_unit_context_that_names_no_caller_refuses_to_attribute_an_enqueue():
 
 @pytest.mark.parametrize('codec', ['pickle', 'json'])
 def test_side_effects_recorded_without_compaction_requests_load_with_none(codec: str) -> None:
+    """A payload without `compaction_requests` still loads.
+
+    Not a VCR test: the old payload is built and decoded directly, and no model exchange produces one.
+    """
     effects = UnitSideEffects()
     if codec == 'pickle':
         # What a result recorded before the field existed unpickles from: an instance state without it.
@@ -1420,7 +1424,10 @@ def test_side_effects_recorded_without_compaction_requests_load_with_none(codec:
 
 
 async def test_applying_a_compaction_request_from_outside_the_response_tool_calls() -> None:
-    """A unit for a call the history doesn't hold, such as a nested one, has no call order to merge by."""
+    """A unit for a call the history doesn't hold, such as a nested one, has no call order to merge by.
+
+    Not a VCR test: the unit's result and the run context are built directly, with no model exchange.
+    """
     requests = CompactionRequests()
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _compaction_requests=requests)
     effects = UnitSideEffects(compaction_requests=(('manual', 'keep'),))
@@ -1431,6 +1438,11 @@ async def test_applying_a_compaction_request_from_outside_the_response_tool_call
 
 
 def test_a_unit_that_raises_carries_its_compaction_requests_on_the_error() -> None:
+    """The error of a failed unit holds the requests the unit made.
+
+    Not a VCR test: it reads the payload on an error raised directly, with no model exchange. The DBOS test
+    `test_dbos_unit_keeps_the_compaction_request_of_a_tool_that_raises` covers this end to end.
+    """
     error = ValueError('after requesting')
     with pytest.raises(ValueError):
         with carrying_unit_side_effects() as effects:
@@ -1440,6 +1452,11 @@ def test_a_unit_that_raises_carries_its_compaction_requests_on_the_error() -> No
 
 
 async def test_a_call_that_only_requests_compaction_records_it_with_its_result() -> None:
+    """A request is recorded with the call's result when the call has no other side effect.
+
+    Not a VCR test: the call is recorded directly, with no model exchange.
+    """
+
     async def call() -> str:
         effects = recorded_unit_side_effects()
         assert effects is not None
