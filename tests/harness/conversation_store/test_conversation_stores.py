@@ -8,6 +8,7 @@ caller-owned one; what only a real server shows is covered by
 
 from __future__ import annotations
 
+import copy
 import gc
 import sqlite3
 import weakref
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+from unittest.mock import MagicMock
 
 import anyio
 import anyio.to_thread
@@ -29,9 +31,11 @@ from pydantic_ai.conversation_store import (
     ConversationEntry,
     ConversationRecord,
     ConversationStore,
+    InMemoryConversationStore,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import StatePart, TextPart, ToolCallPart, ToolReturnPart, UserSource
+from pydantic_ai_harness._conversation_search_index import search_backend
 from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource, SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
 from pydantic_ai_harness.media import FileMediaStore, MediaContext, PostgresConnection
@@ -1098,14 +1102,38 @@ async def test_postgres_caller_connection_search_index(monkeypatch: pytest.Monke
     pool.close()
 
 
+def test_search_backend_discovery_and_copy(tmp_path: Path) -> None:
+    """`search_backend` reflects `search_index`, survives shallow copies, and ignores non-indexed stores."""
+    sqlite_off = SqliteConversationStore(database=tmp_path / 'off.db')
+    sqlite_on = SqliteConversationStore(database=tmp_path / 'on.db', search_index=True)
+    assert search_backend(sqlite_off) is None
+    assert search_backend(sqlite_on) is not None
+    assert search_backend(copy.copy(sqlite_on)) is not None
+
+    pool = SqlitePool()
+    try:
+        pg_off = PostgresConversationStore(pool, table='off')
+        pg_on = PostgresConversationStore(pool, table='on', search_index=True)
+        assert search_backend(pg_off) is None
+        assert search_backend(pg_on) is not None
+        assert search_backend(copy.copy(pg_on)) is not None
+    finally:
+        pool.close()
+
+    assert search_backend(InMemoryConversationStore()) is None
+    assert search_backend(MagicMock()) is None
+
+
 def test_indexed_stores_are_garbage_collected(tmp_path: Path) -> None:
-    """Registering a search-index backend must not retain a strong reference cycle to the store."""
+    """Discovering a search-index backend must not retain a strong reference to the store."""
     sqlite_store = SqliteConversationStore(database=tmp_path / 'gc.db', search_index=True)
+    assert search_backend(sqlite_store) is not None
     sqlite_ref = weakref.ref(sqlite_store)
     del sqlite_store
 
     pool = SqlitePool()
     pg_store = PostgresConversationStore(pool, table='gc', search_index=True)
+    assert search_backend(pg_store) is not None
     pg_ref = weakref.ref(pg_store)
     del pg_store
 

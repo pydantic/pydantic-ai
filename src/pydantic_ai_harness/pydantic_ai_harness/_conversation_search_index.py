@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol
-from weakref import WeakKeyDictionary
 
 from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids, statement_record
 from pydantic_ai.messages import (
@@ -162,17 +162,20 @@ class IndexedSearchBackend(Protocol):
         ...  # pragma: no cover
 
 
-_SEARCH_BACKENDS: WeakKeyDictionary[object, IndexedSearchBackend] = WeakKeyDictionary()
+class IndexedConversationStore(ABC):
+    """Internal base for `ConversationStore` implementations with an opt-in search index."""
 
-
-def register_search_backend(store: object, backend: IndexedSearchBackend) -> None:
-    """Register `backend` as the internal search-index backend for `store`."""
-    _SEARCH_BACKENDS[store] = backend
+    @abstractmethod
+    def _indexed_search_backend(self) -> IndexedSearchBackend | None:
+        """Return the active `IndexedSearchBackend`, or `None` when search indexing is disabled."""
+        raise NotImplementedError  # pragma: no cover
 
 
 def search_backend(store: object) -> IndexedSearchBackend | None:
-    """Return `store`'s registered `IndexedSearchBackend`, if it has an enabled search index."""
-    return _SEARCH_BACKENDS.get(store)
+    """Return `store`'s active `IndexedSearchBackend`, if it supports and enabled search indexing."""
+    if isinstance(store, IndexedConversationStore):
+        return store._indexed_search_backend()  # pyright: ignore[reportPrivateUsage]
+    return None
 
 
 def filter_index_tokens(tokens: Sequence[str]) -> list[str]:

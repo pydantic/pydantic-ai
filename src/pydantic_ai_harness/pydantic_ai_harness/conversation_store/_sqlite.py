@@ -6,7 +6,6 @@ import json
 import logging
 import sqlite3
 import threading
-import weakref
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -25,14 +24,15 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._conversation_search_index import (
     FTS5_AVAILABLE,
     MAX_INDEX_CANDIDATES,
+    IndexedConversationStore,
     IndexedEntryCandidate,
+    IndexedSearchBackend,
     IndexedSearchResult,
     MatchingStateRow,
     StateMetadataRow,
     fts5_or_query,
     idf_weights,
     merge_state_into_search_result,
-    register_search_backend,
     resolve_matching_state_rows,
 )
 from pydantic_ai_harness.conversation_store._codec import (
@@ -199,7 +199,7 @@ ORDER BY chain.depth DESC
 """
 
 
-class SqliteConversationStore(ConversationStore):
+class SqliteConversationStore(ConversationStore, IndexedConversationStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in a SQLite database.
 
     Pass either `database=` (a path; connections are opened per call) or `connection=` (a
@@ -253,13 +253,6 @@ class SqliteConversationStore(ConversationStore):
         self._search_index = search_index
         self._schema_ready = False
         self._lock = threading.Lock()
-        if search_index:
-            register_search_backend(
-                self,
-                _SqliteSearchBackend(
-                    connected=weakref.WeakMethod(self._connected), store_owned=self._connection is None
-                ),
-            )
         if media_store == 'auto':
             media_store = (
                 SqliteMediaStore(database=self._database)
@@ -268,6 +261,11 @@ class SqliteConversationStore(ConversationStore):
             )
         self._media_store: MediaStore | None = media_store
         self._media_threshold_bytes = media_threshold_bytes
+
+    def _indexed_search_backend(self) -> IndexedSearchBackend | None:
+        if not self._search_index:
+            return None
+        return _SqliteSearchBackend(connected=self._connected, store_owned=self._connection is None)
 
     @contextmanager
     def _connected(self) -> Generator[sqlite3.Connection]:
@@ -619,16 +617,11 @@ class _SqliteSearchBackend:
     def __init__(
         self,
         *,
-        connected: weakref.WeakMethod[Callable[[], AbstractContextManager[sqlite3.Connection]]],
+        connected: Callable[[], AbstractContextManager[sqlite3.Connection]],
         store_owned: bool,
     ) -> None:
-        self._connected_ref = connected
+        self._connect = connected
         self._store_owned = store_owned
-
-    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
-        connected = self._connected_ref()
-        assert connected is not None
-        return connected()
 
     async def query(
         self,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
@@ -20,14 +19,15 @@ from pydantic_ai.conversation_store import (
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._conversation_search_index import (
     MAX_INDEX_CANDIDATES,
+    IndexedConversationStore,
     IndexedEntryCandidate,
+    IndexedSearchBackend,
     IndexedSearchResult,
     MatchingStateRow,
     StateMetadataRow,
     idf_weights,
     merge_state_into_search_result,
     postgres_or_tsquery,
-    register_search_backend,
     resolve_matching_state_rows,
 )
 from pydantic_ai_harness.conversation_store._codec import (
@@ -63,7 +63,7 @@ _SEARCH_ROWS_PER_INSERT = 200
 _REINDEX_BATCH = 200
 
 
-class PostgresConversationStore(ConversationStore):
+class PostgresConversationStore(ConversationStore, IndexedConversationStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in PostgreSQL.
 
     Pass either `pool` (a caller-owned asyncpg-compatible pool, like `PostgresStepStore` takes; a
@@ -140,19 +140,19 @@ class PostgresConversationStore(ConversationStore):
         self._media_threshold_bytes = media_threshold_bytes
         self._schema_ready = False
         self._schema_lock = anyio.Lock()
-        if search_index:
-            register_search_backend(
-                self,
-                _PostgresSearchBackend(
-                    ensure_schema=weakref.WeakMethod(self._ensure_schema),
-                    read_snapshot=weakref.WeakMethod(self._read_snapshot),
-                    pool=self._pool,
-                    records=self._records,
-                    entries=self._entries,
-                    search_entries=self._search_entries,
-                    search_state=self._search_state,
-                ),
-            )
+
+    def _indexed_search_backend(self) -> IndexedSearchBackend | None:
+        if not self._search_index:
+            return None
+        return _PostgresSearchBackend(
+            ensure_schema=self._ensure_schema,
+            read_snapshot=self._read_snapshot,
+            pool=self._pool,
+            records=self._records,
+            entries=self._entries,
+            search_entries=self._search_entries,
+            search_state=self._search_state,
+        )
 
     async def _ensure_schema(self) -> None:
         """Create the tables once, unless they all exist, so a role without `CREATE` on the schema can use them."""
@@ -786,31 +786,21 @@ class _PostgresSearchBackend:
     def __init__(
         self,
         *,
-        ensure_schema: weakref.WeakMethod[Callable[[], Awaitable[None]]],
-        read_snapshot: weakref.WeakMethod[Callable[[], AbstractAsyncContextManager[PostgresConnection]]],
+        ensure_schema: Callable[[], Awaitable[None]],
+        read_snapshot: Callable[[], AbstractAsyncContextManager[PostgresConnection]],
         pool: PostgresPool,
         records: str,
         entries: str,
         search_entries: str,
         search_state: str,
     ) -> None:
-        self._ensure_schema_ref = ensure_schema
-        self._read_snapshot_ref = read_snapshot
+        self._ensure_schema = ensure_schema
+        self._read_snapshot = read_snapshot
         self._pool = pool
         self._records = records
         self._entries = entries
         self._search_entries = search_entries
         self._search_state = search_state
-
-    async def _ensure_schema(self) -> None:
-        fn = self._ensure_schema_ref()
-        assert fn is not None
-        await fn()
-
-    def _read_snapshot(self) -> AbstractAsyncContextManager[PostgresConnection]:
-        fn = self._read_snapshot_ref()
-        assert fn is not None
-        return fn()
 
     def _record_filters(self, scope: str | None, conversation_id: str | None) -> tuple[str, list[object]]:
         conditions = ['head_id IS NOT NULL']
