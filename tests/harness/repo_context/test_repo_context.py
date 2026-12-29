@@ -5351,11 +5351,22 @@ class TestLoadOnce:
         assert instructions is not None and 'Fallback rules.' in instructions
         assert ('realpath', './AGENTS.md') in workspace.calls
 
-    @pytest.mark.parametrize('call', [('realpath', './app/AGENTS.md'), ('realpath', '.')], ids=['unneeded', 'needed'])
+    @pytest.mark.parametrize(
+        'signalled',
+        [
+            [('realpath', './app/AGENTS.md')],
+            [('realpath', '.')],
+            [('read_bytes', './app/.gitmodules'), ('stat', './app/AGENTS.md'), ('realpath', './app/AGENTS.md')],
+        ],
+        ids=['unneeded-call', 'needed-call', 'several-calls'],
+    )
     async def test_a_durable_engines_signal_ends_the_load(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: tuple[str, str]
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signalled: list[tuple[str, str]]
     ) -> None:
-        """An error an engine suspends a run with goes straight out, even from a call the load turns out not to need."""
+        """An error an engine suspends a run with goes straight out, even from a call the load turns out not to need.
+
+        It goes out as itself, also when several calls raise one, since an engine doesn't look for it in a group.
+        """
 
         class Suspend(Exception):
             pass
@@ -5369,10 +5380,10 @@ class TestLoadOnce:
         (root / 'app').mkdir()
         _write(root / '.github' / 'rules.md', 'Root rules.')
         backend = LocalWorkspaceBackend(working_dir=root / 'app')
-        workspace = _LoadLog(Workspace(backend), root, errors={call: Suspend('suspended')})
+        workspace = _LoadLog(Workspace(backend), root, errors={call: Suspend('suspended') for call in signalled})
         with pytest.raises(Suspend):
             await self._load(monkeypatch, workspace, RepoContext(filenames=['AGENTS.md', '.github/rules.md']))
-        assert workspace.calls.count(call) == 1
+        assert [workspace.calls.count(call) for call in signalled] == [1] * len(signalled)
 
     async def test_a_cancelled_load_leaves_no_call_running(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

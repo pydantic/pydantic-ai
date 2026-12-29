@@ -100,7 +100,11 @@ class LoadOnceWorkspace(WrapperWorkspace):
         asked = [(self._answers[method], path) for method, path in dict.fromkeys(questions)]
         pending = [(answers, path) for answers, path in asked if path not in answers]
         for start in range(0, len(pending), _MOST_AT_ONCE):
-            await gather(*(answers.ask(path) for answers, path in pending[start : start + _MOST_AT_ONCE]))
+            try:
+                await gather(*(answers.ask(path) for answers, path in pending[start : start + _MOST_AT_ONCE]))
+            except BaseExceptionGroup as signals:
+                # Only an engine's signals get here, and it doesn't look for one inside a group.
+                raise signals.exceptions[0] from None
 
     def lacks_file(self, path: str) -> bool:
         """Whether the kept `stat` answer for `path` says there is no file at it."""
