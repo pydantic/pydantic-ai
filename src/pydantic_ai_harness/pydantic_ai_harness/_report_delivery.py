@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any, TypeVar
 
-from pydantic_ai import RunContext
+from pydantic_ai import ModelRequestNode, RunContext
+from pydantic_ai._agent_graph import AgentNode, SetFinalResult
 from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequestPart, ModelResponse
@@ -26,6 +27,22 @@ def enqueue_while_open(
     except UserError:
         # The only `UserError` a running agent's `enqueue` raises for a part: the run has ended.
         return None
+
+
+def answers_request(node: AgentNode[Any]) -> bool:
+    """Whether `node` completing means the model answered the request it sent, confirming what was delivered into it.
+
+    An owner counts its queued content delivered only then, or when the run ends without failing: content recorded at a
+    pause goes into a request no model answers in that run. A run that fails first leaves the content with its owner,
+    which queues it on the next run. Content the history a run started from already holds
+    ([`already_in_history`][pydantic_ai.messages.EnqueuedMessagesEvent.already_in_history]) is confirmed on arrival:
+    the history a host retries from holds its copy.
+
+    `ModelRequestNode` completes after every capability's `after_model_request` accepts the response. `SetFinalResult`
+    covers `agent.run_stream()`, which skips `after_node_run` for its `ModelRequestNode` and runs `SetFinalResult` once
+    the stream finishes.
+    """
+    return isinstance(node, (ModelRequestNode, SetFinalResult))
 
 
 def position_in_response(ctx: RunContext[Any], tool_call_id: str | None) -> int:

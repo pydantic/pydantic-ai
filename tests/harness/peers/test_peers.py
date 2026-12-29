@@ -787,7 +787,8 @@ class TestPeers:
           "recipient": "<id>",
           "text": "while tool runs",
           "sent_at": "<datetime>",
-          "reply_to": null
+          "reply_to": null,
+          "priority": "asap"
         },
         "sender_id": "<id>",
         "reply_to": null

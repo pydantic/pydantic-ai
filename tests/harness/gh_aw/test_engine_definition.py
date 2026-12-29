@@ -2516,21 +2516,7 @@ def record() -> str:
 class TestLogParser:
     """The `log-parser` preserves trusted recorder events without inventing history."""
 
-    @pytest.mark.parametrize(
-        'ending',
-        [
-            'missing',
-            'truncated',
-            'gap',
-            'wrong-key',
-            'post-terminal',
-            'second-result',
-            'terminal-replay',
-            'invalid-event',
-            'invalid-json',
-        ],
-    )
-    def test_incomplete_recordings_are_diagnostics_only(self, tmp_path: Path, ending: str) -> None:
+    def test_incomplete_recordings_are_diagnostics_only(self, tmp_path: Path) -> None:
         message = frame_event('assistant.message', {'content': 'observed before interruption', 'partial': True}, 0)
         terminal = frame_event('session.result', {'status': 'success', 'usage': {'output_tokens': 17}}, 1)
         invalid_json_signature = SIGNING_KEY.sign(b'1\n{broken}').hex()
@@ -2546,13 +2532,43 @@ class TestLogParser:
             'invalid-json': [f'\x1eGH-AW-SESSION/1/{invalid_json_signature} {{broken}}'],
         }
 
-        parsed = parse_log(tmp_path, framed_log(message, *endings[ending]))
+        parser = tmp_path / 'parser.cjs'
+        parser.write_text(f'{behaviors().log_parser}\nmodule.exports = {{ parseLog }};\n', encoding='utf-8')
+        batch_driver = tmp_path / 'batch_driver.cjs'
+        batch_driver.write_text(
+            'const fs = require("fs");\n'
+            'const { parseLog } = require("./parser.cjs");\n'
+            'const inputs = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));\n'
+            'const out = {};\n'
+            'for (const [k, v] of Object.entries(inputs)) out[k] = parseLog(v);\n'
+            'process.stdout.write(JSON.stringify(out));\n',
+            encoding='utf-8',
+        )
+        inputs_file = tmp_path / 'inputs.json'
+        inputs_file.write_text(
+            json.dumps({name: framed_log(message, *records) for name, records in endings.items()}),
+            encoding='utf-8',
+        )
+        completed = subprocess.run(
+            ['node', str(batch_driver), str(inputs_file)],
+            env={'PATH': os.environ['PATH']},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        raw_results: dict[str, object] = json.loads(completed.stdout)
 
-        assert parsed.log_entries == []
-        assert parsed.diagnostic_log_entries[0].data == {'content': 'observed before interruption', 'partial': True}
-        assert parsed.markdown.startswith('Incomplete agent recording:')
-        assert '**Status:**' not in parsed.markdown
-        assert '**Tokens:**' not in parsed.markdown
+        for ending in endings:
+            parsed = _ParsedLog.model_validate(raw_results[ending])
+            assert parsed.log_entries == [], ending
+            assert parsed.diagnostic_log_entries[0].data == {
+                'content': 'observed before interruption',
+                'partial': True,
+            }, ending
+            assert parsed.markdown.startswith('Incomplete agent recording:'), ending
+            assert '**Status:**' not in parsed.markdown, ending
+            assert '**Tokens:**' not in parsed.markdown, ending
 
     @pytest.mark.parametrize('status', ['success', 'failure'])
     def test_terminal_recordings_preserve_the_observed_outcome(self, tmp_path: Path, status: str) -> None:

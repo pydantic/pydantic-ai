@@ -114,7 +114,7 @@ async def prepared_eager_toolset(
         finally:
             # A run closes its registry before its toolsets exit, which is what cancels the eager pumps. There is no
             # run here, so close it the way the run does; `test_run_end_cancels_a_blocked_pump` covers a real run.
-            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+            await ctx.in_flight._aclose(run_error=None)  # pyright: ignore[reportPrivateUsage]
 
 
 async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Sequence[AgentStreamEvent]) -> None:

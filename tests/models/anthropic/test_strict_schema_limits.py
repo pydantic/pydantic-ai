@@ -31,7 +31,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
 from ..conftest import message_shape
-from ..test_anthropic import MockAnthropic, completion_message
+from ..mock_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic import (
@@ -296,7 +296,8 @@ async def test_default_output_over_limits_doesnt_warn_about_strict_mode(allow_mo
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        # `claude-sonnet-4-5` is deprecated, which `replay_deprecated_models` ignores until `simplefilter` overrides it.
+        # `claude-sonnet-4-5` is deprecated, which the session-level `filterwarnings` lines from
+        # `_configure_deprecated_model_warning_filters` ignore until `simplefilter` overrides them.
         warnings.filterwarnings('ignore', category=DeprecatedModelWarning)
         result = await Agent(model, output_type=inventory).run('Count.', model_settings={'thinking': True})
 

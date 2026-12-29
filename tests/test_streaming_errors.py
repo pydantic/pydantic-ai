@@ -30,7 +30,7 @@ with try_import() as anthropic_imports:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .models.test_anthropic import MockAnthropic
+    from .models.mock_anthropic import MockAnthropic
 
 with try_import() as openai_imports:
     from openai import APIConnectionError as OpenAIConnectionError, APIStatusError as OpenAIStatusError
@@ -956,7 +956,7 @@ async def test_huggingface_midstream_error(allow_model_requests: None):
     )
     stream = [hf_chunk, error]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    m = HuggingFaceModel('test-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='test'))
+    m = HuggingFaceModel('test-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     with pytest.raises(ModelHTTPError) as exc_info:

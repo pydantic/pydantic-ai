@@ -46,7 +46,6 @@ from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
     has_yaml_structured_suffix as _has_yaml_structured_suffix,
-    is_str_dict as _is_str_dict,
     is_text_like_media_type as _is_text_like_media_type,
     now_utc as _now_utc,
     number_to_datetime,
@@ -279,6 +278,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
     _names_every_tool_file = True
+    # Chat Completions has no item for a server-side tool, so another provider's native tool parts go as function tool
+    # calls.
+    _replays_foreign_native_tool_parts = False
+    # Whether this API returns native tool calls (`_process_native_tool_calls`), which it then owns.
+    _returns_native_tool_parts = False
 
     unsupported_settings = frozenset({'top_k'})
 
@@ -463,6 +467,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         """
         return profile.get('openai_chat_supports_web_search', False)
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # Chat Completions returns no native tool calls, so a part with this model's `system`, like OpenAI's, came from
+        # another of the provider's APIs, such as the Responses API: it goes as a function tool call. A subclass whose
+        # API returns them (`_returns_native_tool_parts`) owns its parts as usual.
+        return self._returns_native_tool_parts and super()._owns_native_tool_part(response, part)
+
     def prepare_request(
         self,
         model_settings: ModelSettings | None,
@@ -633,7 +643,13 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
         forced_tool_choice = _forces_a_tool_call(tool_choice)
         with (
-            map_api_errors(self.model_name, self._provider.model_id_namespace, forced_tool_choice=forced_tool_choice),
+            map_api_errors(
+                self.model_name,
+                self._provider.model_id_namespace,
+                forced_tool_choice=forced_tool_choice,
+                tool_defs=model_request_parameters.tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            ),
             map_decode_errors(self.model_name),
         ):
             try:
@@ -1084,7 +1100,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if (
             model_settings.get('thinking_summary') is False
             and omit_thinking
-            and _is_str_dict(extra_body)
+            and _utils.is_body_mapping(extra_body)
             and any(key in extra_body for key in omit_thinking)
         ):
             return ('extra_body',)
@@ -1778,7 +1794,7 @@ def _chat_extra_body(
         return extra_body
     if extra_body is None:
         return defaults
-    if _is_str_dict(extra_body):
+    if _utils.is_body_mapping(extra_body):
         return {**defaults, **extra_body}
     return extra_body
 

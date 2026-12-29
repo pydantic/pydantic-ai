@@ -48,6 +48,7 @@ from pydantic_ai_harness.shell import (
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from .._recording_durability import RecordingDurability
 from ._context import (
+    FakeJob,
     fake_job as _fake_job,
     job_notices as _job_notices,
     open_gate as _open_gate,
@@ -432,6 +433,70 @@ class TestShellBackgroundEvents:
             assert await job.status() == (True, None)
         finally:
             _release_fifo(gate)
+
+    @_requires_posix
+    async def test_watcher_stop_kills_a_job_and_queues_its_notice_once(self, tmp_path: Path) -> None:
+        """`ShellJobWatcher.stop` ends a real job's processes, and its conversation's next run hears of it once.
+
+        Not a VCR test: a local scripted model starts a real process.
+        """
+        gate = tmp_path / 'gate'
+        os.mkfifo(gate)
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(messages)
+            if len(seen) == 1:
+                command = f'cat {shlex.quote(str(gate))}'
+                return ModelResponse(
+                    parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='bg')]
+                )
+            return ModelResponse(parts=[TextPart('ok')])
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-1', can_wake=lambda: True, wake=lambda: None)
+        agent = Agent(
+            streamed(respond),
+            capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']), watcher.reports()],
+        )
+        try:
+            async with watcher.opened():
+                first = await agent.run('start', conversation_id='conv-1')
+                assert watcher.running('conv-2') == []
+                (job,) = watcher.running('conv-1')
+                await _wait_alive(job)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await watcher.stop(job.job_id)
+                    await watcher.stop(job.job_id)
+                assert watcher.running('conv-1') == []
+                assert await job.status() == (False, 143)
+                assert watcher.waiting('conv-1')
+                result = await agent.run('next', message_history=first.all_messages(), conversation_id='conv-1')
+        finally:
+            _release_fifo(gate)
+        assert [(notice.job_id, notice.exit_code) for notice in _job_notices(result.all_messages())] == [
+            (job.job_id, 143)
+        ]
+
+    async def test_watcher_stop_without_an_exit_code_drops_the_watch(self) -> None:
+        """`stop` gives no notice for a job without an exit code, and refuses one it can't kill.
+
+        Not a VCR test: fake jobs, with no provider exchange to record.
+        """
+
+        async def status() -> tuple[bool, int | None]:
+            return True, None
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-1', can_wake=lambda: True, wake=lambda: None)
+        async with watcher.opened():
+            job = _fake_job(status=status)
+            watcher.on_job_started(job)
+            await watcher.stop(job.job_id)
+            assert not watcher.busy('conv-1')
+
+            watcher.on_job_started(FakeJob(status_fn=status, job_id='b' * 32))
+            with pytest.raises(TypeError, match=r'has no `kill\(\)`'):
+                await watcher.stop('b' * 32)
+            assert watcher.busy('conv-1')
 
     async def test_windows_job_watcher_throttles_liveness_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks to `liveness_check_interval`.
@@ -1295,14 +1360,14 @@ class TestShellJobWatcherAndReports:
             assert not watcher.waiting('conv-a')
 
     @pytest.mark.parametrize('streaming', [False, True], ids=['run', 'run_stream'])
-    async def test_notice_a_run_cancelled_before_the_first_token_took_is_not_queued_again(
+    async def test_notice_a_run_cancelled_before_the_first_token_took_is_not_delivered_twice(
         self, streaming: bool
     ) -> None:
         """Not a VCR test: a notice a run took into its request, then was cancelled before its first token, comes once.
 
-        The cancelled run saves an empty interrupted response after the request holding the notice. The notice's
-        `EnqueuedMessagesEvent` goes out with the first pull of the request's event stream, before the model's first
-        token, so the watcher has settled it and a run continuing from those messages doesn't get it again.
+        The cancelled run saves an empty interrupted response after the request holding the notice. No model answered
+        that request, so the watcher holds the notice again (#19678), and a run continuing from those messages finds it
+        already in its history: it settles it rather than delivering it a second time.
         """
         priming = anyio.Event()
 
@@ -1374,12 +1439,13 @@ class TestShellJobWatcherAndReports:
             last = cancelled[-1]
             assert isinstance(last, ModelResponse) and last.state == 'interrupted' and not last.parts
             assert [part.job_id for part in _job_notices(cancelled)] == ['8' * 32]
-            assert not watcher.waiting('conv-a')
+            assert watcher.waiting('conv-a')
 
             result = await Agent(streamed(respond), capabilities=[watcher.reports()]).run(
                 None, message_history=list(cancelled), conversation_id='conv-a'
             )
             assert [part.job_id for part in _job_notices(result.all_messages())] == ['8' * 32]
+            assert not watcher.waiting('conv-a')
 
     async def test_events_skipped_where_they_cannot_reach_the_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1546,6 +1612,30 @@ class TestShellJobWatcherAndReports:
             assert wakes == wakes_before_switch + 1
             watcher.clear()
 
+    async def test_a_notice_the_model_answered_is_delivered_even_if_a_later_step_fails(self) -> None:
+        """Not a VCR test: once the model answered the request carrying a notice, a failing tool doesn't re-pend it."""
+
+        async def status_done() -> tuple[bool, int | None]:
+            return False, 0
+
+        def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('fail', {})])
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: None)
+        answered_agent = Agent(streamed(call_failing_tool), capabilities=[watcher.reports()])
+
+        @answered_agent.tool_plain
+        def fail() -> str:
+            raise RuntimeError('tool failed')
+
+        async with watcher.opened():
+            watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
+            while not watcher.waiting('conv-a'):
+                await anyio.lowlevel.checkpoint()
+            with pytest.raises(RuntimeError, match='tool failed'):
+                await answered_agent.run('hi', conversation_id='conv-a')
+            assert not watcher.waiting('conv-a')
+
     async def test_in_flight_edge_cases_and_structured_settlement(self) -> None:
         """Not a VCR test: pins in-flight drop/re-pend, `opened()` unwrapping, and collection via `on_job_collected`."""
         wakes = 0
@@ -1573,8 +1663,8 @@ class TestShellJobWatcherAndReports:
             raise RuntimeError('boom')
 
         async with watcher.opened():
-            # A notice delivered into a run whose model then fails is consumed with that run
-            # (core acknowledges it on enqueue); a later notice still delivers normally.
+            # A notice delivered into a run whose model then fails goes back to the watcher, as no model answered
+            # the request that carried it (#19678); the next run, retried from the history before it, delivers it.
             watcher.on_job_started(_fake_job(job_id='f' * 32, conversation_id='conv-a', status=status_done))
             while not watcher.waiting('conv-a'):
                 await anyio.lowlevel.checkpoint()
@@ -1584,13 +1674,10 @@ class TestShellJobWatcherAndReports:
             )
             with pytest.raises(RuntimeError, match='boom'):
                 await failing_agent.run('hi', conversation_id='conv-a')
-            assert not watcher.waiting('conv-a')
-            watcher.on_job_started(_fake_job(job_id='0' * 32, conversation_id='conv-a', status=status_done))
-            while not watcher.waiting('conv-a'):
-                await anyio.lowlevel.checkpoint()
+            assert watcher.waiting('conv-a')
             ok_agent = Agent(streamed(respond_ok), capabilities=[watcher.reports()])
             result = await ok_agent.run('hi', conversation_id='conv-a')
-            assert _job_notices(result.all_messages())
+            assert [part.job_id for part in _job_notices(result.all_messages())] == ['f' * 32]
             assert not watcher.waiting('conv-a')
 
             # A notice for a job collected while the run that would deliver it is active never appears.

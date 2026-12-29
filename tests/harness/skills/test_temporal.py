@@ -48,7 +48,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.skills import Skills
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-skills')]
 
 TEMPORAL_PORT = 7257  # avoid conflict with the other Temporal suites
 TASK_QUEUE = 'pydantic-ai-harness-skills-queue'
@@ -254,6 +254,19 @@ async def test_untrusted_skills_tools_run_as_activities(client: Client) -> None:
         f'# Skill: reviewer\n\nSkill directory: `{directory}`. Relative paths in this skill resolve against it.'
         '\n\nCheck the tests.'
     )
+    # Each tool's activity gets the skills the run started with in its copy of the run's state, so a worker in another
+    # process, which doesn't hold the run's copy of `Skills`, reads only those again.
+    history = await client.get_workflow_handle('test_untrusted_skills_temporal').fetch_history()
+    tool_calls = [
+        json.loads(event.activity_task_scheduled_event_attributes.input.payloads[0].data)
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+        and event.activity_task_scheduled_event_attributes.activity_type.name.endswith('skills_lowered__call_tool')
+    ]
+    assert [(call['name'], call['serialized_run_context']['_capability_state']) for call in tool_calls] == [
+        ('list_skills', {'skills:Skills._run_skills': {'lowered_names': ['reviewer']}}),
+        ('load_skill', {'skills:Skills._run_skills': {'lowered_names': ['reviewer']}}),
+    ]
 
 
 async def test_skill_files_are_read_in_an_activity(client: Client) -> None:

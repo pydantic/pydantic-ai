@@ -127,7 +127,7 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 ## Composition
 
 - The monitor only implements `for_run` and `after_model_request`; it adds no tools, instructions, or model settings, so it composes with any other capability, toolset, or `ToolSearch` setup without interference.
-- The marks live on the `WarnOnCacheBusts` instance the agent was built with, keyed by conversation; `for_run` binds each run to its conversation's marks. Reuse one instance across many `Agent.run` calls: runs of the same conversation share a mark, runs of different conversations are judged apart.
+- The marks live on the `WarnOnCacheBusts` instance the agent was built with, keyed by conversation; each run binds to its conversation's marks on its first response, and keeps that binding and its request count in per-run capability state. Reuse one instance across many `Agent.run` calls: runs of the same conversation share a mark, runs of different conversations are judged apart.
 - With Pydantic AI's instrumentation enabled on the same agent, each keeps its own marks and both report the same collapses: instrumentation as span attributes (and, for `unexpected` collapses, a span event), this capability as a warning.
 
 ## Scope

@@ -193,6 +193,15 @@ For the `zoom` and `cursor_position` actions, also implement
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
 - A drag must finish within one run, approvals included: when a run ends, or `ComputerUse` is unloaded, held mouse buttons are released.
+- A run that has a shell tool is told how to start programs from it, in an append-mode instruction block, so a
+  shell that joins mid-run arrives as a change and the instructions the conversation started with stay the same.
+  Every `ComputerUse` run's history therefore holds an
+  [`InstructionBaselinePart`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.InstructionBaselinePart),
+  as a [`LabelCrossModelHistory`](https://pydantic.dev/docs/ai/harness/label-cross-model-history/) run's does: code
+  that calls [`Model.compact_messages`](https://pydantic.dev/docs/ai/api/pydantic-ai/models/#pydantic_ai.models.Model.compact_messages)
+  directly should pass it
+  [`model.prepare_messages(...)`](https://pydantic.dev/docs/ai/api/pydantic-ai/models/#pydantic_ai.models.Model.prepare_messages)
+  first.
 
 ## Telemetry
 

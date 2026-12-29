@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.git_command import git_options
+from pydantic_ai_pax.runtime.git_command import git_options, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
@@ -458,6 +458,7 @@ def _git(*args: str) -> str:
         [git_executable(), *args],
         check=True,
         capture_output=True,
+        env=without_api_keys(os.environ),
         text=True,
         # Git for Windows emits UTF-8; POSIX Git preserves path/ref bytes for Python's locale decoder.
         encoding='utf-8' if sys.platform == 'win32' else None,

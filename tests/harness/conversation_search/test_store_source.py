@@ -19,10 +19,12 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    StatePart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.conversation_search import (
@@ -112,6 +114,27 @@ async def test_only_the_current_history_of_live_conversations_is_searched(store:
     await store.delete('gone')
 
     assert await _find(ConversationStoreHistorySource(store, conversation_scope=None), 'zebra') == []
+
+
+def _secret(content: str) -> StatePart:
+    return StatePart(key='secret', content=content, on_change='rewrite', source=UserSource())
+
+
+async def test_a_value_a_later_statement_replaced_is_not_returned(store: ConversationStore) -> None:
+    """A `StatePart` value `on_change='rewrite'` replaced is left off the agent's requests, so it isn't recalled."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]),
+        ModelResponse(parts=[TextPart('x')]),
+        ModelRequest(parts=[UserPromptPart('go'), _secret('NEWSECRET token')]),
+        ModelResponse(parts=[TextPart('y')]),
+    ]
+    await _save(store, 'chat', messages)
+    source = ConversationStoreHistorySource(store, conversation_scope=None)
+
+    assert await _find(source, 'oldsecret') == []
+    # The rest of the request that held it is still found, without the replaced value.
+    assert _texts(await _find(source, 'start')) == snapshot([('chat', 0, ['start'])])
+    assert _texts(await _find(source, 'newsecret')) == snapshot([('chat', 2, ['go', 'NEWSECRET token'])])
 
 
 async def test_a_forks_shared_history_is_returned_once(store: ConversationStore) -> None:

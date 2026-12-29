@@ -48,6 +48,7 @@ from pydantic_ai.capabilities.abstract import (
     ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapNodeRunHandler,
+    WrapRunHandler,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.hooks import (
@@ -124,6 +125,7 @@ from .capability_models import (
     simple_stream_function,
     tool_calling_model,
 )
+from .clock_utils import LONG_TIMEOUT, Clock
 from .conftest import IsDatetime, IsStr, iter_message_parts, message
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
@@ -1410,18 +1412,26 @@ class TestHooksCapability:
         assert exc_info.value.hook_name == 'before_model_request'
         assert exc_info.value.func_name == 'slow_sync_hook'
 
-    async def test_wrap_hook_timeout_excludes_handler(self):
+    async def test_wrap_hook_timeout_excludes_handler(self, monkeypatch: pytest.MonkeyPatch):
         """A wrap hook's timeout bounds only its own work, not the model request its handler runs.
 
-        Not a VCR test: a recorded response replays at once, so it can't outlast the hook's timeout.
+        Not a VCR test: a recorded response replays at once, so it can't outlast the hook's timeout. The model moves
+        the clock past the hook's deadline instead of waiting, so a loaded runner can't spend the hook's own budget.
         """
         hooks = Hooks()
+        clock = Clock()
+        clock.install(monkeypatch)
 
         async def slow_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            await anyio.sleep(0.05)  # real-wait: the model request must outlast the wrap hook's timeout
+            # The model request outlasts the wrap hook's timeout, which would cancel it if it counted.
+            clock.advance(2 * LONG_TIMEOUT)
+            # A deadline that has passed fires on the next loop iteration and cancels the checkpoint after that. One
+            # checkpoint isn't enough: the task resumes before the expired timer fires, so the second is cancelled.
+            await anyio.lowlevel.checkpoint()
+            await anyio.lowlevel.checkpoint()
             return make_text_response('slow response')
 
-        @hooks.on.model_request(timeout=0.01)
+        @hooks.on.model_request(timeout=LONG_TIMEOUT)
         async def wrap(
             ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
         ) -> ModelResponse:
@@ -1703,6 +1713,52 @@ class TestHooksCapability:
         with pytest.raises(RuntimeError, match='model exploded'):
             async with agent.run_stream('hello'):
                 pass  # pragma: no cover
+
+    @pytest.mark.parametrize('recovery', ['on_run_error', 'wrap_run'])
+    async def test_run_error_recovery_does_not_swallow_an_error_raised_after_run_stream_yields(self, recovery: str):
+        """Once `run_stream` has yielded its result, a recovery can't hand the block a recovered result, so an error
+        raised in the block, by the stream failing mid-response or by the caller's own code, still reaches the caller
+        (#11573), as it does from `run_stream_sync`. The recovering hook still sees it.
+
+        Not a VCR test: the mid-stream failure and the caller's exception are raised in-process by the test's
+        `FunctionModel` and `async with` block, so there is no provider exchange to record."""
+        seen: list[str] = []
+        hooks = Hooks()
+        if recovery == 'on_run_error':
+
+            @hooks.on.run_error
+            async def recover(ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+                seen.append(str(error))
+                return AgentRunResult(output='recovered')
+
+        else:
+
+            @hooks.on.run
+            async def recover_around(ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+                try:
+                    return await handler()
+                except RuntimeError as exc:
+                    seen.append(str(exc))
+                    return AgentRunResult(output='recovered')
+
+        async def breaks_mid_response(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+            raise RuntimeError('stream broke mid-response')
+
+        agent = Agent(FunctionModel(stream_function=breaks_mid_response), capabilities=[hooks])
+        with pytest.raises(RuntimeError, match='stream broke mid-response'):
+            async with agent.run_stream('hello') as stream:
+                await stream.get_output()
+
+        async def streams(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+
+        agent = Agent(FunctionModel(stream_function=streams), capabilities=[hooks])
+        with pytest.raises(RuntimeError, match='caller bug'):
+            async with agent.run_stream('hello') as stream:
+                assert await stream.get_output() == 'hello'
+                raise RuntimeError('caller bug')
+        assert seen == ['stream broke mid-response', 'caller bug']
 
     async def test_on_run_error_chaining(self):
         hooks = Hooks()

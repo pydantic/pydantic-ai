@@ -36,11 +36,12 @@ from pydantic_ai_harness.compaction._shared import (
     leaves_out_workspace,
     safe_cutoff_from,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
-class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
+class SlidingWindowCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Zero-cost sliding-window trimmer.
 
     When compaction is requested, the oldest messages are left out while preserving tool-call / tool-return pairs,

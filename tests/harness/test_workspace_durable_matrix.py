@@ -31,6 +31,7 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkfl
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
 from pydantic_ai_harness.shell import Shell
+from tests.dbos_utils import launch_dbos
 from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -131,8 +132,7 @@ async def test_dbos_workspace_capabilities(tmp_path: Path, capability: str) -> N
         assert result.output == 'done'
         return [str(p.content) for m in result.all_messages() for p in m.parts if p.part_kind == 'tool-return']
 
-    DBOS(config=DBOSConfig(name='harness_matrix', system_database_url=f'sqlite:///{tmp_path / "db.sqlite"}'))
-    DBOS.launch()
+    launch_dbos(DBOSConfig(name='harness_matrix', system_database_url=f'sqlite:///{tmp_path / "db.sqlite"}'))
     try:
         outputs = await run()
     finally:
@@ -183,7 +183,7 @@ class ShellRestartWorkflow(PydanticAIWorkflow):
 
 
 @pytest.mark.temporal
-@pytest.mark.xdist_group(name='harness-temporal')
+@pytest.mark.xdist_group(name='harness-temporal-workspace-durable-matrix')
 @skip_temporal_sandbox_on_314
 async def test_temporal_new_worker_keeps_shell_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     global _restart_ready, _restart_continue

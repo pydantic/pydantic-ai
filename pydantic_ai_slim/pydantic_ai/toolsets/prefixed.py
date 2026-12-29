@@ -21,6 +21,13 @@ class PrefixedToolset(WrapperToolset[AgentDepsT]):
     def tool_name_conflict_hint(self) -> str:
         return 'Change the `prefix` attribute to avoid name conflicts.'
 
+    def _needs_listing_for(self, name: str) -> bool:
+        return name.startswith(f'{self.prefix}_') or not self._lists_without_user_functions()
+
+    def _lists_without_user_functions(self) -> bool:
+        # A subclass may override `get_tools`, to run a function or to name its tools another way.
+        return type(self) is PrefixedToolset and self.wrapped._lists_without_user_functions()
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         return {
             new_name: replace(

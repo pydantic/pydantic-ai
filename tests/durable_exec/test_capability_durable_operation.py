@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import gc
 import inspect
 import pickle
 import re
+import runpy
 import sys
 import uuid
 import warnings
@@ -21,8 +23,10 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
@@ -58,6 +62,7 @@ from pydantic_ai.durable_exec._capability_operation import (
     base_hook_durable_operation,
     bind_arguments,
     call_declaration,
+    capability_operation_result_type,
     collect_capability_operations,
     recover_capability,
 )
@@ -106,6 +111,7 @@ from ..harness._recording_durability import (
     RecordingDurability as HarnessRecordingDurability,
     SerializedContextDurability,
 )
+from ..lazy_hint_utils import lazy_hint_source
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
@@ -130,6 +136,7 @@ if TYPE_CHECKING:
     from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
+    from tests.dbos_utils import launch_dbos
 
     dbos_available = prefect_available = temporal_available = False
 else:
@@ -137,10 +144,11 @@ else:
         from dbos import DBOS, DBOSConfig, SetWorkflowID
 
         from pydantic_ai.durable_exec.dbos import DBOSDurability
+        from tests.dbos_utils import launch_dbos
 
         dbos_available = True
     except ImportError:  # pragma: lax no cover
-        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = cast(Any, None)
+        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = launch_dbos = cast(Any, None)
         dbos_available = False
 
     try:
@@ -233,6 +241,19 @@ class RecordingDurability(BaseDurabilityCapability[Any]):
 
     def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
         return _RecordingBackend(self)
+
+
+class CopiedUsageDurability(RecordingDurability):
+    _records_unit_usage = True
+    replay_capability_operations = True
+
+    # Like an activity, a unit adds to a copy of the run's usage.
+    @asynccontextmanager
+    async def _durable_model_scope(
+        self, model_id: str | None, run_context: RunContext[Any], *, serving: bool = False
+    ) -> AsyncGenerator[tuple[Model, RunContext[Any]]]:
+        async with super()._durable_model_scope(model_id, run_context, serving=serving) as (model, ctx):
+            yield model, replace(ctx, usage=copy.deepcopy(ctx.usage))
 
 
 class ReplayingDurability(RecordingDurability):
@@ -468,6 +489,36 @@ async def test_capability_operation_is_direct_outside_durable_context() -> None:
     assert events == []
     assert built_models == []
     assert not any('__capability__' in name for name, _ in durability.calls)
+
+
+async def test_capability_operation_type_checking_only_hint(tmp_path: Path) -> None:
+    """The run has no durable engine: an engine resolves the operation's hints to declare it, before any call.
+
+    Not a VCR test: binding the operation call is local, so there is no provider exchange to record.
+    """
+    # This module's `from __future__ import annotations` would hide the bug, so the capability has its own.
+    module = tmp_path / 'lazy_capability.py'
+    module.write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'from pydantic_ai import RunContext\n'
+            'from pydantic_ai.capabilities import AbstractCapability, durable_operation\n'
+            'if TYPE_CHECKING:\n'
+            '    from decimal import Decimal\n'
+            'class Shouting(AbstractCapability[None]):\n'
+            '    shouted: str | None = None\n'
+            "    @durable_operation(name='shout')\n"
+            '    async def shout(self, word: str, unit: Decimal | None = None) -> str:\n'
+            '        return word.upper()\n'
+            '    async def before_run(self, ctx: RunContext[None]) -> None:\n'
+            "        self.shouted = await self.shout('hi')\n"
+        )
+    )
+    capability = runpy.run_path(str(module))['Shouting']()
+
+    await Agent(TestModel(), capabilities=[capability]).run('test')
+
+    assert capability.shouted == 'HI'
 
 
 async def test_capability_operation_maps_serialization_failure() -> None:
@@ -2335,6 +2386,58 @@ async def test_unmeasured_request_delta_is_applied_once() -> None:
     assert result.usage.unmeasured_requests == 1
 
 
+async def test_engine_whose_units_record_their_own_usage_counts_parallel_operations() -> None:
+    """The contract an engine opts into with `_records_unit_usage`, on the default `_counts_unit_usage`.
+
+    Not a VCR test: the in-process test engine makes no provider request.
+    """
+
+    class ParallelOperations(AbstractCapability[None]):
+        id = 'parallel'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await asyncio.gather(self.spend(ctx), self.spend(ctx))
+
+        @durable_operation('spend')
+        async def spend(self, ctx: RunContext[None]) -> None:
+            # Both operations are in flight before either returns.
+            await anyio.lowlevel.checkpoint()
+            ctx.usage.requests += 1
+            # A body that delivers events from here still added to its own copy of the usage.
+            await ctx.emit(OperationCheckpointEvent(label='spent'))
+
+        # An operation on the model request context records its result separately from other operations.
+        @durable_operation('before_model_request')
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.usage.requests += 1
+            return request_context
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='parallel_usage',
+        deps_type=type(None),
+        capabilities=[ParallelOperations(), CopiedUsageDurability()],
+    )
+    result = await agent.run('hi')
+    assert result.usage.requests == 4
+    durability = CopiedUsageDurability.from_agent(agent)
+    assert durability is not None
+    assert [recorded.get('usage_is_own') for recorded in durability.recorded_results.values()] == [True, True]
+
+
+def test_capability_operation_usage_is_own_round_trips_through_the_json_codec() -> None:
+    """A result the container reads back keeps that its usage is the unit's own.
+
+    Not a VCR test: the codec makes no provider request.
+    """
+    result = CapabilityOperationResult(value='spent', usage_delta=RunUsage(requests=1), usage_is_own=True)
+    result_type = capability_operation_result_type(str)
+
+    assert JSON_CODEC.load(result_type, JSON_CODEC.dump(result_type, result)) == result
+
+
 async def test_recorded_usage_delta_is_applied_once_per_replayed_run() -> None:
     capability = UsageOperation()
     agent = Agent(TestModel(), name='replayed_usage', capabilities=[capability, ReplayingDurability()])
@@ -2427,6 +2530,41 @@ class EmittingOperation(AbstractCapability[Any]):
     async def checkpoint(self, ctx: RunContext[Any]) -> None:
         self.calls += 1
         await ctx.emit(OperationCheckpointEvent(label='one'))
+
+
+async def test_operations_that_add_no_usage_record_no_unit_usage() -> None:
+    """Their results record as they did before results could mark usage as the unit's own.
+
+    Not a VCR test: the in-process test engine makes no provider request.
+    """
+
+    class SilentOperations(AbstractCapability[None]):
+        id = 'silent'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await self.look(ctx)
+
+        @durable_operation('look')
+        async def look(self, ctx: RunContext[None]) -> None:
+            pass
+
+        @durable_operation('before_model_request')
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='silent_usage',
+        deps_type=type(None),
+        capabilities=[SilentOperations(), CopiedUsageDurability()],
+    )
+    await agent.run('hi')
+
+    durability = CopiedUsageDurability.from_agent(agent)
+    assert durability is not None
+    assert ['usage_is_own' in recorded for recorded in durability.recorded_results.values()] == [False, False]
 
 
 async def test_emit_from_capability_durable_operation_is_replayed() -> None:
@@ -3982,8 +4120,7 @@ def dbos(tmp_path: Any) -> Generator[DBOS, None, None]:
         'name': 'capability_durable_operations',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:

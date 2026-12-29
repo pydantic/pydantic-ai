@@ -244,7 +244,10 @@ def _decode_text(response: httpx2.Response) -> str:
 
 
 def _format_json(text: str, max_length: int | None) -> str:
-    """Pretty-print a JSON body in a code block, stopping once the result is longer than `max_length`.
+    r"""Pretty-print a JSON body in a code block, stopping once the result is longer than `max_length`.
+
+    Non-ASCII characters stay literal, so each counts once toward `max_length` rather than as a
+    `\uXXXX` escape. `DEL` and lone surrogates stay escaped.
 
     A stopped result ends in a value or bracket rather than indentation, so stripping its ends keeps
     it longer than `max_length`, and truncating it gives the same content as truncating the whole
@@ -257,7 +260,11 @@ def _format_json(text: str, max_length: int | None) -> str:
         parsed = json.loads(text)
         content = io.StringIO()
         content.write('```json\n')
-        for chunk in json.JSONEncoder(indent=2).iterencode(parsed):
+        for chunk in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(parsed):
+            # UTF-8 can't encode a lone surrogate, so `backslashreplace` writes its `\uXXXX` escape. `DEL` is
+            # ASCII, so it needs its own `replace`. Other ASCII chunks skip the round trip.
+            if not chunk.isascii() or '\x7f' in chunk:
+                chunk = chunk.replace('\x7f', r'\u007f').encode('utf-8', 'backslashreplace').decode()
             content.write(chunk)
             if content.tell() > limit and not chunk.endswith((' ', '\n')):
                 return text if max_length is None else content.getvalue()
