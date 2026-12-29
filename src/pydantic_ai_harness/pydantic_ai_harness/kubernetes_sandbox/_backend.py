@@ -23,6 +23,7 @@ changed, below):
   keeps stdout open, ends the stream about 5 seconds after the command exits;
 * deleting a claim deletes its Sandbox, then its pod: sandboxd passes the pod's SIGTERM on to the
   commands it runs and reports them as exiting 143. A deleted pod whose claim remains is recreated.
+  A pod that ends on its own, such as an evicted one, is not (see `_SandboxResource`).
 
 Re-check these before changing the integration.
 """
@@ -41,6 +42,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeAlias, get_args
 
 import anyio
+from pydantic import BaseModel, Field
 
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -74,6 +76,7 @@ try:
     from k8s_agent_sandbox.async_sandbox import AsyncSandbox
     from k8s_agent_sandbox.async_sandbox_client import AsyncSandboxClient
     from k8s_agent_sandbox.commands.async_command_executor import AsyncCommandExecutor
+    from k8s_agent_sandbox.constants import TERMINAL_CLAIM_READY_REASONS
     from k8s_agent_sandbox.exceptions import (
         SandboxClaimFailedError,
         SandboxNotFoundError,
@@ -171,6 +174,49 @@ def check_capability_ref(ref: WorkspaceRef, namespace: str) -> None:
             f'{_CLAIM_PREFIX!r} and 32 hex digits, got {ref.id!r}. To use another claim, pass '
             "`workspace=KubernetesSandboxBackend(ref=...)` to the run; `workspace='new'` claims a fresh sandbox."
         )
+
+
+class _Condition(BaseModel):
+    type: str
+    reason: str | None = None
+
+
+class _BoundSandbox(BaseModel):
+    name: str
+
+
+class _Status(BaseModel):
+    conditions: list[_Condition] = Field(default_factory=list[_Condition])
+    sandbox: _BoundSandbox | None = None
+    """The Sandbox a claim binds; a Sandbox object has no such field."""
+
+    @property
+    def ready_reason(self) -> str | None:
+        return next((condition.reason for condition in self.conditions if condition.type == 'Ready'), None)
+
+
+class _Spec(BaseModel):
+    failed_pod_policy: str | None = Field(default=None, alias='failedPodPolicy')
+
+
+class _SandboxResource(BaseModel):
+    """The fields the backend reads from a `Sandbox` or a `SandboxClaim`, whose `Ready` condition forwards it."""
+
+    spec: _Spec = Field(default_factory=_Spec)
+    status: _Status = Field(default_factory=_Status)
+
+    @property
+    def recreates_failed_pods(self) -> bool:
+        return self.spec.failed_pod_policy == 'Recreate'  # Missing or unknown is the default, `Retain`.
+
+    @property
+    def pod_ended_for_good(self) -> bool:
+        # agent-sandbox v1.0.11 and v1.0.15: `computeReadyCondition` reports `PodSucceeded` or `PodFailed` only
+        # for a pod that is not being deleted (else `PodTerminating`), and `reconcilePod` replaces an ended pod
+        # only when it `Failed` and `spec.failedPodPolicy` is `Recreate`.
+        # https://github.com/kubernetes-sigs/agent-sandbox/blob/v1.0.15/controllers/sandbox_controller.go
+        reason = self.status.ready_reason
+        return reason == 'PodSucceeded' or (reason == 'PodFailed' and not self.recreates_failed_pods)
 
 
 @dataclass(frozen=True)
@@ -493,9 +539,27 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
             # as in `_raise_if_gone`; any other failure propagates for the caller to retry.
             if await client.k8s_helper.get_sandbox_claim(claim_name, namespace) is None:
                 raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} no longer exists') from error
-            sandbox_id = await client.k8s_helper.resolve_sandbox_name(
-                claim_name, namespace, timeout=_API_SERVER_TIMEOUT
-            )
+            try:
+                sandbox_id = await client.k8s_helper.resolve_sandbox_name(
+                    claim_name, namespace, timeout=_API_SERVER_TIMEOUT
+                )
+            except SandboxClaimFailedError as claim_error:
+                # The claim forwards its Sandbox's `PodFailed`, which the SDK treats as terminal even when
+                # the controller is about to replace the pod (see `_SandboxResource`).
+                claim = _SandboxResource.model_validate(
+                    await client.k8s_helper.get_sandbox_claim(claim_name, namespace) or {}
+                )
+                bound = claim.status.sandbox
+                sandbox = await client.k8s_helper.get_sandbox(bound.name, namespace) if bound else None
+                if (
+                    sandbox is not None
+                    and _SandboxResource.model_validate(sandbox).recreates_failed_pods
+                    and claim.status.ready_reason not in TERMINAL_CLAIM_READY_REASONS - {'PodFailed'}
+                ):
+                    raise
+                raise WorkspaceUnavailableError(
+                    f'Kubernetes sandbox {ref.id!r} is gone: {claim_error}'
+                ) from claim_error
             if await client.k8s_helper.get_sandbox(sandbox_id, namespace) is None:
                 raise WorkspaceUnavailableError(
                     f'Kubernetes sandbox {ref.id!r} is gone: its Sandbox was deleted'
@@ -548,14 +612,19 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
     async def _raise_if_gone(self, session: _Session, error: Exception | None) -> None:
         """Raise `WorkspaceUnavailableError` if the sandbox is gone; otherwise return, leaving the outcome as it is."""
         # A lost connection looks the same whether the pod was deleted or the network blinked, so
-        # ask the API server. Only a deleted Sandbox is gone for good: one whose pod the controller is
-        # recreating still exists and comes back, so its failure is one durable engines may retry.
+        # ask the API server. A deleted Sandbox is gone for good, and so is one whose pod ended and is
+        # not replaced. Anything else, such as a deleted pod the controller is recreating, comes back,
+        # so its failure is one durable engines may retry.
         # The helper's `None` for a 404 is the same check `status()` makes, without its status strings.
         sandbox = session.sandbox
-        gone = False
+        gone: str | None = None
         with anyio.move_on_after(_API_SERVER_TIMEOUT, shield=True) as scope:
             try:
-                gone = await sandbox.k8s_helper.get_sandbox(sandbox.sandbox_id, sandbox.namespace) is None
+                found = await sandbox.k8s_helper.get_sandbox(sandbox.sandbox_id, sandbox.namespace)
+                if found is None:
+                    gone = 'its Sandbox was deleted'
+                elif _SandboxResource.model_validate(found).pod_ended_for_good:
+                    gone = 'its pod ended and is not being replaced'
             except Exception:
                 logger.warning(
                     'Could not ask the API server whether Kubernetes sandbox %s still exists',
@@ -569,9 +638,7 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
                 session.ref.id,
             )
         if gone:
-            raise WorkspaceUnavailableError(
-                f'Kubernetes sandbox {session.ref.id!r} is gone: its Sandbox was deleted'
-            ) from error
+            raise WorkspaceUnavailableError(f'Kubernetes sandbox {session.ref.id!r} is gone: {gone}') from error
 
 
 async def destroy_sandbox(ref: WorkspaceRef) -> None:

@@ -419,6 +419,91 @@ async def test_attaching_to_a_claim_whose_sandbox_was_deleted_is_unavailable(clu
     await probe.aclose()
 
 
+@pytest.mark.parametrize(
+    ('reason', 'policy'),
+    [
+        ('PodFailed', None),
+        ('PodFailed', 'Retain'),
+        ('PodFailed', 'SomethingNew'),
+        ('PodSucceeded', None),
+        ('PodSucceeded', 'Recreate'),
+    ],
+)
+async def test_a_sandbox_whose_pod_ended_is_unavailable(cluster: FakeCluster, reason: str, policy: str | None) -> None:
+    backend = KubernetesSandboxBackend(warm_pool='pool')
+    await backend.run(['true'])
+    sandbox_id = _sandboxd(cluster, backend.ref).sandbox_id
+    cluster.ready[sandbox_id] = reason
+    if policy is not None:
+        cluster.failed_pod_policies[sandbox_id] = policy
+    cluster.channel_error = ConnectionError('port-forward dropped')
+    with pytest.raises(WorkspaceUnavailableError, match='its pod ended and is not being replaced') as caught:
+        await backend.run(['true'])
+    assert isinstance(caught.value.__cause__, ConnectionError)
+    with pytest.raises(WorkspaceUnavailableError, match=f'is gone: .*terminal reason {reason}') as caught:
+        await KubernetesSandboxBackend(ref=backend.ref).run(['true'])
+    assert isinstance(caught.value.__cause__, SandboxClaimFailedError)
+    await backend.aclose()
+
+
+async def test_a_failed_pod_the_controller_recreates_is_not_gone(cluster: FakeCluster) -> None:
+    backend = KubernetesSandboxBackend(warm_pool='pool')
+    await backend.run(['true'])
+    sandbox_id = _sandboxd(cluster, backend.ref).sandbox_id
+    cluster.ready[sandbox_id] = 'PodFailed'
+    cluster.failed_pod_policies[sandbox_id] = 'Recreate'
+    cluster.channel_error = ConnectionError('port-forward dropped')
+    with pytest.raises(ConnectionError):
+        await backend.run(['true'])
+    with pytest.raises(SandboxClaimFailedError):
+        await KubernetesSandboxBackend(ref=backend.ref).run(['true'])
+    await backend.aclose()
+
+
+async def test_a_healthy_pod_runs_commands(cluster: FakeCluster) -> None:
+    backend = KubernetesSandboxBackend(warm_pool='pool')
+    await backend.run(['true'])
+    cluster.ready[_sandboxd(cluster, backend.ref).sandbox_id] = 'DependenciesReady'
+    attached = KubernetesSandboxBackend(ref=backend.ref)
+    for each in (backend, attached):
+        assert (await each.run(['true'])).exit_code == 0
+        await each.aclose()
+
+
+@pytest.mark.parametrize(
+    'ready',
+    [
+        pytest.param({}, id='no-ready-condition'),
+        pytest.param({'reason': 'DependenciesNotReady'}, id='still-starting'),
+        pytest.param({'reason': 'PodTerminating'}, id='deleted-pod'),
+        pytest.param({'reason': 'SomethingNew'}, id='unknown-reason'),
+        pytest.param({'reason': None}, id='missing-reason'),
+    ],
+)
+async def test_a_pod_that_may_come_back_is_not_gone(cluster: FakeCluster, ready: dict[str, str | None]) -> None:
+    backend = KubernetesSandboxBackend(warm_pool='pool')
+    await backend.run(['true'])
+    if ready:
+        cluster.ready[_sandboxd(cluster, backend.ref).sandbox_id] = ready['reason']
+    cluster.channel_error = ConnectionError('port-forward dropped')
+    for each in (backend, KubernetesSandboxBackend(ref=backend.ref)):
+        with pytest.raises(ConnectionError):
+            await each.run(['true'])
+        await each.aclose()
+
+
+@pytest.mark.parametrize('policy', ['Retain', 'Recreate'])
+async def test_reattaching_to_an_expired_claim_is_unavailable(cluster: FakeCluster, policy: str) -> None:
+    probe = KubernetesSandboxBackend(warm_pool='pool')
+    await probe.run(['true'])
+    sandbox_id = _sandboxd(cluster, probe.ref).sandbox_id
+    cluster.ready[sandbox_id] = 'SandboxExpired'
+    cluster.failed_pod_policies[sandbox_id] = policy
+    with pytest.raises(WorkspaceUnavailableError, match='terminal reason SandboxExpired'):
+        await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
+    await probe.aclose()
+
+
 async def test_a_claim_that_stalls_times_out_and_is_deleted(
     cluster: FakeCluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:

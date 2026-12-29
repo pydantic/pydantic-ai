@@ -117,7 +117,7 @@ result = agent.run_sync('Clone https://github.com/pydantic/pydantic-ai and summa
 - It keeps running after the run, and is deleted 24 hours after it was claimed, whether or not anyone still uses it. Change that with `sandbox_timeout`, in seconds, or pass `None` to keep it until you delete it. See [Clean up](#clean-up).
 - Commands start in sandboxd's root directory, `/workspace` in the template above, and run as the container's user.
 - The image needs a POSIX shell with coreutils and `find`, since file operations run as shell commands.
-- Files are lost if the pod is lost. When a node fails, agent-sandbox starts a new pod that keeps only what the template puts on a persistent volume; the template above uses `emptyDir`.
+- Files are lost if the pod is lost. When the pod is deleted, such as after a node failure, agent-sandbox starts a new pod that keeps only what the template puts on a persistent volume; the template above uses `emptyDir`. A pod that ends without being deleted, such as an evicted one, is not replaced by default.
 
 ## Continue in the same sandbox
 
@@ -302,7 +302,7 @@ sandbox = KubernetesSandbox(
 - A timeout or cancellation kills the command's process group, not the sandbox. A job that detaches with `setsid` may keep running.
 - A background job that keeps the command's output open delays the result by about 5 seconds. Redirect its output to a file; `Shell.start_command` does this for you.
 - A command whose output passes 10 MiB is stopped with `WorkspaceOutputLimitError`. Redirect large output to a file.
-- While a lost pod is replaced, commands fail with an error durable execution retries.
+- While a deleted pod is replaced, commands fail with an error durable execution retries. Once a pod has ended and won't be replaced, they raise `WorkspaceUnavailableError`, which durable execution doesn't retry. A `Sandbox` whose `failedPodPolicy` is `Recreate` does replace a failed pod.
 - The agent-sandbox SDK needs asyncio. Under Trio, every operation raises `UserError`.
 
 ## Durable execution
