@@ -432,6 +432,33 @@ async def test_span_node_matches(span_tree: SpanTree):
     assert not child1_node.matches(SpanQuery(name_equals='child1', has_attributes={'type': 'normal'}))
 
 
+def test_span_node_matches_falsy_query_conditions():
+    """Present but falsy query conditions are evaluated instead of being treated as absent."""
+    node = _span('foo', 1, None)
+    assert node.matches({})
+    assert not node.matches({'or_': []})
+    assert not node.matches({'not_': {}})
+    assert not node.matches({'name_equals': ''})
+    assert node.matches({'and_': []})
+    assert node.matches({'or_': [{'name_equals': 'foo'}]})
+
+    child = _span('bar', 2, 1)
+    node.add_child(child)
+    grandchild = _span('baz', 3, 2)
+    child.add_child(grandchild)
+
+    assert node.matches({'some_child_has': {}})
+    assert not node.matches({'no_child_has': {}})
+    assert node.matches({'some_descendant_has': {}})
+    assert not node.matches({'no_descendant_has': {}})
+    assert child.matches({'some_ancestor_has': {}})
+    assert not child.matches({'no_ancestor_has': {}})
+
+    # An empty `stop_recursing_when` matches every node, so traversal stops at the first level.
+    assert not node.matches({'some_descendant_has': {'name_equals': 'baz'}, 'stop_recursing_when': {}})
+    assert not grandchild.matches({'some_ancestor_has': {'name_equals': 'foo'}, 'stop_recursing_when': {}})
+
+
 async def test_span_node_matches_json_serialized_attributes():
     """Test that has_attributes matches dict and list values that are stored as JSON strings."""
     with context_subtree() as tree:
