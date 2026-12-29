@@ -1114,7 +1114,8 @@ def skip_unless_installed(name: str, module: str | None) -> None:
         return
     try:
         found = importlib.util.find_spec(module) is not None
-    except ModuleNotFoundError:  # pragma: lax no cover - missing parent namespace (e.g. `azure`)
+    # Missing parent namespace (e.g. `azure`) when optional extras are not installed.
+    except ModuleNotFoundError:  # pragma: lax no cover
         found = False
     if not found:  # pragma: lax no cover
         pytest.skip(f'`{name}` needs `{module}`, from an optional dependency group that is not installed')

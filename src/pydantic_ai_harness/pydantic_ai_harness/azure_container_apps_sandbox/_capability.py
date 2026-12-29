@@ -14,16 +14,15 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import authority_workspace, innermost_backend
 from pydantic_ai_harness._workspace_provider import (
     check_env,
-    check_integer,
     check_provider,
     check_working_dir,
     reject_defer_loading,
     workspace_authority,
 )
-from pydantic_ai_harness.azure_container_apps_sandbox._backend import (
+from pydantic_ai_harness.azure_container_apps_sandbox._backend import AzureContainerAppsSandboxBackend
+from pydantic_ai_harness.azure_container_apps_sandbox._lifecycle import (
     PROVIDER,
     AutoSuspendMode,
-    AzureContainerAppsSandboxBackend,
     CreateOptions,
     destroy_sandbox,
 )
@@ -44,9 +43,13 @@ class _SuppliedBackend(AzureContainerAppsSandboxBackend):
         # it, so its own client closes after each operation instead.
         self._session.close_after_operation = True
 
-    def claim(self, owned: bool) -> None:
+    def claim(self) -> None:
         """Keep the client open across operations while the run that closes it is in progress."""
-        self._session.close_after_operation = not owned
+        self._session.close_after_operation = False
+
+    def release(self) -> None:
+        """Return to closing the owned client after each operation once the run ends."""
+        self._session.close_after_operation = True
 
 
 @dataclass(kw_only=True)
@@ -122,7 +125,6 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         check_working_dir(self.working_dir)
         self.authority = workspace_authority('AzureContainerAppsSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
-        check_integer('auto_suspend_seconds', self.auto_suspend_seconds, optional=True)
         try:
             CreateOptions(
                 disk=self.disk,
@@ -223,11 +225,11 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         backend = innermost_backend(ctx.workspace)
         owned = backend if isinstance(backend, _SuppliedBackend) and backend.run_id == ctx.run_id else None
         if owned is not None:
-            owned.claim(True)
+            owned.claim()
         try:
             return await handler()
         finally:
             if owned is not None:
                 # `result.workspace` outlives the run, with no one left to close it.
-                owned.claim(False)
+                owned.release()
                 await owned.aclose()

@@ -17,10 +17,7 @@ from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsS
 
 from .fake_azure import FakeAzure, authentication_error
 
-pytestmark = [
-    pytest.mark.anyio(backends=['asyncio']),
-    pytest.mark.skipif(os.name != 'posix', reason='the fake runs commands on a POSIX host'),
-]
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='the fake runs commands on a POSIX host')
 
 
 def _ctx() -> RunContext[None]:

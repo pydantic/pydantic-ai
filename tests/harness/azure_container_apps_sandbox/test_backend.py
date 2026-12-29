@@ -1,10 +1,10 @@
-"""Simple, focused `AzureContainerAppsSandboxBackend` tests beyond `WorkspaceBackendSuite`."""
+"""`AzureContainerAppsSandboxBackend` tests beyond `WorkspaceBackendSuite`."""
 
 from __future__ import annotations
 
 import json
 import os
-import sys
+import shutil
 import types
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -19,6 +19,7 @@ from azure.core.exceptions import HttpResponseError, ResourceNotFoundError, Serv
 from azure.core.pipeline.transport import AsyncHttpTransport
 from azure.core.rest import AsyncHttpResponse, HttpRequest
 
+# `WorkspaceCall` and `execute_call` are core's internal durable-workspace activity entry points (no public re-export).
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, execute_call
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
@@ -34,10 +35,7 @@ from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsS
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from .fake_azure import FakeAzure, authentication_error, http_error
 
-pytestmark = [
-    pytest.mark.anyio(backends=['asyncio']),
-    pytest.mark.skipif(os.name != 'posix', reason='the fake runs commands on a POSIX host'),
-]
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='the fake runs commands on a POSIX host')
 
 _LIFECYCLE = 'pydantic_ai_harness.azure_container_apps_sandbox._lifecycle'
 _COMMANDS = 'pydantic_ai_harness.azure_container_apps_sandbox._commands'
@@ -47,12 +45,8 @@ def _ref(sandbox_id: str) -> WorkspaceRef:
     return WorkspaceRef(provider='azure-container-apps', id=sandbox_id)
 
 
-# ---------------------------------------------------------------------------
-# Minimal in-memory transport for testing the real `SandboxGroupClient` pipeline
-# ---------------------------------------------------------------------------
-
-
-class _StubCredential:  # pragma: no cover - minimal transport double
+# Minimal in-memory transport double for testing the real `SandboxGroupClient` pipeline.
+class _StubCredential:  # pragma: lax no cover
     async def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
         return AccessToken('test-token', 9_999_999_999)
 
@@ -60,7 +54,8 @@ class _StubCredential:  # pragma: no cover - minimal transport double
         pass
 
 
-class _StubResponse(AsyncHttpResponse):  # pragma: no cover - minimal transport double
+# Minimal HTTP response double; only the methods Azure's pipeline calls are exercised.
+class _StubResponse(AsyncHttpResponse):  # pragma: lax no cover
     def __init__(self, request: HttpRequest, status: int, body: bytes = b'{}') -> None:
         self._request = request
         self._status = status
@@ -140,7 +135,8 @@ class _StubResponse(AsyncHttpResponse):  # pragma: no cover - minimal transport 
         yield self._body
 
 
-class _StubTransport(AsyncHttpTransport[HttpRequest, AsyncHttpResponse]):  # pragma: no cover - minimal transport double
+# Minimal async transport double for `SandboxGroupClient`.
+class _StubTransport(AsyncHttpTransport[HttpRequest, AsyncHttpResponse]):  # pragma: lax no cover
     def __init__(self, handler: Callable[[HttpRequest], tuple[int, bytes]]) -> None:
         self._handler = handler
         self.requests: list[HttpRequest] = []
@@ -174,11 +170,6 @@ def _real_group(handler: Callable[[HttpRequest], tuple[int, bytes]]) -> tuple[Sa
         transport=transport,
     )
     return client, transport
-
-
-# ---------------------------------------------------------------------------
-# Lifecycle & creation
-# ---------------------------------------------------------------------------
 
 
 class TestCreate:
@@ -483,11 +474,6 @@ class TestAttachAndLifecycle:
         await backend.aclose()
 
 
-# ---------------------------------------------------------------------------
-# Real SDK pipeline tests (via in-memory AsyncHttpTransport)
-# ---------------------------------------------------------------------------
-
-
 class TestRealSdkPipeline:
     async def test_create_503_and_destroy_403_do_not_retry(self) -> None:
         group, transport = _real_group(lambda req: (503, b'{"message":"overloaded"}'))
@@ -516,7 +502,7 @@ class TestRealSdkPipeline:
                 body = req.data
                 uploaded.append(body.read() if hasattr(body, 'read') else bytes(body or b''))
                 return 201, b'{}'
-            return 200, b'{}'  # pragma: no cover
+            assert False, f'Unexpected request: {req.method} {req.url}'
 
         group, _ = _real_group(handler)
         async with group:
@@ -554,18 +540,13 @@ class TestRealSdkPipeline:
                         {'title': 'Bad Request', 'detail': 'too many levels of symbolic links'}
                     ).encode()
                 return 201, b'{}'
-            return 200, b'{}'  # pragma: no cover
+            assert False, f'Unexpected request: {req.method} {req.url}'
 
         group2, _ = _real_group(symlink_handler)
         async with group2:
             backend = AzureContainerAppsSandboxBackend(client=group2)
             await backend.write_bytes('/tmp/link', b'payload')
         assert len(writes) == 2
-
-
-# ---------------------------------------------------------------------------
-# Client ownership & teardown
-# ---------------------------------------------------------------------------
 
 
 class TestClient:
@@ -686,11 +667,6 @@ class TestClient:
             await anyio.to_thread.run_sync(lambda: anyio.run(operate, backend='trio'))
 
 
-# ---------------------------------------------------------------------------
-# Commands
-# ---------------------------------------------------------------------------
-
-
 class TestCommands:
     async def test_env_layering_non_identifier_keys_and_not_in_supervisor_argv(self, fake_azure: FakeAzure) -> None:
         backend = AzureContainerAppsSandboxBackend(
@@ -699,15 +675,12 @@ class TestCommands:
         res = await backend.run('printf %s-%s "$A" "$B"', shell=True, env={'B': 'command'})
         assert res.stdout == 'backend-command'
 
-        direct = await backend.run(
-            [
-                sys.executable,
-                '-c',
-                'import os; print(os.environ["sample-key"], os.environ["FOO\\n"], os.environ["PWD"])',
-            ],
-            env={'PWD': '/custom/pwd', 'PATH': '/nonexistent'},
-        )
-        assert direct.stdout.strip() == 'SUPER_SECRET newline-key /custom/pwd'
+        env_bin = shutil.which('env')
+        assert env_bin is not None
+        direct = await backend.run([env_bin], env={'PWD': '/custom/pwd', 'PATH': '/nonexistent'})
+        assert 'sample-key=SUPER_SECRET\n' in direct.stdout
+        assert 'FOO\n=newline-key\n' in direct.stdout
+        assert 'PWD=/custom/pwd\n' in direct.stdout
 
         # Verify secret value is not exposed in supervisor argv (`ps -o args=`).
         ps_out = await backend.run('ps -o args= -p $PPID', shell=True)
@@ -767,10 +740,8 @@ class TestCommands:
 
     async def test_sigint_keeps_default_disposition_in_command(self, fake_azure: FakeAzure) -> None:
         backend = AzureContainerAppsSandboxBackend()
-        res = await backend.run(
-            ['python3', '-c', 'import signal; print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)']
-        )
-        assert res.stdout.strip() == 'False'
+        res = await backend.run('kill -INT $$; echo survived', shell=True)
+        assert res.exit_code != 0 and 'survived' not in res.stdout
         await backend.aclose()
 
     async def test_nul_and_missing_setsid_are_refused(self, fake_azure: FakeAzure, tmp_path: Path) -> None:
@@ -810,14 +781,10 @@ class TestCommands:
         # Undecodable base64 tail reads as empty rather than crashing.
         sandbox = await backend.get_sandbox()
         real_exec = sandbox.exec
-        call_num = 0
 
         async def corrupt_stop(command: str, **kwargs: Any) -> ExecResult:
-            nonlocal call_num
-            call_num += 1
             res = await real_exec(command, **kwargs)
-            # Call 1 = launch, call 2 = wait (cancelled), call 3 = stop.
-            if call_num == 3:
+            if ': > "$D/stop"' in command:
                 return ExecResult(exit_code=0, stdout='aGk=\nnot base64!\n', stderr='', execution_time_ms=0)
             return res
 
@@ -834,20 +801,28 @@ class TestCommands:
         monkeypatch.setattr(f'{_COMMANDS}._OUTPUT_PREVIEW_BYTES', 10)
         backend = AzureContainerAppsSandboxBackend()
 
-        # Exited command exceeding limit.
+        # Exited command exceeding limit (post-exit `done 0 200 0` path deterministic regardless of poll timing).
+        sandbox = await backend.get_sandbox()
+        real_exec = sandbox.exec
+
+        async def report_over_limit_done(command: str, **kwargs: Any) -> ExecResult:
+            res = await real_exec(command, **kwargs)
+            if 'head -c 32 "$D/rc"' in command and res.stdout.strip().startswith('done '):
+                return ExecResult(exit_code=0, stdout='done 0 200 0\n', stderr='', execution_time_ms=0)
+            return res
+
+        monkeypatch.setattr(sandbox, 'exec', report_over_limit_done)
         with pytest.raises(WorkspaceOutputLimitError) as raised:
-            await backend.run('head -c 200 /dev/zero | tr "\\0" x', shell=True)
+            await backend.run('head -c 10 /dev/zero | tr "\\0" x', shell=True)
         assert (raised.value.limit, raised.value.stdout, raised.value.stderr) == (100, 'x' * 10, '')
 
         # Still-running command exceeding limit is stopped mid-run.
+        monkeypatch.setattr(sandbox, 'exec', real_exec)
         with pytest.raises(WorkspaceOutputLimitError) as live_raised:
             await backend.run('head -c 200 /dev/zero | tr "\\0" y; sleep 30', shell=True)
         assert live_raised.value.stdout == 'y' * 10
 
         # A 409 while fetching the preview still raises WorkspaceOutputLimitError (never leaks NotRunningError).
-        sandbox = await backend.get_sandbox()
-        real_exec = sandbox.exec
-
         async def fail_preview(command: str, **kwargs: Any) -> ExecResult:
             if 'head -c 10 ' in command:
                 raise http_error(409, 'sandbox is not running')
@@ -884,12 +859,9 @@ class TestCommands:
             ServiceResponseError('read timeout'),
             http_error(503, 'retry'),
         ]
-        call_idx = 0
 
         async def flaky_wait(command: str, **kwargs: Any) -> ExecResult:
-            nonlocal call_idx
-            call_idx += 1
-            if call_idx >= 2 and injected:
+            if 'head -c 32 "$D/rc"' in command and injected:
                 raise injected.pop(0)
             return await real_exec(command, **kwargs)
 
@@ -899,13 +871,10 @@ class TestCommands:
 
         # Persistent 409 during wait raises public WorkspaceError (never private NotRunningError).
         async def persistent_409_wait(command: str, **kwargs: Any) -> ExecResult:
-            nonlocal call_idx
-            call_idx += 1
-            if call_idx >= 2:
+            if 'head -c 32 "$D/rc"' in command:
                 raise http_error(409, 'sandbox is not running')
             return await real_exec(command, **kwargs)
 
-        call_idx = 0
         monkeypatch.setattr(sandbox, 'exec', persistent_409_wait)
         with pytest.raises(WorkspaceError, match='stopped while the command was running'):
             await backend.run(['echo', 'lost'])
@@ -956,15 +925,11 @@ class TestCommands:
             (ExecResult(exit_code=1, stdout='', stderr='disk full', execution_time_ms=0), 'Could not snapshot'),
             (ExecResult(exit_code=0, stdout='gone\n', stderr='', execution_time_ms=0), 'result is lost'),
             (ExecResult(exit_code=0, stdout='done bad 0 0\n', stderr='', execution_time_ms=0), 'not a number'),
-            (ExecResult(exit_code=0, stdout='done 0 -1 0\n', stderr='', execution_time_ms=0), 'negative output sizes'),
             (ExecResult(exit_code=0, stdout='what?\n', stderr='', execution_time_ms=0), 'Unexpected answer'),
         ):
-            call_idx = 0
 
             async def bad_wait(command: str, _res: Exception | ExecResult = fake_result, **kwargs: Any) -> ExecResult:
-                nonlocal call_idx
-                call_idx += 1
-                if call_idx == 2:
+                if 'head -c 32 "$D/rc"' in command:
                     if isinstance(_res, Exception):
                         raise _res
                     return _res
@@ -976,12 +941,9 @@ class TestCommands:
 
         # Pre-PID supervisor death (`starting` past `_STARTUP_TIMEOUT`) fails instead of polling forever.
         monkeypatch.setattr(f'{_COMMANDS}._STARTUP_TIMEOUT', 0.0)
-        call_idx = 0
 
         async def stuck_starting(command: str, **kwargs: Any) -> ExecResult:
-            nonlocal call_idx
-            call_idx += 1
-            if call_idx == 2:
+            if 'head -c 32 "$D/rc"' in command:
                 return ExecResult(exit_code=0, stdout='starting\n', stderr='', execution_time_ms=0)
             return await real_exec(command, **kwargs)
 
@@ -1000,11 +962,6 @@ class TestCommands:
             await backend.run(['true'])
         assert t_raised.value is throttled
         await backend.aclose()
-
-
-# ---------------------------------------------------------------------------
-# Filesystem
-# ---------------------------------------------------------------------------
 
 
 class TestFiles:
@@ -1060,7 +1017,7 @@ class TestFiles:
                 hop = fake_azure.root / f'v_hop_{idx}'
                 hop.symlink_to(parent_budget_prev)
                 parent_budget_prev = hop
-            with pytest.raises(OSError, match='symbolic links'):
+            with pytest.raises(OSError, match='does not match the authorized path'):
                 await backend.write_bytes(str(fake_azure.root / 'self_dir' / parent_budget_prev.name), b'pwned')
             assert escaped_target.read_bytes() == b'secret'
 
@@ -1070,7 +1027,7 @@ class TestFiles:
                 hop = fake_azure.root / f'o_hop_{idx}'
                 hop.symlink_to(outdir_prev)
                 outdir_prev = hop
-            with pytest.raises(OSError, match='symbolic links'):
+            with pytest.raises(OSError, match='does not match the authorized path'):
                 await backend.write_bytes(str(outdir_prev), b'pwned')
             assert escaped_target.read_bytes() == b'secret'
         finally:

@@ -15,7 +15,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, NoReturn, TypeVar
 
 import anyio
 
@@ -47,6 +47,7 @@ _T = TypeVar('_T')
 # How long one poll waits in the sandbox for a command to exit before reporting `running`.
 _WAIT_SECONDS = 10
 _WAIT_TRANSIENT_RETRIES = 3
+_WAIT_RETRY_DELAY = 0.5
 _STARTUP_TIMEOUT = 30.0
 _STOP_GRACE = 15
 
@@ -152,31 +153,18 @@ async def _run_repeatable(
         except Exception as error:
             if attempt < _WAIT_TRANSIENT_RETRIES and is_transient_error(error):
                 attempt += 1
-                await anyio.sleep(0.5 * attempt)
+                await anyio.sleep(_WAIT_RETRY_DELAY * attempt)
                 continue
             raise
 
 
-async def _send_launch(session: SandboxSession, sandbox: SandboxClient, launch: str) -> None:
+async def _send_launch(session: SandboxSession, sandbox: SandboxClient, launch: str) -> SandboxClient:
     result = await session.exec(sandbox, launch)
     if result.exit_code != 0:
         raise WorkspaceError(
             f'Could not start the command in Azure Container Apps sandbox {sandbox.sandbox_id}: {result.stderr.strip()}'
         )
-
-
-async def _launch_with_resume(session: SandboxSession, sandbox: SandboxClient, launch: str) -> SandboxClient:
-    """Send the launch command, resuming and retrying once on HTTP 409 while remaining cancellable by timeout."""
-    try:
-        await _send_launch(session, sandbox, launch)
-        return sandbox
-    except NotRunningError:
-        sandbox = await session.resume()
-        try:
-            await _send_launch(session, sandbox, launch)
-        except NotRunningError as error:
-            raise WorkspaceError(f'The Azure Container Apps sandbox {sandbox.sandbox_id!r} is not running.') from error
-        return sandbox
+    return sandbox
 
 
 async def _wait_once(session: SandboxSession, sandbox: SandboxClient, directory: str) -> tuple[SandboxClient, str]:
@@ -234,7 +222,7 @@ async def _wait_once(session: SandboxSession, sandbox: SandboxClient, directory:
     raise WorkspaceError(f'Unexpected answer while waiting for the command: {result.stdout[:200]!r}')
 
 
-async def _raise_output_limit(session: SandboxSession, sandbox: SandboxClient, directory: str) -> None:
+async def _raise_output_limit(session: SandboxSession, sandbox: SandboxClient, directory: str) -> NoReturn:
     """Stop any runaway output preview errors from replacing `WorkspaceOutputLimitError`."""
     preview_cmd = (
         f'D={shlex.quote(directory)}; head -c {_OUTPUT_PREVIEW_BYTES} "$D/out" 2>/dev/null | base64 | tr -d "\\n"; '
@@ -284,8 +272,6 @@ async def _read_result(session: SandboxSession, sandbox: SandboxClient, director
         exit_code, out_size, err_size = (int(field) for field in fields)
     except ValueError:
         raise WorkspaceError(f'The command recorded an exit status that is not a number: {status!r}') from None
-    if out_size < 0 or err_size < 0:
-        raise WorkspaceError(f'The command recorded negative output sizes: {status!r}')
     if out_size + err_size > _MAX_OUTPUT_BYTES:
         await _raise_output_limit(session, sandbox, directory)
     stdout = b''
@@ -352,7 +338,7 @@ async def run_command(
 
     try:
         async with command_deadline(timeout, stop=stop, output=lambda: partial, grace=_STOP_GRACE):
-            sandbox = await _launch_with_resume(session, sandbox, launch)
+            sandbox = await session.run_with_resume(lambda s: _send_launch(session, s, launch))
             started = True
             sandbox, status = await _poll_until_done(session, sandbox, directory)
             if status.startswith('limit '):

@@ -35,10 +35,6 @@ from azure.core.exceptions import (
 
 __all__ = (
     'FakeAzure',
-    'FakeCredential',
-    'FakeGroupClient',
-    'FakeSandboxClient',
-    'FakeSandboxState',
     'authentication_error',
     'http_error',
 )
@@ -46,7 +42,8 @@ __all__ = (
 _setsid_shim_cache: Path | None = None
 
 
-def _setsid_shim_dir() -> Path | None:  # pragma: no cover - platform-specific test helper (macOS vs Linux)
+# Platform-specific helper: creates a shim on macOS and returns None on Linux where `setsid` is installed.
+def _setsid_shim_dir() -> Path | None:  # pragma: lax no cover
     """Return a directory containing a real Python `setsid` shim on POSIX hosts that lack `setsid` (e.g. macOS)."""
     global _setsid_shim_cache
     if shutil.which('setsid') is not None:
@@ -78,6 +75,7 @@ def http_error(status: int, message: str) -> HttpResponseError:
 
 
 def authentication_error() -> ClientAuthenticationError:
+    """A 403 `ClientAuthenticationError`, as Azure raises for rejected credentials or a missing RBAC role."""
     error = ClientAuthenticationError(message='Operation returned an invalid status code (Forbidden)')
     error.status_code = 403
     return error
@@ -108,7 +106,8 @@ _MARKER = 'PYDANTIC_AI_FAKE_AZURE_SANDBOX'
 """Set in every process a fake sandbox starts, so deleting the sandbox can kill them on Linux."""
 
 
-def _kill_processes(sandbox_id: str) -> None:  # pragma: no cover - Linux-only /proc cleanup in fake
+# Linux-only `/proc` cleanup in the fake; macOS has no `/proc`.
+def _kill_processes(sandbox_id: str) -> None:  # pragma: lax no cover
     marker = f'{_MARKER}={sandbox_id}'.encode()
     proc = Path('/proc')
     for entry in proc.iterdir() if proc.is_dir() else ():
@@ -127,7 +126,6 @@ class FakeAzure:
     sandboxes: dict[str, FakeSandboxState] = field(default_factory=dict[str, FakeSandboxState])
     groups: list[FakeGroupClient] = field(default_factory=list['FakeGroupClient'])
     credentials: list[FakeCredential] = field(default_factory=list['FakeCredential'])
-    exec_lines: list[str] = field(default_factory=list[str])
     deleted: list[str] = field(default_factory=list[str])
     errors: dict[str, list[BaseException]] = field(default_factory=dict[str, list[BaseException]])
     """Exceptions a call raises before it does anything, by method name, first in first out."""
@@ -239,8 +237,6 @@ class FakeSandboxClient(SandboxClient):
         self._group = group
 
     def _state(self) -> FakeSandboxState:
-        if self._group is not None and self._group.closed:  # pragma: no cover - guards against closed-client races
-            raise RuntimeError('transport is closed')
         state = self._fake.sandboxes.get(self._sandbox_id)
         if state is None:
             raise ResourceNotFoundError(message=f'sandbox {self._sandbox_id} not found')
@@ -281,12 +277,12 @@ class FakeSandboxClient(SandboxClient):
 
     async def exec(self, command: str, *, working_directory: str | None = None, **kwargs: Any) -> ExecResult:
         self._running('exec')
-        self._fake.exec_lines.append(command)
         state = self._state()
         env = {**os.environ, _MARKER: self._sandbox_id}
         if self._fake.path is not None:
             env['PATH'] = self._fake.path
-        elif (shim_dir := _setsid_shim_dir()) is not None:  # pragma: no branch - Linux vs macOS
+        # Only macOS needs the `setsid` shim; Linux has `setsid` on PATH.
+        elif (shim_dir := _setsid_shim_dir()) is not None:  # pragma: no branch
             env['PATH'] = f'{shim_dir}:{env.get("PATH", "")}'
         with anyio.CancelScope() as scope:
             state.running.add(scope)
@@ -340,7 +336,8 @@ class FakeSandboxClient(SandboxClient):
         if Path(path).exists() and not Path(path).is_file() and not Path(path).is_dir():
             raise ServiceRequestError('Server disconnected')
         try:
-            if create_dirs:  # pragma: no branch - backend always passes create_dirs=True
+            # The backend always passes `create_dirs=True`.
+            if create_dirs:  # pragma: no branch
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_bytes(data)
         except OSError as error:

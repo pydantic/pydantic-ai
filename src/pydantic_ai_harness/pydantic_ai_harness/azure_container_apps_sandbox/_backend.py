@@ -45,9 +45,6 @@ from pydantic_ai_harness._workspace_provider import absolute_path, check_env, ch
 
 from ._commands import run_command
 from ._lifecycle import (
-    DEFAULT_AUTO_SUSPEND_SECONDS,
-    DEFAULT_CPU,
-    DEFAULT_MEMORY,
     PROVIDER,
     REQUEST_TIMEOUT,
     AutoSuspendMode,
@@ -55,7 +52,6 @@ from ._lifecycle import (
     SandboxSession,
     ServiceRequestError,
     ServiceResponseError,
-    destroy_sandbox,
 )
 
 if TYPE_CHECKING:
@@ -63,16 +59,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.workspaces import WorkspaceCommand
 
-__all__ = (
-    'DEFAULT_AUTO_SUSPEND_SECONDS',
-    'DEFAULT_CPU',
-    'DEFAULT_MEMORY',
-    'PROVIDER',
-    'AutoSuspendMode',
-    'AzureContainerAppsSandboxBackend',
-    'CreateOptions',
-    'destroy_sandbox',
-)
+__all__ = ('AzureContainerAppsSandboxBackend',)
 
 # `rm -rf` on a large tree can exceed the standard short-command read timeout.
 _REMOVE_TIMEOUT = 180
@@ -119,7 +106,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
     The service cannot cancel a command or bound its run time, so each command runs detached in its own session with
     stdin at EOF and its output in files under `/tmp`, and the backend polls until it exits. A timeout or
     cancellation sends `SIGKILL` to its verified process group. The image needs a POSIX `sh` with the usual tools
-    (`env`, `base64`, `head`, `tail`, `wc`, `mkdir`, `rm`, `find`, `readlink`) and `setsid`, which `ubuntu` has.
+    (`cat`, `env`, `base64`, `head`, `tail`, `wc`, `mkdir`, `rm`, `find`, `readlink`) and `setsid`, which `ubuntu` has.
 
     The Azure SDK runs every request on asyncio, so under Trio every operation raises `UserError`.
 
@@ -201,9 +188,9 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         """
         if self._session.client is None and self._session.close_after_operation:
             raise UserError(
-                'Cannot return a live SandboxClient after the run closed its connection; pass `client=` to '
-                '`AzureContainerAppsSandbox`, or create an attached backend with `capability.backend(ref)` and close '
-                'it with `aclose()`.'
+                'Cannot return a live SandboxClient when no run owns this connection (such as after a run ends or '
+                'inside a durable activity); pass `client=` to `AzureContainerAppsSandbox`, or create an attached '
+                'backend with `capability.backend(ref)` and close it with `aclose()`.'
             )
         async with self._session.operation():
             return await self._session.acquire()
@@ -308,7 +295,10 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         # Verify the retry target resolves to the same path as `path` under the 40-link realpath budget
         # so retrying from a shorter path cannot bypass a caller's containment check.
         if target != path and await self._shell.realpath(target) != await self._shell.realpath(path):
-            raise OSError(f'Too many levels of symbolic links in the Azure Container Apps sandbox: {path!r}')
+            raise OSError(
+                f'Refusing symlink write in the Azure Container Apps sandbox for {path!r}: '
+                f'resolved target {target!r} does not match the authorized path.'
+            )
         return target
 
     async def _write_native(self, path: str, data: bytes, *, shown: str | None = None) -> None:

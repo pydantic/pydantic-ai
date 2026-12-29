@@ -2,7 +2,7 @@
 
 `TestFakeAzureContainerAppsSandboxBackend` runs on POSIX hosts, over the fake SDK in `fake_azure.py`.
 `TestLiveAzureContainerAppsSandboxBackend` runs the same rules against a real sandbox group and is gated in
-`conftest.py`.
+`conftest.py`. Run it locally with `PYDANTIC_AI_HARNESS_AZURE_CONTAINER_APPS_LIVE=1 pytest -m azure_container_apps_live`.
 """
 
 from __future__ import annotations
@@ -146,8 +146,8 @@ class TestLiveAzureContainerAppsSandboxBackend(WorkspaceBackendSuite):  # pragma
         async with anyio.create_task_group() as tasks:
 
             async def stop_mid_command() -> None:
-                with anyio.fail_after(30):
-                    while not await backend.exists('/tmp/started'):
+                with anyio.fail_after(30):  # real-wait: live Azure sandbox command startup
+                    while not await backend.exists('/tmp/started'):  # real-wait: polling live sandbox marker file
                         await anyio.sleep(0.2)
                 await stop()
 

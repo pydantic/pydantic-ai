@@ -1,6 +1,6 @@
 # Azure Container Apps Sandbox
 
-Run your agent's commands and file edits in an isolated [Azure Container Apps sandbox](https://learn.microsoft.com/azure/container-apps/sandboxes-overview), a microVM in a sandbox group in your Azure subscription, instead of on your machine. Use it when command execution and workspace files need to run inside Azure under your tenant's identity, network and data-residency rules (model calls and telemetry still follow your application's configuration, and sandboxes have outbound internet access unless you configure an egress policy on the sandbox group).
+Run your agent's commands and file edits in an isolated [Azure Container Apps sandbox](https://learn.microsoft.com/azure/container-apps/sandboxes-overview), a microVM in a sandbox group in your Azure subscription, instead of on your machine. Use it when command execution and workspace files need to run inside your Azure subscription, authenticated with Microsoft Entra ID (model calls and telemetry still follow your application's configuration).
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/azure_container_apps_sandbox/)
 
@@ -42,8 +42,8 @@ You need a [sandbox group](https://learn.microsoft.com/azure/container-apps/sand
 | `AZURE_SUBSCRIPTION_ID` | The subscription of the sandbox group. |
 | `AZURE_RESOURCE_GROUP` | The resource group of the sandbox group. |
 | `AZURE_CONTAINERAPPS_SANDBOX_GROUP` | The sandbox group. |
-| `AZURE_CONTAINERAPPS_SANDBOX_REGION` | The group's region, such as `westeurope`. |
-| `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT` | Optional: the data-plane endpoint, instead of the one the region gives. |
+| `AZURE_CONTAINERAPPS_SANDBOX_REGION` | The group's region, such as `westeurope`. Used when `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT` is unset. |
+| `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT` | Optional: the data-plane endpoint, overriding `AZURE_CONTAINERAPPS_SANDBOX_REGION`. |
 
 The credential is [`DefaultAzureCredential`](https://learn.microsoft.com/python/api/azure-identity/azure.identity.aio.defaultazurecredential): an `az login` session, a managed identity, or the `AZURE_CLIENT_ID` family of variables. To configure the client in code instead, pass your own `SandboxGroupClient`; see [Bring your own client](#bring-your-own-client).
 
@@ -83,9 +83,9 @@ To come back without the message history, store `result.workspace.ref` and pass 
 
 ### How commands and files run
 
-The service runs a command as one request that answers when it exits, and takes no timeout and no way to stop it. So each command runs detached: it starts in a session of its own (`setsid -f`), with stdin at EOF and its output in files under `/tmp`, and the backend asks every 10 seconds or less whether it has exited, then reads its output. On a timeout or cancellation, another command sends `SIGKILL` to the command's verified process group, and the timeout error carries up to the last 4 KiB of each stream. A command whose combined output passes 10 MiB is stopped and raises `WorkspaceOutputLimitError`, with the first 64 KiB of each stream; redirect large output to a file instead. A background process the command starts doesn't hold up its result.
+Azure's `exec` endpoint runs one command synchronously until it exits, with no timeout or cancellation API. To support timeouts and cancellation, each command runs detached in its own session (`setsid -f`), with stdin at EOF and its output in files under `/tmp`, while the backend polls every 10 seconds or less until it exits and then reads its output. On a timeout or cancellation, another command sends `SIGKILL` to the command's verified process group, and the timeout error carries up to the last 4 KiB of each stream. A command whose combined output passes 10 MiB is stopped and raises `WorkspaceOutputLimitError`, with the first 64 KiB of each stream; redirect large output to a file instead. A background process the command starts doesn't hold up its result. Sandboxes have outbound internet access unless you configure an egress policy on the sandbox group.
 
-The image needs `/bin/sh` with the usual tools (`env`, `base64`, `head`, `tail`, `wc`, `dirname`, `mkdir`, `rm`, `find`, `readlink`, and others) and `setsid`, which `ubuntu` has. Stopping a command on timeout or cancellation needs `setsid`, so on an image without it every command raises `WorkspaceError` before it starts.
+The image needs `/bin/sh` with the usual tools (`cat`, `env`, `base64`, `head`, `tail`, `wc`, `mkdir`, `rm`, `find`, `readlink`, and others) and `setsid`, which `ubuntu` has. Stopping a command on timeout or cancellation needs `setsid`, so on an image without it every command raises `WorkspaceError` before it starts.
 
 Binary file reads and writes use the sandbox group's native file API, and follow symlinks. Because the file API blocks on FIFOs and devices, reads first verify that the path is a regular file with a short check, and reading a FIFO or a device raises `OSError`. The file API refuses a write whose last component is a symlink, dangling or not, so such a write resolves the leaf symlink chain with `readlink` and retries once on the resolved path. Writing to a FIFO ends with the service dropping the connection and raises `OSError`. Metadata operations (`stat`, `list_dir`, `make_dir`, `remove`, `exists`, and `realpath`) run as short shell commands. On the `ubuntu` image, commands run as `root`, and file operations have root's access.
 
@@ -159,11 +159,11 @@ if __name__ == '__main__':
     asyncio.run(main())
 ```
 
-Without `client=`, each run opens a client and a `DefaultAzureCredential` from the environment and closes both when it ends.
+Without `client=`, each run opens a client and a `DefaultAzureCredential` from the environment and closes both when the run ends (or after each operation when a backend is used outside an owning run, such as in a durable activity).
 
 ## Clean up
 
-Ending a run doesn't delete the sandbox, and Pydantic AI never does: a suspended sandbox keeps its disk until you delete it. If a run is cancelled while Azure creates the sandbox, the ref is still recorded once Azure answers; the id is also logged (see [Telemetry](#telemetry)). Delete a sandbox with the ref you stored:
+Ending a run doesn't delete the sandbox: a suspended sandbox keeps its disk until you delete it with `destroy(ref)`. If a run is cancelled while Azure creates the sandbox, the ref is still recorded once Azure answers; the id is also logged (see [Telemetry](#telemetry)). Delete a sandbox with the ref you stored:
 
 ```python {names="defined"}
 from pydantic_ai.workspaces import WorkspaceRef
@@ -191,10 +191,19 @@ async def delete_sandbox(ref: WorkspaceRef) -> None:
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, the image's own. Created in a new sandbox; in an attached one it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine's environment reaches the sandbox. The agent's commands can read these values, so leave out secrets the agent should not see. |
 | `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. It can also map paths to levels, such as `{'vendor': 'none'}` (`'.'` is the working directory, the longest matching path wins, and `~` isn't expanded). |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 
 Pass at most one of `disk`, `disk_id` and `snapshot_id`. The image and size options only shape a new sandbox; `auto_suspend_seconds`, `working_dir` and `env` also apply when you reattach.
 
 `AzureContainerAppsSandbox` needs asyncio: the Azure SDK runs every request on it, so under Trio every operation raises `UserError`.
+
+## Durable execution
+
+Add a durability capability, such as `TemporalDurability()` from the `temporal` extra, next to `AzureContainerAppsSandbox()`. [Workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) covers what changes.
+
+- Pass one `SandboxGroupClient` per worker via `AzureContainerAppsSandbox(client=...)`. Without `client=`, each workspace operation inside a durable activity opens and closes its own client and `DefaultAzureCredential`.
+- A retried sandbox creation finds the existing sandbox by its `pydantic-ai-create` label rather than creating a second one, except when restoring from `snapshot_id` (Azure's SDK omits labels on snapshot restores).
+- If Azure suspends the sandbox during a long workflow wait, the next operation resumes it automatically.
 
 ## Telemetry
 

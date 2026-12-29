@@ -200,6 +200,10 @@ def gone_message(sandbox_id: str) -> str:
     )
 
 
+def not_running_message(sandbox_id: str) -> str:
+    return f'The Azure Container Apps sandbox {sandbox_id!r} is not running.'
+
+
 _PATH_ERRORS: tuple[tuple[str, type[OSError]], ...] = (
     ('file exists', FileExistsError),
     ('already exists', FileExistsError),
@@ -457,9 +461,7 @@ class SandboxSession:
             try:
                 result = await fn(sandbox)
             except NotRunningError as error:
-                raise WorkspaceError(
-                    f'The Azure Container Apps sandbox {sandbox.sandbox_id!r} is not running.'
-                ) from error
+                raise WorkspaceError(not_running_message(sandbox.sandbox_id)) from error
         self._last_used = time.monotonic()
         return result
 
@@ -495,9 +497,7 @@ class SandboxSession:
                 try:
                     result = await run_to_completion(lambda: self.exec(sandbox, cmd))
                 except NotRunningError:
-                    raise WorkspaceError(
-                        f'The Azure Container Apps sandbox {sandbox.sandbox_id!r} is not running.'
-                    ) from error
+                    raise WorkspaceError(not_running_message(sandbox.sandbox_id)) from error
         else:
             cmd = 'pwd -P' if directory is None else f'cd -P -- {shlex.quote(directory)} && pwd -P'
             result = await self.exec(sandbox, cmd)

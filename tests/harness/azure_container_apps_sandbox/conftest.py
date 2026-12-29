@@ -9,7 +9,7 @@ import importlib.util
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -17,7 +17,8 @@ import pytest
 def _sdk_installed() -> bool:
     try:
         return importlib.util.find_spec('azure.containerapps.sandbox') is not None
-    except ModuleNotFoundError:  # pragma: no cover - slim / Python <3.13 jobs without `azure` namespace
+    # Slim and Python <3.13 jobs lack the `azure` namespace package.
+    except ModuleNotFoundError:  # pragma: lax no cover
         return False
 
 
@@ -33,11 +34,13 @@ collect_ignore = (
     ]
 )
 
-if TYPE_CHECKING or _HAS_SDK:  # pragma: no branch - the SDK-installed and slim jobs take opposite branches
+# The SDK-installed and slim jobs take opposite branches.
+if TYPE_CHECKING or _HAS_SDK:  # pragma: no branch
     from .fake_azure import FakeAzure
 
 _LIVE_FLAG = 'PYDANTIC_AI_HARNESS_AZURE_CONTAINER_APPS_LIVE'
 _LIFECYCLE_MODULE = 'pydantic_ai_harness.azure_container_apps_sandbox._lifecycle'
+_COMMANDS_MODULE = 'pydantic_ai_harness.azure_container_apps_sandbox._commands'
 _GROUP_VARIABLES = (
     'AZURE_SUBSCRIPTION_ID',
     'AZURE_RESOURCE_GROUP',
@@ -58,15 +61,37 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     configured = all(os.getenv(name) for name in _GROUP_VARIABLES) and (
         os.getenv('AZURE_CONTAINERAPPS_SANDBOX_REGION') or os.getenv('AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT')
     )
-    if os.getenv(_LIVE_FLAG) == '1' and configured:  # pragma: no cover - live job
+    # Only taken when the opt-in live job runs with Azure credentials.
+    if os.getenv(_LIVE_FLAG) == '1' and configured:  # pragma: lax no cover
         return
     reason = f'requires {_LIVE_FLAG}=1 and a sandbox group in the environment'
-    if os.getenv('AZURE_CONTAINER_APPS_REQUIRE_LIVE') == '1':  # pragma: no cover - live job
+    # Only taken when the live job requires credentials to be configured.
+    if os.getenv('AZURE_CONTAINER_APPS_REQUIRE_LIVE') == '1':  # pragma: lax no cover
         pytest.fail(f'AZURE_CONTAINER_APPS_REQUIRE_LIVE=1 but the live tier cannot run: it {reason}.')
     pytest.skip(reason)
 
 
-if _HAS_SDK:  # pragma: no branch - the fixture cannot be defined without its SDK-backed fake
+def _reject_real_azure(*args: Any, **kwargs: Any) -> Any:
+    # Tripwire only hit if a unit test forgets `fake_azure` and tries to reach Azure.
+    raise AssertionError(  # pragma: no cover
+        'An azure_container_apps_sandbox unit test touched the real Azure SDK. '
+        'Use the `fake_azure` fixture, or mark the test `azure_container_apps_live`.'
+    )
+
+
+# The fixtures below require the optional Azure SDK and its fake.
+if _HAS_SDK:  # pragma: no branch
+
+    @pytest.fixture(autouse=True)
+    def _no_real_azure(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        """Poison the real Azure SDK constructors for every test except the opt-in live tier."""
+        # The live tier runs without coverage.
+        if 'azure_container_apps_live' in request.keywords:  # pragma: lax no cover
+            yield
+            return
+        monkeypatch.setattr(f'{_LIFECYCLE_MODULE}.SandboxGroupClient', _reject_real_azure)
+        monkeypatch.setattr(f'{_LIFECYCLE_MODULE}.DefaultAzureCredential', _reject_real_azure)
+        yield
 
     @pytest.fixture
     def fake_azure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeAzure]:
@@ -87,4 +112,7 @@ if _HAS_SDK:  # pragma: no branch - the fixture cannot be defined without its SD
         monkeypatch.delenv('AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT', raising=False)
         monkeypatch.setattr(f'{_LIFECYCLE_MODULE}.SandboxGroupClient', fake.group_factory)
         monkeypatch.setattr(f'{_LIFECYCLE_MODULE}.DefaultAzureCredential', fake.credential_factory)
+        # Keep poll and retry delays fast under the fake so tests do not sit on real timers.
+        monkeypatch.setattr(f'{_LIFECYCLE_MODULE}._STATE_POLL_INTERVAL', 0.01)
+        monkeypatch.setattr(f'{_COMMANDS_MODULE}._WAIT_RETRY_DELAY', 0.0)
         yield fake
