@@ -2,8 +2,6 @@ import asyncio
 import json
 import sys
 from collections.abc import Generator
-from contextlib import AsyncExitStack
-from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -63,7 +61,6 @@ with try_import() as imports_successful:
 
     import pydantic_ai_harness
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability, run_durable
-    from pydantic_ai_harness.azure_durable_task._transports import AzureDurableTaskParameterTransports
 
     from .worker import (
         InMemoryWorker,
@@ -169,18 +166,15 @@ async def test_tool_argument_revalidation_error_holds_no_input() -> None:
     def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
         return text  # pragma: no cover
 
-    toolsets = ContextVar[AsyncExitStack]('toolsets')
-    transports = AzureDurableTaskParameterTransports(
-        lambda _: pytest.fail('no run context is restored'),
-        toolsets,
-        engine_spec=AzureDurableTaskDurability.engine_spec,
-    )
-    toolset = FunctionToolset[object]([note], id='tools')
-    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage())
+    agent = Agent(TestModel(), name='revalidation-error', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[None]([note], id='tools')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['note']
 
-    async with AsyncExitStack() as stack:
-        toolsets.set(stack)
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
         with pytest.raises(ValidationError) as exc_info:
             await transports.prepare_function_call(
                 toolset, ToolsetCallToolParams('note', tool_args={'text': 'SECRET'}, ctx=ctx, tool=tool)
