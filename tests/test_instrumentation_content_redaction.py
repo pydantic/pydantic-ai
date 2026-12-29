@@ -1420,6 +1420,38 @@ async def test_no_content_reaches_telemetry_from_a_content_id_in_a_realtime_sess
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_realtime_load_record_beside_a_native_mcp_name(
+    include_content: bool,
+) -> None:
+    """An older native MCP call names a server like the content-derived id in a load record."""
+    name = f'mcp_server:{SECRETS["content_id"]}'
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(name, {}, tool_call_id='1', provider_name='test'),
+                NativeToolReturnPart(name, 'found', tool_call_id='1', provider_name='test'),
+            ]
+        ),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=[SECRETS['content_id']])]),
+        ModelResponse(parts=[TextPart('earlier reply')]),
+    ]
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(
+        deps_type=type(None), capabilities=[DeferredContentIdCapability(), Instrumentation(settings=settings)]
+    )
+    connection = FakeRealtimeConnection([ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(connection), message_history=history).session() as session:
+        async for _ in session:
+            pass
+
+    check(exporter, include_content, {'content_id'})
+    recorded = str([span.attributes for span in exporter.get_finished_spans()])
+    loaded = SECRETS['content_id'] if include_content else '[REDACTED]'
+    assert f'Loaded capabilities changed: +{loaded}' in recorded
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_url_derived_mcp_id_in_a_load_record_is_never_recorded(include_content: bool) -> None:
     """A load record from supplied history can name the URL-derived id of a capability the run has."""
 
