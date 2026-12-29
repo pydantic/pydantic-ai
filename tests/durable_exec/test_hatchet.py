@@ -1784,16 +1784,16 @@ class _UnboundRuntime:
 
     agent = None
 
-    def __init__(self, ctx: RunContext[Any]) -> None:
+    def __init__(self, ctx: RunContext[object]) -> None:
         self._ctx = ctx
 
-    def serialize_operation_run_context(self, ctx: RunContext[Any]) -> dict[str, Any]:
+    def serialize_operation_run_context(self, ctx: RunContext[object]) -> dict[str, object]:
         return {}
 
-    def deserialize_operation_run_context(self, serialized: dict[str, Any], deps: Any) -> RunContext[Any]:
+    def deserialize_operation_run_context(self, serialized: dict[str, object], deps: object) -> RunContext[object]:
         return self._ctx
 
-    def dump_deps(self, deps: Any) -> None:
+    def dump_deps(self, deps: object) -> None:
         return None
 
     def load_deps(self, payload: object) -> None:

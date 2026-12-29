@@ -10,7 +10,7 @@ from typing import Annotated, Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr, computed_field
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr, TypeAdapter, computed_field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -50,7 +50,6 @@ with try_import() as imports_successful:
 
     import pydantic_ai_harness
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability, run_durable
-    from pydantic_ai_harness.azure_durable_task._transports import INPUT
 
     from .worker import (
         InMemoryWorker,
@@ -795,13 +794,12 @@ async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() 
         assert_restored(request_transport.load(request_transport.dump(params), runtime=None).model_request_parameters)
 
         # A payload from before the content id set existed still loads.
-        old_payload = request_transport.dump(params)
-        assert isinstance(old_payload, dict)
-        activity_input = INPUT.validate_python(old_payload)
-        assert isinstance(activity_input.parameters, dict)
-        del activity_input.parameters['telemetry_content_capability_ids']
+        payload_adapter = TypeAdapter(dict[str, JsonValue])
+        old_payload = payload_adapter.validate_python(request_transport.dump(params))
+        parameters_payload = payload_adapter.validate_python(old_payload['parameters'])
+        del parameters_payload['telemetry_content_capability_ids']
         old = request_transport.load(
-            INPUT.dump_python(activity_input, mode='json'), runtime=None
+            {**old_payload, 'parameters': parameters_payload}, runtime=None
         ).model_request_parameters
         assert old._telemetry_content_capability_ids == set()  # pyright: ignore[reportPrivateUsage]
 

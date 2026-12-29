@@ -1353,11 +1353,14 @@ async def test_no_content_reaches_telemetry_from_a_loaded_content_id(include_con
 async def test_no_content_reaches_telemetry_from_a_load_record_of_a_capability_that_is_gone(
     include_content: bool,
 ) -> None:
-    """Nothing says where the id of a capability the run no longer has came from."""
+    """Nothing says where the id of a capability the run no longer has came from; an id it still has stays."""
     settings, exporter = redacted_setup(include_content)
-    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=settings)])
+    owned = Capability[None](id='owned-docs', description='Docs.', defer_loading=True)
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), capabilities=[owned, Instrumentation(settings=settings)]
+    )
     history = [
-        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=[SECRETS['content_id']])]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=[SECRETS['content_id'], 'owned-docs'])]),
         ModelResponse(parts=[TextPart('earlier reply')]),
         ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=[SECRETS['content_id']])]),
         ModelResponse(parts=[TextPart('earlier reply')]),
@@ -1365,6 +1368,9 @@ async def test_no_content_reaches_telemetry_from_a_load_record_of_a_capability_t
     await agent.run('go', message_history=history)
 
     check(exporter, include_content, {'content_id'})
+    first = SECRETS['content_id'] if include_content else '[REDACTED]'
+    attributes = str([span.attributes for span in exporter.get_finished_spans()])
+    assert f'Loaded capabilities changed: +{first}, +owned-docs' in attributes
 
 
 @pytest.mark.parametrize('include_content', [True, False])
