@@ -2444,12 +2444,13 @@ class TestPerRunCallables:
                 await release_call.wait()
                 return _FakeHistory(result='ok', success=True)
 
-        async def flaky_kill(session: BrowserSession) -> bool:
+        async def flaky_kill(self: BrowserSession) -> None:
             nonlocal retry_calls
             retry_calls += 1
-            return retry_calls >= 2
+            if retry_calls == 1:
+                raise TimeoutError('event bus stop timed out')
 
-        monkeypatch.setattr('pydantic_ai_harness.browser_use._toolset._kill', flaky_kill)
+        monkeypatch.setattr(BrowserSession, 'kill', flaky_kill)
         cleanup_cap = BrowserUse[None](allowed_domains=lambda ctx: ['example.com'], browser_agent=_BlockingAgent)
         aclose_done = anyio.Event()
 
