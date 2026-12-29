@@ -35,7 +35,7 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.context import Context
-from pydantic import BaseModel, TypeAdapter, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, TypeAdapter, ValidationInfo, field_validator, model_serializer
 
 from pydantic_ai import (
     Agent,
@@ -80,6 +80,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
+from pydantic_ai.embeddings import EmbeddingSettings, InstrumentedEmbeddingModel, TestEmbeddingModel
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     DataCapabilityPart,
@@ -342,6 +343,90 @@ async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> 
     assert [name for name, attributes in spans if 'SENTINEL-unnamed-metadata' in str(attributes)] == snapshot(
         ['invoke_agent agent']
     )
+
+
+class _HidesField(BaseModel):
+    data: object
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+class _PlainObject:
+    def __repr__(self) -> str:
+        return 'PlainObject()'
+
+
+class _DumpRaises(BaseModel):
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+    @model_serializer
+    def refuse(self) -> str:
+        raise ValueError('refused')
+
+
+class _Numbers:
+    def __init__(self) -> None:
+        self.numbers = iter([1, 2])
+
+    def __iter__(self) -> _Numbers:
+        return self
+
+    def __next__(self) -> int:
+        return next(self.numbers)
+
+    def __repr__(self) -> str:
+        return 'Numbers()'
+
+
+async def _recorded_run_metadata(value: object) -> str:
+    """What the agent run span records for run metadata holding `value`."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent = Agent(TestModel(), capabilities=[Instrumentation(InstrumentationSettings(tracer_provider=provider))])
+    await agent.run('go', metadata={'value': value})
+    (recorded,) = [
+        (span.attributes or {}).get('metadata') for span in exporter.get_finished_spans() if span.parent is None
+    ]
+    assert isinstance(recorded, str)
+    return recorded
+
+
+@pytest.mark.parametrize(
+    'value,expected',
+    [
+        pytest.param(_HidesField(data='text'), snapshot('{"value":{"data":"text"}}'), id='serializable-model'),
+        pytest.param(_HidesField(data=b'\xff'), snapshot('{"value":{"data":"_w=="}}'), id='non-utf8-bytes'),
+        pytest.param(_HidesField(data=int), snapshot("\"{'value': {'data': <class 'int'>}}\""), id='type'),
+        pytest.param([_HidesField(data=int)], snapshot("\"{'value': [{'data': <class 'int'>}]}\""), id='model-in-list'),
+        pytest.param(_PlainObject(), snapshot('"{\'value\': PlainObject()}"'), id='plain-object'),
+        pytest.param(_DumpRaises(), snapshot('"Unable to serialize: dict"'), id='dump-raises'),
+    ],
+)
+async def test_unserializable_value_is_recorded_without_excluded_fields(value: object, expected: str) -> None:
+    assert await _recorded_run_metadata(value) == expected
+
+
+async def test_recording_an_unserializable_value_does_not_consume_its_iterator() -> None:
+    numbers = _Numbers()
+    recorded = await _recorded_run_metadata([_HidesField(data=b'\xff'), numbers])
+    assert recorded == snapshot(
+        "\"{'value': [{'data': b'\\\\xff'}, SerializationIterator(index=0, iterator=Numbers())]}\""
+    )
+    assert list(numbers) == [1, 2]
+
+
+async def test_embedding_settings_are_recorded_without_excluded_fields() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    model = InstrumentedEmbeddingModel(TestEmbeddingModel(), InstrumentationSettings(tracer_provider=provider))
+    # A provider-specific setting `EmbeddingSettings` does not declare, holding a model that can't be dumped as JSON.
+    settings: EmbeddingSettings = {'custom': _HidesField(data=int)}  # pyright: ignore[reportAssignmentType]
+
+    await model.embed('hello', input_type='query', settings=settings)
+
+    (span,) = exporter.get_finished_spans()
+    assert (span.attributes or {})['embedding_settings'] == snapshot("\"{'custom': {'data': <class 'int'>}}\"")
 
 
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:

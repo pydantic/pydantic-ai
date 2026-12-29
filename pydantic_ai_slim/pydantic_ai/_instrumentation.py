@@ -550,10 +550,20 @@ def serialize_any(value: Any) -> str:
         except UnicodeDecodeError:
             return _BASE64_ANY_ADAPTER.dump_python(value, mode='json')
     except Exception:
+        # `str(value)` would print a model's `Field(exclude=True)` fields. A Python-mode dump leaves them out,
+        # and leaves a plain object as it is.
         try:
-            return str(value)
-        except Exception as e:
-            return f'Unable to serialize: {e}'
+            dumped = ANY_ADAPTER.dump_python(value, warnings=False)
+            text = str(dumped)
+            # A JSON dump would drain a one-shot iterator, which a Python-mode dump only wraps.
+            if 'SerializationIterator(' not in text:
+                try:
+                    return _BASE64_ANY_ADAPTER.dump_python(dumped, mode='json', warnings=False)
+                except Exception:
+                    pass
+            return text
+        except Exception:
+            return f'Unable to serialize: {type(value).__name__}'
 
 
 def serialize_tool_args(args: Mapping[str, object]) -> dict[str, JsonValue]:
