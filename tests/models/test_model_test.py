@@ -57,7 +57,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai._json_schema_keywords import Subschema, iter_subschemas
-from pydantic_ai.capabilities import WebSearch
+from pydantic_ai.capabilities import NativeTool, WebSearch
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
@@ -160,6 +160,21 @@ def test_native_tool_gated_on_profile_runs() -> None:
     assert [part.part_kind for message in result.all_messages() for part in message.parts] == snapshot(
         ['user-prompt', 'text']
     )
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
+
+
+async def test_native_tool_run_stream() -> None:
+    """A streamed request carrying a native tool runs and only records it.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    model = TestModel()
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent.run_stream('search') as result:
+        assert await result.get_output() == snapshot('success (no tool calls)')
+
     assert model.last_model_request_parameters is not None
     assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
 
