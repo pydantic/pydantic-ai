@@ -2414,7 +2414,7 @@ def test_check_before_request_cost_within_limit():
     UsageLimits(cost_limit=Decimal('0.01')).check_before_request(RunUsage(cost=Decimal('0.005')))
 
 
-# The three tests below are not VCR tests: the defect is core's own `Decimal` arithmetic, so a recorded
+# The tests below are not VCR tests: the defect is core's own `Decimal` arithmetic, so a recorded
 # provider response would pin nothing. A `FunctionModel` reports the sub-cent costs a caller's lowered
 # `decimal` precision used to round away, which hid the accumulated cost from `UsageLimits.cost_limit`.
 def test_cost_limit_enforced_under_lowered_decimal_precision() -> None:
