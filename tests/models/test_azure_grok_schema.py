@@ -777,7 +777,10 @@ async def test_azure_grok_tool_schema(
 async def test_azure_grok_keeps_the_description_beside_a_root_definitions_ref(
     allow_model_requests: None, request_capture: RequestCapture
 ):
-    """The `description` beside a root `$ref` into `definitions` is sent, not the definition's."""
+    """The `description` beside a root `$ref` into `definitions` is sent, not the definition's.
+
+    Not a VCR test: the claim is the exact schema that is sent, which a recording's request matching wouldn't check.
+    """
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         message = {'role': 'assistant', 'content': 'done'}
