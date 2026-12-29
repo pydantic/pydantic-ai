@@ -11,6 +11,7 @@ from typing import Any
 import anyio.to_thread
 from pydantic_core import PydanticSerializationError
 
+from pydantic_ai._instrumentation import safe_to_json, serialize_tool_args
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -27,6 +28,7 @@ from pydantic_ai.exceptions import (
     ToolRetryError,
 )
 from pydantic_ai.messages import (
+    BaseToolCallPart,
     CachePoint,
     ModelResponse,
     NativeToolCallPart,
@@ -235,7 +237,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
                     content=_result_text(part.content),
                     tool_name=part.tool_name,
                     tool_call_id=part.tool_call_id,
-                    args=None if call is None else call.args_as_json_str(),
+                    args=None if call is None else _args_json(call),
                     outcome='failed' if part.outcome == 'failed' else 'success',
                 )
             elif isinstance(part, TextPart) and self.record_text:
@@ -414,9 +416,18 @@ def _tool_record(
         tool_name=call.tool_name,
         tool_call_id=call.tool_call_id,
         parent_tool_call_id=dispatcher.tool_call_id if dispatcher is not None else None,
-        args=call.args_as_json_str(),
+        args=_args_json(call),
         outcome=outcome,
     )
+
+
+def _args_json(call: BaseToolCallPart) -> str:
+    """A call's arguments as the log records them."""
+    try:
+        return call.args_as_json_str()
+    except PydanticSerializationError:
+        # `bytes` that aren't UTF-8, a lone surrogate, or a type with no JSON form. Encoded as the tool span does.
+        return safe_to_json(serialize_tool_args(call.args_as_dict())).decode()
 
 
 def _ranked(entries: list[WorkLogEntry], query: str | None) -> list[WorkLogEntry]:

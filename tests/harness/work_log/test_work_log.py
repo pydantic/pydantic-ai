@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     NativeToolCallPart,
     NativeToolReturnPart,
     OperatorSource,
+    RequestUsage,
     TextContent,
     TextPart,
     ThinkingPart,
@@ -93,12 +94,13 @@ def _record(
     )
 
 
-def _scripted(*turns: Sequence[ModelResponsePart]) -> FunctionModel:
+def _scripted(*turns: Sequence[ModelResponsePart], usage: RequestUsage | None = None) -> FunctionModel:
     """A model that sends each turn's parts in order, then answers `done`."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         turn = sum(isinstance(message, ModelResponse) for message in messages)
-        return ModelResponse(parts=list(turns[turn]) if turn < len(turns) else [TextPart('done')])
+        parts = list(turns[turn]) if turn < len(turns) else [TextPart('done')]
+        return ModelResponse(parts=parts, usage=usage or RequestUsage())
 
     return FunctionModel(respond)
 
@@ -415,6 +417,78 @@ class TestWorkLog:
                 ('text', None, None, None, None, 'Paris is hot.'),
             ]
         )
+
+    @pytest.mark.parametrize(
+        ('value', 'recorded'),
+        [
+            pytest.param(b'\x89PNG\xff', '"iVBOR_8="', id='non-utf8-bytes'),
+            pytest.param('a\udcff', '"a\\udcff"', id='lone-surrogate'),
+            pytest.param(int, '"<class \'int\'>"', id='no-json-form'),
+        ],
+    )
+    async def test_arguments_with_no_json_form_are_logged(self, value: object, recorded: str) -> None:
+        def take(data: object, city: str) -> str:
+            return city
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            # Without reported usage, `FunctionModel` estimates it, which fails on these arguments before the log
+            # sees them: https://github.com/pydantic/pydantic-ai/issues/20418
+            _scripted(
+                [ToolCallPart('take', {'data': value, 'city': 'Paris'}, tool_call_id='c1')],
+                usage=RequestUsage(input_tokens=1),
+            ),
+            capabilities=[WorkLog(store)],
+            tools=[take],
+        )
+
+        result = await agent.run('Go', conversation_id=_CONVERSATION)
+
+        assert result.output == 'done'
+        assert _tool_calls(await store.read(_CONVERSATION)) == [
+            ('take', 'c1', f'{{"data":{recorded},"city":"Paris"}}', 'success', 'Paris')
+        ]
+
+    async def test_a_native_tool_call_with_non_utf8_bytes_is_logged(self) -> None:
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted(
+                [
+                    NativeToolCallPart(
+                        'code_execution', {'data': b'\xff'}, tool_call_id='n1', provider_name='function'
+                    ),
+                    NativeToolReturnPart('code_execution', 'ok', tool_call_id='n1', provider_name='function'),
+                    TextPart('done'),
+                ],
+                usage=RequestUsage(input_tokens=1),
+            ),
+            capabilities=[WorkLog(store)],
+        )
+
+        result = await agent.run('Go', conversation_id=_CONVERSATION)
+
+        assert result.output == 'done'
+        assert _tool_calls(await store.read(_CONVERSATION)) == [
+            ('code_execution', 'n1', '{"data":"_w=="}', 'success', 'ok')
+        ]
+
+    async def test_arguments_with_a_json_form_are_logged_as_their_json(self) -> None:
+        def take(text: str, raw: bytes, ratio: float, nested: dict[str, list[int]]) -> str:
+            return 'ok'
+
+        store = InMemoryWorkLogStore()
+        args: dict[str, object] = {'text': 'café', 'raw': b'abc', 'ratio': float('nan'), 'nested': {'a': [1]}}
+        agent = Agent(
+            _scripted([ToolCallPart('take', args, tool_call_id='c1')]),
+            capabilities=[WorkLog(store)],
+            tools=[take],
+        )
+
+        await agent.run('Go', conversation_id=_CONVERSATION)
+
+        assert [entry['args'] for entry in await store.read(_CONVERSATION) if entry['kind'] == 'tool'] == [
+            '{"text":"café","raw":"abc","ratio":NaN,"nested":{"a":[1]}}'
+        ]
 
     async def test_an_output_tool_call_is_logged_with_its_output(self) -> None:
         class Plan(BaseModel):
