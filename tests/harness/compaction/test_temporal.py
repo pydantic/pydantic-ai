@@ -11,7 +11,6 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -210,7 +209,7 @@ class _SkipsFirstCall(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
-    ) -> Any:
+    ) -> object:
         if call.tool_call_id == 'first':
             return 'cached'
         return await handler(args)

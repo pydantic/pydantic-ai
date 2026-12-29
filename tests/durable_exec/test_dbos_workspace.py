@@ -1169,6 +1169,7 @@ async def scoped_requester_workflow() -> str:
     return (await scoped_requester_agent.run('go')).output
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_dbos_concurrent_tool_units_keep_their_compaction_requests(dbos: DBOS) -> None:
     """A request made inside a call's unit compacts the history, live and replayed, merged in call order."""
     compactions.clear()
@@ -1186,6 +1187,7 @@ async def test_dbos_concurrent_tool_units_keep_their_compaction_requests(dbos: D
     assert compactions == [('model_requested', 'response\n\nx\n\ny')] * 2
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_dbos_unit_keeps_the_compaction_request_of_a_tool_that_raises(dbos: DBOS) -> None:
     """As outside a unit, a request a tool made before an error the run recovers from still compacts."""
     compactions.clear()
@@ -1302,6 +1304,7 @@ async def beside_workflow() -> str:
     return (await beside_agent.run('go')).output
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_dbos_compact_context_beside_another_tool_compacts(dbos: DBOS) -> None:
     """`compact_context` called alongside another tool with a workspace compacts, live and on a fork."""
     compactions.clear()
@@ -1353,6 +1356,7 @@ async def pair_workflow() -> str:
     return (await pair_agent.run('go')).output
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize(
     'function_name,occurrence',
     [
@@ -1651,6 +1655,7 @@ async def retrying_requester_workflow() -> str:
     return (await retrying_requester_agent.run('go')).output
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_dbos_unit_keeps_the_compaction_request_of_a_call_that_asks_for_a_retry(dbos: DBOS) -> None:
     compactions.clear()
     provider.reset()

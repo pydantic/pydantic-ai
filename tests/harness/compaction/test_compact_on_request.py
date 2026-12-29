@@ -273,6 +273,7 @@ class TestCompactOnRequest:
         assert _returns(result.all_messages()) == [SCHEDULED]
         assert len(handler.calls) == 2
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_call_whose_handler_raises_requests_and_counts_nothing(self) -> None:
         """In a durable run, a `compact_context` call that doesn't complete is neither requested nor counted."""
 
