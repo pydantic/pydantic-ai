@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from .._json_schema import (
+    DEFINITION_KEYS,
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
@@ -1136,8 +1137,9 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         if not self.prefer_inlined_defs and root_ref.startswith('#/definitions/'):
             definition = resolve_json_pointer(result, root_ref)
             # The root keeps the document's `definitions` and `$defs` maps, which `$ref`s are resolved against.
-            maps = ('definitions', '$defs')
-            if isinstance(definition, dict) and (content := {k: v for k, v in definition.items() if k not in maps}):
+            if isinstance(definition, dict) and (
+                content := {k: v for k, v in definition.items() if k not in DEFINITION_KEYS}
+            ):
                 # `transform()` moves a `$ref` that has keys next to it, `definitions` included, into `anyOf`. Beside
                 # the root's own content, that `anyOf` would only require the root to match itself.
                 if result.get('anyOf') == [{'$ref': '#'}]:
