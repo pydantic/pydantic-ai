@@ -8,7 +8,7 @@ from typing import Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, create_model
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import format_as_xml
@@ -724,6 +724,23 @@ def test_field_info_of_same_named_classes():
     B = make_dataclass('Record', [('value', int, field(metadata={'description': 'second'}))])
 
     assert format_as_xml([A(1), B(2), A(3)], include_field_info='once') == snapshot("""\
+<Record>
+  <value description="first">1</value>
+</Record>
+<Record>
+  <value description="second">2</value>
+</Record>
+<Record>
+  <value>3</value>
+</Record>\
+""")
+
+
+def test_field_info_of_same_named_models():
+    A = create_model('Record', value=(int, Field(description='first')))
+    B = create_model('Record', value=(int, Field(description='second')))
+
+    assert format_as_xml([A(value=1), B(value=2), A(value=3)], include_field_info='once') == snapshot("""\
 <Record>
   <value description="first">1</value>
 </Record>
