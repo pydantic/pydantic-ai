@@ -748,6 +748,7 @@ class OpenAIServer:
         }
         if self.dialect == 'xai':
             done['usage'] = usage
+        truth.cut_off_by_speech = reason == 'turn_detected' and not active.cancel_requested
         self._end_truth(truth, status)
         session.active = None
         # Recorded (#9070): xAI drops a `response.create` with nothing new only after answering committed audio.

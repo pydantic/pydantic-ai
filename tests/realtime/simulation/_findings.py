@@ -551,6 +551,44 @@ UNCOMMITTED_STOP_RECORDED_AS_A_TURN = Finding(
 )
 
 
+def _request_held_behind_a_reply_speech_cut_off(sim: Simulation, violation: InvariantViolation) -> bool:
+    """Server VAD that doesn't answer: a typed turn or image sent during a reply that speech then cut off, unanswered."""
+    options = getattr(sim, 'openai', None)
+    input_ = sim.truth.input(violation.context.get('input', ''))
+    return (
+        options is not None
+        and options.turn_detection == 'server_vad'
+        and not options.vad_responds
+        and input_ is not None
+        and input_.answered_by is None
+        and any(
+            operation.key == input_.key and operation.name in ('send_text', 'send_image_respond')
+            for operation in sim.operations
+        )
+        and any(
+            response.cut_off_by_speech
+            and response.seq_end is not None
+            and response.seq_start < input_.seq < response.seq_end
+            for response in sim.truth.responses.values()
+        )
+    )
+
+
+HELD_REQUEST_DROPPED_WHERE_VAD_DOES_NOT_ANSWER = Finding(
+    id='SIM-32',
+    title=(
+        "with server VAD's `create_response` off, a barge-in drops the request for a typed turn or image held behind "
+        'the reply it cut off, though nothing else answers it (on xAI this rests on the fake server only: real xAI '
+        'answers speech even with `create_response: False`)'
+    ),
+    tracked_by='https://github.com/pydantic/pydantic-ai/issues/17392',
+    evidence='simulated',
+    codes=frozenset({'turn_complete.while_owed'}),
+    providers=OPENAI_PROTOCOL,
+    matches=_request_held_behind_a_reply_speech_cut_off,
+)
+
+
 KNOWN_FINDINGS.extend(
     [
         FRAME_CUT_OFF_BY_CLOSE,
@@ -565,6 +603,7 @@ KNOWN_FINDINGS.extend(
         UNCOMMITTED_STOP_RECORDED_AS_A_TURN,
         UNACKNOWLEDGED_INPUT_PLACED_AFTER_THE_REPLY,
         UNACKNOWLEDGED_COMMIT_UNDER_VAD,
+        HELD_REQUEST_DROPPED_WHERE_VAD_DOES_NOT_ANSWER,
     ]
 )
 

@@ -14,7 +14,7 @@ with try_import() as imports_successful:
 
     from . import _findings
     from ._invariants import is_cut_off_copy
-    from ._openai_simulation import OpenAISimulation
+    from ._openai_simulation import OpenAIOptions, OpenAISimulation
     from ._simulation import InvariantViolation, Operation
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider SDKs or hypothesis not installed')
@@ -139,6 +139,18 @@ def test_findings_need_what_they_are_about() -> None:
         [text] = [input_.key for input_ in sim.truth.inputs if input_.kind == 'text']
         answered = InvariantViolation('wait.early', 'detail', sim.trace, {'input': text})
         assert not _findings._reply_taken_by_earlier_response(sim, answered)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_held_turn_behind_a_client_cancel_is_not_the_barge_in_finding() -> None:
+    """SIM-32 is about speech cutting a reply off: a turn held behind a reply the client cancelled is still owed."""
+    options = OpenAIOptions(vad_responds=False, transcription=False)
+    with OpenAISimulation(openai=options, strict=True) as sim:
+        sim.send_text()
+        held = sim.send_text()
+        sim.interrupt(mode='cancel')
+        sim.speech_start(deliver=False)
+        violation = InvariantViolation('turn_complete.while_owed', 'detail', sim.trace, {'input': held})
+        assert not _findings._request_held_behind_a_reply_speech_cut_off(sim, violation)  # pyright: ignore[reportPrivateUsage]
 
 
 def test_a_cut_off_copy_only_marks_the_response_interrupted_and_moves_cuts_back() -> None:

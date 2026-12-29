@@ -839,7 +839,7 @@ def test_known_xai_clear_before_a_deferred_request_failing_loses_it() -> None:
 
 
 def test_barge_in_keeps_a_request_vad_will_not_answer() -> None:
-    """SIM-32, fixed by the session core."""
+    """A `create_response()` held behind a barge-in, which the checker doesn't judge as owed a reply (see SIM-32)."""
 
     def scenario(sim: OpenAISimulation) -> None:
         sim.create_response()
@@ -849,6 +849,18 @@ def test_barge_in_keeps_a_request_vad_will_not_answer() -> None:
         sim.settle()
 
     run_clean(OpenAISimulation(openai=OpenAIOptions(vad_responds=False, transcription=False)), scenario)
+
+
+@known('SIM-32')
+def test_known_barge_in_drops_a_held_turn_vad_will_not_answer() -> None:
+    def scenario(sim: OpenAISimulation) -> None:
+        sim.send_text()
+        sim.send_text()
+        sim.send_audio()
+        sim.speech_start()
+        sim.settle()
+
+    reproduce('SIM-32', OpenAISimulation(openai=OpenAIOptions(vad_responds=False, transcription=False)), scenario)
 
 
 def test_turn_spoken_while_a_cancelled_reply_ends_is_filed_after_it() -> None:
