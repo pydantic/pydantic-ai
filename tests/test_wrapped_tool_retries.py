@@ -108,6 +108,7 @@ CASES = [
 
 @pytest.mark.parametrize('case', [pytest.param(c, id=c.id) for c in CASES])
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.filterwarnings('ignore:`RenamedToolset` uses one new name per tool:UserWarning')
 async def test_prepare_sees_retry_under_wrapper(case: Case):
     """A `prepare` that hides its tool after a failure sees the failure under any name-changing wrapper.
 
