@@ -215,8 +215,8 @@ class StepCounter:
                 return start, ends[0]
         return None
 
-    def _step(self) -> None:
-        self._steps += 1
+    def _step(self, count: int = 1) -> None:
+        self._steps += count
         if self._steps > self._budget:
             raise StepBudgetExceeded(f'more than {self._budget} steps')
 
@@ -241,7 +241,7 @@ class StepCounter:
             case 'BRANCH':
                 _, alternatives = _pair(node.argument)
                 assert _is_object_list(alternatives)
-                return self._branch([self._sequence(_nodes(alternative), flags) for alternative in alternatives])
+                return self._branch([_nodes(alternative) for alternative in alternatives], flags)
             case 'SUBPATTERN':
                 assert _is_object_tuple(node.argument)
                 group, body = node.argument[0], self._sequence(*_group(node.argument, flags))
@@ -282,12 +282,35 @@ class StepCounter:
 
         return holds
 
-    def _branch(self, alternatives: list[Matcher]) -> Matcher:
+    def _branch(self, alternatives: list[list[Node]], flags: int) -> Matcher:
+        """An alternation. An alternative that starts with one character the text doesn't have there fails after one
+        step, so that step is counted without running it: an alternation of many words would otherwise cost a call
+        per word at every position."""
+        firsts = [character_test(nodes[0], flags) if nodes else None for nodes in alternatives]
+        matchers = [self._sequence(nodes, flags) for nodes in alternatives]
+
+        @functools.cache
+        def plan(character: str) -> tuple[list[tuple[int, Matcher]], int]:
+            """The alternatives to run at `character`, `''` at the end of the text, each with how many are skipped
+            before it, and how many are skipped after the last."""
+            to_run: list[tuple[int, Matcher]] = []
+            skipped = 0
+            for first, matcher in zip(firsts, matchers):
+                if first is None or (character and first(character)):
+                    to_run.append((skipped, matcher))
+                    skipped = 0
+                else:
+                    skipped += 1
+            return to_run, skipped
+
         def branch(position: int, then: Continuation) -> bool:
             self._step()
-            for alternative in alternatives:
+            to_run, skipped_last = plan(self._text[position : position + 1])
+            for skipped, alternative in to_run:
+                self._step(skipped)
                 if alternative(position, then):
                     return True
+            self._step(skipped_last)
             return False
 
         return branch
