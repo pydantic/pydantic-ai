@@ -11,9 +11,8 @@ name: Sandbox live tests
 # create a kind cluster on the runner, with the newest agent-sandbox release and sandboxd from its
 # staging `latest-main`; OpenSandbox's tier runs against a server started on this runner's Docker.
 #
-# There is deliberately no `ref` input: a scheduled or manual caller runs with the cache of
-# the branch it started from (usually `main`), and checking out another ref there would run
-# untrusted code that can write to that cache.
+# There is deliberately no `ref` input: a scheduled or manual caller tests the branch it
+# started from (usually `main`).
 
 on:
   workflow_call:
@@ -116,9 +115,7 @@ jobs:
         with:
           version: "0.13.7"
           python-version: "3.14"
-          enable-cache: true
-          cache-suffix: sandbox-${{ matrix.provider }}
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          enable-cache: false
 
       # The provider SDK is an extra of the `pydantic-ai-harness` workspace member, so
       # `--package` selects that member and `--group dev` adds the root test tooling. Each

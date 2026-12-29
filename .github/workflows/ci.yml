@@ -49,42 +49,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  warm-douwebot-tools:
-    name: warm douwebot fallback tools
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        # Git aborts a fetch under 500,000 bytes per second for 60 seconds, and `actions/checkout` then retries
-        # it (https://github.com/pydantic/pydantic-ai/issues/20478). Only shallow checkouts set this.
-        env: &checkout-env
-          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
-          GIT_HTTP_LOW_SPEED_TIME: "60"
-        with:
-          persist-credentials: false
-      - name: Select tool cache key
-        id: tools-key
-        shell: bash
-        run: |
-          echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-          echo "python=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" >> "$GITHUB_OUTPUT"
-      - name: Restore fallback tools
-        id: tools-restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/douwebot-tools
-          key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools-key.outputs.image }}-${{ steps.tools-key.outputs.python }}-${{ hashFiles('.github/actions/setup-douwebot-tools/action.yml', '.github/actions/setup-douwebot-tools/package-lock.json', '.github/scripts/requirements.txt') }}
-      - uses: ./.github/actions/setup-douwebot-tools
-        with:
-          cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}
-      - name: Save fallback tools
-        if: steps.tools-restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/douwebot-tools
-          key: ${{ steps.tools-restore.outputs.cache-primary-key }}
-
   classify:
     name: classify changes
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -336,6 +300,9 @@ jobs:
     if: needs.classify.outputs.content_only != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # `pre-commit` installs its hooks outside `uv.lock`, so this job only restores caches. Without a saved
+    # cache for the current `.pre-commit-config.yaml`, it installs the hooks on every run.
+    cache-mode: read
     # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
     # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
     # In the newest 100 green runs of each event on 2026-12-24, the job took at most 10.8 minutes on pull
@@ -345,7 +312,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        env: *checkout-env
+        # Git aborts a fetch under 500,000 bytes per second for 60 seconds, and `actions/checkout` then retries
+        # it (https://github.com/pydantic/pydantic-ai/issues/20478). Only shallow checkouts set this.
+        env: &checkout-env
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           persist-credentials: false
 
@@ -512,7 +483,11 @@ jobs:
       - run: uv build --all-packages --no-sources
       - run: uv run python .github/scripts/check_http_dependencies.py
       - run: ls -lh dist/
-      - run: uvx twine check --strict dist/*
+      - name: Check the distributions' metadata
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: -r .github/scripts/tool-requirements.txt
+          "$RUNNER_TEMP/tools/bin/twine" check --strict dist/*
 
   # The tests of `.github/scripts` and the checks of the gh-aw workflows and their engine. They run apart
   # from `quality` so that neither job is among the last that `check` waits for.
@@ -794,6 +769,7 @@ jobs:
       (needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true')
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    cache-mode: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         env: *checkout-env
@@ -806,7 +782,11 @@ jobs:
           cache-suffix: docs-assets
 
       # Check all documentation images are tinified. You will need a Tinify API key to fix failures.
-      - run: uvx tinicly docs --check
+      - name: Check that documentation images are tinified
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: -r .github/scripts/tool-requirements.txt
+          "$RUNNER_TEMP/tools/bin/tinicly" docs --check
 
       # The pinned action's curl download reads this config; keep retries scoped to setup.
       - name: Configure Lychee download retries
@@ -2176,6 +2156,8 @@ jobs:
       && needs.classify.outputs.reuse != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # Installs `browser-use` outside `uv.lock`, so it only restores caches.
+    cache-mode: read
     # The Temporal replay suite starts a dev server, which may first download its binary.
     timeout-minutes: 15
     env:
@@ -2690,15 +2672,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # Holds a secret, so it runs no local action from the PR checkout, and restores no cache on a pull
-      # request event. It calls `setup-uv` itself, without the local action's retry.
+      # Holds a secret, so it runs no local action from the PR checkout, and restores no cache. It calls
+      # `setup-uv` itself, without the local action's retry.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.7"
           python-version: "3.14"
-          enable-cache: ${{ github.event_name != 'pull_request' }}
-          cache-suffix: harness-localstack
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          enable-cache: false
           download-from-astral-mirror: false
 
       - uses: LocalStack/setup-localstack@7c8a0cb3405bc58be4c8f763f812aa000bc46303 # v0.3.2
@@ -3398,6 +3378,32 @@ jobs:
 
       - run: uv build --all-packages --no-sources
 
+      # Upload right after the build. A re-run of this job replaces the artifact.
+      - name: Upload distribution artifacts
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          overwrite: true
+
+      - name: Read package versions from the wheels
+        id: inspect_package
+        run: |
+          wheel_version() {
+            local wheels=(dist/"$1"-*-py3-none-any.whl)
+            if [[ ${#wheels[@]} -ne 1 || ! -f "${wheels[0]}" ]]; then
+              echo "::error::Expected one $1 wheel in dist/." >&2
+              return 1
+            fi
+            local version="${wheels[0]#dist/"$1"-}"
+            echo "${version%-py3-none-any.whl}"
+          }
+          version=$(wheel_version pydantic_ai)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          harness_version=$(wheel_version pydantic_ai_harness)
+          echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
+
       - name: Smoke-test release wheels outside the workspace
         run: |
           smoke_dir=$(mktemp -d)
@@ -3408,22 +3414,6 @@ jobs:
           "$smoke_dir/bin/clai" --help
           "$smoke_dir/bin/pax" --help
           "$smoke_dir/bin/python" -I src/pydantic_ai_pax/scripts/check_web_assets.py src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
-
-      - name: Inspect package version
-        id: inspect_package
-        run: |
-          uv tool install --with uv-dynamic-versioning hatchling
-          version=$(uvx hatchling version)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          harness_version=$(cd src/pydantic_ai_harness && uvx hatchling version)
-          echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
-
-      - name: Upload distribution artifacts
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-dist
-          path: dist/
 
   release:
     name: publish to PyPI

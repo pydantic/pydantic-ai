@@ -806,13 +806,19 @@ def test_prior_findings_skip_only_heads_that_already_have_douwebot_findings(
     assert output.read_text(encoding='utf-8') == f'review_url={expected}\n'
 
 
-# Callers on a pull request event never restore a cache, so they install every run.
-NO_CACHE_CALLERS = {'bots.yml', 'pr-review-checks.yml'}
+# Callers restore no cache, so they install every run.
+NO_CACHE_CALLERS = {
+    'bots.yml',
+    'community-demand.yml',
+    'feature-digest.yml',
+    'pr-review-checks.yml',
+    'shared/engine-refuseless.md',
+}
 CALLS_SETUP_TOOLS = re.compile(r"""uses: ["']?\./(?:\.gh-aw-detector/)?\.github/actions/setup-douwebot-tools""")
 
 
 def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
-    """Every install gets the OpenCode build that `package-lock.json` pins, and a lockfile change misses the cache."""
+    """Every install gets the OpenCode build that `package-lock.json` pins."""
     steps = {step['name']: step for step in yaml.safe_load((SETUP_TOOLS / 'action.yml').read_text())['runs']['steps']}
     install = steps['Install fallback tools']['run']
     assert not any(line.lstrip().startswith('npm install') for line in install.splitlines())
@@ -825,23 +831,9 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         for path in sources
         if CALLS_SETUP_TOOLS.search(path.read_text(encoding='utf-8'))
     }
-    assert NO_CACHE_CALLERS < callers.keys()
-    keys: dict[str, list[str]] = {}
-    for caller, text in callers.items():
-        if caller in NO_CACHE_CALLERS:
-            assert 'tools-restore' not in text, caller
-            continue
-        assert 'id: tools-restore' in text, caller
-        assert 'path: ${{ runner.temp }}/douwebot-tools' in text, caller
-        assert 'cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}' in text, caller
-        assert "actions/setup-douwebot-tools/package-lock.json'" in text, caller
-        if caller != 'ci.yml':
-            assert "github.ref == 'refs/heads/main'" in text, caller
-        keys[caller] = re.findall(r'key: (douwebot-tools-[^\n]*)', text)
-    assert {caller: len(found) for caller, found in keys.items()} == dict.fromkeys(keys, 1)
-    assert len({found[0] for found in keys.values()}) == 1, 'every caller restores the key the warm job saves'
-    warm = yaml.safe_load((WORKFLOW.parent / 'ci.yml').read_text(encoding='utf-8'))['jobs']['warm-douwebot-tools']
-    assert warm['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    callers = {caller: text for caller, text in callers.items() if not caller.endswith('.lock.yml')}
+    assert callers.keys() == NO_CACHE_CALLERS
+    assert {caller for caller, text in callers.items() if 'actions/cache' in text} == set()
 
     manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
     lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())

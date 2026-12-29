@@ -574,4 +574,4 @@ def test_check_allows_the_reuse_skips_only_when_reusing():
     assert not {'quality', 'workflow-checks'} & allowed_skips('true')
     # These feed later runs, or check against a file that changes outside this repository, so they run on every
     # `main` push.
-    assert not {'warm-douwebot-tools', 'classify', 'quality', 'workflow-checks', 'test-durations-baseline'} & gated
+    assert not {'classify', 'quality', 'workflow-checks', 'test-durations-baseline'} & gated

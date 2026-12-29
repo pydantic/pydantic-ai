@@ -15,6 +15,7 @@ GITHUB = Path(__file__).parents[1]
 # reading whether it restores a cache.
 CACHE_INPUTS: dict[str, dict[str, str]] = {
     'CodSpeedHQ/action': {'cache-instruments': 'false'},
+    'LocalStack/setup-localstack': {},
     'actions/checkout': {},
     'actions/create-github-app-token': {},
     'actions/download-artifact': {},
@@ -51,6 +52,7 @@ class Step(BaseModel):
 class Job(BaseModel):
     uses: str = ''
     options: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
+    cache_mode: str | None = Field(default=None, alias='cache-mode')
     permissions: dict[str, str] | str | None = None
     needs: list[str] | str = []
     outputs: dict[str, str] = {}
@@ -76,6 +78,7 @@ class Triggers(BaseModel):
 
 class Workflow(BaseModel):
     on: Triggers | list[str] | str
+    cache_mode: str | None = Field(default=None, alias='cache-mode')
     permissions: dict[str, str] | str | None = None
     jobs: dict[str, Job]
 
@@ -119,9 +122,9 @@ def possible_caches(steps: list[Step], context: dict[str, str] | None = None) ->
     """
     for step in steps:
         if step.action.startswith(('./', '$/')):
-            action = CompositeAction.model_validate(
-                load(GITHUB.parent / step.action.removeprefix('$/') / 'action.yml')
-            )
+            # gh-aw's detection job checks this repository out into `.gh-aw-detector`.
+            path = step.action.removeprefix('$/').removeprefix('./').removeprefix('.gh-aw-detector/')
+            action = CompositeAction.model_validate(load(GITHUB.parent / path / 'action.yml'))
             called = None if context is None else called_context(action.inputs, step.options, context)
             yield from possible_caches(action.runs.steps, called)
         elif step.action and step.action not in CACHE_INPUTS:

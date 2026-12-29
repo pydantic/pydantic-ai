@@ -1,9 +1,6 @@
 name: Set up douwebot fallback tools
-description: Install the pinned OpenCode CLI, ripgrep, and Python dependencies, and on request Vibe. Caches nothing; a caller that caches restores `$RUNNER_TEMP/douwebot-tools` first and passes `cache-hit`.
+description: Install the pinned OpenCode CLI, ripgrep, and Python dependencies, and on request Vibe. Caches nothing.
 inputs:
-  cache-hit:
-    description: Skip the install because the caller restored `$RUNNER_TEMP/douwebot-tools`.
-    default: 'false'
   vibe:
     description: Also install Mistral's Vibe CLI, which runs a Mistral link, and put `vibe` on the tools' `bin`.
     default: 'false'
@@ -11,7 +8,6 @@ runs:
   using: composite
   steps:
     - name: Install fallback tools
-      if: inputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -36,7 +32,6 @@ runs:
         python3 -m pip install --quiet --require-hashes --no-deps --target "$tools/python" \
           -r "$GITHUB_ACTION_PATH/../../scripts/requirements.txt"
 
-    # Writes into the cached tools' `bin`, so a caller that saves the cache must not pass `vibe`.
     # Only `vibe` goes on `bin`: the virtual environment's own `python3` must not shadow the runner's.
     - name: Install Vibe
       if: inputs.vibe == 'true'

@@ -1,5 +1,5 @@
-"""A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow level, restores
-no cache.
+"""A job with a secret, a write or `id-token` permission, or no `permissions:` block at the job or workflow level,
+restores no cache, except those in `EXEMPT`. The jobs in `CACHE_MODES` have a `cache-mode` that limits what they save.
 """
 
 from __future__ import annotations
@@ -18,6 +18,14 @@ from workflow_caches import GITHUB, CompositeAction, Job, Step, Workflow, load, 
 
 # `actions/stale` keeps its progress between runs in a cache, and no input turns that off.
 EXEMPT = {('stale.yml', 'stale')}
+
+# The `cache-mode` of each job that sets one.
+CACHE_MODES = {
+    ('latest-versions-canary.yml', 'latest-versions'): 'none',
+    ('ci.yml', 'quality'): 'read',
+    ('ci.yml', 'docs-assets'): 'read',
+    ('ci.yml', 'test-harness-browser-use'): 'read',
+}
 
 # The ref a privileged job checks out before it calls a local action with `./`.
 DEFAULT_BRANCH = '${{ github.event.repository.default_branch }}'
@@ -71,11 +79,17 @@ def _privileged_jobs() -> Iterator[tuple[tuple[str, str], Job, set[str]]]:
             yield job_id, job, events
 
 
-def test_jobs_with_write_permissions_build_from_clean_caches():
-    caches = {
-        job_id: list(_caches(job.steps)) for job_id, job in _jobs_with_write_permissions() if job_id not in EXEMPT
-    }
+def test_privileged_jobs_build_from_clean_caches():
+    caches = {job_id: list(_caches(job.steps)) for job_id, job, _ in _privileged_jobs() if job_id not in EXEMPT}
     assert {job_id: found for job_id, found in caches.items() if found} == {}
+
+
+def test_cache_modes():
+    modes: dict[tuple[str, str], str | None] = {}
+    for file, name in CACHE_MODES:
+        workflow = Workflow.model_validate(load(GITHUB / 'workflows' / file))
+        modes[file, name] = workflow.jobs[name].cache_mode or workflow.cache_mode
+    assert modes == CACHE_MODES
 
 
 def test_privileged_jobs_run_no_local_action_with_a_dollar_slash_reference():
@@ -126,6 +140,18 @@ def test_jobs_with_write_permissions_are_found():
         ('pydantic-ai-weekly-ce-audit.lock.yml', 'safe_outputs'),
     } <= jobs
     assert EXEMPT <= jobs
+
+
+def test_jobs_with_a_secret_are_found():
+    jobs = {job_id for job_id, _, _ in _privileged_jobs()}
+    assert {
+        ('ci.yml', 'harness-localstack-integration'),
+        ('gateway-model-health.yml', 'gateway-model-health'),
+        ('sandbox-live.yml', 'live'),
+        ('community-demand.yml', 'classify'),
+        ('feature-digest.yml', 'rank'),
+        ('pydantic-ai-weekly-ce-audit.lock.yml', 'detection'),
+    } <= jobs
 
 
 @pytest.mark.parametrize(
