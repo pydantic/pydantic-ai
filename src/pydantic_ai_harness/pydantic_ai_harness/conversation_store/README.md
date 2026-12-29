@@ -94,7 +94,8 @@ at or above `media_threshold_bytes` (64 KiB by default) are externalized like st
   transaction. Deleting a conversation also deletes the entries and messages no other conversation's history or
   branches use, including the branches it left. Pass `search_index=True` (requires SQLite FTS5) to also maintain
   `conversation_entry_search`, `conversation_entry_search_state`, and their FTS5 virtual tables for
-  [`ConversationSearch`](../conversation_search/) and backfill existing entries with `await store.reindex_search()`.
+  [`ConversationSearch`](../conversation_search/), and call `await store.reindex_search()` to backfill existing
+  entries or refresh stale rows after an upgrade that changes rendering or tokenization.
   Once those tables and triggers exist in a database, deleting conversations from it requires SQLite compiled with
   FTS5 even through a `search_index=False` store until the trigger and search tables are dropped.
 - `PostgresConversationStore(pool, table='step_persistence', search_index=False)`, or with `connection=` in place of `pool`: tables `{table}_conv_records`,
@@ -104,7 +105,8 @@ at or above `media_threshold_bytes` (64 KiB by default) are externalized like st
   On a pool, each write sets `READ COMMITTED` itself, so a race with another write raises `ConversationConflict` or
   succeeds even on a pool that defaults to a stricter isolation level, where it would fail with a serialization error.
   Pass `search_index=True` to also maintain `{table}_conv_entry_search` and `{table}_conv_entry_state` with
-  `GIN (tsv)` indexes (cleaned up via `ON DELETE CASCADE`) and backfill existing entries with `await store.reindex_search()`.
+  `GIN (tsv)` indexes (cleaned up via `ON DELETE CASCADE`), and call `await store.reindex_search()` to backfill
+  existing entries or refresh stale rows after an upgrade that changes rendering or tokenization.
 - `MongoConversationStore(client= or db_url=, database=...)`: collections `conversation_records`,
   `conversation_entries`, and `conversation_messages`. The store uses no transactions, so deleting a conversation
   deletes only its record: without one, it can't tell an entry no conversation uses from one a concurrent save or
