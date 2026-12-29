@@ -2433,8 +2433,8 @@ async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: 
         parameters = info.model_request_parameters
         assert parameters._telemetry_mcp_url_ids is not None  # pyright: ignore[reportPrivateUsage]
         observed_ids.append(parameters._telemetry_mcp_url_ids)  # pyright: ignore[reportPrivateUsage]
-        attributes = model_request_parameters_attributes(parameters, include_content=False)
-        assert 'SENTINEL-skill' not in str(attributes)
+        assert 'SENTINEL-skill' not in str(model_request_parameters_attributes(parameters, include_content=False))
+        attributes = model_request_parameters_attributes(parameters)
         serialized = attributes['model_request_parameters']
         assert isinstance(serialized, str)
         assert json.loads(serialized)['function_tools'][0]['capability_id'] == '[REDACTED]'
@@ -2740,6 +2740,7 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
     assert restored._telemetry_mcp_url_toolset_ids == (set() if legacy_payload else {identity})  # pyright: ignore[reportPrivateUsage]
     assert restored._telemetry_mcp_url_tool_names == (None if legacy_payload else {'ping'})  # pyright: ignore[reportPrivateUsage]
     assert restored._telemetry_content_capability_ids == (set() if legacy_payload else {'SENTINEL-skill'})  # pyright: ignore[reportPrivateUsage]
+    assert identity not in str(model_request_parameters_attributes(restored))
     attributes = str(model_request_parameters_attributes(restored, include_content=False))
     assert identity not in attributes
     # A payload from before the field says nothing about which ids come from content.

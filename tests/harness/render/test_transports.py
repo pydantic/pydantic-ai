@@ -900,6 +900,7 @@ def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> Non
         assert restored._telemetry_mcp_url_toolset_ids == {identity}  # pyright: ignore[reportPrivateUsage]
         assert restored._telemetry_mcp_url_tool_names == {'ping'}  # pyright: ignore[reportPrivateUsage]
         assert restored._telemetry_content_capability_ids == {'SENTINEL-skill'}  # pyright: ignore[reportPrivateUsage]
+        assert identity not in str(model_request_parameters_attributes(restored))
         attributes = str(model_request_parameters_attributes(restored, include_content=False))
         assert identity not in attributes
         assert 'SENTINEL-skill' not in attributes
