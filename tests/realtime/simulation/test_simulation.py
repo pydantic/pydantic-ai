@@ -858,7 +858,6 @@ def test_known_barge_in_drops_a_held_turn_vad_will_not_answer() -> None:
         sim.send_text()
         sim.send_audio()
         sim.speech_start()
-        sim.settle()
 
     reproduce('SIM-32', OpenAISimulation(openai=OpenAIOptions(vad_responds=False, transcription=False)), scenario)
 
