@@ -79,10 +79,12 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
     ) = None
     """A `SandboxGroupClient` (from `azure.containerapps.sandbox.aio`) to share across runs on one event loop (which
     you close), or a sync or async callable `(ctx: RunContext[AgentDepsT]) -> SandboxGroupClient | Awaitable[SandboxGroupClient]`
-    that builds a per-tenant client from `ctx.deps` on first workspace use (the capability closes each client returned
-    by the callable when its run ends; your credential's lifetime remains yours). When `None`, each run opens one for
-    the group `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP` and `AZURE_CONTAINERAPPS_SANDBOX_GROUP` name, in the
-    region `AZURE_CONTAINERAPPS_SANDBOX_REGION` (or at `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT`), authenticated with
+    that builds a fresh per-tenant client from `ctx.deps` on first workspace use. The callable must return a new
+    `SandboxGroupClient` on each call and must not cache or reuse one across runs: the capability closes each client
+    returned by the callable when its run ends (and after each operation outside an owning run, such as in a durable
+    activity); your credential's lifetime remains yours. When `None`, each run opens one for the group
+    `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP` and `AZURE_CONTAINERAPPS_SANDBOX_GROUP` name, in the region
+    `AZURE_CONTAINERAPPS_SANDBOX_REGION` (or at `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT`), authenticated with
     `DefaultAzureCredential`, and closes both when the run ends. A spec cannot set it."""
 
     disk: str | None = None

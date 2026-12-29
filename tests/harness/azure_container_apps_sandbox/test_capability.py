@@ -176,12 +176,15 @@ async def test_per_run_client_callable_closes_its_client_and_refuses_contextless
         capabilities=[capability],
     )
     result = await agent.run('go', deps='tenant-a')
-    assert seen_deps == ['tenant-a']
-    assert [group.close_calls for group in fake_azure.groups] == [1]
+    second = await agent.run('go', deps='tenant-a')
+    assert seen_deps == ['tenant-a', 'tenant-a']
+    assert len(fake_azure.groups) == 2 and fake_azure.groups[0] is not fake_azure.groups[1]
+    assert [group.close_calls for group in fake_azure.groups] == [1, 1]
+    assert second.workspace.ref is not None
     assert fake_azure.credentials == []
     # Post-run workspace operations build and close a fresh per-operation client via the captured factory.
     assert await result.workspace.read_bytes('note') == b'tenant-a'
-    assert len(fake_azure.groups) > 1 and all(group.close_calls == 1 for group in fake_azure.groups)
+    assert len(fake_azure.groups) > 2 and all(group.close_calls == 1 for group in fake_azure.groups)
 
     # `backend()` and `destroy()` have no RunContext, so they fail fast when `client` is a callable.
     assert result.workspace.ref is not None

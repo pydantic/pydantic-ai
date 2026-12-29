@@ -893,9 +893,23 @@ class TestCommands:
         await backend.working_dir()
         sandbox = await backend.get_sandbox()
 
-        # Still-running command polls across multiple `_wait_once` calls.
-        # real-wait: spans multiple poll cycles on fake detached command
-        assert (await backend.run('sleep 0.1; echo finished', shell=True)).stdout == 'finished\n'
+        # Still-running command polls across multiple `_wait_once` calls without sleeping.
+        real_exec = sandbox.exec
+        running_once = True
+
+        async def report_running_once(
+            command: str, *, working_directory: str | None = None, **kwargs: object
+        ) -> ExecResult:
+            nonlocal running_once
+            if 'head -c 32 "$D/rc"' in command and running_once:
+                running_once = False
+                return ExecResult(exit_code=0, stdout='running\n', stderr='', execution_time_ms=0)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
+
+        monkeypatch.setattr(sandbox, 'exec', report_running_once)
+        assert (await backend.run(['echo', 'finished'])).stdout == 'finished\n'
+        assert not running_once
+        monkeypatch.setattr(sandbox, 'exec', real_exec)
 
         # Launch 409 resumes and succeeds; persistent launch 409 raises WorkspaceError.
         fake_azure.sandboxes[sandbox.sandbox_id].state = 'Suspended'
@@ -906,7 +920,6 @@ class TestCommands:
             await backend.run(['true'])
 
         # Mid-command 409 and transient errors during poll recover and keep observing the same job.
-        real_exec = sandbox.exec
         injected: list[Exception] = [
             http_error(409, 'sandbox is not running'),
             ServiceRequestError('reset'),
@@ -939,30 +952,80 @@ class TestCommands:
     async def test_capture_download_retries_and_integrity(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(f'{_COMMANDS}._CAPTURE_CHUNK_BYTES', 4)
         backend = AzureContainerAppsSandboxBackend()
         await backend.working_dir()
         sandbox = await backend.get_sandbox()
+        real_exec = sandbox.exec
 
-        # Result download retries transient 503 and recovers once on 409.
-        fake_azure.fail('read_file', ServiceResponseError('blip'), http_error(409, 'sandbox is not running'))
+        # Multi-chunk bounded capture retries transient errors and recovers once on 409.
+        injected: list[Exception] = [ServiceResponseError('blip'), http_error(409, 'sandbox is not running')]
+
+        async def flaky_capture(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
+            if 'tail -c +' in command and injected:
+                raise injected.pop(0)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
+
+        monkeypatch.setattr(sandbox, 'exec', flaky_capture)
         assert (await backend.run(['echo', 'recovered'])).stdout == 'recovered\n'
+        assert not injected
 
         # Persistent 409 raises WorkspaceError; 400 propagates as WorkspaceError.
-        fake_azure.fail(
-            'read_file', http_error(409, 'sandbox is not running'), http_error(409, 'sandbox is not running')
-        )
+        async def persistent_409_capture(
+            command: str, *, working_directory: str | None = None, **kwargs: object
+        ) -> ExecResult:
+            if 'tail -c +' in command:
+                raise http_error(409, 'sandbox is not running')
+            return await real_exec(command, working_directory=working_directory, **kwargs)
+
+        monkeypatch.setattr(sandbox, 'exec', persistent_409_capture)
         with pytest.raises(WorkspaceError, match='stopped before command output'):
             await backend.run(['echo', 'out'])
 
-        fake_azure.fail('read_file', http_error(400, 'read refused'))
+        async def refused_capture(
+            command: str, *, working_directory: str | None = None, **kwargs: object
+        ) -> ExecResult:
+            if 'tail -c +' in command:
+                raise http_error(400, 'read refused')
+            return await real_exec(command, working_directory=working_directory, **kwargs)
+
+        monkeypatch.setattr(sandbox, 'exec', refused_capture)
         with pytest.raises(WorkspaceError, match='read refused'):
             await backend.run(['echo', 'err'])
 
-        # Short download raises WorkspaceError instead of silently truncating stdout.
-        async def short_read(path: str, **kwargs: object) -> bytes:
-            return b'a'
+        # Capture file replaced with a symlink before reading is rejected inside the sandbox.
+        async def swap_capture_for_symlink(
+            command: str, *, working_directory: str | None = None, **kwargs: object
+        ) -> ExecResult:
+            if 'tail -c +' in command:
+                path = command.split('p=', 1)[1].split(';', 1)[0].strip("'")
+                capture_path = anyio.Path(path)
+                await capture_path.unlink()
+                await capture_path.symlink_to('/dev/null')
+            return await real_exec(command, working_directory=working_directory, **kwargs)
 
-        monkeypatch.setattr(sandbox, 'read_file', short_read)
+        monkeypatch.setattr(sandbox, 'exec', swap_capture_for_symlink)
+        with pytest.raises(WorkspaceError, match='not a regular file'):
+            await backend.run(['printf', 'abc'])
+
+        # Invalid base64 or short chunk raises WorkspaceError instead of silently truncating stdout.
+        async def bad_b64_capture(
+            command: str, *, working_directory: str | None = None, **kwargs: object
+        ) -> ExecResult:
+            if 'tail -c +' in command:
+                return ExecResult(exit_code=0, stdout='not-base64!', stderr='', execution_time_ms=0)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
+
+        monkeypatch.setattr(sandbox, 'exec', bad_b64_capture)
+        with pytest.raises(WorkspaceError, match='Could not decode command output'):
+            await backend.run(['printf', 'abc'])
+
+        async def short_capture(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
+            if 'tail -c +' in command:
+                return ExecResult(exit_code=0, stdout='YQ==', stderr='', execution_time_ms=0)
+            return await real_exec(command, working_directory=working_directory, **kwargs)
+
+        monkeypatch.setattr(sandbox, 'exec', short_capture)
         with pytest.raises(WorkspaceError, match='download was incomplete'):
             await backend.run(['printf', 'abc'])
         await backend.aclose()

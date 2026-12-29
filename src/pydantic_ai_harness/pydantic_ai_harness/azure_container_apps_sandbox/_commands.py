@@ -30,7 +30,6 @@ from pydantic_ai_harness._workspace_provider import (
 )
 
 from ._lifecycle import (
-    REQUEST_TIMEOUT,
     TEARDOWN_TIMEOUT,
     NotRunningError,
     SandboxSession,
@@ -52,6 +51,7 @@ _STARTUP_TIMEOUT = 30.0
 _STOP_GRACE = 15
 
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
+_CAPTURE_CHUNK_BYTES = 512 * 1024
 _OUTPUT_PREVIEW_BYTES = 64 * 1024
 _PARTIAL_OUTPUT_BYTES = 4096
 
@@ -173,8 +173,10 @@ async def _wait_once(session: SandboxSession, sandbox: SandboxClient, directory:
     quoted = shlex.quote(directory)
     polls = _WAIT_SECONDS * 10
     script = (
-        f'{_IDENTIFY}D={quoted}; i=0; while [ ! -e "$D/rc" ] && [ -d "$D" ] && [ "$i" -lt {polls} ]; do '
-        'os=$(wc -c < "$D/out" 2>/dev/null || echo 0); es=$(wc -c < "$D/err" 2>/dev/null || echo 0); '
+        f'{_IDENTIFY}D={quoted}; '
+        '_size() { [ ! -L "$1" ] && [ -f "$1" ] && wc -c < "$1" 2>/dev/null || echo 0; }; '
+        f'i=0; while [ ! -e "$D/rc" ] && [ -d "$D" ] && [ "$i" -lt {polls} ]; do '
+        'os=$(_size "$D/out"); es=$(_size "$D/err"); '
         f'if [ $((os + es)) -gt {_MAX_OUTPUT_BYTES} ]; then echo "limit $os $es"; exit 0; fi; '
         'sleep 0.1; i=$((i+1)); done; '
         '[ -d "$D" ] || { echo gone; exit 0; }; '
@@ -184,11 +186,13 @@ async def _wait_once(session: SandboxSession, sandbox: SandboxClient, directory:
         '[ -e "$D/rc" ] || { echo dead; exit 0; }; fi; '
         '[ -e "$D/rc" ] || { echo running; exit 0; }; '
         'else [ -e "$D/rc" ] || { echo starting; exit 0; }; fi; fi; '
-        'os=$(wc -c < "$D/out" 2>/dev/null || echo 0); os=$((os + 0)); '
-        'es=$(wc -c < "$D/err" 2>/dev/null || echo 0); es=$((es + 0)); '
+        'os=$(_size "$D/out"); os=$((os + 0)); '
+        'es=$(_size "$D/err"); es=$((es + 0)); '
         f'if [ $((os + es)) -le {_MAX_OUTPUT_BYTES} ]; then '
-        'if [ "$os" -gt 0 ]; then head -c "$os" "$D/out" > "$D/out.cap" || exit 1; fi; '
-        'if [ "$es" -gt 0 ]; then head -c "$es" "$D/err" > "$D/err.cap" || exit 1; fi; fi; '
+        'if [ "$os" -gt 0 ]; then rm -f -- "$D/out.cap" && '
+        '(set -C; [ ! -L "$D/out" ] && [ -f "$D/out" ] && head -c "$os" "$D/out" > "$D/out.cap") || exit 1; fi; '
+        'if [ "$es" -gt 0 ]; then rm -f -- "$D/err.cap" && '
+        '(set -C; [ ! -L "$D/err" ] && [ -f "$D/err" ] && head -c "$es" "$D/err" > "$D/err.cap") || exit 1; fi; fi; '
         'echo "done $(head -c 32 "$D/rc") $os $es"'
     )
     sandbox, result = await _run_repeatable(
@@ -251,18 +255,45 @@ async def _raise_output_limit(session: SandboxSession, sandbox: SandboxClient, d
 async def _read_capture(
     session: SandboxSession, sandbox: SandboxClient, path: str, expected_size: int
 ) -> tuple[SandboxClient, bytes]:
-    sandbox, data = await _run_repeatable(
-        session,
-        sandbox,
-        lambda s: session.call_file(s, path, lambda: s.read_file(path, read_timeout=REQUEST_TIMEOUT, retry_total=0)),
-        stopped_message='The Azure Container Apps sandbox {sandbox_id!r} stopped before command output could be read.',
-    )
-    if len(data) != expected_size:
-        raise WorkspaceError(
-            f'Command output download was incomplete in Azure Container Apps sandbox {sandbox.sandbox_id!r}: '
-            f'expected {expected_size} bytes, got {len(data)}.'
+    """Read a capture file in bounded chunks after verifying inside the sandbox that it is a regular file of exact size."""
+    quoted = shlex.quote(path)
+    chunks: list[bytes] = []
+    offset = 0
+    while offset < expected_size:
+        chunk_size = min(_CAPTURE_CHUNK_BYTES, expected_size - offset)
+        script = (
+            f'p={quoted}; [ ! -L "$p" ] && [ -f "$p" ] || {{ echo "not a regular file" >&2; exit 21; }}; '
+            f'sz=$(wc -c < "$p"); sz=$((sz + 0)); '
+            f'[ "$sz" -eq {expected_size} ] || {{ echo "size changed: $sz" >&2; exit 22; }}; '
+            f'tail -c +{offset + 1} "$p" | head -c {chunk_size} | base64 | tr -d "\\n"'
         )
-    return sandbox, data
+        sandbox, result = await _run_repeatable(
+            session,
+            sandbox,
+            lambda s, cmd=script: session.exec(s, cmd),
+            stopped_message=(
+                'The Azure Container Apps sandbox {sandbox_id!r} stopped before command output could be read.'
+            ),
+        )
+        if result.exit_code != 0:
+            raise WorkspaceError(
+                f'Could not read command output in Azure Container Apps sandbox {sandbox.sandbox_id!r}: '
+                f'{result.stderr.strip()}'
+            )
+        try:
+            chunk = base64.b64decode(result.stdout.strip(), validate=True)
+        except ValueError as error:
+            raise WorkspaceError(
+                f'Could not decode command output in Azure Container Apps sandbox {sandbox.sandbox_id!r}.'
+            ) from error
+        if len(chunk) != chunk_size:
+            raise WorkspaceError(
+                f'Command output download was incomplete in Azure Container Apps sandbox {sandbox.sandbox_id!r}: '
+                f'expected {chunk_size} bytes, got {len(chunk)}.'
+            )
+        chunks.append(chunk)
+        offset += len(chunk)
+    return sandbox, b''.join(chunks)
 
 
 async def _read_result(session: SandboxSession, sandbox: SandboxClient, directory: str, status: str) -> CommandResult:
