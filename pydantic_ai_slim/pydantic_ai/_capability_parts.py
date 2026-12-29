@@ -27,7 +27,6 @@ from ._framing import (
     Lookalikes,
     LookalikeSource,
     capability_frame_tags,
-    copied_tags,
     frame,
     neutralize_lookalike_frames,
     resembles_frame,
@@ -838,10 +837,11 @@ def record_lookalikes(
 ) -> None:
     """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any.
 
-    `registered` also counts the tags registered with `register_tag` (`copied_tags`).
+    `registered` also counts the tags registered with `register_tag` (`Lookalikes.add`).
     """
-    if tags := copied_tags(text, registered=registered):
-        found.setdefault(source, Lookalikes()).record(text, tags)
+    lookalikes = found.get(source, Lookalikes())
+    if lookalikes.add(text, registered=registered):
+        found[source] = lookalikes
 
 
 @dataclass
