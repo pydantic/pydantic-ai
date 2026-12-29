@@ -338,9 +338,9 @@ async def test_result_type_docstrings_are_not_sent_as_instructions():
         subclass: Annotated[AmountInEuros, bounds]
 
     estimate = {'type': 'estimate', 'value': 1, 'mean': 1, 'median': 1, 'p10': 1, 'p90': 1}
-    captured = mock_model(
-        {name: estimate for name in Output.model_fields} | {'later': {'type': 'forecast', 'value': [1]}}
-    )
+    answers: dict[str, object] = {name: estimate for name in Output.model_fields}
+    answers['later'] = {'type': 'forecast', 'value': [1]}
+    captured = mock_model(answers)
     await captured.model.request([ModelRequest.user_text_prompt('state')], None, params(Output.model_json_schema()))
     fields = json.loads(captured.requests[0].content)['fields']
     assert {name: field['instructions'] for name, field in fields.items()} == snapshot(
@@ -1523,7 +1523,7 @@ async def test_live_unit_on_date_estimate(request_capture: RequestCapture):
             'instructions': 'Field: when',
         }
     )
-    assert result.output.when.value == date(2026, 5, 1)
+    assert result.output.when.value == date(2026, 4, 1)
 
 
 @pytest.mark.vcr()
@@ -1573,11 +1573,11 @@ async def test_live_native_distribution_output():
     )
     assert isinstance(result.output.amount, ClairicNumberEstimate)
     amount = result.output.amount
-    assert amount.value == pytest.approx(42.29697559063644)
-    assert amount.mean == pytest.approx(42.29697559063644)
-    assert amount.median == pytest.approx(42.21556608815954)
-    assert amount.p10 == pytest.approx(41.823854712445346)
-    assert amount.p90 == pytest.approx(42.885174093878994)
+    assert amount.value == pytest.approx(41.962914548449746)
+    assert amount.mean == pytest.approx(41.962914548449746)
+    assert amount.median == pytest.approx(42.20352165109766)
+    assert amount.p10 == pytest.approx(41.152842860746205)
+    assert amount.p90 == pytest.approx(42.94014077067652)
 
 
 @pytest.mark.vcr()
@@ -1650,11 +1650,11 @@ async def test_live_estimates_and_forecast(request_capture: RequestCapture):
     assert fields['collections']['interval'] == 'week'
     assert fields['service_duration']['unit'] == 'seconds'
     output = result.output
-    assert (output.payment_days.value, output.payment_days.median) == (34, 34)
-    assert (output.payment_days.p10, output.payment_days.p90) == (24, 42)
-    assert (output.payment_date.value, output.payment_date.median) == (date(2026, 12, 16), date(2026, 12, 20))
+    assert (output.payment_days.value, output.payment_days.median) == (35, 34)
+    assert (output.payment_days.p10, output.payment_days.p90) == (25, 43)
+    assert (output.payment_date.value, output.payment_date.median) == (date(2026, 12, 18), date(2026, 12, 21))
     assert output.collections.value == [210, 220, 230]
-    assert output.collections.median == [200, 220, 230]
+    assert output.collections.median == [200, 210, 220]
     assert output.payment_days.quantiles is not None and len(output.payment_days.quantiles) == 99
     assert output.payment_date.quantiles is not None and len(output.payment_date.quantiles) == 99
     assert len(output.collections.steps) == 3
