@@ -2129,6 +2129,10 @@ def _decode_object(data: object) -> str:
     return 'decoded'
 
 
+def _decode_object_with_count(data: object, count: int) -> str:
+    return 'decoded'
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize(
     'output_function,args,recorded',
@@ -2141,6 +2145,7 @@ def _decode_object(data: object) -> str:
         (_decode_object, {'data': {b'\xff': '\udc80'}}, snapshot('{"_w==":"\\udc80"}')),
         (_decode_object, {'data': _NoJsonForm()}, snapshot('"no JSON form"')),
         (_decode_object, {'data': _CIRCULAR}, snapshot('"[[...]]"')),
+        (_decode_object_with_count, {'data': _NoJsonForm(), 'count': 1}, snapshot('{"data":"no JSON form","count":1}')),
     ],
     ids=[
         'utf8',
@@ -2151,6 +2156,7 @@ def _decode_object(data: object) -> str:
         'bytes-key',
         'no-json-form',
         'circular',
+        'no-json-form-arguments',
     ],
 )
 def test_unencodable_output_function_args_span_attributes(

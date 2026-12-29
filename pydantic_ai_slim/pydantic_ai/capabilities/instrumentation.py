@@ -52,7 +52,7 @@ from pydantic_ai._instrumentation import (
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
-from pydantic_ai._utils import UNSET, Unset, validate_model_response
+from pydantic_ai._utils import UNSET, Unset, is_str_mapping, validate_model_response
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -983,9 +983,12 @@ class Instrumentation(AbstractCapability[Any]):
                 encoded_arguments = safe_to_json(arguments)
             except (TypeError, ValueError):
                 # `bytes` that aren't UTF-8 or a value with no JSON form (`TypeError`), or a circular one
-                # (`ValueError`). The whole value is encoded, as it isn't always a dict of arguments: a
-                # single-argument function gets the bare value.
-                encoded_arguments = safe_to_json(serialize_any(arguments))
+                # (`ValueError`). String-keyed arguments, such as a multi-argument function's, are encoded per
+                # value, as tool spans encode theirs. Anything else, such as a single argument's bare value, is
+                # encoded whole.
+                encoded_arguments = safe_to_json(
+                    serialize_tool_args(arguments) if is_str_mapping(arguments) else serialize_any(arguments)
+                )
             attributes[names.tool_arguments_attr] = encoded_arguments.decode()
 
         attributes['logfire.json_schema'] = to_json(
