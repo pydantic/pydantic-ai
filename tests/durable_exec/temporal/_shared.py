@@ -303,7 +303,7 @@ def payload_limit_detail(size: int) -> str:
 
     `temporalio` 1.31 moved the payload-size check out of the Python SDK and into Temporal's Rust core,
     which reports the breach without the byte counts the SDK's own check appended. Both shapes are inside
-    the `>=1.24` range the `temporal` extra declares, so which one to expect is read off the installed
+    the `>=1.30` range the `temporal` extra declares, so which one to expect is read off the installed
     SDK rather than pinned.
     """
     exceeded = '[TMPRL1103] Attempted to upload payloads with size that exceeded the error limit'
