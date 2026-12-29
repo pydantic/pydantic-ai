@@ -35,6 +35,7 @@ from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from datetime import UTC, datetime
+from decimal import localcontext
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -113,6 +114,18 @@ _in_sync_callback: ContextVar[bool] = ContextVar('_in_sync_callback', default=Fa
 # deadline schedules: `anyio` cannot tell them apart. That is acceptable only because this dial is set
 # tightly around calls that are already armed with a deadline, whose owner asked for a timeout.
 _abandon_on_cancel: ContextVar[bool] = ContextVar('_abandon_on_cancel', default=False)
+
+
+@contextmanager
+def cost_precision() -> Generator[None]:
+    """Do `Decimal` cost arithmetic at no less than the default precision.
+
+    A caller's lowered `decimal` context would otherwise round a cost, letting it fall below a
+    `UsageLimits.cost_limit` it exceeds. A higher precision is kept, and the caller's context is restored on exit.
+    """
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, 28)
+        yield
 
 
 def check_no_nested_sync_run() -> None:

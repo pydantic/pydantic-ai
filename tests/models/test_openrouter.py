@@ -3,7 +3,7 @@ import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, getcontext, localcontext
 from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, patch
@@ -3822,6 +3822,11 @@ async def test_eager_input_streaming_sent_for_latest_alias(
             id='not-byok-cost-only',
         ),
         pytest.param({'cost': 0.001, 'is_byok': True}, Decimal('0.001'), id='byok-without-upstream'),
+        pytest.param(
+            {'cost': 0.0012, 'is_byok': True, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.0032'),
+            id='byok-sum-needs-two-digits',
+        ),
     ],
 )
 def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: Decimal):
@@ -3841,4 +3846,10 @@ def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: D
         }
     )
     request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
+    assert request_usage.cost == cost
+
+    with localcontext() as ctx:
+        ctx.prec = 1
+        request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
+        assert getcontext().prec == 1
     assert request_usage.cost == cost

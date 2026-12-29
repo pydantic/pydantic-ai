@@ -14,7 +14,7 @@ from typing_extensions import TypedDict, override
 from .. import _model_errors, usage
 from .._gateway_cost import parse_cost
 from .._run_context import RunContext
-from .._utils import is_str_dict
+from .._utils import cost_precision, is_str_dict
 from ..exceptions import (
     ModelAPIError,
     ModelContextWindowExceededError,
@@ -785,7 +785,8 @@ def _reported_cost(cost: object, is_byok: bool | None, upstream_inference_cost: 
     if (total := parse_cost(cost)) is None:
         return None
     if is_byok and (upstream_cost := parse_cost(upstream_inference_cost)) is not None:
-        total += upstream_cost
+        with cost_precision():
+            total += upstream_cost
     return total
 
 

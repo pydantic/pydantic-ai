@@ -2462,6 +2462,58 @@ def test_cost_limit_equality_still_allowed_under_lowered_decimal_precision() -> 
     assert result.usage.cost == Decimal('0.01')
 
 
+def test_usage_difference_stays_exact_under_lowered_decimal_precision() -> None:
+    before = RunUsage(cost=Decimal('1'))
+    after = RunUsage(cost=Decimal('1.01004'))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        delta = after - before
+        assert getcontext().prec == 3
+        with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the `cost_limit` of 0.0100')):
+            UsageLimits(cost_limit=Decimal('0.0100')).check_cost(delta)
+
+    assert delta.cost == Decimal('0.01004')
+
+
+def test_resumed_response_cost_stays_exact_under_lowered_decimal_precision() -> None:
+    """A run resuming a suspended response counts the merged cost less what the suspended part already cost."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.01004')))
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[TextPart('working')], usage=RequestUsage(cost=Decimal('1')), state='suspended'),
+    ]
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the `cost_limit` of 0.0100')):
+            Agent(FunctionModel(model_function)).run_sync(
+                message_history=history, usage_limits=UsageLimits(cost_limit=Decimal('0.0100'))
+            )
+        assert getcontext().prec == 3
+
+
+async def test_streamed_usage_cost_stays_exact_under_lowered_decimal_precision() -> None:
+    """While a response streams, `result.usage` adds its estimated price to the cost the run already has."""
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=stream_function, model_name='gpt-4o'))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        async with agent.run_stream('go', usage=RunUsage(cost=Decimal('100'))) as result:
+            cost = result.usage.cost
+            assert getcontext().prec == 3
+
+    assert cost is not None
+    assert cost > Decimal('100')
+
+
 async def test_calling_usage_like_a_v1_method_warns_and_returns_the_usage():
     """`result.usage()` from V1 code warns instead of raising `TypeError`, which `except Exception` would hide."""
     agent = Agent(TestModel())

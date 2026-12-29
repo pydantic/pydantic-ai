@@ -4,7 +4,7 @@ import dataclasses
 import warnings
 from copy import copy
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import Decimal
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -507,7 +507,10 @@ class RunUsage(UsageBase):
         _add_usage_tokens(new_usage, other, -1)
         new_usage.requests = self.requests - other.requests
         new_usage.tool_calls = self.tool_calls - other.tool_calls
-        new_usage.cost = self.cost - (other.cost or 0) if self.cost is not None and self.cost != other.cost else None
+        with _utils.cost_precision():
+            new_usage.cost = (
+                self.cost - (other.cost or 0) if self.cost is not None and self.cost != other.cost else None
+            )
         return new_usage
 
     @deprecated(
@@ -525,10 +528,7 @@ class RunUsage(UsageBase):
 
 def _incr_usage_cost(slf: RunUsage | RequestUsage, incr_usage: RunUsage | RequestUsage) -> None:
     if incr_usage.cost is not None:
-        with localcontext() as ctx:
-            # Sum at a precision floor so a caller's lowered `decimal` context cannot round the total,
-            # which would let the accumulated cost fall below a `UsageLimits.cost_limit` it exceeds.
-            ctx.prec = max(ctx.prec, 28)
+        with _utils.cost_precision():
             slf.cost = (slf.cost or 0) + incr_usage.cost
 
 
