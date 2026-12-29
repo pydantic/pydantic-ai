@@ -81,3 +81,25 @@ async def test_replay_text_stream(captured_text_stream: tuple[ModelResponse, lis
     async for _ in stream:
         pass
     assert stream.get() == response
+
+
+@pytest.fixture(
+    params=[pytest.param(1000, id='1000-chunks'), pytest.param(5000, id='5000-chunks', marks=pytest.mark.codspeed_only)]
+)
+async def streaming_agent(request: pytest.FixtureRequest) -> tuple[Agent[None, str], int]:
+    async def stream_text(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for _ in range(request.param):
+            yield 'x'
+
+    agent = Agent(FunctionModel(stream_function=stream_text))
+    async with agent.run_stream('hello') as result:
+        await result.get_output()
+    return agent, request.param
+
+
+@pytest.mark.benchmark(max_time=15)
+async def test_agent_stream_text(streaming_agent: tuple[Agent[None, str], int]) -> None:
+    agent, chunks = streaming_agent
+    async with agent.run_stream('hello') as result:
+        deltas = [delta async for delta in result.stream_text(delta=True, debounce_by=None)]
+    assert len(deltas) == chunks
