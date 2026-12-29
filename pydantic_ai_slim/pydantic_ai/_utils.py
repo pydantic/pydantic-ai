@@ -63,6 +63,7 @@ from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph._utils import (
     AbstractSpan,
+    get_signature as get_signature,
     run_until_complete as _graph_run_until_complete,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError
@@ -642,6 +643,16 @@ async def aclose_all(streams: Iterable[AsyncIterable[Any]]) -> None:
         raise BaseExceptionGroup('Errors closing async iterables', errors)
 
 
+def note_dropped_errors(error: BaseException, action: str, dropped: Iterable[BaseException]) -> None:
+    """Add each of `dropped` to the notes of `error`, the error propagating, as what `action` also raised.
+
+    For cleanup that failed while `error` unwinds and mustn't replace it, such as an `on_deactivate` failing as a run is
+    cancelled: the scope that cancelled the run still catches the cancellation, and its traceback shows the failure.
+    """
+    for failure in dropped:
+        error.add_note(f'{action} also failed: {failure!r}')
+
+
 @dataclass
 class _TemporalGroupsContext(Generic[T]):
     """The iterator `group_by_temporal` groups, with the pending pull its cleanup cancels."""
@@ -1128,16 +1139,32 @@ def takes_run_context(callable_obj: Callable[..., Any]) -> bool:
 
     Returns:
         `True` if the callable takes a `RunContext` as first argument, `False` otherwise.
+        A type alias whose value can't be resolved returns `False` and doesn't raise.
 
     Raises:
         UserError: If the callable has annotations that cannot be resolved at runtime.
     """
-    from ._run_context import RunContext
-
     first_param_type = get_first_param_type(callable_obj)
     if first_param_type is None:
         return False
-    return first_param_type is RunContext or get_origin(first_param_type) is RunContext
+    return is_call_ctx(first_param_type)
+
+
+def is_call_ctx(annotation: Any) -> bool:
+    """Return whether the annotation is `RunContext`, parameterized or through a type alias."""
+    from ._run_context import RunContext
+
+    seen_aliases: set[int] = set()
+    while typing_objects.is_typealiastype(alias := get_origin(annotation) or annotation):
+        if id(alias) in seen_aliases:  # A circular alias never resolves to a concrete type.
+            return False
+        seen_aliases.add(id(alias))
+        try:
+            annotation = alias.__value__
+        except Exception:  # We can't tell whether such an alias is a `RunContext`, so we return
+            # False and a callable with an unrelated alias keeps working.
+            return False
+    return annotation is RunContext or get_origin(annotation) is RunContext
 
 
 def get_first_param_type(callable_obj: Callable[..., Any]) -> Any | None:
@@ -1425,6 +1452,14 @@ def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
     if not isinstance(value, Mapping):
         return False
     return all(isinstance(key, str) for key in value)  # pyright: ignore[reportUnknownVariableType]
+
+
+def is_body_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    """Whether an `extra_body` value can be merged into a request body: a `dict`, or a string-keyed mapping.
+
+    This is wider than `is_str_mapping` because a `dict` with other keys is sent today, and stays so.
+    """
+    return isinstance(value, dict) or is_str_mapping(value)
 
 
 def is_list(obj: Any) -> TypeGuard[list[Any]]:
@@ -1750,3 +1785,26 @@ def redact_url(url: str) -> str:
             value = f'REDACTED-{hashlib.sha256(hashed).hexdigest()[:8]}'
         params.append(f'{key}{separator}{value}')
     return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))
+
+
+def synthetic_capability_id(base_id: str, random_hex: str) -> str:
+    """The key the run gives a capability without an `id`: its base id and a per-instance suffix of `random_hex`.
+
+    Angle brackets say the framework named it. `stable_capability_id` takes the suffix back off, so keep the two in
+    step.
+    """
+    return f'<{base_id}:{random_hex[:6]}>'
+
+
+_SYNTHETIC_CAPABILITY_ID = re.compile(r'<([a-z0-9_]+):[0-9a-f]{6}>')
+"""What `synthetic_capability_id` returns: the base id is a class name in snake case."""
+
+
+def stable_capability_id(capability_id: str) -> str:
+    """`capability_id` without the per-instance suffix `synthetic_capability_id` adds, or as it is if it has none.
+
+    The same capability enqueueing again from a new agent gets another suffix, so code that recognizes its content
+    across runs compares this.
+    """
+    match = _SYNTHETIC_CAPABILITY_ID.fullmatch(capability_id)
+    return capability_id if match is None else f'<{match[1]}>'

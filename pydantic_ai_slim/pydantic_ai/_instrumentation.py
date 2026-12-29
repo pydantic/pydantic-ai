@@ -424,7 +424,7 @@ def _walk_binary_content(
 ) -> object:
     """Walk `value` replacing its media: with `media_part`'s message part, or, without one, `BinaryContent` redacted.
 
-    `redact` also drops the base64 data an MCP Apps record in a `ToolReturn`'s or tool return part's metadata keeps in
+    `redact` also drops the base64 data MCP records in a `ToolReturn`'s or tool return part's metadata keep in
     wire form.
     """
     try:
@@ -448,7 +448,7 @@ def _replace_binary_content(
         return _replace_in_container(value, active, media_part, redact)
 
     from pydantic_ai._deferred import DeferredToolRequests
-    from pydantic_ai._mcp_apps import redact_mcp_app_binary
+    from pydantic_ai._mcp_apps import redact_mcp_metadata_binary
     from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
 
     if media_part is not None and is_multi_modal_content(value):
@@ -481,7 +481,7 @@ def _replace_binary_content(
                 return {
                     'return_value': walk(value.return_value),
                     'content': walk(value.content),
-                    'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
+                    'metadata': walk(redact_mcp_metadata_binary(value.metadata) if redact else value.metadata),
                     # Tool names, so never binary.
                     'tools': value.tools,
                     'kind': value.kind,
@@ -496,7 +496,9 @@ def _replace_binary_content(
                     return part
                 redact_walk = partial(_replace_binary_content, active=active, media_part=None, redact=True)
                 return replace(
-                    part, content=redact_walk(part.content), metadata=redact_walk(redact_mcp_app_binary(part.metadata))
+                    part,
+                    content=redact_walk(part.content),
+                    metadata=redact_walk(redact_mcp_metadata_binary(part.metadata)),
                 )
             case _:
                 # Only `DeferredToolRequests` survives the guards above. It carries the metadata a deferring
@@ -1218,23 +1220,23 @@ def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: froze
     return frozenset(ids)
 
 
-def unowned_state_capability_ids(
+def unowned_part_capability_ids(
     messages: Iterable[ModelMessage],
     owned_ids: Iterable[str],
     *,
     include_content: bool,
     content_ids: Iterable[str] = (),
 ) -> frozenset[str]:
-    """The `capability_id`s of `StatePart`s in `messages` a trace withholds.
+    """The `capability_id`s of `StatePart`s and `DataCapabilityPart`s in `messages` a trace withholds.
 
-    A statement stays in history after the capability that made it is gone, and so does its id, which may be
-    URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says whether it
-    is, so the trace withholds an id no capability in `owned_ids` produced, as `withhold_unowned_toolset_ids` does for
-    toolset instruction ids. Framework ids starting with `:` or `<` can include a class name or a state key. As with
-    `recorded_capability_ids`, the trace keeps them only with `include_content`. The same goes for an owned id in
-    `content_ids`, which a capability derived from content.
+    A statement or data part stays in history after the capability that made it is gone, and so does its id, which
+    may be URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says
+    whether it is, so the trace withholds an id no capability in `owned_ids` produced, as
+    `withhold_unowned_toolset_ids` does for toolset instruction ids. Framework ids starting with `:` or `<` can
+    include a class name or a state key. As with `recorded_capability_ids`, the trace keeps them only with
+    `include_content`. The same goes for an owned id in `content_ids`, which a capability derived from content.
     """
-    from pydantic_ai.messages import ModelRequest, StatePart
+    from pydantic_ai.messages import DataCapabilityPart, ModelRequest, StatePart
 
     owned, content = set(owned_ids), set(content_ids)
 
@@ -1248,7 +1250,9 @@ def unowned_state_capability_ids(
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, StatePart) and part.capability_id is not None and withheld(part.capability_id)
+        if isinstance(part, StatePart | DataCapabilityPart)
+        and part.capability_id is not None
+        and withheld(part.capability_id)
     )
 
 
@@ -1697,6 +1701,7 @@ def open_model_request_span(
     message_json_cache: MessageJsonCache | None = None,
     defer_request_attributes: bool = False,
     run_metadata: Mapping[str, Any] | None = None,
+    capabilities: Mapping[str, AbstractCapability[Any]] | None = None,
 ) -> Generator[tuple[_FinishModelRequestSpan, ModelRequestContext]]:
     """Open a `chat <model>` CLIENT span; yield `(finish, prepared_request_context)`.
 
@@ -1713,6 +1718,10 @@ def open_model_request_span(
     With `defer_request_attributes=True`, the span opens immediately and the agent graph populates
     request attributes at the model-call boundary after request hooks have finished.
     `run_metadata` is the run's metadata, from which `settings.span_metadata_keys` are recorded.
+    `capabilities` are the run's, by id: a request whose model sends its history on as stored, such as
+    `FallbackModel`, records state statements and data parts with their ids, which are withheld as on the run span
+    (see `unowned_part_capability_ids`). Without them, as for a standalone `InstrumentedModel`, every such id is
+    withheld.
     """
     # TODO Missing attributes:
     #  - error.type: unclear if we should do something here or just always rely on span exceptions
@@ -1803,12 +1812,27 @@ def open_model_request_span(
                 if not span.is_recording():
                     return prepared_request_context
 
+                input_messages = list(prepared_request_context.messages)
+                owned = capabilities or {}
+                withheld_ids = frozenset(model_request_telemetry_url_ids(prepared_parameters)) | (
+                    unowned_part_capability_ids(
+                        input_messages,
+                        owned,
+                        include_content=settings.include_content,
+                        content_ids=[
+                            capability_id
+                            for capability_id, capability in owned.items()
+                            if capability._id_is_content()  # pyright: ignore[reportPrivateUsage]
+                        ],
+                    )
+                )
                 settings.handle_messages(
-                    list(prepared_request_context.messages),
+                    input_messages,
                     response,
                     span,
                     prepared_parameters,
                     message_json_cache=message_json_cache,
+                    withheld_ids=withheld_ids,
                 )
 
                 attributes_to_set = response_attributes(accounted_response, response_model, price_calculation)

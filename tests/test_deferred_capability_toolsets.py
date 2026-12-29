@@ -28,7 +28,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset, _deferred_capability_loader
 
 from ._inline_snapshot import snapshot
 
@@ -265,13 +265,24 @@ async def test_a_failed_load_propagates_only_where_a_replay_could_take_the_other
         pytest.param(UsageLimitExceeded('Too many requests'), id='agent-run-error'),
     ],
 )
-async def test_a_replayed_failed_load_raises_our_own_errors_unchanged(error: Exception) -> None:
+@pytest.mark.parametrize(
+    ('lifecycle', 'records_failures'),
+    [
+        pytest.param('enter-always', False, id='replay-could-take-the-other-branch'),
+        # The engine records the unit's failure, so other errors are a readable failed load here (#19385).
+        pytest.param('enter-in-durable-unit', True, id='engine-records-the-failure'),
+    ],
+)
+async def test_a_durable_failed_load_raises_our_own_errors_unchanged(
+    error: Exception, lifecycle: Lifecycle, records_failures: bool
+) -> None:
     spec = DurabilityEngineSpec(
         engine_name='Replaying',
         durable_unit_noun='step',
         durable_container_noun='handler',
         replays_orchestrator_code=True,
-        toolset_lifecycles={'function': 'enter-always', 'mcp': 'enter-always', 'dynamic': 'enter-never'},
+        toolset_lifecycles={'function': 'enter-always', 'mcp': lifecycle, 'dynamic': 'enter-never'},
+        _records_unit_failures=records_failures,
     )
     probe = _Probe(fail_enters=1, error=error)
     agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])
@@ -319,6 +330,43 @@ async def test_an_engine_error_during_a_load_propagates_instead_of_failing_the_l
 
     assert exc_info.value is error
     assert (probe.enters, probe.exits) == (0, 0)
+
+
+async def test_a_failing_rollback_of_a_load_the_engine_ends_is_noted_on_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A load the engine ends after its capability activated deactivates it; what that raised is in the error's notes.
+
+    The engine's error passes through unchanged, so a failed rollback can't be chained onto it as a failed load's is.
+    """
+    spec = DurabilityEngineSpec(
+        engine_name='Replaying',
+        durable_unit_noun='step',
+        durable_container_noun='handler',
+        replays_orchestrator_code=True,
+        toolset_lifecycles={'function': 'enter-always', 'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
+        nondeterminism_error_types=(_EngineReplayDiverged,),
+        _records_unit_failures=True,
+    )
+    error = _EngineReplayDiverged('replay diverged')
+
+    def diverges(*args: object) -> None:
+        # The load's last step, once its capability activated and its tools were listed again.
+        raise error
+
+    class _FailsToDeactivate(Toolset[object]):
+        async def on_deactivate(self, ctx: RunContext[object]) -> None:
+            raise RuntimeError('billing cannot deactivate')
+
+    monkeypatch.setattr(_deferred_capability_loader, '_refuse_gated_tools_in_session', diverges)
+    billing = _FailsToDeactivate(_Probe(), id='billing', description='Billing tools.', defer_loading=True)
+    agent = Agent(FunctionModel(_loads_then_calls), capabilities=[billing, _InContainer(spec)])
+
+    with pytest.raises(_EngineReplayDiverged) as exc_info:
+        await agent.run('hi')
+
+    assert exc_info.value is error
+    assert error.__notes__ == ["Rolling back the load also failed: RuntimeError('billing cannot deactivate')"]
 
 
 async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() -> None:

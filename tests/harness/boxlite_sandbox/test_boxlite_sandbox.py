@@ -217,7 +217,7 @@ async def test_missing_working_dir_is_an_error(fake_boxlite: FakeBoxLite, workin
     backend = BoxLiteSandboxBackend(working_dir=working_dir)
     await backend.get_sandbox()
     Path(working_dir).rmdir()
-    with pytest.raises(WorkspaceError, match=f'The working_dir {working_dir!r} or `/bin/sh` is missing'):
+    with pytest.raises(WorkspaceError, match=f'The working_dir {working_dir!r} is missing'):
         await backend.working_dir()
 
 
@@ -312,6 +312,58 @@ async def test_a_creation_cancelled_mid_boot_deletes_the_box(fake_boxlite: FakeB
     assert backend.ref is None and fake_boxlite.boxes == {}
     fake_boxlite.start_gate = None
     await backend.get_sandbox()
+    assert len(fake_boxlite.boxes) == 1
+
+
+async def test_a_creation_cancelled_mid_boot_retries_a_refused_deletion(
+    fake_boxlite: FakeBoxLite, working_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.boxlite_sandbox._backend._REMOVE_RETRY_INTERVAL', 0)
+    # From 0.14.0 on, BoxLite refuses to delete a box while its cancelled boot is still winding down.
+    fake_boxlite.start_gate = asyncio.Event()
+    fake_boxlite.remove_refusals = 2
+    backend = BoxLiteSandboxBackend(working_dir=working_dir)
+    caller = asyncio.create_task(backend.get_sandbox())
+    await fake_boxlite.start_started.wait()
+    caller.cancel()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await fake_boxlite.remove_refused.wait()
+        # A second cancellation doesn't end the retries.
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    assert fake_boxlite.remove_refusals == 0 and fake_boxlite.boxes == {}
+
+
+async def test_destroy_after_a_cancelled_attach_retries_a_refused_deletion(
+    fake_boxlite: FakeBoxLite, working_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.boxlite_sandbox._backend._REMOVE_RETRY_INTERVAL', 0)
+    created = BoxLiteSandboxBackend(working_dir=working_dir)
+    await created.get_sandbox()
+    assert created.ref is not None
+    fake_boxlite.start_started.clear()
+    fake_boxlite.start_gate = asyncio.Event()
+    attaching = asyncio.create_task(BoxLiteSandboxBackend(ref=created.ref, working_dir=working_dir).get_sandbox())
+    await fake_boxlite.start_started.wait()
+    attaching.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attaching
+    fake_boxlite.remove_refusals = 2
+    await BoxLiteSandbox[None]().destroy(created.ref)
+    assert fake_boxlite.boxes == {}
+
+
+async def test_a_deletion_refused_for_too_long_fails(
+    fake_boxlite: FakeBoxLite, working_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.boxlite_sandbox._backend._REMOVE_RETRY_TIMEOUT', 0)
+    backend = BoxLiteSandboxBackend(working_dir=working_dir)
+    await backend.get_sandbox()
+    assert backend.ref is not None
+    fake_boxlite.remove_refusals = 1
+    with pytest.raises(boxlite.InvalidStateError, match='operation in progress'):
+        await BoxLiteSandbox[None]().destroy(backend.ref)
     assert len(fake_boxlite.boxes) == 1
 
 

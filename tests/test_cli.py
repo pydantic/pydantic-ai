@@ -93,6 +93,16 @@ def reset_sniffio_cvar() -> Iterator[None]:
         sniffio.current_async_library_cvar.reset(token)
 
 
+@pytest.fixture(autouse=True)
+def restore_cli_agent_model() -> Iterator[None]:
+    # `cli(['--model', ...])` assigns to the module-level `cli_agent`, which would leak into later tests.
+    model = cli_agent.model
+    try:
+        yield
+    finally:
+        cli_agent.model = model
+
+
 def test_cli_version(capfd: CaptureFixture[str]):
     assert cli(['--version']) == 0
     assert capfd.readouterr().out.startswith('clai - Pydantic AI CLI')
@@ -127,7 +137,7 @@ def test_invalid_model_suggestion(capfd: CaptureFixture[str]):
     assert capfd.readouterr().out.splitlines() == snapshot(
         [
             'Error initializing claude:sonnet-5:',
-            "Unknown model: claude:sonnet-5. Did you mean 'anthropic:claude-sonnet-5-5'?",
+            "Unknown model: claude:sonnet-5. Did you mean 'anthropic:claude-sonnet-5-6'?",
         ]
     )
 
@@ -216,15 +226,11 @@ def test_agent_flag_set_model(
 def test_intro_markup_model_name_prints_literally(
     capfd: CaptureFixture[str],
     mocker: MockerFixture,
-    monkeypatch: pytest.MonkeyPatch,
     env: TestEnv,
     tmp_path: Path,
     create_test_module: Callable[..., None],
 ):
     # A markup-shaped model name in the intro line prints literally, not `MarkupError`.
-    # The bare `--model` call below runs on the module-level `cli_agent` and sets its model;
-    # restore it so later banner tests still see the unset default.
-    monkeypatch.setattr(cli_agent, 'model', None)
     env.set('OPENAI_API_KEY', 'xxx')
     env.set('COLUMNS', '150')
     create_test_module(custom_agent=Agent(TestModel(custom_output_text='hi')))
@@ -1513,6 +1519,81 @@ def test_run_web_command_unknown_tool(mocker: MockerFixture, capfd: CaptureFixtu
     mock_uvicorn_run.assert_called_once()
     output = capfd.readouterr().out
     assert 'Unknown tool "unknown_tool_xyz"' in output
+
+
+def test_clai_web_markup_agent_path_load_failure_prints_literally(capfd: CaptureFixture[str]):
+    assert cli(['web', '--agent', 'bad[/foo]']) == 1
+    assert capfd.readouterr().out.splitlines() == snapshot(['Error: Could not load agent from bad[/foo]'])
+
+
+def test_run_web_command_markup_unknown_tool_prints_literally(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    # `clai web --tool` only accepts supported tool ids, so an unknown one can only come through `run_web_command`.
+    mocker.patch('uvicorn.run')
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert run_web_command(models=['test'], tools=['bad[/foo]']) == 0
+    assert 'Warning: Unknown tool "bad[/foo]", skipping' in capfd.readouterr().out
+
+
+def test_clai_web_markup_server_error_prints_literally(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    mocker.patch('uvicorn.run', side_effect=RuntimeError('boom [/red]markup[/red]'))
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert cli(['web', '-m', 'test']) == 1
+    assert 'Error starting server: boom [/red]markup[/red]' in capfd.readouterr().out
+
+
+def test_clai_web_keyboard_interrupt_stops_the_server(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    mocker.patch('uvicorn.run', side_effect=KeyboardInterrupt)
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert cli(['web', '-m', 'test']) == 0
+    assert 'Server stopped.' in capfd.readouterr().out
+
+
+def test_clai_web_without_uvicorn(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    mocker.patch.dict(sys.modules, {'uvicorn': None})
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert cli(['web', '-m', 'test']) == 1
+    assert 'Error: uvicorn is required to run the chat UI' in capfd.readouterr().out
+
+
+def test_clai_web_markup_agent_path_prints_literally(
+    mocker: MockerFixture, capfd: CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    mocker.patch('uvicorn.run')
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+    # A spec file, so that the agent path itself can carry the markup.
+    monkeypatch.chdir(tmp_path)
+    Path('agent[').mkdir()
+    Path('agent[/bar].json').write_text('{"model": "test"}', encoding='utf-8')
+
+    assert cli(['web', '--agent', 'agent[/bar].json']) == 0
+    assert 'Starting chat UI for agent[/bar].json...' in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(
+    'host,link',
+    [
+        ('a[/link]b', 'http://a%5B/link%5Db:7932'),
+        ('x]y', 'http://x%5Dy:7932'),
+        ('[::1]', 'http://%5B::1%5D:7932'),
+    ],
+)
+def test_clai_web_markup_host_prints_literally(
+    mocker: MockerFixture, capfd: CaptureFixture[str], env: TestEnv, host: str, link: str
+):
+    mocker.patch('uvicorn.run')
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert cli(['web', '-m', 'test', '--host', host]) == 0
+    assert f'Open your browser at: http://{host}:7932' in capfd.readouterr().out
+
+    # The link target is only written to a terminal.
+    env.set('FORCE_COLOR', '1')
+    assert cli(['web', '-m', 'test', '--host', host]) == 0
+    assert f';{link}\x1b\\' in capfd.readouterr().out
 
 
 def test_run_web_command_memory_tool(mocker: MockerFixture, capfd: CaptureFixture[str]):

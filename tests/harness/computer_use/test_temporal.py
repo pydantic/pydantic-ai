@@ -29,7 +29,11 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from .display_fakes import ScreenProvider
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), skip_temporal_sandbox_on_314]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-computer-use'),
+    skip_temporal_sandbox_on_314,
+]
 
 _provider = ScreenProvider(in_unit=activity.in_activity)
 

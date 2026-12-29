@@ -34,11 +34,18 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Generator,
     Iterator,
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -51,6 +58,7 @@ import pytest
 from pydantic_core import to_json
 
 from pydantic_ai import Agent
+from pydantic_ai._instrumentation import _model_request_parameters_adapter  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.conformance import CapabilityBuilder
@@ -68,6 +76,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.native_tools import NATIVE_TOOL_TYPES
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -134,9 +143,12 @@ def inject_clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     CLOCK.now = START
     # Build the history schema first: built after the swap, it would see the clock's `datetime` subclass. Rebuilt, so
     # it knows every capability part kind defined since it was first built, which would otherwise get an adapter of
-    # their own built after the swap.
+    # their own built after the swap. The request-parameters adapter the same way: built after the swap, it fails on
+    # `XSearchTool`'s `datetime` fields and the failure stays cached under the clean registry key, so later requests
+    # in this process serialize by inference instead (#20212).
     ModelMessagesTypeAdapter.rebuild(force=True)
     ModelMessagesTypeAdapter.validate_json(b'[]')
+    _model_request_parameters_adapter(tuple(NATIVE_TOOL_TYPES.values()))
     for name, module in list(sys.modules.items()):
         if name.startswith('pydantic_ai') and getattr(module, 'datetime', None) is _real_datetime:
             monkeypatch.setattr(module, 'datetime', _ClockDatetime)
@@ -1411,3 +1423,20 @@ def check_conversation(
         pytest.fail(message.strip(), pytrace=False)
     if expected:
         pytest.xfail(f'known: {", ".join(expected)}')
+
+
+@contextmanager
+def collect_provider_xfails() -> Generator[Callable[[Provider], AbstractContextManager[None]], None, None]:
+    """Run per-provider checks without letting an xfail on one provider skip the rest."""
+    xfailed: list[str] = []
+
+    @contextmanager
+    def check_provider(provider: Provider) -> Generator[None, None, None]:
+        try:
+            yield
+        except pytest.xfail.Exception as exc:
+            xfailed.append(f'{provider}: {exc}')
+
+    yield check_provider
+    if xfailed:
+        pytest.xfail('; '.join(xfailed))

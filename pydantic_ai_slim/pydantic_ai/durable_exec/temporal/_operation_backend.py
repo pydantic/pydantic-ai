@@ -30,7 +30,12 @@ from pydantic_ai.durable_exec._operation import (
     handled_events,
 )
 from pydantic_ai.durable_exec._operation_backend import BoundDurableOperation, RegisteredOperationBackend
-from pydantic_ai.durable_exec._toolset import CallToolResult, record_child_workflow_usage
+from pydantic_ai.durable_exec._toolset import (
+    FAILED_UNIT_SIDE_EFFECTS_KEY,
+    CallToolResult,
+    failed_unit_side_effects,
+    record_child_workflow_usage,
+)
 from pydantic_ai.durable_exec._utils import ResolvedOutputModeResult
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import ModelResponse
@@ -46,10 +51,12 @@ from ._model_errors import (
 from ._operation_names import TemporalOperationNamer
 from ._toolset import (
     ChildWorkflowOperationConfig,
+    failed_unit_side_effects_as_details,
     heartbeating,
     is_non_retryable,
     model_response_payload_errors,
     non_retryable_subclasses_as_application_errors,
+    with_failed_unit_side_effects,
 )
 
 ParamsT = TypeVar('ParamsT')
@@ -317,8 +324,11 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
         async def activity_handler(params: Any, deps: Any = None) -> ResultT:
             semantic_params = transport.load(cast(WireT, (params, deps)), runtime=self._runtime)
             async with heartbeating():
-                with non_retryable_subclasses_as_application_errors(
-                    self._non_retryable_model_errors if model_operation else ()
+                with (
+                    failed_unit_side_effects_as_details(),
+                    non_retryable_subclasses_as_application_errors(
+                        self._non_retryable_model_errors if model_operation else ()
+                    ),
                 ):
                     if model_operation:
                         with model_errors_as_application_errors(self._non_retryable_model_errors):
@@ -355,21 +365,10 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                 try:
                     result = cast(Awaitable[CallToolResult], operation.handler(semantic_params))
                     return cast(ResultT, await record_child_workflow_usage(call.ctx, result))
-                except TemporalError:
-                    raise
+                except TemporalError as e:
+                    raise _carrying_failed_unit_side_effects(e) from e.__cause__
                 except Exception as e:
-                    # Like an exception in an activity, fail this child workflow (subject to its retry policy) so
-                    # the error reaches the parent's tool call, instead of failing the workflow task, which
-                    # Temporal would retry forever. The retry policy names the non-retryable classes, but not their
-                    # subclasses, which are marked here. A `FallbackExceptionGroup`'s members are matched against
-                    # the retry policy by their class name, the type each would report here on its own.
-                    raise ApplicationError(
-                        str(e),
-                        type=type(e).__name__,
-                        non_retryable=is_non_retryable(
-                            e, retry_policy=workflow.info().retry_policy, policy_type=lambda error: type(error).__name__
-                        ),
-                    ) from e
+                    raise _child_workflow_failure(e) from e
 
             # UTF-8 hex preserves the full operation name while using only Python identifier characters.
             encoded_name = name.encode().hex()
@@ -391,6 +390,38 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
             config=config,
         )
         return bound, tuple(registrations)
+
+
+def _carrying_failed_unit_side_effects(error: TemporalError) -> TemporalError:
+    """A tool's own `ApplicationError`, with what the tool enqueued and emitted as one more detail.
+
+    It loses a detail of its own under that key (see `with_failed_unit_side_effects`).
+    Any other error is returned as is.
+    """
+    if isinstance(error, ApplicationError) and (carried := with_failed_unit_side_effects(error)) is not None:
+        return carried
+    return error
+
+
+def _child_workflow_failure(error: Exception) -> ApplicationError:
+    """The error that fails a tool call's child workflow when the tool raised `error`.
+
+    Like an exception in an activity, it fails the child workflow (subject to its retry policy) so the error reaches
+    the parent's tool call, instead of failing the workflow task, which Temporal would retry forever. The retry policy
+    names the non-retryable classes, but not their subclasses, which are marked here. A `FallbackExceptionGroup`'s
+    members are matched against the retry policy by their class name, the type each would report here on its own.
+    It carries what the tool enqueued and emitted before it raised, as an activity's does (see
+    `with_failed_unit_side_effects`).
+    """
+    payload = failed_unit_side_effects(error)
+    return ApplicationError(
+        str(error),
+        *(() if payload is None else ({FAILED_UNIT_SIDE_EFFECTS_KEY: payload},)),
+        type=type(error).__name__,
+        non_retryable=is_non_retryable(
+            error, retry_policy=workflow.info().retry_policy, policy_type=lambda member: type(member).__name__
+        ),
+    )
 
 
 def _scale_timeouts(config: ActivityConfig, events: int) -> None:

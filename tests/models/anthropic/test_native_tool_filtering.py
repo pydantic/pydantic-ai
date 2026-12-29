@@ -13,7 +13,7 @@ from pydantic_ai.native_tools._tool_search import ToolSearchTool
 
 from ..._inline_snapshot import snapshot
 from ...conftest import try_import
-from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
     from anthropic.types.beta import (

@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 1.0 removes `BubblewrappedWorkspace(network=)`, deprecated in harness 0.82.0 (#12997); pass `allow_internet_access`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}

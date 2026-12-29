@@ -18,6 +18,7 @@ from __future__ import annotations as _annotations
 import asyncio
 from collections.abc import AsyncIterator, Sequence
 from decimal import Decimal
+from importlib.util import find_spec
 from typing import Any
 
 import anyio
@@ -50,7 +51,6 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
-from ..conftest import try_import
 from .test_session import (
     _LIVENESS_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     BlockingRealtimeConnection,
@@ -61,13 +61,8 @@ from .test_session import (
     drain_events,
 )
 
-with try_import() as anthropic_imports_successful:
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
-
-with try_import() as openai_imports_successful:
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-    from pydantic_ai.providers.openai import OpenAIProvider
+_HAS_ANTHROPIC = find_spec('anthropic') is not None
+_HAS_OPENAI = find_spec('openai') is not None
 
 
 def _call(call_id: str = 'bg_1', tool_name: str = 'slow') -> ToolCall:
@@ -744,14 +739,10 @@ async def _speech_while_tool_ran_history() -> list[ModelMessage]:
     [
         pytest.param(
             'anthropic',
-            marks=pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed'),
+            marks=pytest.mark.skipif(not _HAS_ANTHROPIC, reason='anthropic not installed'),
         ),
-        pytest.param(
-            'openai-responses', marks=pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-        ),
-        pytest.param(
-            'openai-chat', marks=pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-        ),
+        pytest.param('openai-responses', marks=pytest.mark.skipif(not _HAS_OPENAI, reason='openai not installed')),
+        pytest.param('openai-chat', marks=pytest.mark.skipif(not _HAS_OPENAI, reason='openai not installed')),
     ],
 )
 async def test_speech_while_tool_ran_hands_off(
@@ -764,10 +755,19 @@ async def test_speech_while_tool_ran_hands_off(
     after the call (Anthropic) or alongside it (Chat), which both accept.
     """
     if provider == 'anthropic':
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
         model: Model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key))
     elif provider == 'openai-responses':
+        from pydantic_ai.models.openai import OpenAIResponsesModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         model = OpenAIResponsesModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     else:
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         model = OpenAIChatModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(model, instructions='Answer in one short sentence.')
 

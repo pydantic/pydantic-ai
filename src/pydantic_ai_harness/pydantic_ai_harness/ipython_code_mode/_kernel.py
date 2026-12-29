@@ -74,6 +74,12 @@ _INTERRUPT_GRACE_SECONDS = 5.0
 _SHUTDOWN_WAIT_SECONDS = 5.0
 """How long `shutdown()` waits for a running cell, before interrupting it and again before killing its kernel."""
 
+_KILLED_EXIT_WAIT_SECONDS = 30.0
+"""How long to wait for a killed kernel process to exit, on top of the 5 seconds jupyter-client waits."""
+
+_KILLED_EXIT_POLL_SECONDS = 0.1
+"""How often that wait checks whether the process has exited."""
+
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 # Runs once in each new kernel. Defines how injected functions reach the host: a call sends an
@@ -400,7 +406,9 @@ class IPythonKernel:
 
         Shielded, so a run ending in cancellation still stops the process. A cell another run is still
         running gets 5 seconds to finish, is then interrupted, and 5 seconds later its kernel is killed,
-        so this returns within about 10 seconds.
+        so this normally returns within about 10 seconds. If the killed process is slow to exit, for example
+        because it is blocked on a network drive that doesn't respond, this waits up to 35 seconds for it, then
+        returns even if the process is still there.
         """
         with anyio.CancelScope(shield=True):
             if not await self._acquire_lock_within(_SHUTDOWN_WAIT_SECONDS):
@@ -439,6 +447,12 @@ class IPythonKernel:
         # `InvalidStateError`; one after the other, both succeed.
         async with self._shutdown_lock:
             await manager.shutdown_kernel(now=True)
+            # jupyter-client stops waiting for the killed process after 5 seconds, and returns without an error while
+            # the process is still running or not yet reaped. Bounded, as a process blocked in the operating system
+            # may never exit.
+            with anyio.move_on_after(_KILLED_EXIT_WAIT_SECONDS):
+                while await manager.is_alive():
+                    await anyio.sleep(_KILLED_EXIT_POLL_SECONDS)
 
     @cached_property
     def _lock(self) -> anyio.Lock:

@@ -12,7 +12,10 @@ from __future__ import annotations as _annotations
 
 import inspect
 import itertools
-from collections import Counter, defaultdict, deque
+import json
+import re
+import sys
+from collections import defaultdict, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -47,10 +50,19 @@ from typing import (
     overload,
 )
 
-from anyio import BrokenResourceError, CancelScope, ClosedResourceError, create_memory_object_stream, create_task_group
+from anyio import (
+    BrokenResourceError,
+    CancelScope,
+    ClosedResourceError,
+    create_memory_object_stream,
+    create_task_group,
+    get_cancelled_exc_class,
+)
 from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from typing_extensions import TypeAliasType, TypeVar
+from typing_inspection import typing_objects
+from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph import _utils, exceptions
 from pydantic_graph._utils import UNSET, AbstractSpan, Unset, get_traceparent, infer_obj_name, logfire_span
@@ -81,10 +93,11 @@ from pydantic_graph.paths import (
     MapMarker,
     Path,
     PathBuilder,
+    TransformFunction,
     TransformMarker,
 )
 from pydantic_graph.step import NodeStep, Step, StepContext, StepFunction, StepNode, StreamFunction
-from pydantic_graph.util import TypeOrTypeExpression, get_callable_name, unpack_type_expression
+from pydantic_graph.util import TypeExpression, TypeOrTypeExpression, get_callable_name, unpack_type_expression
 
 # -- TypeVars ----------------------------------------------------------------
 
@@ -375,7 +388,9 @@ class Graph(Generic[StateT, DepsT, InputT, OutputT]):
         """Render the graph as a Mermaid diagram string.
 
         Args:
-            title: Optional title for the diagram
+            title: Optional title for the diagram. A title that YAML would not read back as the same string,
+                such as `'Import: Phase 1'` or `'true'`, is quoted. A title already written as a quoted YAML scalar,
+                such as `'"My Graph"'`, is emitted as is, so the quotes are not displayed.
             direction: Optional direction for the diagram layout
 
         Returns:
@@ -535,6 +550,13 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
                     self._iterator_instance.iter_stream_sender.close()
                     self._iterator_instance.iter_stream_receiver.close()
                     await self._iterator.aclose()
+                    # `aclose()` does nothing once the iterator has raised, and the task group would wait on its tasks.
+                    # That wait is deliberate after a cancellation left the iterator: `iter_graph` does not count
+                    # the backend's cancellation exception as a failure, and leaves stopping the steps to the scope that
+                    # raised it. A `CancelledError` from a reducer, or from a step that a further `next()` raised again,
+                    # is that type too.
+                    if self._iterator_instance.failed:
+                        self._iterator_instance.cancel_remaining_tasks()
 
     @overload
     def _traceparent(self, *, required: Literal[False]) -> str | None: ...
@@ -695,6 +717,8 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     iter_stream_sender: MemoryObjectSendStream[_GraphTaskResult] = field(init=False)
     iter_stream_receiver: MemoryObjectReceiveStream[_GraphTaskResult] = field(init=False)
     ended: bool = field(default=False, init=False)
+    failed: bool = field(default=False, init=False)
+    """Whether `iter_graph` raised, leaving its tasks for `GraphRun` to cancel when the context exits."""
 
     def __post_init__(self):
         self.cancel_scopes = {}
@@ -724,17 +748,12 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                             # recover via on_node_run_error by sending new tasks.
                             maybe_overridden_result = yield caller_view
                             self._raise_if_echoed(task_result, maybe_overridden_result)
-                        source_fork_run_ids = {fsi.node_run_id for fsi in task_result.source.fork_stack}
-                        # A map task's result may complete its own fork run.
-                        if (
-                            streamed_fork_run_id := self.streaming_fork_runs.get(task_result.source.task_id)
-                        ) is not None:
-                            source_fork_run_ids.add(streamed_fork_run_id)
+                        source_fork_run_ids = self._completable_fork_run_ids(task_result.source)
                         if await self._apply_task_result(task_result, maybe_overridden_result) == 'end':
                             # If we got an end marker, this task is definitely done, and we're ready to
                             # start cleaning everything up
                             await self._finish_task(task_result.source.task_id)
-                            self._cancel_remaining_tasks()
+                            self.cancel_remaining_tasks()
                             return
 
                         # Finalize each join this result completed, and hand its tasks to the caller as their own
@@ -744,7 +763,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                             new_tasks = self._finalize_join(join_id, fork_run_id)
                             maybe_overridden_result = yield new_tasks
                             if isinstance(maybe_overridden_result, EndMarker):
-                                self._cancel_remaining_tasks()
+                                self.cancel_remaining_tasks()
                                 return
                             assert not isinstance(maybe_overridden_result, ErrorMarker)
                             await self._finish_dropped_tasks(new_tasks, maybe_overridden_result)
@@ -752,6 +771,12 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             except GeneratorExit:
                 self.task_group.cancel_scope.cancel()
                 return
+            except BaseException as exc:
+                # The run can't be resumed, but the caller may catch this inside `graph.iter()` and keep running there,
+                # so tasks are only cancelled on exit. This includes non-`Exception` errors such as `SystemExit`, but not
+                # the backend's cancellation, which is left to the scope that raised it.
+                self.failed = not isinstance(exc, get_cancelled_exc_class())
+                raise
 
         raise RuntimeError(  # pragma: lax no cover
             'Graph run completed, but no result was produced. This is either a bug in the graph or a bug in the graph runner.'
@@ -774,6 +799,14 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         if task_result.error is not None and isinstance(sent, ErrorMarker):
             raise task_result.error
 
+    def _completable_fork_run_ids(self, source: GraphTask) -> set[NodeRunID]:
+        """The fork runs that a result from `source` may complete."""
+        fork_run_ids = {fsi.node_run_id for fsi in source.fork_stack}
+        # A map task's result may complete its own fork run.
+        if (streamed_fork_run_id := self.streaming_fork_runs.get(source.task_id)) is not None:
+            fork_run_ids.add(streamed_fork_run_id)
+        return fork_run_ids
+
     def _has_pending_work(self) -> bool:
         return bool(self.active_tasks or self.active_reducers)
 
@@ -792,16 +825,16 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             await self._reduce_join_item(maybe_overridden_result)
         else:
             assert not isinstance(maybe_overridden_result, ErrorMarker)
-            for new_task in maybe_overridden_result:
-                self.active_tasks[new_task.task_id] = new_task
+
+        # Finish the source before dispatching: a caller can send the same task back to retry it, and the retry is
+        # registered under the same ID, which finishing afterwards would remove.
+        if task_result.source_is_finished:
+            await self._finish_task(task_result.source.task_id)
 
         if isinstance(maybe_overridden_result, Sequence):
             if isinstance(task_result.result, Sequence):
                 await self._finish_dropped_tasks(task_result.result, maybe_overridden_result)
             self._handle_execution_request(maybe_overridden_result)
-
-        if task_result.source_is_finished:
-            await self._finish_task(task_result.source.task_id)
 
         return 'continue'
 
@@ -833,7 +866,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             if t.task_id not in kept_task_ids:
                 await self._finish_task(t.task_id)
 
-    def _cancel_remaining_tasks(self) -> None:
+    def cancel_remaining_tasks(self) -> None:
         # Cancel each task through its own scope, not the task group's: that scope also covers the caller's code inside
         # `graph.iter()`, which keeps running after the end. A task that has not started yet cancels itself when it does.
         self.ended = True
@@ -1186,25 +1219,41 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 del self.active_reducers[(other_join_id, owner_run_id)]
 
 
+def _matches_type_expression(tp: Any, inputs: Any) -> bool:
+    if typing_objects.is_typealiastype(tp):
+        return _matches_type_expression(tp.__value__, inputs)
+    origin = get_origin(tp)
+    if typing_objects.is_annotated(origin):
+        return _matches_type_expression(get_args(tp)[0], inputs)
+    if is_union_origin(origin):
+        return any(_matches_type_expression(member, inputs) for member in get_args(tp))
+    if tp is None:
+        return inputs is None
+    if tp in {Any, object}:
+        return True
+    if origin is Literal:
+        return _matches_literal(tp, inputs)
+    try:
+        return isinstance(inputs, tp)
+    except TypeError as e:
+        raise RuntimeError(f'Decision branch source {tp} is not a valid type.') from e
+
+
+def _matches_literal(tp: Any, inputs: Any) -> bool:
+    literal_values = get_args(tp)
+    if isinstance(inputs, int):
+        # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
+        literal_values = tuple(
+            v for v in literal_values if not isinstance(v, int) or isinstance(v, bool) == isinstance(inputs, bool)
+        )
+    return inputs in literal_values
+
+
 def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
     if branch.matches is not None:
         return branch.matches(inputs)
 
-    branch_source = unpack_type_expression(branch.source)
-    if branch_source in {Any, object}:
-        return True
-    if get_origin(branch_source) is Literal:
-        literal_values = get_args(branch_source)
-        if isinstance(inputs, int):
-            # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
-            literal_values = tuple(
-                v for v in literal_values if not isinstance(v, int) or isinstance(v, bool) == isinstance(inputs, bool)
-            )
-        return inputs in literal_values
-    try:
-        return isinstance(inputs, branch_source)
-    except TypeError as e:  # pragma: no cover
-        raise RuntimeError(f'Decision branch source {branch_source} is not a valid type.') from e
+    return _matches_type_expression(unpack_type_expression(branch.source), inputs)
 
 
 def _is_any_iterable(x: Any) -> TypeGuard[Iterable[Any]]:
@@ -1372,6 +1421,11 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         This method can be used as a decorator or called directly to create
         a step node from an async function.
+
+        `add()` infers a step's outgoing edge when every type in its return annotation is a node or `End`,
+        so adding that edge by hand runs the target twice. A callable instance or `functools.partial` has
+        no annotation to read, so it needs an explicit outgoing edge, unless it carries a wrapped function's
+        annotations, as `functools.update_wrapper` gives it.
 
         Args:
             call: The step function to wrap
@@ -1607,7 +1661,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 continue
             if infer_missing and self._edges_by_source.get(destination.id):
                 continue
-            type_hints = get_type_hints(destination.call, localns=parent_namespace, include_extras=True)
+            type_hints = self._step_type_hints(destination.call, parent_namespace)
             try:
                 return_hint = type_hints['return']
             except KeyError:
@@ -1620,6 +1674,18 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                         self._add((edge,), parent_namespace, infer_missing=True)
                     else:
                         self.add(edge)
+
+    def _step_type_hints(
+        self, call: StepFunction[StateT, DepsT, Any, Any], parent_namespace: dict[str, object] | None
+    ) -> dict[str, Any]:
+        try:
+            return get_type_hints(call, localns=parent_namespace, include_extras=True)
+        except TypeError:
+            # Before Python 3.14, `get_type_hints` rejects objects without annotations, such as callable instances.
+            # From 3.14 it accepts any object, so a `TypeError` comes from evaluating a hint.
+            if sys.version_info >= (3, 14) or hasattr(call, '__annotations__'):
+                raise
+            return {}
 
     def add_edge(self, source: Source[T], destination: Destination[T], *, label: str | None = None) -> None:
         """Add a simple edge between two nodes.
@@ -1878,13 +1944,70 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         edge = self.edge_from(node)
         if len(destinations) == 1:
+            # A `NodeStep` routes by the node it returns, so only other steps send their output along the edge.
+            if not isinstance(node, NodeStep):
+                edge = edge.transform(self._unwrap_returned(destinations[0]))
             return edge.to(destinations[0])
         else:
-            decision = self.decision()
-            for destination in destinations:
-                # We don't actually use this decision mechanism, but we need to build the edges for parent-fork finding
+            return edge.to(self._union_decision(node, destinations))
+
+    def _union_decision(
+        self, node: SourceNode[StateT, DepsT, Any], destinations: list[AnyDestinationNode]
+    ) -> Decision[StateT, DepsT, Any]:
+        """The decision inferred for a union return hint, with one branch per destination."""
+        decision = self.decision()
+        node_types = {d.node_type for d in destinations if isinstance(d, NodeStep)}
+        for destination in destinations:
+            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
+            if isinstance(node, NodeStep):
                 decision = decision.branch(self.match(NoneType).to(destination))
-            return edge.to(decision)
+                continue
+            # Any other step's output goes through the decision, which has to match it.
+            source: TypeOrTypeExpression[object] = NoneType
+            matches: Callable[[object], bool] | None = None
+            if isinstance(destination, NodeStep):
+                source = destination.node_type
+                matches = self._nearest_type_is(destination.node_type, node_types)
+            elif destination is self.end_node:
+                # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
+                source = TypeExpression[End | None] if destination is destinations[0] else End
+            else:
+                # The `StepNode` or `JoinNode` for this destination, or a bare `None` returned against the hint.
+                # The default binds this iteration's destination, as the branch matches after the loop ends.
+                matches = lambda value, bound=destination: value is None or GraphBuilder._wraps(value, bound)  # noqa: E731
+            branch = self.match(source, matches=matches).transform(self._unwrap_returned(destination))
+            decision = decision.branch(branch.to(destination))
+        return decision
+
+    @staticmethod
+    def _nearest_type_is(node_type: type[Any], node_types: set[type[Any]]) -> Callable[[object], bool]:
+        """Match values whose closest class in `node_types` is `node_type`, so a subclass is preferred over its base."""
+
+        def matches(value: object) -> bool:
+            return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
+
+        return matches
+
+    @staticmethod
+    def _wraps(value: object, destination: AnyDestinationNode) -> TypeGuard[StepNode[Any, Any] | JoinNode[Any, Any]]:
+        """Whether `value` is the `StepNode` or `JoinNode` that binds inputs for `destination`."""
+        match value:
+            case StepNode(step=Step(id=node_id)) | JoinNode(join=Join(id=node_id)):
+                return node_id == destination.id
+            case _:
+                return False
+
+    def _unwrap_returned(self, destination: AnyDestinationNode) -> TransformFunction[StateT, DepsT, Any, object]:
+        """The transform that turns a step's returned `StepNode`, `JoinNode` or `End` into what `destination` takes."""
+
+        def unwrap(ctx: StepContext[StateT, DepsT, Any]) -> object:
+            value = ctx.inputs
+            if destination is self.end_node and isinstance(value, End):
+                # `isinstance` on `object` leaves the generic parameter of `End` unknown.
+                return cast(End[object], value).data
+            return value.inputs if self._wraps(value, destination) else value
+
+        return unwrap
 
     def _destination_from_return_type(
         self, node: SourceNode[StateT, DepsT, Any], return_type: Any
@@ -2145,7 +2268,9 @@ def _normalize_forks(
         if len(edges_from_source) == 1:
             new_edges[source_id] = edges_from_source
             continue
-        new_fork = Fork[Any, Any](id=ForkID(NodeID(f'{node.id}_broadcast_fork')), is_map=False, downstream_join_id=None)
+        new_fork = Fork[Any, Any](
+            id=ForkID(_unused_node_id(f'{node.id}_broadcast_fork', new_nodes)), is_map=False, downstream_join_id=None
+        )
         new_nodes[new_fork.id] = new_fork
         new_edges[source_id] = [Path(items=[DestinationMarker(new_fork.id)])]
         new_edges[new_fork.id] = edges_from_source
@@ -2285,18 +2410,31 @@ def _replace_placeholder_node_ids(nodes: dict[NodeID, AnyNode], edges_by_source:
 def _build_placeholder_node_id_remapping(nodes: dict[NodeID, AnyNode]) -> dict[NodeID, NodeID]:
     """The determinism of the generated remapping here is dependent on the determinism of the ordering of the `nodes` dict.
 
+    A generated ID never takes one that another node already uses, so no node silently replaces another.
+
     Note: If we want to generate more interesting names, we could try to make use of information about the edges
     into/out of the relevant nodes. I'm not sure if there's a good use case for that though so I didn't bother for now.
     """
-    counter = Counter[str]()
     remapping: dict[NodeID, NodeID] = {}
+    occupied = {node_id for node_id in nodes if replace_placeholder_id(node_id) == node_id}
     for node_id in nodes.keys():
         replaced_node_id = replace_placeholder_id(node_id)
         if replaced_node_id == node_id:
             continue
-        counter[replaced_node_id] = count = counter[replaced_node_id] + 1
-        remapping[node_id] = NodeID(f'{replaced_node_id}_{count}' if count > 1 else replaced_node_id)
+        new_node_id = _unused_node_id(replaced_node_id, occupied)
+        occupied.add(new_node_id)
+        remapping[node_id] = new_node_id
     return remapping
+
+
+def _unused_node_id(label: str, used: Container[NodeID]) -> NodeID:
+    """Return `label`, or else the first of `label_2`, `label_3`, ... that is not in `used`."""
+    node_id = NodeID(label)
+    count = 1
+    while node_id in used:
+        count += 1
+        node_id = NodeID(f'{label}_{count}')
+    return node_id
 
 
 def _update_node_with_id_remapping(node: AnyNode, node_id_remapping: dict[NodeID, NodeID]) -> AnyNode:
@@ -2352,6 +2490,42 @@ StateDiagramDirection = Literal['TB', 'LR', 'RL', 'BT']
 - `'RL'`: Right to left
 - `'BT'`: Bottom to top
 """
+
+_YAML_UNSAFE_TITLE = re.compile(
+    r"""
+    # not allowed in a plain scalar, or changed when read back
+    ^[ ] | [ ]$ | :(?:[ ]|$) | [ ]\# | ^[-?:](?:[ ]|$) | ^[,\[\]{}\#&*!|>'"%@`]
+    | [^\x20-\x7e\xa0-\u2027\u202a-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]
+    # read back as a boolean, null, merge or value key
+    | ^(?:yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF|~|null|Null|NULL|<<|=)$
+    # read back as a number
+    | ^[-+]?(?:0b[01_]+|0x[0-9a-fA-F_]+|0[0-7_]+|0|[1-9][0-9_]*(?::[0-5]?[0-9])*)$
+    | ^(?:[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?)$
+    | ^[-+]?(?:[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|\.(?:inf|Inf|INF))$
+    | ^\.(?:nan|NaN|NAN)$
+    # numbers to Mermaid's YAML 1.2 readers only, such as `08`, `0o7`, `+.5` and `1e5`
+    | ^[-+]?(?:0o[0-7]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)$
+    # with `_` separators, which Mermaid 11 skips, such as `09_30`
+    | ^(?:[-+]?(?:0o[0-7_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?)|\.[0-9_]+(?:[eE][-+]?[0-9]+)?)(?<!_)$
+    # read back as a date or timestamp
+    | ^[0-9]{4}-[0-9][0-9]-[0-9][0-9]$
+    | ^[0-9]{4}-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ ]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ ]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?$
+    """,
+    re.VERBOSE,
+)
+"""Matches a title that PyYAML (YAML 1.1) or Mermaid (YAML 1.2) would not read back unchanged if written unquoted."""
+
+_YAML_QUOTED_TITLE = re.compile(
+    r"""[ ]*(?:
+    "(?:[^"\\]|\\(?:[0abtnvfre "/\\N_LP\t\n]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}))*"
+    | '(?:[^']|'')*'
+    )[ ]*""",
+    re.VERBOSE,
+)
+"""Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
+
+_YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
+"""Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
 
 NodeKind = Literal['broadcast', 'map', 'join', 'start', 'end', 'step', 'decision']
 
@@ -2442,6 +2616,12 @@ class MermaidGraph:
     ):
         lines: list[str] = []
         if title:
+            if not _YAML_QUOTED_TITLE.fullmatch(title) and _YAML_UNSAFE_TITLE.search(title):
+                # A JSON string is a double-quoted YAML scalar, except for characters YAML doesn't allow raw.
+                title = _YAML_RAW_FORBIDDEN_CHARS.sub(
+                    lambda match: f'\\u{ord(match[0]):04x}',
+                    json.dumps(title, ensure_ascii=False),
+                )
             lines = ['---', f'title: {title}', '---']
         lines.append('stateDiagram-v2')
         if direction is not None:

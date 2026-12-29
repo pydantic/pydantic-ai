@@ -7,6 +7,7 @@ handles by the harness, which writes them.
 import io
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -88,9 +89,50 @@ def render_to_ansi(
     return output.getvalue()
 
 
+def escaped_char(char: str) -> str:
+    r"""`char` as the escape Python would write: `\xNN` up to U+00FF, `\uNNNN` up to U+FFFF, else `\UNNNNNNNN`.
+
+    Always the full width, so U+202E reads as `\u202e` rather than the escape `\x20` followed by the text `2e`.
+    """
+    code = ord(char)
+    return f'\\x{code:02x}' if code <= 0xFF else f'\\u{code:04x}' if code <= 0xFFFF else f'\\U{code:08x}'
+
+
+_PREPENDED_MARKS = ''.join(map(chr, (*range(0x600, 0x606), 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x110BD, 0x110CD)))
+"""The format characters Unicode calls prepended concatenation marks, such as the Arabic number sign."""
+
+_KEPT_SEQUENCES = re.compile(
+    '(\r\n|'
+    + '|'.join(
+        '\N{WAVING BLACK FLAG}' + ''.join(chr(0xE0000 + ord(letter)) for letter in region) + '\N{CANCEL TAG}'
+        for region in ('gbeng', 'gbsct', 'gbwls')
+    )
+    + ')'
+)
+"""What `escape_unprintable` leaves whole: a CRLF line break, and the England, Scotland, and Wales flags."""
+
+
+def escape_unprintable(text: str) -> str:
+    """Show the control, format, and line or paragraph separator characters in `text` as escapes.
+
+    LF and CRLF line breaks, tabs, `JOINERS_AND_MARKS`, the prepended concatenation marks, and the three
+    subdivision flags stay. Unlike `terminal_text`, spaces such as the no-break space stay too.
+    """
+    kept = '\n\t' + JOINERS_AND_MARKS + _PREPENDED_MARKS
+    return ''.join(
+        part
+        if index % 2
+        else ''.join(
+            escaped_char(char) if char not in kept and unicodedata.category(char) in ('Cc', 'Cf', 'Zl', 'Zp') else char
+            for char in part
+        )
+        for index, part in enumerate(_KEPT_SEQUENCES.split(text))
+    )
+
+
 def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     """Make untrusted control characters inert before terminal rendering, except those in `keep`."""
-    return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
+    return ''.join(char if char.isprintable() or char in keep else escaped_char(char) for char in text)
 
 
 PROSE = '\n\t' + JOINERS_AND_MARKS

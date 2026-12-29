@@ -7,8 +7,10 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
 from weakref import WeakKeyDictionary
+
+from pydantic import Field
 
 from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
@@ -16,10 +18,10 @@ from pydantic_ai._function_schema import (
     extract_return_schema_type,
     find_typed_parameter,
     function_schema,
-    is_call_ctx,
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._utils import get_signature, is_call_ctx
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.capabilities.wrapper import WrapperCapability
@@ -115,6 +117,13 @@ class CapabilityOperationResult(Generic[ResultT]):
     _: KW_ONLY
     usage_delta: RunUsage
     side_effects: RecordedSideEffects = field(default=None, compare=False)
+    # Left out of the payload unless set, so results without usage record as they did before it existed.
+    usage_is_own: Annotated[bool, Field(exclude_if=lambda own: not own)] = False
+    """Whether `usage_delta` is exactly what the operation's body added, whatever ran alongside it.
+
+    The container then adds it. Otherwise it was recorded by an engine or release that can't tell, and the container
+    adds it only if the run's usage didn't change during the operation.
+    """
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:
@@ -629,7 +638,7 @@ async def _call_durable_operation(
     """Call a `@durable_operation` method through the run's dispatcher, or inline when it has none."""
     target = marker.function
     # Bind the call so context parameters are visible regardless of calling style.
-    bound = inspect.signature(target).bind(capability, *args, **kwargs)
+    bound = get_signature(target).bind(capability, *args, **kwargs)
 
     # Find the explicit or ambient run context that selects durable dispatch.
     ctx: RunContext[Any] | None = get_current_run_context()

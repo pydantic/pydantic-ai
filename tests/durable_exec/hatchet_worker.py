@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import threading
 from collections.abc import Callable, Generator
@@ -12,6 +13,7 @@ from typing import Any, TypeVar
 from uuid import uuid4
 
 import anyio
+import grpc._common
 import pytest
 from hatchet_sdk import ClientConfig, Hatchet, Standalone, TTLBasedIdempotencyConfig, Worker, embedded
 from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
@@ -27,6 +29,8 @@ from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
 
 T = TypeVar('T')
+
+_logger = logging.getLogger(__name__)
 
 
 class Prompt(BaseModel):
@@ -119,7 +123,8 @@ def embedded_hatchet_worker(
     try:
         # real-wait: waits for the Hatchet worker thread to start its action listener before the first test runs
         assert listener_started.wait(READINESS_WAIT_TIMEOUT), f'Hatchet worker did not start: {worker.status}'
-        yield app
+        with reporting_undecodable_replies():
+            yield app
     finally:
         _stop_worker(worker, thread)
         sidecars = list(embedded._active_sidecars)  # pyright: ignore[reportPrivateUsage]
@@ -130,6 +135,36 @@ def embedded_hatchet_worker(
                 sidecar.process.stdin.close()
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+
+
+@contextmanager
+def reporting_undecodable_replies() -> Generator[None]:
+    """Log the bytes of a gRPC reply the client can't decode, which grpc turns into `None` for the SDK to fail on.
+
+    The embedded engine's replies have occasionally failed to decode with "Wire format was corrupt" (#19876, #20139),
+    after which the SDK fails later on an attribute of `None`. grpc only logs the decode error, not the message, so
+    this logs what arrived, for the test's captured log to show the cause the next time it happens.
+    """
+    deserialize = grpc._common.deserialize
+
+    def deserialize_or_report(serialized_message: bytes, deserializer: Callable[[bytes], Any] | None) -> Any:
+        message = deserialize(serialized_message, deserializer)
+        if message is None and deserializer is not None:
+            _logger.error(
+                'Undecodable gRPC reply for %s in thread %s: %d bytes, gzip magic %s, head %s, tail %s',
+                getattr(deserializer, '__qualname__', repr(deserializer)),
+                threading.current_thread().name,
+                len(serialized_message),
+                serialized_message[:2] == b'\x1f\x8b',
+                serialized_message[:96].hex(),
+                serialized_message[-48:].hex(),
+            )
+        return message
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # Both the sync channel and `grpc.aio` look the function up on the module at each call.
+        monkeypatch.setattr(grpc._common, 'deserialize', deserialize_or_report)
+        yield
 
 
 def _stop_worker(worker: Worker, thread: threading.Thread) -> None:

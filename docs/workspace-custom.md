@@ -150,7 +150,10 @@ To do the same in your own capability, send the text in a
 [capability part](capabilities/custom.md#capability-parts) whose source is
 [`await WorkspaceSource.from_workspace(workspace, path)`][pydantic_ai.messages.WorkspaceSource.from_workspace].
 Pass `label=` to show the model a shorter path, such as a file name without a private directory: the authority still
-comes from `path`.
+comes from `path`. When your capability knows a file is less trusted than the workspace says, such as a file inside
+a nested clone of a third-party repository, call
+[`source.lowered('none')`][pydantic_ai.messages.WorkspaceSource.lowered] for a copy at the lower of the two levels,
+without asking the workspace again. It never raises a source's authority.
 
 - What a tool returns, such as a file `read_file` read, is tool output whatever the authority.
 - Built-in capabilities that load workspace files into instructions check `authority` as they adopt it. In

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
+from pydantic_ai._request_settings import sent_request_settings
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     CompactionPart,
@@ -12,15 +14,19 @@ from pydantic_ai.messages import (
     ModelResponse,
 )
 from pydantic_ai.models import (
+    Model,
     ModelRequestContext,
+    ModelRequestParameters,
     _leading_standing_system_prompt,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.profiles import CompactionInstructionsMode
+from pydantic_ai.tools import RunContext
 
 from .compaction import CompactionRequest, CompactionResult
 
 
 async def compact_with_model(
+    ctx: RunContext[Any],
     request: CompactionRequest,
     instructions_mode: CompactionInstructionsMode | None,
     *,
@@ -52,8 +58,8 @@ async def compact_with_model(
         model=model,
         # The history is stored as the run keeps it; the model is sent it as `prepare_messages` renders it, like the
         # conversation's own request, or an adapter rejects the instruction state it records.
-        messages=model.prepare_messages(list(request.messages[:kept_from]), conversation.parameters),
-        model_settings=conversation.settings,
+        messages=_rendered_before(model, request.messages, kept_from, conversation.parameters),
+        model_settings=await sent_request_settings(model, conversation.settings, ctx),
         model_request_parameters=conversation.parameters,
     )
     response = await model.compact_messages(compact_context, instructions=instructions)
@@ -71,6 +77,30 @@ async def compact_with_model(
         usage=response.usage,
         kept_from=len(opening) + 1,
     )
+
+
+def _rendered_before(
+    model: Model, messages: Sequence[ModelMessage], kept_from: int, parameters: ModelRequestParameters
+) -> list[ModelMessage]:
+    """`messages[:kept_from]` as `prepare_messages` renders them within the whole history.
+
+    When the turn being answered starts with the response whose tool calls it answers, that response answers the last
+    request before it. Rendered without the turn, that request would count as unanswered, so a request-scoped system
+    prompt in it would be sent at its end, where the conversation's own request leaves it out. (A trailing response
+    alone doesn't answer it either: rendering takes it for a suspended response that continues the request.) So the
+    whole history is rendered, and cut again at that response.
+
+    Rendering the turn can add responses after it, such as a tool exchange it synthesizes, so the cut is found by count:
+    the history before the turn renders to as many responses on its own as within the whole history, since what
+    rendering adds or drops there doesn't depend on what follows it.
+    """
+    before = model.prepare_messages(list(messages[:kept_from]), parameters)
+    if not isinstance(messages[kept_from], ModelResponse):
+        return before
+    responses = sum(isinstance(message, ModelResponse) for message in before)
+    rendered = model.prepare_messages(list(messages), parameters)
+    turn_start = [index for index, message in enumerate(rendered) if isinstance(message, ModelResponse)][responses]
+    return rendered[:turn_start]
 
 
 def _turn_start(messages: Sequence[ModelMessage]) -> int:

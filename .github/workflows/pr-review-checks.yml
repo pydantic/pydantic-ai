@@ -39,6 +39,9 @@ jobs:
     steps:
       - name: Checkout trusted default-branch gate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -79,6 +82,9 @@ jobs:
     steps:
       - name: Checkout trusted default-branch selection
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -128,6 +134,9 @@ jobs:
     steps:
       - name: Checkout trusted default-branch runner
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -242,6 +251,9 @@ jobs:
           path: ${{ runner.temp }}/pr-review-checks-result
       - name: Checkout trusted default-branch publisher
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false

@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, 
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +20,7 @@ from rich.text import Text
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    CapabilityEvent,
     ModelRetry,
     PartDeltaEvent,
     PartEndEvent,
@@ -67,7 +69,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_harness.sub_agents._errors import error_summary_line
-from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
+from pydantic_ai_pax.plugins import BackgroundWork, TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
@@ -78,6 +80,7 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.grep_output import grep_argument
 from pydantic_ai_pax.ui.rendering.status import Status
+from pydantic_ai_pax.ui.rendering.task_failures import FailureGroup, print_row
 from pydantic_ai_pax.ui.rendering.task_reports import task_report_agent
 from pydantic_ai_pax.ui.rendering.tool_output import (
     BackgroundCompletionInfo,
@@ -200,6 +203,15 @@ def task_row(
     return None
 
 
+def _failure_member(record: DelegationTask, event: DelegationFinishedEvent) -> str:
+    duration = format_duration(event.duration_ms / 1000, started_at=record.started_at)
+    return f'{task_report_agent(record.agent_name)} [{record.id[:8]}] {one_line(record.prompt)} · {duration}'
+
+
+def _failure_key(record: DelegationTask, event: DelegationFinishedEvent) -> tuple[str, str | None, str, str]:
+    return record.conversation_id, record.parent_id, event.outcome, event.error_summary or ''
+
+
 def question_row(event: AgentStreamEvent) -> Text | None:
     """A task's question to its parent, which a run shows even without the task panel."""
     if not isinstance(event, TaskQuestionAskedEvent):
@@ -279,20 +291,22 @@ class TaskRouter:
                 # Held while this session's tasks cancel, so the last session closes the owner only after them.
                 async with self._lock:
                     self._users -= 1
-                    # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
                     if self._users:
                         for record in [record for record in self.owner.records.values() if view.runs(record)]:
-                            try:
-                                await self.owner.cancel(record.id, user=False)
-                            except RuntimeError:
-                                logging.getLogger(__name__).exception(
-                                    'Delegated task %s did not cancel cleanly', record.id
-                                )
+                            await self.cancel(record.id, user=False)
                     else:
+                        # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
                         try:
                             await self._stack.aclose()
                         except RuntimeError:
                             logging.getLogger(__name__).exception('Delegated tasks did not close cleanly')
+
+    async def cancel(self, task_id: str, *, user: bool = True) -> None:
+        """Cancel the task, logging one that ignores its cancellation so it can't crash Pax or cut short the others."""
+        try:
+            await self.owner.cancel(task_id, user=user)
+        except RuntimeError:
+            logging.getLogger(__name__).exception('Delegated task %s did not cancel cleanly', task_id)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """Record the task's progress, then tell the session holding its conversation."""
@@ -673,9 +687,13 @@ class Tasks:
         self.tool_activity = ToolActivityTracker(clock=lambda: self.clock())
         self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
-        """Start rows held until their child names its model, by task ID."""
-        self._row_models: dict[str, str | None] = {}
-        """The model that released each running task's start row, so a resumed task never shows an earlier run's."""
+        """Start rows held until their child's model answers, by task ID."""
+        self._row_models: dict[str, str] = {}
+        """The model each running task's start row names, so a resumed task never shows an earlier run's."""
+        self._failures: dict[tuple[str, str | None, str, str], FailureGroup] = {}
+        """The row of each classified failure that later ones can still join, by conversation, parent task, outcome and reason."""
+        self._failure_lock = anyio.Lock()
+        """Held while a failure's rows print, so one arriving meanwhile can join them."""
         self._prompts: dict[str, asyncio.Task[Exception | None]] = {}
         """The runs `prompt` started, by task ID: nothing else waits for these tasks."""
         self._starting: dict[str, asyncio.Event] = {}
@@ -957,19 +975,44 @@ class Tasks:
         record, event = update.task, update.event
         rendered = _first_rendered(renderers, progress) if progress is not None else None
         if isinstance(event, DelegationStartedEvent) and self.show_task_models():
-            # Held until the child's own stream names its model; a child that ends or asks first gets its row without one.
+            # Held until the child's model answers, so its row names that model; ending or asking first releases it too.
             self._pending_rows[record.id] = event
             if rendered is not None:
                 await self._show_renderable(rendered)
             return
+        if rendered is None and isinstance(event, DelegationFinishedEvent) and event.error_summary:
+            async with self._failure_lock:
+                if self._join_failure(record, event):
+                    # A start row still held is not shown: the joined row lists the task.
+                    self._pending_rows.pop(record.id, None)
+                    self._row_models.pop(record.id, None)
+                else:
+                    await self._show_rows(update, None)
+            return
+        await self._show_rows(update, rendered)
+
+    def _join_failure(self, record: DelegationTask, event: DelegationFinishedEvent) -> bool:
+        """Count `event` in the row of an identical failure, if the task was already running when that row opened."""
+        group = self._failures.get(_failure_key(record, event))
+        return (
+            group is not None
+            and record.started_at <= group.opened_at
+            and group.add(self.console, _failure_member(record, event))
+        )
+
+    async def _show_rows(self, update: DelegationTaskEvent, rendered: RenderableType | None) -> None:
+        """Show `update`'s row, after its task's start row if this releases it."""
+        record, event = update.task, update.event
         held = self._pending_rows.get(record.id)
+        if held is not None and update.model_name is not None:
+            self._row_models[record.id] = update.model_name
         if held is not None and (
-            update.model_name is not None
+            # A capability's event, such as a saved snapshot, names the model of a request that failed too.
+            (update.model_name is not None and not isinstance(event, CapabilityEvent))
             or rendered is not None
             or isinstance(event, (DelegationFinishedEvent, TaskQuestionAskedEvent))
         ):
             del self._pending_rows[record.id]
-            self._row_models[record.id] = update.model_name
             await self._show_row(held)
         if isinstance(event, (DelegationStartedEvent, DelegationFinishedEvent, TaskQuestionAskedEvent)):
             await self._show_row(event)
@@ -988,9 +1031,9 @@ class Tasks:
         if self.sink is not None:
             await self.sink(event)
         elif (row := self.row(event)) is not None:
-            self.console.print(row)
+            print_row(self.console, row)
 
-    def row(self, event: AgentStreamEvent) -> Text | None:
+    def row(self, event: AgentStreamEvent) -> Text | FailureGroup | None:
         """Render a lifecycle row with the child's observed model, when available."""
         model_name = (
             self._row_models.get(event.task_id) if isinstance(event, DelegationStartedEvent) and event.task_id else None
@@ -1000,12 +1043,21 @@ class Tasks:
             if isinstance(event, DelegationFinishedEvent) and event.task_id is not None
             else None
         )
-        return task_row(
+        row = task_row(
             event,
             model_name=model_name,
             show_model=self.show_task_models(),
             started_at=record.started_at if record is not None else None,
         )
+        if row is None or record is None or not isinstance(event, DelegationFinishedEvent) or not event.error_summary:
+            return row
+        self._failures = {key: group for key, group in self._failures.items() if group.can_change}
+        group = self._failures[_failure_key(record, event)] = FailureGroup(
+            row=row.plain,
+            reason=error_summary_line(terminal_text(event.error_summary)),
+            member=_failure_member(record, event),
+        )
+        return group
 
     def waiting(self, conversation_id: str) -> bool:
         """Whether the main run of `conversation_id` has a task report, task question, or tool result to read."""
@@ -1390,6 +1442,31 @@ class Tasks:
         record = self._record(task_id)
         await self.owner.cancel(record.id)
         await self.owner.save(record)
+
+    def background_work(self) -> list[BackgroundWork]:
+        """This conversation's running background tasks and backgrounded tool calls."""
+        return [
+            *(
+                BackgroundWork(
+                    id=record.id,
+                    kind='background task',
+                    name=f'{record.agent_name} {record.id[:8]}',
+                    stop=partial(self.stop, record.id),
+                )
+                for record in self.records()
+                if record.background and record.status == 'running'
+            ),
+            *(
+                BackgroundWork(
+                    id=tool.id,
+                    kind='tool call',
+                    name=tool.preview or tool.tool_name,
+                    stop=partial(self.stop, tool.id),
+                )
+                for tool in self.tool_records()
+                if tool.status == 'running'
+            ),
+        ]
 
     def background(self, task_id: str) -> None:
         record = self._record(task_id)

@@ -6,7 +6,7 @@ import json
 import logging
 import posixpath
 import shlex
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -16,7 +16,9 @@ from pydantic import JsonValue
 
 from pydantic_ai.workspaces import (
     CommandResult,
+    FileEntry,
     SupportsCommands,
+    SupportsFilesystem,
     WorkspaceBackend,
     WorkspaceCommand,
     WorkspaceError,
@@ -37,7 +39,8 @@ from pydantic_ai_harness._workspace_provider import (
     stop_shielded,
 )
 
-from ._api import Agent37API, check_command_size, check_instance_id
+from ._api import Agent37API, CommandNotStartedError, check_command_size, check_instance_id
+from ._files import Agent37Files
 from ._runner import RUNNER
 
 if TYPE_CHECKING:
@@ -86,7 +89,7 @@ class CreateOptions:
         return body
 
 
-class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
+class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem):
     """An Agent37 instance with a command-backed filesystem.
 
     Wrap the backend in [`Workspace`][pydantic_ai.workspaces.Workspace] for filesystem operations
@@ -124,6 +127,7 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
         ).body()
         self._cwd: str | None = None
         self._lock = anyio.Lock()
+        self._files = Agent37Files(self, self._execute)
 
     @property
     def ref(self) -> WorkspaceRef | None:
@@ -202,23 +206,49 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
         stop = shlex.join(args)
         try:
             with anyio.fail_after(timeout):
-                result = await self._api.execute(self._ref.id, launch, name=invocation)
-                # Deleting an instance during exec can return HTTP 200 with exit 137, just like a killed child.
-                if result.exit_code == 137:
-                    try:
-                        await self._api.instance(id=self._ref.id)
-                    except WorkspaceUnavailableError:
-                        raise
-                    except WorkspaceError:
-                        pass  # An inconclusive probe must not discard a completed command.
-                return result
-        except (WorkspaceOutputLimitError, WorkspaceUnavailableError):
+                return await self._execute(launch, name=invocation)
+        except (CommandNotStartedError, WorkspaceOutputLimitError, WorkspaceUnavailableError):
             raise
         except (WorkspaceError, TimeoutError, anyio.get_cancelled_exc_class()) as error:
             await stop_shielded(lambda: self._stop(stop))
             if isinstance(error, TimeoutError) and not isinstance(error, WorkspaceTimeoutError):
                 raise WorkspaceTimeoutError('The Agent37 command timed out. It may still be running.') from None
             raise
+
+    async def _execute(self, command: str, *, name: str | None = None) -> CommandResult:
+        assert self._ref is not None
+        result = await self._api.execute(self._ref.id, command, name=name or uuid4().hex)
+        # Deleting an instance during exec can return HTTP 200 with exit 137, just like a killed child.
+        if result.exit_code == 137:
+            try:
+                await self._api.instance(id=self._ref.id)
+            except WorkspaceUnavailableError:
+                raise
+            except WorkspaceError:
+                pass  # An inconclusive probe must not discard a completed command.
+        return result
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._files.read_bytes(path)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        """Write bytes atomically. A large file is sent as pieces, several at a time."""
+        await self._files.write_bytes(path, data)
+
+    async def stat(self, path: str) -> FileEntry:
+        return await self._files.stat(path)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        return await self._files.list_dir(path)
+
+    async def make_dir(self, path: str) -> None:
+        await self._files.make_dir(path)
+
+    async def remove(self, path: str) -> None:
+        await self._files.remove(path)
+
+    async def exists(self, path: str) -> bool:
+        return await self._files.exists(path)
 
     async def _stop(self, command: str) -> None:
         assert self._ref is not None
