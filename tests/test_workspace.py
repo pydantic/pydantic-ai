@@ -60,6 +60,7 @@ from pydantic_ai.workspaces import (
     ReadOnlyWorkspace,
     SupportsCommands,
     SupportsFilesystem,
+    SupportsRealpath,
     UnavailableWorkspace,
     WindowsWorkspaceBackend,
     Workspace,
@@ -521,6 +522,69 @@ async def test_realpath_only_normalizes_on_a_filesystem_only_backend() -> None:
     workspace = Workspace(FilesystemOnlyWorkspaceBackend(FakeWorkspace('files-only')))
 
     assert await workspace.realpath('sub/../notes.txt') == '/workspace/notes.txt'
+
+
+class _CountingRealpathBackend(FilesystemOnlyWorkspaceBackend, SupportsRealpath):
+    """A filesystem-only backend that records every path the workspace resolves with `realpath`."""
+
+    def __init__(self, inner: FakeWorkspace) -> None:
+        super().__init__(inner)
+        # The base type only promises `SupportsFilesystem`, so keep the fake's own `realpath` in reach.
+        self._fake = inner
+        self.resolved: list[str] = []
+
+    async def realpath(self, path: str) -> str:
+        self.resolved.append(path)
+        return await self._fake.realpath(path)
+
+
+def _counting_workspace(files: dict[str, bytes]) -> tuple[Workspace, FakeWorkspace, _CountingRealpathBackend]:
+    inner = FakeWorkspace('files', files)
+    backend = _CountingRealpathBackend(inner)
+    return Workspace(backend), inner, backend
+
+
+async def test_move_and_copy_look_up_a_shared_parent_once() -> None:
+    workspace, inner, backend = _counting_workspace({'/workspace/a.txt': b'a'})
+    await workspace.move('a.txt', 'b.txt')
+    # One resolution of the shared parent in the transfer checks, then the destination symlink check's own two.
+    assert backend.resolved == ['/workspace', '/workspace', '/workspace/b.txt']
+    assert inner.files == {'/workspace/b.txt': b'a'}
+
+    workspace, inner, backend = _counting_workspace({'/workspace/a.txt': b'a'})
+    await workspace.copy('a.txt', 'b.txt')
+    assert backend.resolved == ['/workspace', '/workspace', '/workspace/b.txt']
+    assert inner.files == {'/workspace/a.txt': b'a', '/workspace/b.txt': b'a'}
+
+
+async def test_copy_looks_up_a_shared_parent_once() -> None:
+    workspace, inner, backend = _counting_workspace({'/workspace/sub/a.txt': b'a'})
+
+    await workspace.copy('sub/a.txt', 'sub/b.txt')
+
+    assert backend.resolved == ['/workspace/sub', '/workspace/sub', '/workspace/sub/b.txt']
+    assert inner.files == {'/workspace/sub/a.txt': b'a', '/workspace/sub/b.txt': b'a'}
+
+
+async def test_move_across_parents_still_looks_up_both_parents() -> None:
+    workspace, inner, backend = _counting_workspace({'/workspace/a.txt': b'a'})
+
+    await workspace.move('a.txt', 'other/b.txt')
+
+    # Genuinely different parents are both resolved, and only the duplicate destination symlink check repeats one.
+    assert backend.resolved == ['/workspace', '/workspace/other', '/workspace/other', '/workspace/other/b.txt']
+    assert inner.files == {'/workspace/other/b.txt': b'a'}
+
+
+async def test_no_lookup_cache_between_operations() -> None:
+    workspace, inner, backend = _counting_workspace({'/workspace/a.txt': b'a'})
+    await workspace.move('a.txt', 'b.txt')
+    first_move = list(backend.resolved)
+
+    await workspace.move('b.txt', 'c.txt')
+
+    assert backend.resolved[len(first_move) :] == ['/workspace', '/workspace', '/workspace/c.txt']
+    assert inner.files == {'/workspace/c.txt': b'a'}
 
 
 async def test_flat_file_operations_use_the_backend_filesystem() -> None:

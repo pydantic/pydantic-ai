@@ -1056,6 +1056,9 @@ class Workspace(WorkspaceBackend):
     async def _differ_only_in_case(self, source: str, destination: str) -> bool:
         """Whether `source` and `destination`, with their parents' symlinks resolved, differ only in case."""
         paths = self.paths
+        if paths.basename(source).casefold() != paths.basename(destination).casefold():
+            # Resolving a parent cannot change the final component, so these cannot come to match in any case.
+            return False
         real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
         return real_source != real_destination and real_source.casefold() == real_destination.casefold()
@@ -1110,8 +1113,13 @@ class Workspace(WorkspaceBackend):
         """Refuse a move or copy that `move` and `copy` document as an error; return whether `source` is a directory."""
         paths = self.paths
         # Resolve the parents, not the entries, as `remove` does: a symlink at `src` is checked where it is.
-        real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
-        real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
+        source_parent, destination_parent = paths.dirname(source), paths.dirname(destination)
+        real_source_parent = await self.realpath(source_parent)
+        real_destination_parent = real_source_parent
+        if destination_parent != source_parent:
+            real_destination_parent = await self.realpath(destination_parent)
+        real_source = paths.join(real_source_parent, paths.basename(source))
+        real_destination = paths.join(real_destination_parent, paths.basename(destination))
         # Case-folded, not only `normcase`d (which folds on Windows alone): the macOS default filesystem ignores case
         # too, so no other spelling of the root gets past. On a case-sensitive one this also refuses a distinct
         # directory that differs only in case, as `_is_onto_or_into` accepts.
