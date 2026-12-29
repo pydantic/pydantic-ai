@@ -257,8 +257,11 @@ run on a shared `Agent`, or pass a fixed string for a single-owner store. `conve
 limits every search to conversations saved with that `scope`, and `None` means every owner. A callable resolver
 fails closed with `UserError` if it returns `None`, a blank string, or a non-string. Pass `search_index=True` to
 `SqliteConversationStore` (FTS5) or `PostgresConversationStore` (`GIN (tsv)`) so each search queries the database
-index and loads only the winning conversations; call `await store.reindex_search()` once to backfill an existing
-database. Without `search_index=True`, under `scope='all'` it stops loading once it has `max_scanned_messages`
+index and loads only the winning conversations. Call `await store.reindex_search()` to backfill an existing
+database and again after upgrading (a release that changes rendering or tokenization marks existing rows stale, and
+every process sharing the database must run the same release); every store writing to that database must set
+`search_index=True`, otherwise searches fall back to the scan path with a `UserWarning`. Without `search_index=True`,
+under `scope='all'` it stops loading once it has `max_scanned_messages`
 messages. Either way it searches each conversation's current history (not left branches) and returns a forked
 history once.
 
