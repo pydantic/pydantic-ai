@@ -2,8 +2,8 @@ from __future__ import annotations as _annotations
 
 import re
 from array import array
-from collections.abc import Callable
-from typing import Any, Literal, cast
+from collections.abc import Callable, Sequence
+from typing import Any, Literal
 
 import pytest
 from pytest_mock import MockerFixture
@@ -20,6 +20,7 @@ with try_import() as imports_successful:
         ModelResponse,
         SystemPromptPart,
         ToolCallPart,
+        UserContent,
         UserPromptPart,
     )
     from pydantic_ai.models.decision import (
@@ -517,9 +518,9 @@ def test_build_prompt_section_order_matches_few_shot_examples(
         assert example_tags[start : start + len(expected_tags)] == expected_tags
 
 
-def _prompt_capture() -> tuple[FunctionModel, list[object]]:
+def _prompt_capture() -> tuple[FunctionModel, list[str | Sequence[UserContent]]]:
     """A judge model that passes everything, and the user prompts it has been sent."""
-    prompts: list[object] = []
+    prompts: list[str | Sequence[UserContent]] = []
 
     async def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         prompts.extend(part.content for part in iter_message_parts(messages, ModelRequest, UserPromptPart))
@@ -1424,6 +1425,6 @@ async def test_capitalized_json_file_numbers_section_tags_like_lowercase():
         await judge_output(BinaryContent(b'<Output>', media_type=media_type), 'R', model)
         [prompt] = prompts
         assert isinstance(prompt, list)
-        return [item for item in cast('list[object]', prompt) if isinstance(item, str)]
+        return [item for item in prompt if isinstance(item, str)]
 
     assert await prompt_text('application/JSON') == await prompt_text('application/json')

@@ -307,8 +307,8 @@ def _unaccepted_file(item: object, profile: ModelProfile) -> SendableFile | None
 def _text_media_type(item: SendableFile) -> str | None:
     """The media type of a text-like file, or `None`; a URL whose media type can't be inferred counts as not text."""
     media_type = inferred_media_type(item)
-    # Matches case, here and in `_is_text_bytes`: ignoring it would decode a UTF-16 file typed
-    # `application/JSON` as UTF-8 and raise, instead of describing it.
+    # Matches case, here and in `_is_text_bytes`: describing a file is a recorded durable step, so inlining one
+    # that was described before needs a replay guard.
     return media_type if media_type is not None and is_text_like_media_type(media_type, match_case=True) else None
 
 

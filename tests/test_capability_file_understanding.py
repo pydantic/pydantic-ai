@@ -960,7 +960,7 @@ async def test_file_understanding_describing_run_is_traced_under_the_agent_run(c
 async def test_capitalized_media_type_document_is_described():
     """`FileUnderstanding` compares the media type as written.
 
-    Ignoring case would decode a UTF-16 file typed `application/JSON` as UTF-8 and raise, instead of describing it.
+    Describing a file is a recorded durable step, so inlining one that was described before needs a replay guard.
     """
     seen: list[list[ModelMessage]] = []
 
