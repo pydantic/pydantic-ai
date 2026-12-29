@@ -2514,6 +2514,19 @@ async def test_streamed_usage_cost_stays_exact_under_lowered_decimal_precision()
     assert cost > Decimal('100')
 
 
+def test_higher_decimal_precision_is_kept_for_cost() -> None:
+    """A caller's precision above the floor applies, so a cost needing more than 28 digits stays exact."""
+    with localcontext() as ctx:
+        ctx.prec = 40
+        total = RunUsage(cost=Decimal('1234567890123456789012345678.1'))
+        total.incr(RequestUsage(cost=Decimal('0.2')))
+        delta = total - RunUsage(cost=Decimal('0.1'))
+        assert getcontext().prec == 40
+
+    assert total.cost == Decimal('1234567890123456789012345678.3')
+    assert delta.cost == Decimal('1234567890123456789012345678.2')
+
+
 async def test_calling_usage_like_a_v1_method_warns_and_returns_the_usage():
     """`result.usage()` from V1 code warns instead of raising `TypeError`, which `except Exception` would hide."""
     agent = Agent(TestModel())
