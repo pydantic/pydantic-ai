@@ -770,8 +770,8 @@ async def test_root_ref_into_definitions(
     assert function['parameters'] == {**sent_node, 'definitions': {name: sent_node}}
 
 
-async def test_root_ref_leftover_any_of_next_to_defs(allow_model_requests: None, request_capture: RequestCapture):
-    """Keys next to the root `$ref` leave no `anyOf: [{'$ref': '#'}]` beside the root's own content."""
+async def test_root_ref_into_defs_keeps_its_sibling_any_of(allow_model_requests: None, request_capture: RequestCapture):
+    """A root `$ref` into `$defs` with keys next to it is sent with `anyOf: [{'$ref': '#'}]` beside the definition."""
     schema: dict[str, JsonValue] = {
         '$ref': '#/$defs/Node',
         'title': 'Sibling title',
@@ -790,6 +790,7 @@ async def test_root_ref_leftover_any_of_next_to_defs(allow_model_requests: None,
     assert function['parameters'] == snapshot(
         {
             'description': 'Definition description',
+            'anyOf': [{'$ref': '#'}],
             '$defs': {
                 'Node': {
                     'type': 'object',
@@ -852,5 +853,6 @@ async def test_root_ref_path_picks_between_defs_and_definitions(
 
     parameters = function['parameters']
     assert isinstance(parameters, dict)
-    assert 'anyOf' not in parameters
+    # Only the `definitions` path drops the `anyOf` that a key beside the root `$ref` leaves.
+    assert ('anyOf' in parameters) is (key == '$defs')
     assert parameters['properties'] == {f'from_{key.lstrip("$")}': {'type': 'string'}}

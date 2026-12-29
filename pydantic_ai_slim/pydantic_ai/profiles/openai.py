@@ -1112,10 +1112,19 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
                 self.root_ref = None
 
     def walk(self) -> JsonSchema:
+        schema = self.schema
+        if self.prefer_inlined_defs and self.root_ref is not None:
+            definition = self.defs.get(_definition_key(self.root_ref, self.defs))
+            if isinstance(definition, dict):
+                # Inlining lets the keys beside a `$ref` win over the definition's, but at the root the definition's
+                # win, as where it is merged over them below. So the walk doesn't see the ones it has.
+                self.schema = {k: v for k, v in schema.items() if k in ('$ref', '$defs') or k not in definition}
+
         # Note: OpenAI does not support anyOf at the root in strict mode
         # However, we don't need to check for it here because we ensure in pydantic_ai._utils.check_object_json_schema
         # that the root schema either has type 'object' or is recursive.
         result = super().walk()
+        self.schema = schema
 
         # Draft-07 `definitions` (where zod v4, via the MCP TypeScript SDK, puts a recursive subschema) are referenced
         # like `$defs`, so their entries need the same handling to be valid in strict mode.
@@ -1138,16 +1147,17 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
             # `_definition_key()` only strips the `$defs` prefix, so the name is looked up as if it were there.
             entries: dict[str, JsonSchema | bool] = result.get('definitions') or {}
             token = root_ref.removeprefix('#/definitions/')
-            root_schema = entries.get(_definition_key(f'#/$defs/{token}', entries))
+            definition = entries.get(_definition_key(f'#/$defs/{token}', entries))
+            if isinstance(definition, dict) and definition:
+                # `transform()` moves a `$ref` that has keys next to it, `definitions` included, into `anyOf`. Beside
+                # the root's own content, that `anyOf` would only require the root to match itself.
+                if result.get('anyOf') == [{'$ref': '#'}]:
+                    del result['anyOf']
+                result.update(definition)
         else:
             root_schema = self.defs.get(_definition_key(root_ref, self.defs))
             assert not isinstance(root_schema, bool)
-        if isinstance(root_schema, dict) and root_schema:
-            # `transform()` moves a `$ref` that has keys next to it, `definitions` included, into `anyOf`. Beside
-            # the root's own content, that `anyOf` would only require the root to match itself.
-            if result.get('anyOf') == [{'$ref': '#'}]:
-                del result['anyOf']
-            result.update(root_schema)
+            result.update(root_schema or {})
 
     def transform(self, schema: JsonSchema) -> JsonSchema:
         # Remove unnecessary keys

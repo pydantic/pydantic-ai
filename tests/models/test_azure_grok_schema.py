@@ -893,3 +893,26 @@ async def test_azure_grok_root_ref_with_kept_definition(allow_model_requests: No
         assert isinstance(sent, dict)
         assert sent['type'] == 'object'
         assert '$ref' not in sent
+
+
+async def test_azure_grok_root_ref_definition_wins_over_its_siblings(
+    allow_model_requests: None, request_capture: RequestCapture
+):
+    """A key the root definition has wins over the same key beside the root `$ref`, and the other siblings stay.
+
+    Not a VCR test: the claim is about the request.
+    """
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/$defs/Node',
+        'properties': {'x': {'description': 'Label'}},
+        'description': 'Sibling description',
+        '$defs': {'Node': {'type': 'object', 'properties': {'x': {'type': 'string'}}}},
+    }
+
+    sent = await _sent_tool_schemas(request_capture, schema)
+
+    assert sent[False] == {
+        'type': 'object',
+        'properties': {'x': {'type': 'string'}},
+        'description': 'Sibling description',
+    }
