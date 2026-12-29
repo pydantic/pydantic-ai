@@ -7920,6 +7920,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             if self.user_prompt is not None:
                 output_parts.append(_messages.UserPromptPart(self.user_prompt))
 
+            # `output_parts` can be empty: `deferred_tool_results` that answer nothing, on a history whose calls all
+            # have results, with no new prompt. The request is still recorded and sent, so such a resume carries on to
+            # the model and finishes, rather than raising.
             self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=output_parts))
 
     async def _process_response_output(

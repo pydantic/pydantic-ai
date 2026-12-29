@@ -14404,6 +14404,49 @@ async def test_run_with_deferred_tool_results_errors():
         )
 
 
+async def test_deferred_tool_results_resolving_nothing_record_empty_request():
+    """Empty results on a history whose calls are all answered carry on to the model, so resuming with them finishes."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_function))
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'  # pragma: no cover
+
+    result = await agent.run(
+        message_history=[
+            ModelRequest(parts=[UserPromptPart('Look it up')]),
+            ModelResponse(parts=[ToolCallPart('lookup', tool_call_id='lookup_1')]),
+            ModelRequest(parts=[ToolReturnPart('lookup', 'found', tool_call_id='lookup_1')]),
+        ],
+        deferred_tool_results=DeferredToolResults(),
+    )
+
+    assert result.output == 'done'
+    assert result.new_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='done')],
+                usage=RequestUsage(input_tokens=54, output_tokens=3),
+                model_name='function:model_function:',
+                model_id='function:function:model_function:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
 async def test_deferred_tool_requests_reject_duplicate_tool_call_ids():
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(
