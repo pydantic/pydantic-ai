@@ -146,16 +146,27 @@ _OPENAI_STYLE = Exempt(
     '`test_huggingface` cassettes record.'
 )
 
+_ANTHROPIC_STRING_KEYED_FINISH_REASONS: dict[str, Exempt] = {
+    'schema_enforcement_failed': Exempt(
+        'Claude 5.6 structured outputs end with it; the SDK literal lists it from a later release, '
+        'and the map keys it by string so an earlier release maps it.'
+    ),
+    'server_timeout': Exempt(
+        'Resumable Messages can end with it; anthropic lists it in `BetaStopReason` from 2.25.0, '
+        'and the map keys it by string so an earlier release maps it.'
+    ),
+}
+"""`FINISH_REASON_MAP` keys an older anthropic's `BetaStopReason` doesn't list; exempt only while it doesn't."""
+
 MAPS: dict[str, Case | Exempt] = {
     'pydantic_ai.models.anthropic._response.FINISH_REASON_MAP': Case(
         source='anthropic.types.beta.BetaStopReason',
         sdk_values=lambda: literal_values(BetaStopReason),
         map_items=lambda: anthropic_map.items(),
         unlisted={
-            'schema_enforcement_failed': Exempt(
-                'Claude 5.6 structured outputs end with it; the SDK literal lists it from a later release, '
-                'and the map keys it by string so an earlier release maps it.'
-            )
+            value: exempt
+            for value, exempt in _ANTHROPIC_STRING_KEYED_FINISH_REASONS.items()
+            if anthropic_available() and value not in literal_values(BetaStopReason)
         },
         marks=requires(anthropic_available, 'anthropic'),
     ),

@@ -32,6 +32,7 @@ FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'max_tokens': 'length',
     'model_context_window_exceeded': 'length',
     'schema_enforcement_failed': 'error',
+    'server_timeout': 'length',
     'stop_sequence': 'stop',
     'tool_use': 'tool_call',
     'pause_turn': None,
