@@ -2588,14 +2588,16 @@ class TestPerRunCallables:
         ]
 
         # Static profile with dynamic `sensitive_data` deep-copies the profile per run.
-        static_p = BrowserProfile(allowed_domains=['https://safe.example'])
+        static_p = BrowserProfile(allowed_domains=['https://safe.example'], args=['--lang=en-US'])
         cap_static_p = BrowserUse[None](
             browser_profile=static_p,
             sensitive_data=lambda ctx: {'https://safe.example': {'k': 'v'}},
             browser_agent=factory,
         )
         await _run_browse(cap_static_p, _ctx())
-        assert factory.requests[2].browser_session.browser_profile.allowed_domains == ['https://safe.example/*']
+        sp_static = factory.requests[2].browser_session.browser_profile
+        assert sp_static.allowed_domains == ['https://safe.example/*']
+        assert sp_static.args == ['--lang=en-US'] and sp_static.args is not static_p.args
 
     @pytest.mark.parametrize('field_name', ['cdp_url', 'browser_profile', 'allowed_domains', 'sensitive_data'])
     def test_agent_scope_rejects_per_run_callables(self, field_name: str) -> None:
