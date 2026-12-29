@@ -382,9 +382,10 @@ string.
 
 ### Multi-tenant per-run configuration
 
-`storage_state`, `allowed_domains`, and `policy` also accept a sync or async
-function of `RunContext[Deps]`, so one shared `Agent` can serve concurrent
-tenants with isolated browsers, cookies, and egress rules:
+`storage_state` accepts a sync or async function of `RunContext[Deps]`, and
+`allowed_domains` and `policy` accept a sync function of `RunContext[Deps]`,
+so one shared `Agent` can serve concurrent tenants with isolated browsers,
+cookies, and egress rules:
 
 ```python
 from dataclasses import dataclass
@@ -429,17 +430,19 @@ agent = Agent(
 ```
 
 For rules beyond an allowlist, pass `policy=lambda ctx: EgressPolicy(...)`
-instead of `allowed_domains`. `allowed_domains` and `policy` resolve once per
-run in `for_run` so the capability's system instructions reflect the run's
-actual egress policy upfront (and run even with `defer_loading=True`).
-`cdp_url` and `storage_state` resolve lazily on the first browser tool call of
-a run under the session's launch lock (`navigation_timeout_ms` bounds async
-calls; make a function async if it performs I/O). A `storage_state` function
-may return `None` for an unauthenticated context and fails closed with
-`UserError` on any non-`dict` non-`None` value. `cdp_url`, `allowed_domains`,
-and `policy` functions all fail closed with `UserError` if they return `None`
-or an invalid value (a blank string for `cdp_url`; return `[]` from
-`allowed_domains` to deny all domains).
+instead of `allowed_domains`. `allowed_domains` and `policy` are sync-only and
+resolve once per run in `for_run` from `ctx.deps` (with no I/O) so the
+capability's system instructions reflect the run's actual egress policy upfront
+(they also run when `defer_loading=True`). Values returned by `allowed_domains`
+and `policy` appear in the model instructions, so they must come from
+application-controlled data. `cdp_url` and `storage_state` resolve lazily on
+the first browser tool call of a run under the session's launch lock
+(`navigation_timeout_ms` bounds async calls; make `cdp_url` or `storage_state`
+async if it performs I/O). A `storage_state` function may return `None` for an
+unauthenticated context and fails closed with `UserError` on any non-`dict`
+non-`None` value. `cdp_url`, `allowed_domains`, and `policy` functions all fail
+closed with `UserError` if they return `None` or an invalid value (a blank
+string for `cdp_url`; return `[]` from `allowed_domains` to deny all domains).
 
 ## Lifecycle
 

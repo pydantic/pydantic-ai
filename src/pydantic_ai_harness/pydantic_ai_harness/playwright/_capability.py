@@ -7,7 +7,8 @@ recorded in the `_toolset` module docstring.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Sequence
+import inspect
+from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
@@ -27,7 +28,7 @@ from pydantic_ai_harness.playwright._toolset import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from playwright.async_api import StorageState
 
@@ -40,6 +41,8 @@ def _is_object_sequence(value: object) -> TypeGuard[Sequence[object]]:
 
 def _validate_allowed_domains(value: object) -> list[str]:
     """Validate the return value of a dynamic `allowed_domains` callable, failing closed with `UserError`."""
+    if inspect.iscoroutine(value):
+        value.close()
     if not _is_object_sequence(value):
         raise UserError(
             '`allowed_domains` callable must return a list of domain strings (use `[]` to block all domains).'
@@ -50,7 +53,12 @@ def _validate_allowed_domains(value: object) -> list[str]:
             raise UserError(
                 '`allowed_domains` callable must return a list of domain strings (use `[]` to block all domains).'
             )
-        domains.append(item)
+        stripped = item.strip()
+        if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+            raise UserError(
+                '`allowed_domains` callable entries must be non-empty hostnames without whitespace or control characters.'
+            )
+        domains.append(stripped)
     return domains
 
 
@@ -159,8 +167,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     headless: bool = True
     """Run Chromium without a visible window. `True` suits servers and CI."""
 
-    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]] | None = None
-    """Egress allowlist, or a sync/async function of the run context returning one.
+    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str]] | None = None
+    """Egress allowlist, or a sync function of the run context returning one.
 
     `None` (default) allows every public host -- see the egress note above.
 
@@ -175,24 +183,24 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     interception checks redirect hops and worker HTTP requests the route guard
     misses.
 
-    Also accepts a sync/async `(ctx: RunContext) -> list[str]` resolved once per
-    run in `for_run` (`[]` denies all; invalid returns raise `UserError`).
+    Also accepts a sync `(ctx: RunContext) -> list[str]` resolved once per run in
+    `for_run` (`[]` denies all; invalid returns raise `UserError`).
 
     For anything this does not express -- a denylist, apex-only matching, locking
     down every request type, a rule of your own -- pass an `EgressPolicy` as
     `policy` instead.
     """
 
-    policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None
-    """Full egress policy, or a sync/async function of the run context returning one.
+    policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy] | None = None
+    """Full egress policy, or a sync function of the run context returning one.
 
     Mutually exclusive with `allowed_domains` and `block_private_addresses`, which
     build the default policy when this is unset. Subclass `EgressPolicy` and
     override `refuse` for a decision the fields do not cover. Absent from
     `from_spec`, since a policy can carry arbitrary code.
 
-    Also accepts a sync/async `(ctx: RunContext) -> EgressPolicy` resolved once
-    per run in `for_run` (invalid returns raise `UserError`).
+    Also accepts a sync `(ctx: RunContext) -> EgressPolicy` resolved once per run
+    in `for_run` (invalid returns raise `UserError`).
     """
 
     block_private_addresses: bool = True
@@ -400,14 +408,14 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PlaywrightBrowser[AgentDepsT]:
         """Create per-run connection state; resolves callable `allowed_domains` or `policy` once for this run."""
         if callable(self.policy) and not isinstance(self.policy, EgressPolicy):
-            raw = self.policy(ctx)
-            resolved: object = await raw if isinstance(raw, Awaitable) else raw
+            resolved: object = self.policy(ctx)
+            if inspect.iscoroutine(resolved):
+                resolved.close()
             if not isinstance(resolved, EgressPolicy):
                 raise UserError(f'`policy` callable must return an `EgressPolicy`, got {type(resolved).__name__}.')
             return replace(self, policy=resolved)
         if callable(self.allowed_domains):
-            raw = self.allowed_domains(ctx)
-            resolved_domains = _validate_allowed_domains(await raw if isinstance(raw, Awaitable) else raw)
+            resolved_domains = _validate_allowed_domains(self.allowed_domains(ctx))
             return replace(self, allowed_domains=resolved_domains)
         return replace(self)
 
@@ -417,10 +425,11 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
         """When-to-use guidance for the browser."""
-        allowed_domains = self._policy.describe()
 
         def _instructions(ctx: RunContext[AgentDepsT]) -> str | None:
-            return _INSTRUCTIONS.format(max_content_tokens=self.max_content_tokens, allowed_domains=allowed_domains)
+            return _INSTRUCTIONS.format(
+                max_content_tokens=self.max_content_tokens, allowed_domains=self._policy.describe()
+            )
 
         return _instructions
 

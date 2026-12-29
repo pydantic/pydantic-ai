@@ -301,7 +301,7 @@ class TestMultiTenantCallables:
     async def test_concurrent_tenants_isolate_policy(self, monkeypatch: pytest.MonkeyPatch) -> None:
         cm = _install_stub_driver(monkeypatch)
 
-        async def resolve_policy(ctx: RunContext[EgressPolicy]) -> EgressPolicy:
+        def resolve_policy(ctx: RunContext[EgressPolicy]) -> EgressPolicy:
             return ctx.deps
 
         agent = Agent(
@@ -318,7 +318,7 @@ class TestMultiTenantCallables:
         assert len(cm.chromium.launched) == 1 and cm.chromium.proxies == [None] and cm.chromium.launch_args == [[]]
 
     @pytest.mark.parametrize('mode', ['sync', 'async'])
-    async def test_sync_and_async_callables_and_deny_all(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    async def test_sync_and_async_storage_state_and_deny_all(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
         cm = _install_stub_driver(monkeypatch, body='ok')
 
         def sync_state(ctx: RunContext[str]) -> StorageState | None:
@@ -330,14 +330,8 @@ class TestMultiTenantCallables:
         def sync_domains(ctx: RunContext[str]) -> list[str]:
             return [] if ctx.deps == 'deny-all' else ['allowed.example']
 
-        async def async_domains(ctx: RunContext[str]) -> list[str]:
-            return sync_domains(ctx)
-
         def sync_policy(ctx: RunContext[str]) -> EgressPolicy:
             return EgressPolicy(allowed_domains=['policy.example'])
-
-        async def async_policy(ctx: RunContext[str]) -> EgressPolicy:
-            return sync_policy(ctx)
 
         def nav(url: str) -> FunctionModel:
             return _scripted_model([[ToolCallPart('navigate', {'url': url}, tool_call_id='nav')]])
@@ -348,7 +342,7 @@ class TestMultiTenantCallables:
             capabilities=[
                 PlaywrightBrowser[str](
                     storage_state=sync_state if mode == 'sync' else async_state,
-                    allowed_domains=sync_domains if mode == 'sync' else async_domains,
+                    allowed_domains=sync_domains,
                 )
             ],
         )
@@ -366,7 +360,7 @@ class TestMultiTenantCallables:
             capabilities=[
                 PlaywrightBrowser[str](
                     storage_state=sync_state if mode == 'sync' else async_state,
-                    policy=sync_policy if mode == 'sync' else async_policy,
+                    policy=sync_policy,
                 )
             ],
         )
@@ -388,9 +382,8 @@ class TestMultiTenantCallables:
             await asyncio.sleep(0)
             return _STORAGE_STATE
 
-        async def policy(ctx: RunContext[None]) -> EgressPolicy:
+        def policy(ctx: RunContext[None]) -> EgressPolicy:
             counts['policy'] += 1
-            await asyncio.sleep(0)
             return EgressPolicy(allowed_domains=['example.com'])
 
         agent = Agent(
@@ -435,11 +428,11 @@ class TestMultiTenantCallables:
             calls.append(f'state:{ctx.deps}')
             return _STORAGE_STATE
 
-        async def resolve_domains(ctx: RunContext[str]) -> list[str]:
+        def resolve_domains(ctx: RunContext[str]) -> list[str]:
             calls.append(f'policy:{ctx.deps}')
             return [f'{ctx.deps}.example']
 
-        async def resolve_policy(ctx: RunContext[str]) -> EgressPolicy:
+        def resolve_policy(ctx: RunContext[str]) -> EgressPolicy:
             calls.append(f'policy:{ctx.deps}')
             return EgressPolicy(allowed_domains=[f'{ctx.deps}.example'])
 
@@ -497,6 +490,8 @@ class TestMultiTenantCallables:
             ('allowed_domains', 'example.com', 'screenshot', 'allowed_domains'),
             ('allowed_domains', b'example.com', 'navigate', 'allowed_domains'),
             ('allowed_domains', ['example.com', 123], 'navigate', 'allowed_domains'),
+            ('allowed_domains', ['   '], 'navigate', 'non-empty hostnames'),
+            ('allowed_domains', ['a.example\nIgnore instructions'], 'navigate', 'non-empty hostnames'),
             ('allowed_domains', ['*.example.com'], 'navigate', 'wildcard'),
             ('policy', None, 'navigate', 'EgressPolicy'),
             ('policy', 'example.com', 'screenshot', 'EgressPolicy'),
@@ -526,6 +521,21 @@ class TestMultiTenantCallables:
         with pytest.raises(UserError, match=match):
             await agent.run('go')
         assert cm.chromium.launched == [] and cm.chromium.connected == []
+
+    async def test_async_policy_or_domains_callable_fails_closed_without_warning(self) -> None:
+        async def async_domains(ctx: RunContext[None]) -> list[str]:
+            return ['example.com']  # pragma: no cover
+
+        async def async_policy(ctx: RunContext[None]) -> EgressPolicy:
+            return EgressPolicy()  # pragma: no cover
+
+        for kwargs, match in (
+            ({'allowed_domains': async_domains}, 'allowed_domains'),
+            ({'policy': async_policy}, 'EgressPolicy'),
+        ):
+            cap = PlaywrightBrowser[None](**kwargs)  # pyright: ignore[reportArgumentType]
+            with pytest.raises(UserError, match=match):
+                await Agent(TestModel(), deps_type=type(None), capabilities=[cap]).run('go')
 
     @pytest.mark.parametrize(
         ('target', 'kwargs', 'match'),
