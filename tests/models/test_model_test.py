@@ -57,10 +57,12 @@ from pydantic_ai import (
 )
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai._json_schema_keywords import Subschema, iter_subschemas
+from pydantic_ai.capabilities import NativeTool, WebSearch
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.test import TestModel, _chars, _JsonSchemaTestData  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -137,6 +139,44 @@ def test_call_unknown_tool_has_clear_error() -> None:
 
     with pytest.raises(UserError, match=r"TestModel was configured to call unknown tool 'missing'"):
         agent.run_sync('call missing')
+
+
+def test_native_tool_gated_on_profile_runs() -> None:
+    """A native tool gated on `TestModel`'s profile reaches the request, which runs and only records it.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    model = TestModel()
+
+    def native(ctx: RunContext) -> WebSearchTool | None:
+        supported = model.profile.get('supported_native_tools', frozenset())
+        return WebSearchTool() if WebSearchTool in supported else None
+
+    agent = Agent(model, capabilities=[WebSearch(native=native, local=False)])
+
+    result = agent.run_sync('search')
+
+    assert result.output == snapshot('success (no tool calls)')
+    assert [part.part_kind for message in result.all_messages() for part in message.parts] == snapshot(
+        ['user-prompt', 'text']
+    )
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
+
+
+async def test_native_tool_run_stream() -> None:
+    """A streamed request carrying a native tool runs and only records it.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    model = TestModel()
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent.run_stream('search') as result:
+        assert await result.get_output() == snapshot('success (no tool calls)')
+
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
 
 
 def _native_addition_agent(call_tools: list[str] | Literal['all']) -> Agent:
