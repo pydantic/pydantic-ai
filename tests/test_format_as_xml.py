@@ -702,6 +702,14 @@ def test_non_primitive_types():
     )
 
 
+@pytest.mark.parametrize('bytes_type', [bytes, bytearray])
+def test_undecodable_bytes(bytes_type: type[bytes] | type[bytearray]):
+    # Regression test for https://github.com/pydantic/pydantic-ai/issues/12777
+    assert format_as_xml(
+        {'invalid': bytes_type(b'\xff\xfe'), 'mixed': bytes_type(b'caf\xc3\xa9 \xe9')}, indent=None
+    ) == snapshot('<invalid>\ufffd\ufffd</invalid><mixed>café \ufffd</mixed>')
+
+
 def test_model_with_non_primitive_types():
     class ExamplePydanticModelWithNonPrimitiveTypes(BaseModel):
         name: str
