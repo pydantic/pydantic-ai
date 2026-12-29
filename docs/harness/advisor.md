@@ -175,7 +175,7 @@ During streaming, the executor stream pauses while an advisor consultation runs 
 
 Native advice is compatible with durable execution because it remains part of the executor model request. Local execution cannot yet preserve the same semantics across every durable backend. Temporal runs a consultation inside the `advisor` tool's activity, which records the advice and the usage it added to [`RunUsage`][pydantic_ai.usage.RunUsage]. Prefect checkpoints the returned advice, but changes to the task-local usage do not merge back into the outer run. DBOS checkpoints each local consultation, so workflow replay reuses the recorded advice.
 
-Under Temporal, that usage counts toward the run's usage and its usage limits once the activity completes, including when the consultation is returned to the model as a retry. A consultation whose activity fails adds none. Under Prefect, local consultations run and `max_uses` holds, but their usage doesn't count toward the run's usage or its usage limits. Pass `local=False` with a supported provider when consultation usage must count toward the run's usage limits there.
+Under `TemporalDurability`, that usage counts toward the run's usage and its usage limits once the activity completes, including when the consultation is returned to the model as a retry. A consultation whose activity fails adds none. Under Prefect, local consultations run and `max_uses` holds, but their usage doesn't count toward the run's usage or its usage limits. Pass `local=False` with a supported provider when consultation usage must count toward the run's usage limits there.
 
 ## API reference
 
