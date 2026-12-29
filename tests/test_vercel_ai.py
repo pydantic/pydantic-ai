@@ -142,6 +142,8 @@ from .conftest import (
     server_history_agent,
     tool_return_identities,
     try_import,
+    two_approvals_agent,
+    waiting_approvals,
 )
 from .rejected_response_utils import (
     ANNOUNCEMENT,
@@ -17367,13 +17369,6 @@ async def test_conversation_store_tool_approval():
     )
 
 
-async def _waiting_approvals(store: InMemoryConversationStore) -> list[str]:
-    conversation = await store.load('chat')
-    assert conversation is not None
-    waiting_on = conversation.deferred_tool_requests or DeferredToolRequests()
-    return [call.tool_call_id for call in waiting_on.approvals]
-
-
 async def test_conversation_store_rejects_a_new_message_while_an_approval_is_pending():
     """A message from a client that doesn't know about the approval, such as a reloaded page, doesn't drop it.
 
@@ -17389,13 +17384,31 @@ async def test_conversation_store_rejects_a_new_message_while_an_approval_is_pen
 
     assert [chunk.error_text for chunk in chunks if isinstance(chunk, ErrorChunk)] == snapshot(
         [
-            "The stored conversation is waiting for the approval of 1 tool call(s): delete_file ('del-1'). Approve or deny each one before adding to the conversation."
+            "The stored conversation is waiting for the approval of 1 tool call(s): 'delete_file' ('del-1'). Approve or deny each one before adding to the conversation."
         ]
     )
     assert len(requests) == 1
-    assert await _waiting_approvals(store) == ['del-1']
+    assert await waiting_approvals(store, 'chat') == ['del-1']
     await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete, _responded(('del-1', 'a.txt'))]))
     assert deleted == ['a.txt']
+
+
+async def test_conversation_store_new_message_with_only_some_of_the_approvals():
+    agent, requests, deleted = two_approvals_agent()
+    store = InMemoryConversationStore()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete both')])
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete]))
+    hello = UIMessage(id='u2', role='user', parts=[TextUIPart(text='hello')])
+    messages = [delete, _responded(('del-1', 'a.txt')), hello]
+
+    chunks = await _stored_turn(agent, store, SubmitMessage(id='chat', messages=messages))
+
+    # Core refuses a partial set of answers itself; it lists the ids from a set, so their order isn't pinned.
+    [error] = [chunk.error_text for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert error.startswith('Tool call results need to be provided for all deferred tool calls.')
+    assert len(requests) == 1
+    assert deleted == []
+    assert await waiting_approvals(store, 'chat') == ['del-1', 'del-2']
 
 
 async def test_conversation_store_edit_of_the_message_that_asked_for_the_approval():
@@ -17411,7 +17424,7 @@ async def test_conversation_store_edit_of_the_message_that_asked_for_the_approva
     assert not [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
     assert len(requests) == 2
     assert deleted == []
-    assert await _waiting_approvals(store) == []
+    assert await waiting_approvals(store, 'chat') == []
 
 
 async def test_conversation_store_new_message_from_a_client_without_approvals():
@@ -17427,7 +17440,7 @@ async def test_conversation_store_new_message_from_a_client_without_approvals():
     assert not [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
     assert len(requests) == 2
     assert deleted == []
-    assert await _waiting_approvals(store) == []
+    assert await waiting_approvals(store, 'chat') == []
 
 
 async def test_server_message_history_new_message_while_an_approval_is_pending():
@@ -17456,18 +17469,18 @@ async def test_conversation_store_frontend_tool_result_without_the_waiting_appro
 
     assert [chunk.error_text for chunk in chunks if isinstance(chunk, ErrorChunk)] == snapshot(
         [
-            "The stored conversation is waiting for the approval of 1 tool call(s): delete_file ('del-1'). Approve or deny each one before adding to the conversation."
+            "The stored conversation is waiting for the approval of 1 tool call(s): 'delete_file' ('del-1'). Approve or deny each one before adding to the conversation."
         ]
     )
     assert len(requests) == 1
-    assert await _waiting_approvals(store) == ['del-1']
+    assert await waiting_approvals(store, 'chat') == ['del-1']
 
     answered = UIMessage(id='a1', role='assistant', parts=[picked, *_responded(('del-1', 'a.txt')).parts])
     chunks = await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[go, answered]))
 
     assert not [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
     assert deleted == ['a.txt']
-    assert await _waiting_approvals(store) == []
+    assert await waiting_approvals(store, 'chat') == []
 
 
 async def _answer_pending_delete(held: str, *approved: bool) -> tuple[list[Any], list[str]]:

@@ -50,6 +50,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
 from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
+from pydantic_ai.conversation_store import ConversationStore
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -2584,6 +2585,41 @@ def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[
         for part in message.parts
         if isinstance(part, ToolReturnPart)
     ]
+
+
+async def waiting_approvals(store: ConversationStore, conversation_id: str) -> list[str]:
+    """The ids of the tool calls the stored conversation is waiting for an approval of."""
+    conversation = await store.load(conversation_id)
+    assert conversation is not None
+    waiting_on = conversation.deferred_tool_requests or DeferredToolRequests()
+    return [call.tool_call_id for call in waiting_on.approvals]
+
+
+def two_approvals_agent() -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:
+    """An agent whose first response calls the approval-gated `delete_file` twice, recording like `server_history_agent`."""
+    requests: list[list[ModelMessage]] = []
+    deleted: list[str] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        if len(requests) == 1:
+            yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='del-1')}
+            yield {1: DeltaToolCall(name='delete_file', json_args='{"path": "b.txt"}', tool_call_id='del-2')}
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    return agent, requests, deleted
 
 
 def mixed_pause_agent(

@@ -150,6 +150,8 @@ from .conftest import (
     server_history_agent,
     tool_return_identities,
     try_import,
+    two_approvals_agent,
+    waiting_approvals,
 )
 from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
 
@@ -15102,13 +15104,6 @@ async def test_conversation_store_rejects_a_resume_for_a_call_not_pending():
     )
 
 
-async def _waiting_approvals(store: InMemoryConversationStore) -> list[str]:
-    conversation = await store.load('thread')
-    assert conversation is not None
-    waiting_on = conversation.deferred_tool_requests or DeferredToolRequests()
-    return [call.tool_call_id for call in waiting_on.approvals]
-
-
 @pytestmark_interrupts
 async def test_conversation_store_rejects_a_new_message_while_an_approval_is_pending():
     """A message from a client that doesn't know about the approval, such as a reloaded page, doesn't drop it.
@@ -15123,13 +15118,33 @@ async def test_conversation_store_rejects_a_new_message_while_an_approval_is_pen
 
     assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot(
         [
-            "The stored conversation is waiting for the approval of 1 tool call(s): delete_file ('del-1'). Approve or deny each one before adding to the conversation."
+            "The stored conversation is waiting for the approval of 1 tool call(s): 'delete_file' ('del-1'). Approve or deny each one before adding to the conversation."
         ]
     )
     assert len(requests) == 1
-    assert await _waiting_approvals(store) == ['del-1']
+    assert await waiting_approvals(store, 'thread') == ['del-1']
     await _stored_turn(agent, store, create_input(thread_id='thread', resume=_approve('del-1')))
     assert deleted == ['a.txt']
+
+
+@pytestmark_interrupts
+async def test_conversation_store_new_message_with_only_some_of_the_approvals():
+    agent, requests, deleted = two_approvals_agent()
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='delete both'), thread_id='thread'))
+
+    events = await _stored_turn(
+        agent,
+        store,
+        create_input(UserMessage(id='u2', content='hello'), thread_id='thread', resume=_approve('del-1')),
+    )
+
+    # Core refuses a partial set of answers itself; it lists the ids from a set, so their order isn't pinned.
+    [error] = [event.message for event in events if isinstance(event, RunErrorEvent)]
+    assert error.startswith('Tool call results need to be provided for all deferred tool calls.')
+    assert len(requests) == 1
+    assert deleted == []
+    assert await waiting_approvals(store, 'thread') == ['del-1', 'del-2']
 
 
 @pytestmark_interrupts
@@ -15148,7 +15163,7 @@ async def test_conversation_store_new_message_from_a_client_without_interrupts()
     assert not [event for event in events if isinstance(event, RunErrorEvent)]
     assert len(requests) == 2
     assert deleted == []
-    assert await _waiting_approvals(store) == []
+    assert await waiting_approvals(store, 'thread') == []
 
 
 @pytestmark_interrupts
@@ -15179,11 +15194,11 @@ async def test_conversation_store_frontend_tool_result_without_the_waiting_appro
 
     assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot(
         [
-            "The stored conversation is waiting for the approval of 1 tool call(s): delete_file ('del-1'). Approve or deny each one before adding to the conversation."
+            "The stored conversation is waiting for the approval of 1 tool call(s): 'delete_file' ('del-1'). Approve or deny each one before adding to the conversation."
         ]
     )
     assert len(requests) == 1
-    assert await _waiting_approvals(store) == ['del-1']
+    assert await waiting_approvals(store, 'thread') == ['del-1']
 
     events = await _stored_turn(
         agent, store, create_input(called, picked, tools=tools, thread_id='thread', resume=_approve('del-1'))
@@ -15191,7 +15206,7 @@ async def test_conversation_store_frontend_tool_result_without_the_waiting_appro
 
     assert not [event for event in events if isinstance(event, RunErrorEvent)]
     assert deleted == ['a.txt']
-    assert await _waiting_approvals(store) == []
+    assert await waiting_approvals(store, 'thread') == []
 
 
 async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_tool_result():

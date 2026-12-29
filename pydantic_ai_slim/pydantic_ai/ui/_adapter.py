@@ -891,19 +891,6 @@ def _reject_answers_for_calls_not_pending(
         )
 
 
-def _reject_new_turn_at_pending_approval(turn: _ServerHeldTurn, waiting_on: DeferredToolRequests) -> None:
-    """Raise a `UserError` when the new turn adds to a stored conversation that is waiting for an approval.
-
-    The run would close the waiting call as interrupted and save that, so the approval could never be given.
-    """
-    if waiting := [call for call in waiting_on.approvals if call.tool_call_id in turn.pending]:
-        calls = ', '.join(f'{call.tool_name} ({call.tool_call_id!r})' for call in waiting)
-        raise UserError(
-            f'The stored conversation is waiting for the approval of {len(waiting)} tool call(s): {calls}. '
-            f'Approve or deny each one before adding to the conversation.'
-        )
-
-
 _CONVERSATION_CHANGED = (
     'The conversation was changed by another request while this one ran, so this turn was not saved. '
     'Reload the conversation from the server and try again.'
@@ -1702,8 +1689,17 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         )
         if deferred_tool_results is not None:
             _reject_answers_for_calls_not_pending(turn, deferred_tool_results, waiting_on=waiting_on)
-        elif turn.new_turn and self._client_answers_approvals():
-            _reject_new_turn_at_pending_approval(turn, waiting_on)
+        elif (
+            turn.new_turn
+            and self._client_answers_approvals()
+            and (waiting := [call for call in waiting_on.approvals if call.tool_call_id in turn.pending])
+        ):
+            # The run would close the waiting call as interrupted and save that, so it could never be approved.
+            calls = ', '.join(f'{call.tool_name!r} ({call.tool_call_id!r})' for call in waiting)
+            raise UserError(
+                f'The stored conversation is waiting for the approval of {len(waiting)} tool call(s): {calls}. '
+                f'Approve or deny each one before adding to the conversation.'
+            )
         new_turn = self.sanitize_messages(turn.new_turn, deferred_tool_results=deferred_tool_results)
         # A copy of the kept history, since a capability can change the run's messages in place, and the save
         # compares it with the stored one.
