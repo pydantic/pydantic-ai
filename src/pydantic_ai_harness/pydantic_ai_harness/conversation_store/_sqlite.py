@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 import anyio
@@ -23,6 +23,7 @@ from pydantic_ai.conversation_store import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._conversation_search_index import (
+    FTS5_AVAILABLE,
     MAX_INDEX_CANDIDATES,
     IndexedEntryCandidate,
     IndexedSearchResult,
@@ -58,11 +59,6 @@ from pydantic_ai_harness.step_persistence._store import (
     _atomically,  # pyright: ignore[reportPrivateUsage]
     _AutoMedia,  # pyright: ignore[reportPrivateUsage]
 )
-
-with closing(sqlite3.connect(':memory:')) as _conn:
-    _FTS5_AVAILABLE = bool(_conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
-"""Read once at import, so building a store inside a running event loop does no SQLite work."""
-
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -250,7 +246,7 @@ class SqliteConversationStore(ConversationStore):
             raise ValueError(
                 "`database=':memory:'` is not supported; pass `connection=sqlite3.connect(':memory:', ...)`"
             )
-        if search_index and not _FTS5_AVAILABLE:  # pragma: no cover
+        if search_index and not FTS5_AVAILABLE:  # pragma: no cover
             raise UserError('`SqliteConversationStore(search_index=True)` requires SQLite with FTS5 enabled.')
         self._database = Path(database) if database is not None else None
         self._connection = connection

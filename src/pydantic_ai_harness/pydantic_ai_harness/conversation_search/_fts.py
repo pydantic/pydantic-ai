@@ -31,7 +31,7 @@ import logging
 import sqlite3
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TypeVar
@@ -53,7 +53,10 @@ from pydantic_ai.messages import (
     StatePart,
     UnknownCapabilityPart,
 )
-from pydantic_ai_harness._conversation_search_index import index_probe_messages
+from pydantic_ai_harness._conversation_search_index import (
+    FTS5_AVAILABLE as _FTS5_AVAILABLE,
+    index_probe_messages,
+)
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
 from pydantic_ai_harness.conversation_search._source import (
@@ -302,11 +305,6 @@ _PREPARE_FROM_RUNS = 50
 
 _MEDIA_MARKER = '"__harness_external'
 """Text every externalized-media marker holds, so a message without it skips the media walk."""
-
-
-with closing(sqlite3.connect(':memory:')) as _conn:
-    _FTS5_AVAILABLE = bool(_conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
-"""Read once at import, so building a source inside a running event loop does no SQLite work."""
 
 
 @dataclass(frozen=True, kw_only=True)

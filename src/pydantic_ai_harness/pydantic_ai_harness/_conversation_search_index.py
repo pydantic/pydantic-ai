@@ -7,8 +7,10 @@ can delegate to an indexed store without introducing an import cycle.
 from __future__ import annotations
 
 import math
+import sqlite3
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -68,6 +70,14 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMAR
 SEARCH_INDEX_SCHEMA_VERSION = 1
 """Manual index row/schema version. Bump when the index table columns or row layout change;
 rendering and tokenization changes are detected automatically by `search_index_version()`.
+"""
+
+with closing(sqlite3.connect(':memory:')) as _conn:
+    FTS5_AVAILABLE = bool(_conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
+"""Whether Python's SQLite was compiled with FTS5 enabled.
+
+Read once at import so constructing an indexed store or source inside a running event loop does no synchronous
+SQLite work (which would trigger blocking-I/O checks such as blockbuster).
 """
 
 MAX_INDEXED_CHARS = 32_768
