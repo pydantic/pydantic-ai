@@ -579,9 +579,12 @@ HELD_REQUEST_DROPPED_WHERE_VAD_DOES_NOT_ANSWER = Finding(
     title=(
         "with server VAD's `create_response` off, a barge-in drops the request for a typed turn or image held behind "
         'the reply it cut off, though nothing else answers it (on xAI this rests on the fake server only: real xAI '
-        'answers speech even with `create_response: False`)'
+        'answers speech even with `create_response: False`, per `XaiRealtimeModelSettings`)'
     ),
-    tracked_by='https://github.com/pydantic/pydantic-ai/issues/17392',
+    tracked_by=(
+        'sending the held request once the cut-off response ends, or keeping it owed: '
+        'https://github.com/pydantic/pydantic-ai/issues/17392'
+    ),
     evidence='simulated',
     codes=frozenset({'turn_complete.while_owed'}),
     providers=OPENAI_PROTOCOL,
