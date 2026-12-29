@@ -7934,9 +7934,10 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 async for event in events:
                     yield event
         except BaseException as e:
-            # Before the tools execute, only a cancellation ends the turn: any other error leaves the calls open, so
-            # resuming runs them again. That includes the errors durable execution engines suspend a run with.
-            if executing_tools or isinstance(e, asyncio.CancelledError):
+            # Before the tools execute, only the cancellation of a run given deferred tool results ends the turn:
+            # otherwise the calls stay open. Any other error there, including the ones durable execution engines
+            # suspend a run with, has to let resuming run them.
+            if executing_tools or (isinstance(e, asyncio.CancelledError) and self.tool_call_results is not None):
                 # Capture the partial tool returns collected so far. State is 'interrupted'
                 # so `capture_run_messages` consumers can detect partial state. The user prompt
                 # is intentionally omitted: this request was never sent to the model.
