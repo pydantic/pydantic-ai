@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
 from pydantic_ai.capabilities import AbstractCapability, Capability
@@ -21,7 +19,7 @@ from pydantic_ai_pax.runtime.permissions import (
 from pydantic_ai_pax.runtime.plugin_loading import LoadAuthoredPlugin
 from pydantic_ai_pax.runtime.speculative_mode import ShowSandboxCalls
 
-PASS_THROUGH: list[type[AbstractCapability[Any]]] = [
+PASS_THROUGH: list[type[AbstractCapability[None]]] = [
     EagerTiming,
     KeepDelegatesChecked,
     LoadAuthoredPlugin,
@@ -32,7 +30,7 @@ PASS_THROUGH: list[type[AbstractCapability[Any]]] = [
 ]
 
 
-def _predicates(capability: AbstractCapability[Any]) -> tuple[bool, bool]:
+def _predicates(capability: AbstractCapability[None]) -> tuple[bool, bool]:
     return (
         capability._can_change_executed_args,  # pyright: ignore[reportPrivateUsage]
         capability._can_change_validated_args,  # pyright: ignore[reportPrivateUsage]
@@ -40,7 +38,7 @@ def _predicates(capability: AbstractCapability[Any]) -> tuple[bool, bool]:
 
 
 @pytest.mark.parametrize('cls', PASS_THROUGH)
-def test_pass_through_capability_cannot_change_the_arguments(cls: type[AbstractCapability[Any]]) -> None:
+def test_pass_through_capability_cannot_change_the_arguments(cls: type[AbstractCapability[None]]) -> None:
     """A unit test: most of these need a running terminal session, and only their class decides the answer."""
     assert _predicates(cls.__new__(cls)) == (False, False)
 
