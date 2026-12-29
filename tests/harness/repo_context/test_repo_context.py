@@ -5255,8 +5255,8 @@ class TestLoadOnce:
         assert together.total() == len(together)
         assert once - together == Counter()
         assert sorted(together - once) == snapshot([('realpath', './packages/AGENTS.md')])
-        # A symlink root is looked for from the filesystem root down. How many directories lie above `tmp_path` depends on
-        # the machine, so the calls for them aren't counted.
+        # The authority check on the linked extra source walks its path from the filesystem root. How many directories lie
+        # above `tmp_path` depends on the machine, so the calls for them aren't counted.
         above = {('realpath', str(parent)) for parent in root.parent.parents}
         calls = [call for call in once.elements() if call not in above]
         waits = [wait for wait in workspace.waits if not above.issuperset(wait)]
