@@ -2,15 +2,20 @@ from __future__ import annotations as _annotations
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 from .. import _mcp, exceptions
 from .._run_context import RunContext
-from ..messages import ModelMessage, ModelResponse
+from ..messages import InstructionPart, ModelMessage, ModelResponse
 from ..profiles import ModelProfile
 from ..settings import ModelSettings
-from . import Model, ModelRequestParameters, StreamedResponse
+from . import (
+    Model,
+    ModelRequestParameters,
+    StreamedResponse,
+    _instruction_parts_of,  # pyright: ignore[reportPrivateUsage]
+)
 
 if TYPE_CHECKING:
     from mcp import ServerSession
@@ -81,10 +86,16 @@ class MCPSamplingModel(Model):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        system_prompt, sampling_messages = _mcp.map_from_pai_messages(messages)
-
-        model_settings, _ = self.prepare_request(model_settings, model_request_parameters)
+        # Read a direct request's instructions from history before `PromptedOutput`'s schema part hides them.
+        if model_request_parameters.instruction_parts is None:
+            model_request_parameters = replace(
+                model_request_parameters, instruction_parts=_instruction_parts_of(messages, model_request_parameters)
+            )
+        model_settings, model_request_parameters = self.prepare_request(model_settings, model_request_parameters)
         model_settings = cast(MCPSamplingModelSettings, model_settings or {})
+
+        instructions = InstructionPart.join(self._get_instruction_parts(messages, model_request_parameters) or [])
+        system_prompt, sampling_messages = _mcp.map_from_pai_messages(messages, instructions)
 
         # MCP deprecated sampling (SEP-2577); this model exists to use it.
         result = await self.session.create_message(  # pyright: ignore[reportDeprecated]

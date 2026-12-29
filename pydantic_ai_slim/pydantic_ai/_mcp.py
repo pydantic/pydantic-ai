@@ -8,6 +8,7 @@ from . import exceptions, messages
 from ._mcp_compat import mcp_field, mcp_field_value, mcp_optional_field
 from ._system_voice import system_voice
 from .models import (
+    _is_framework_added,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
@@ -131,40 +132,46 @@ def _map_sampling_tool_result(
     )
 
 
-def map_from_pai_messages(pai_messages: list[messages.ModelMessage]) -> tuple[str, list[mcp_types.SamplingMessage]]:
+def map_from_pai_messages(
+    pai_messages: list[messages.ModelMessage], instructions: str | None = None
+) -> tuple[str, list[mcp_types.SamplingMessage]]:
     """Convert from pydantic-ai messages to MCP sampling messages.
+
+    `instructions` are the current request's; the copies recorded on each request in the history aren't replayed.
+    In the system prompt they follow the framing announcement and precede the other system prompts.
 
     Returns:
         A tuple containing the system prompt and a list of sampling messages.
     """
     sampling_msgs: list[mcp_types.SamplingMessage] = []
-    system_prompt: list[str] = []
+    system_parts: list[messages.SystemPromptPart] = []
     for pai_message in pai_messages:
         if isinstance(pai_message, messages.ModelRequest):
-            if pai_message.instructions is not None:
-                system_prompt.append(pai_message.instructions)
-            request_msgs, request_system_prompts = _map_request_history(pai_message)
-            system_prompt.extend(request_system_prompts)
+            request_msgs, request_system_parts = _map_request_history(pai_message)
+            system_parts.extend(request_system_parts)
             sampling_msgs.extend(request_msgs)
         else:
             sampling_msgs.append(
                 mcp_types.SamplingMessage(role='assistant', content=_map_response_history(pai_message))
             )
-    return '\n\n'.join(system_prompt), sampling_msgs
+    announcement = [part.content for part in system_parts if _is_framework_added(part)]
+    system_prompts = [part.content for part in system_parts if not _is_framework_added(part)]
+    current_instructions = [] if instructions is None else [instructions]
+    return '\n\n'.join([*announcement, *current_instructions, *system_prompts]), sampling_msgs
 
 
 def _map_request_history(
     request: messages.ModelRequest,
-) -> tuple[list[mcp_types.SamplingMessage], list[str]]:
+) -> tuple[list[mcp_types.SamplingMessage], list[messages.SystemPromptPart]]:
     """Map a request's parts to sampling messages, and collect its system prompts."""
     sampling_msgs: list[mcp_types.SamplingMessage] = []
-    system_prompts: list[str] = []
+    system_parts: list[messages.SystemPromptPart] = []
     tool_results: list[mcp_types.SamplingMessageContentBlock] = []
     for part in _sendable_request_parts(request.parts):
         if isinstance(part, (messages.InstructionBaselinePart, messages.InstructionDeltaPart)):
             raise _unprojected_instruction_delta_error()
         if isinstance(part, messages.SystemPromptPart):
-            system_prompts.append(part.content)
+            system_parts.append(part)
         elif isinstance(part, messages.UserPromptPart):
             for content in _map_user_prompt(part):
                 sampling_msgs.append(mcp_types.SamplingMessage(role='user', content=content))
@@ -188,7 +195,7 @@ def _map_request_history(
     if tool_results:
         # MCP requires all results from a turn in one message, before ordinary user content.
         sampling_msgs.insert(0, mcp_types.SamplingMessage(role='user', content=tool_results))
-    return sampling_msgs, system_prompts
+    return sampling_msgs, system_parts
 
 
 def _map_tool_return(part: messages.ToolReturnPart) -> mcp_types.ToolResultContent:
