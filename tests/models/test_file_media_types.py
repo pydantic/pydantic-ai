@@ -372,23 +372,23 @@ _MISTRAL = pytest.mark.skipif(not mistral_available(), reason='mistral not insta
 
 
 async def _sent_parts(
-    build: Callable[[httpx2.AsyncClient], Model], file: BinaryContent | DocumentUrl
+    build: Callable[[httpx2.AsyncClient], Model],
+    file: BinaryContent | DocumentUrl,
+    request_capture: RequestCapture,
 ) -> list[_ChatPart]:
     """The content parts of the user message the adapter sends for `file`."""
-    requests: list[httpx2.Request] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
         message = {'role': 'assistant', 'content': 'ok'}
         choice = {'index': 0, 'finish_reason': 'stop', 'native_finish_reason': 'stop', 'message': message}
         usage = {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}
         body = {'id': 'x', 'object': 'chat.completion', 'created': 0, 'model': 'm', 'provider': 'p'}
         return httpx2.Response(200, json={**body, 'choices': [choice], 'usage': usage})
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
-        await Agent(build(client)).run([file])
+    client = request_capture.http_client(transport=httpx2.MockTransport(respond))
+    await Agent(build(client)).run([file])
 
-    [message] = _ChatBody.validate_python(json.loads(requests[0].content))['messages']
+    [message] = _ChatBody.validate_python(request_capture.body('/chat/completions'))['messages']
     return message['content']
 
 
@@ -429,19 +429,27 @@ async def _sent_parts(
     ],
 )
 async def test_capitalized_text_type_is_inlined(
-    build: Callable[[httpx2.AsyncClient], Model], media_type: str, expected: list[_ChatPart], allow_model_requests: None
+    build: Callable[[httpx2.AsyncClient], Model],
+    media_type: str,
+    expected: list[_ChatPart],
+    allow_model_requests: None,
+    request_capture: RequestCapture,
 ):
-    """Media types are case-insensitive (RFC 2045)."""
+    """Media types are case-insensitive (RFC 2045).
+
+    Not a VCR test: it checks only the parts the adapter sends, which a recorded response would not change.
+    """
     file = BinaryContent(b'hello', media_type=media_type, identifier='f')
 
-    assert await _sent_parts(build, file) == expected
+    assert await _sent_parts(build, file, request_capture) == expected
 
 
 @_MISTRAL
-async def test_mistral_inlines_capitalized_yaml_suffix(allow_model_requests: None):
+async def test_mistral_inlines_capitalized_yaml_suffix(allow_model_requests: None, request_capture: RequestCapture):
+    """Not a VCR test: it checks only the parts Mistral is sent, which a recorded response would not change."""
     file = BinaryContent(b'hello', media_type='application/openapi+YAML', identifier='f')
 
-    assert await _sent_parts(_mistral, file) == snapshot(
+    assert await _sent_parts(_mistral, file, request_capture) == snapshot(
         [
             {
                 'type': 'text',
@@ -459,12 +467,16 @@ async def test_mistral_inlines_capitalized_yaml_suffix(allow_model_requests: Non
     ],
 )
 async def test_capitalized_text_type_document_url_is_downloaded_and_inlined(
-    build: Callable[[httpx2.AsyncClient], Model], module: str, allow_model_requests: None
+    build: Callable[[httpx2.AsyncClient], Model],
+    module: str,
+    allow_model_requests: None,
+    request_capture: RequestCapture,
 ):
+    """Not a VCR test: the download is patched, and it checks only the parts the adapter sends."""
     url = DocumentUrl('https://example.com/notes', media_type='TEXT/PLAIN', identifier='f')
 
     with patch(f'{module}._download_item', return_value={'data': 'hello', 'data_type': 'txt'}):
-        assert await _sent_parts(build, url) == snapshot(
+        assert await _sent_parts(build, url, request_capture) == snapshot(
             [
                 {
                     'type': 'text',
@@ -476,7 +488,10 @@ async def test_capitalized_text_type_document_url_is_downloaded_and_inlined(
 
 @_OPENAI
 async def test_openai_responses_sends_capitalized_type_as_a_file(allow_model_requests: None):
-    """The Responses adapter goes by `BinaryContent.is_document`, which compares the type as written."""
+    """The Responses adapter goes by `BinaryContent.is_document`, which compares the type as written.
+
+    Not a VCR test: it checks only the input sent to a mocked client, which a recorded response would not change.
+    """
     output = ResponseOutputMessage(
         id='msg',
         content=[ResponseOutputText(text='ok', type='output_text', annotations=[])],
@@ -507,6 +522,7 @@ async def test_openai_responses_sends_capitalized_type_as_a_file(allow_model_req
 
 @pytest.mark.skipif(not cohere_available(), reason='cohere not installed')
 async def test_cohere_notes_capitalized_type_tool_document(allow_model_requests: None):
+    """Not a VCR test: it checks only the tool message sent for a scripted tool call, to a mocked transport."""
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -538,6 +554,7 @@ async def test_cohere_notes_capitalized_type_tool_document(allow_model_requests:
 
 @pytest.mark.skipif(not xai_available(), reason='xai-sdk not installed')
 async def test_xai_uploads_capitalized_type_document(allow_model_requests: None):
+    """Not a VCR test: it checks only that a mocked xAI client is sent a file."""
     client = MockXai.create_mock([create_response(content='ok')])
     model = XaiModel('grok-4', provider=XaiProvider(xai_client=client))
 

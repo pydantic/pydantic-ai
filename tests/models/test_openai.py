@@ -2087,19 +2087,6 @@ def test_is_text_like_media_type():
     assert _is_text_like_media_type('application/ld+json;charset=utf-8') is True
     assert _is_text_like_media_type('application/soap+xml;charset=utf-8') is True
     assert _is_text_like_media_type('application/pdf;charset=binary') is False
-    # Media types are case-insensitive (RFC 2045).
-    assert _is_text_like_media_type('TEXT/PLAIN') is True
-    assert _is_text_like_media_type('Application/JSON') is True
-    assert _is_text_like_media_type('APPLICATION/XML') is True
-    assert _is_text_like_media_type('Application/X-YAML') is True
-    assert _is_text_like_media_type('application/TOML') is True
-    assert _is_text_like_media_type('application/ld+JSON') is True
-    assert _is_text_like_media_type('application/soap+XML; charset=UTF-8') is True
-    assert _is_text_like_media_type('APPLICATION/PDF') is False
-    assert _is_text_like_media_type('IMAGE/PNG') is False
-    # `match_case=True` compares as written.
-    assert _is_text_like_media_type('text/plain', match_case=True) is True
-    assert _is_text_like_media_type('TEXT/PLAIN', match_case=True) is False
 
 
 async def test_toml_document_as_binary_content_input(allow_model_requests: None):

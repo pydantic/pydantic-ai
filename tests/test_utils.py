@@ -40,6 +40,7 @@ from pydantic_ai._utils import (
     is_google_files_api_url,
     is_provider_file_url,
     is_str_dict,
+    is_text_like_media_type,
     is_youtube_url,
     json_nesting_exceeds,
     merge_json_schema_defs,
@@ -1688,6 +1689,22 @@ def test_has_yaml_structured_suffix() -> None:
     assert has_yaml_structured_suffix('application/ld+json') is False
     assert has_yaml_structured_suffix('Application/OpenAPI+YAML') is True
     assert has_yaml_structured_suffix('application/openapi+YAML', match_case=True) is False
+
+
+def test_is_text_like_media_type_ignores_case() -> None:
+    """Not a VCR test: it calls `is_text_like_media_type` directly and sends no request."""
+    assert is_text_like_media_type('TEXT/PLAIN') is True
+    assert is_text_like_media_type('Application/JSON') is True
+    assert is_text_like_media_type('APPLICATION/XML') is True
+    assert is_text_like_media_type('Application/X-YAML') is True
+    assert is_text_like_media_type('application/TOML') is True
+    assert is_text_like_media_type('application/ld+JSON') is True
+    assert is_text_like_media_type('application/soap+XML; charset=UTF-8') is True
+    assert is_text_like_media_type('APPLICATION/PDF') is False
+    assert is_text_like_media_type('IMAGE/PNG') is False
+    # `match_case=True` compares as written.
+    assert is_text_like_media_type('text/plain', match_case=True) is True
+    assert is_text_like_media_type('TEXT/PLAIN', match_case=True) is False
 
 
 def test_replace_no_init() -> None:

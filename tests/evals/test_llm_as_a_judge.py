@@ -1418,7 +1418,7 @@ async def test_judge_g_eval_rejects_out_of_range_score(mocker: MockerFixture):
 
 
 async def test_capitalized_json_file_numbers_section_tags_like_lowercase():
-    """Not a VCR test: it checks the outgoing request."""
+    """Not a VCR test: it compares the text a `FunctionModel` judge is sent, which no provider response changes."""
 
     async def prompt_text(media_type: str) -> list[str]:
         model, prompts = _prompt_capture()

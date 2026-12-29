@@ -961,6 +961,8 @@ async def test_capitalized_media_type_document_is_described():
     """`FileUnderstanding` compares the media type as written.
 
     Describing a file is a recorded durable step, so inlining one that was described before needs a replay guard.
+
+    Not a VCR test: it counts describer calls and reads the main model's prompt, both from `FunctionModel`s.
     """
     seen: list[list[ModelMessage]] = []
 

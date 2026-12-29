@@ -531,7 +531,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert 'Flight FL123 is booked.' in rendered
 
     async def test_compaction_handles_capitalized_json_like_lowercase(self):
-        """Not a VCR test: it checks the outgoing request."""
+        """Not a VCR test: it compares the file data a `FunctionModel` is sent, which no provider response changes."""
 
         async def sent_data(media_type: str) -> bytes:
             messages = history()
