@@ -15146,6 +15146,12 @@ async def test_conversation_store_new_message_with_only_some_of_the_approvals():
     assert deleted == []
     assert await waiting_approvals(store, 'thread') == ['del-1', 'del-2']
 
+    events = await _stored_turn(agent, store, create_input(thread_id='thread', resume=_approve('del-1', 'del-2')))
+
+    assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot([])
+    assert sorted(deleted) == ['a.txt', 'b.txt']
+    assert await waiting_approvals(store, 'thread') == []
+
 
 @pytestmark_interrupts
 async def test_conversation_store_edit_after_the_model_reused_the_call_id():

@@ -17410,6 +17410,13 @@ async def test_conversation_store_new_message_with_only_some_of_the_approvals():
     assert deleted == []
     assert await waiting_approvals(store, 'chat') == ['del-1', 'del-2']
 
+    both = _responded(('del-1', 'a.txt'), ('del-2', 'b.txt'))
+    chunks = await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete, both]))
+
+    assert [chunk.error_text for chunk in chunks if isinstance(chunk, ErrorChunk)] == snapshot([])
+    assert sorted(deleted) == ['a.txt', 'b.txt']
+    assert await waiting_approvals(store, 'chat') == []
+
 
 async def test_conversation_store_edit_of_the_message_that_asked_for_the_approval():
     """An edit replaces the turn that waits for the approval, so it isn't adding to the conversation."""
