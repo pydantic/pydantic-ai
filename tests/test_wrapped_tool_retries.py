@@ -73,6 +73,7 @@ class Case:
     id: str
     wrap: Callable[[FunctionToolset[object]], AbstractToolset[object] | AbstractCapability[object]]
     exposed: str
+    marks: tuple[pytest.MarkDecorator, ...] = ()
 
 
 CASES = [
@@ -88,7 +89,12 @@ CASES = [
         'fail',
     ),
     # The rename inverts the map, so the last entry names the tool.
-    Case('two_names_for_one_tool', lambda ts: ts.renamed({'x': 'fail', 'y': 'fail'}), 'y'),
+    Case(
+        'two_names_for_one_tool',
+        lambda ts: ts.renamed({'x': 'fail', 'y': 'fail'}),
+        'y',
+        marks=(pytest.mark.filterwarnings('ignore:`RenamedToolset` uses one new name per tool:UserWarning'),),
+    ),
     Case('renamed_then_prefixed', lambda ts: ts.renamed({'x': 'fail'}).prefixed('demo'), 'demo_x'),
     Case('prefixed_then_renamed', lambda ts: ts.prefixed('demo').renamed({'x': 'demo_fail'}), 'x'),
     Case('filtered_inside_prefix', lambda ts: ts.filtered(lambda ctx, td: True).prefixed('demo'), 'demo_fail'),
@@ -106,9 +112,8 @@ CASES = [
 ]
 
 
-@pytest.mark.parametrize('case', [pytest.param(c, id=c.id) for c in CASES])
+@pytest.mark.parametrize('case', [pytest.param(c, id=c.id, marks=c.marks) for c in CASES])
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-@pytest.mark.filterwarnings('ignore:`RenamedToolset` uses one new name per tool:UserWarning')
 async def test_prepare_sees_retry_under_wrapper(case: Case):
     """A `prepare` that hides its tool after a failure sees the failure under any name-changing wrapper.
 

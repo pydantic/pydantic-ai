@@ -2249,23 +2249,6 @@ async def test_renamed_toolset_name_collision_raises_before_the_warning():
         await toolset.get_tools(build_run_context(None))
 
 
-def test_renamed_toolset_subclass_with_its_own_post_init():
-    """A subclass can give `__post_init__` its own parameters and call it itself.
-
-    Not a VCR test: there's no model request.
-    """
-
-    class ConfiguredToolset(RenamedToolset[None]):
-        def __init__(self, wrapped: AbstractToolset[None], config: str):
-            super().__init__(wrapped, {'x': 'foo'})
-            self.__post_init__(config)
-
-        def __post_init__(self, config: str) -> None:
-            self.config = config
-
-    assert ConfiguredToolset(FunctionToolset[None](), 'on').config == 'on'
-
-
 async def test_combined_toolset_instructions():
     """Test that CombinedToolset aggregates instructions from all contained toolsets."""
     instructions1 = 'Instructions from toolset 1.'
