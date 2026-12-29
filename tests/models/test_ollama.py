@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 from typing import Any
 
+import httpx2
 import pytest
 from pydantic import BaseModel
 
@@ -20,6 +21,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai.output import NativeOutput, PromptedOutput
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 
 from .._inline_snapshot import snapshot
@@ -31,6 +33,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.ollama import OllamaModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.ollama import OllamaProvider
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
     from .mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
 
@@ -100,6 +103,40 @@ def test_local_ollama_cloud_suffix_disables_json_schema_output(model_name: str, 
     assert model.profile.get('supports_json_object_output', False) is True
 
 
+def test_local_ollama_cloud_model_from_provider_without_profile(ollama_api_key: str) -> None:
+    """A custom provider may have no profile for a model, and a Cloud name must still construct.
+
+    Not a VCR test because the profile is resolved before any request is sent.
+    """
+
+    class NoProfileProvider(OllamaProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return None
+
+    provider = NoProfileProvider(base_url=OLLAMA_LOCAL_BASE_URL, api_key=ollama_api_key)
+    model = OllamaModel('glm-5.3:cloud', provider=provider)
+
+    assert model.profile.get('supports_json_schema_output', False) is False
+
+
+def test_local_ollama_cloud_model_keeps_provider_profile_settings(ollama_api_key: str) -> None:
+    """Cloud detection turns off one flag and keeps what the provider was configured with.
+
+    Not a VCR test because the profile is resolved before any request is sent.
+    """
+    provider = OpenAICompatibleProvider(
+        'my-gateway',
+        base_url=OLLAMA_LOCAL_BASE_URL,
+        api_key=ollama_api_key,
+        profile=ModelProfile(supports_json_object_output=False),
+    )
+    model = OllamaModel('glm-5.3:cloud', provider=provider)
+
+    assert model.profile.get('supports_json_schema_output', False) is False
+    assert model.profile.get('supports_json_object_output', True) is False
+
+
 def test_ollama_explicit_profile_overrides_cloud_detection(ollama_api_key: str) -> None:
     """Passing an explicit `profile` must win: an advanced user who knows their Cloud
     path actually enforces schemas can opt back in."""
@@ -127,12 +164,16 @@ async def test_ollama_cloud_native_output_raises(allow_model_requests: None, oll
 async def test_ollama_local_cloud_suffix_native_output_raises(
     model_name: str, allow_model_requests: None, ollama_api_key: str
 ) -> None:
-    provider = OllamaProvider(base_url=OLLAMA_LOCAL_BASE_URL, api_key=ollama_api_key)
-    model = OllamaModel(model_name, provider=provider)
-    agent = Agent(model, output_type=NativeOutput(CityLocation))
+    def fail_on_request(request: httpx2.Request) -> httpx2.Response:
+        pytest.fail(f'Unexpected request to {request.url}')  # pragma: no cover
 
-    with pytest.raises(UserError, match='Native structured output is not supported'):
-        await agent.run('What is the capital of France?')
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(fail_on_request)) as http_client:
+        provider = OllamaProvider(base_url=OLLAMA_LOCAL_BASE_URL, api_key=ollama_api_key, http_client=http_client)
+        model = OllamaModel(model_name, provider=provider)
+        agent = Agent(model, output_type=NativeOutput(CityLocation))
+
+        with pytest.raises(UserError, match='Native structured output is not supported'):
+            await agent.run('What is the capital of France?')
 
 
 def test_ollama_provider_name_routes_through_ollama_model(monkeypatch: pytest.MonkeyPatch) -> None:

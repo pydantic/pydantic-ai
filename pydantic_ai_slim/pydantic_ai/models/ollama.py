@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
 
-from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
+from ..profiles import ModelProfile, ModelProfileSpec
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings
 
@@ -57,7 +57,8 @@ class OllamaModel(OpenAIChatModel):
     [ollama/ollama#12362](https://github.com/ollama/ollama/issues/12362)). When
     this model detects a Cloud path — either a `base_url` on `ollama.com` or a
     model name ending in `-cloud` or `:cloud` — it disables
-    `supports_json_schema_output` on the resolved profile. With that flag off,
+    `supports_json_schema_output` on the resolved profile, unless you pass your
+    own `profile`. With that flag off,
     [`NativeOutput`][pydantic_ai.output.NativeOutput] raises a clear
     [`UserError`][pydantic_ai.exceptions.UserError] so users pick a mode that
     actually works on Cloud ([`ToolOutput`][pydantic_ai.output.ToolOutput] —
@@ -88,8 +89,6 @@ class OllamaModel(OpenAIChatModel):
             provider = infer_provider(provider)
 
         if profile is None and _routes_to_ollama_cloud(provider, model_name):
-            base_profile = provider.model_profile(model_name)
-            assert base_profile is not None  # OllamaProvider always returns a profile
-            profile = merge_profile(base_profile, ModelProfile(supports_json_schema_output=False))
+            profile = ModelProfile(supports_json_schema_output=False)
 
         super().__init__(model_name, provider=provider, profile=profile, settings=settings)
