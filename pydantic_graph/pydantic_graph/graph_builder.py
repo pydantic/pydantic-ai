@@ -2648,7 +2648,7 @@ class MermaidGraph:
 
 def _escape_label_newlines(label: str) -> str:
     """Write newlines in a label as Mermaid line breaks, so they don't split the statement."""
-    return label.replace('\r\n', '<br/>').replace('\n', '<br/>')
+    return re.sub(r'\r\n?|\n', '<br/>', label)
 
 
 def _mermaid_node_lines(node: MermaidNode) -> list[str]:
