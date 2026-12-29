@@ -422,12 +422,6 @@ _BATCH_UNSUPPORTED_CLIENTS = (
 # on Google Cloud (Google managed, Vertex AI's `AsyncAnthropicVertex`) set their own:
 # https://platform.claude.com/docs/en/about-claude/model-deprecations#overview
 _OWN_DEPRECATION_SCHEDULE_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle, AsyncAnthropicVertex)
-_BEDROCK_SENDS_CLIENT_BETAS = hasattr(inspect.getmodule(AsyncAnthropicBedrock), '_prepare_betas')
-"""Whether `AsyncAnthropicBedrock` moves the betas in its `default_headers` into the request body.
-
-`anthropic` 2.23.0 started to, in the `_prepare_betas` function it added beside the client:
-https://github.com/anthropics/anthropic-sdk-python/blob/main/CHANGELOG.md
-"""
 _SAMPLING_REJECTED_API_VERSION = '2026-10-21'
 """The first Messages API version that rejects `temperature`, `top_p` and `top_k` on every model:
 https://platform.claude.com/docs/en/api/migration-2026-10-21"""
@@ -2546,7 +2540,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         request's own betas there, so a beta in that client's headers never applies and isn't added. From 2.23 it
         moves the client's too, but only while no request header replaces them.
         """
-        if isinstance(self.client, AsyncAnthropicBedrock) and not _BEDROCK_SENDS_CLIENT_BETAS:
+        # `anthropic` 2.23.0 started moving these into the body, in the `_prepare_betas` function it added beside the
+        # client: https://github.com/anthropics/anthropic-sdk-python/blob/main/CHANGELOG.md
+        if isinstance(self.client, AsyncAnthropicBedrock) and not hasattr(
+            inspect.getmodule(AsyncAnthropicBedrock), '_prepare_betas'
+        ):
             return set()
         beta_header = ''
         for name, value in self.client.default_headers.items():

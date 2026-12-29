@@ -7,6 +7,7 @@ which no response bears on.
 
 from __future__ import annotations as _annotations
 
+import inspect
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -125,6 +126,15 @@ def _bedrock_sends_client_betas() -> bool:
     return tuple(int(part) for part in anthropic_version.split('.')[:2]) >= (2, 23)
 
 
+def _simulate_newer_bedrock(mocker: MockerFixture) -> None:
+    """Give the installed SDK's Bedrock client module the `_prepare_betas` function that `anthropic` 2.23 added.
+
+    The locked and lowest `anthropic` versions are both older. A newer SDK keeps its own function.
+    """
+    module = inspect.getmodule(AsyncAnthropicBedrock)
+    mocker.patch.object(module, '_prepare_betas', getattr(module, '_prepare_betas', None), create=True)
+
+
 @pytest.mark.parametrize(
     'settings,older_sdk_body,newer_sdk_body',
     [
@@ -157,11 +167,8 @@ async def test_bedrock_client_default_beta_follows_the_sdk(
 
 
 async def test_bedrock_client_default_beta_is_merged_with_ours(allow_model_requests: None, mocker: MockerFixture):
-    """With an SDK that sends the client's betas, ours carry them, as the request header replaces the client's.
-
-    The SDK check is patched because the locked and lowest `anthropic` versions are both older than 2.23.
-    """
-    mocker.patch('pydantic_ai.models.anthropic._BEDROCK_SENDS_CLIENT_BETAS', True)
+    """With an SDK that sends the client's betas, ours carry them, as the request header replaces the client's."""
+    _simulate_newer_bedrock(mocker)
     sent = SentBetas()
     client = AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')
 
@@ -179,8 +186,8 @@ async def test_bedrock_client_default_beta_is_merged_with_ours(allow_model_reque
 async def test_beta_both_the_client_and_we_name_is_sent_once(
     allow_model_requests: None, mocker: MockerFixture, client: Callable[[], AsyncAnthropicClient]
 ):
-    """The SDK check is patched so that Bedrock merges on an `anthropic` older than 2.23 too."""
-    mocker.patch('pydantic_ai.models.anthropic._BEDROCK_SENDS_CLIENT_BETAS', True)
+    """A newer SDK is simulated so that Bedrock merges on an `anthropic` older than 2.23 too."""
+    _simulate_newer_bedrock(mocker)
     sent = SentBetas()
 
     await Agent(sent.model(client(), {'anthropic-beta': 'b-both, b-both'})).run(
