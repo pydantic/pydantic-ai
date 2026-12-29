@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -174,6 +176,41 @@ async def test_per_run_client_callable_closes_its_client_and_refuses_contextless
         capability.backend(result.workspace.ref)
     with pytest.raises(UserError, match='per-run `client` callable'):
         await capability.destroy(result.workspace.ref)
+
+    # Returning `None` or a non-`SandboxGroupClient` fails closed with `UserError`.
+    bad_capability = AzureContainerAppsSandbox[None](client=lambda _ctx: None)  # pyright: ignore[reportArgumentType]
+    bad_agent = Agent(
+        TestModel(call_tools=['_touch']),
+        deps_type=type(None),
+        tools=[_touch],
+        capabilities=[bad_capability],
+    )
+    with pytest.raises(UserError, match="must return an async `SandboxGroupClient`, got 'NoneType'"):
+        await bad_agent.run('go')
+
+
+async def test_per_run_client_callable_isolates_concurrent_tenants(tmp_path: Path) -> None:
+    tenants = {name: FakeAzure(root=(tmp_path / name).resolve()) for name in ('tenant-a', 'tenant-b', 'tenant-c')}
+    for fake in tenants.values():
+        fake.root.mkdir()
+
+    async def write_and_read(ctx: RunContext[str]) -> str:
+        await ctx.workspace.write_bytes('whoami', ctx.deps.encode())
+        return (await ctx.workspace.read_bytes('whoami')).decode()
+
+    agent = Agent(
+        TestModel(call_tools=['write_and_read']),
+        deps_type=str,
+        tools=[write_and_read],
+        capabilities=[AzureContainerAppsSandbox[str](client=lambda ctx: tenants[ctx.deps].group())],
+    )
+    results = await asyncio.gather(*(agent.run('go', deps=name) for name in tenants))
+    for name, result in zip(tenants, results, strict=True):
+        fake = tenants[name]
+        assert result.workspace.ref is not None
+        assert list(fake.sandboxes) == [result.workspace.ref.id]
+        assert (fake.root / 'whoami').read_bytes() == name.encode()
+        assert [group.close_calls for group in fake.groups] == [1]
 
 
 async def test_the_run_leaves_a_backend_passed_as_workspace_open(fake_azure: FakeAzure) -> None:

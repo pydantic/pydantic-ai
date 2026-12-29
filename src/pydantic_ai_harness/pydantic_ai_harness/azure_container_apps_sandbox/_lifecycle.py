@@ -17,6 +17,7 @@ import anyio
 import anyio.lowlevel
 
 from pydantic_ai.durable_exec._workspace import workspace_create_token
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceError,
@@ -50,6 +51,8 @@ except ImportError as _import_error:
     raise ImportError(
         'Install `pydantic-ai-harness[azure-container-apps]` (Python 3.13 or later) to use AzureContainerAppsSandbox.'
     ) from _import_error
+
+_SANDBOX_GROUP_CLIENT_TYPE = SandboxGroupClient
 
 logger = logging.getLogger(__name__)
 
@@ -438,11 +441,16 @@ class SandboxSession:
         group = self.client
         if group is None:
             if self._owned is None:
-                self._owned = (
-                    _OwnedClient(self.client_factory())
-                    if self.client_factory is not None
-                    else await _OwnedClient.open()
-                )
+                if self.client_factory is not None:
+                    resolved = self.client_factory()
+                    if not isinstance(resolved, _SANDBOX_GROUP_CLIENT_TYPE):
+                        raise UserError(
+                            'The `client` callable on `AzureContainerAppsSandbox` must return an async '
+                            f'`SandboxGroupClient`, got {type(resolved).__name__!r}.'
+                        )
+                    self._owned = _OwnedClient(resolved)
+                else:
+                    self._owned = await _OwnedClient.open()
             group = self._owned.client
         if (ref := self.ref) is None:
             ref = await run_to_completion(lambda: self._create(group))

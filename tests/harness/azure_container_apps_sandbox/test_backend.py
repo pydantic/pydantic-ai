@@ -45,6 +45,13 @@ def _ref(sandbox_id: str) -> WorkspaceRef:
     return WorkspaceRef(provider='azure-container-apps', id=sandbox_id)
 
 
+async def _assert_process_terminated(pid: int) -> None:
+    """Assert `pid` has exited, tolerating a brief zombie state before PID 1 reaps it."""
+    result = await anyio.run_process(['ps', '-o', 'stat=', '-p', str(pid)], check=False)
+    stat = result.stdout.decode(errors='replace').strip()
+    assert result.returncode != 0 or not stat or stat.startswith('Z'), f'process {pid} still alive (stat={stat!r})'
+
+
 # Minimal in-memory transport double for testing the real `SandboxGroupClient` pipeline.
 class _StubCredential:  # pragma: lax no cover
     async def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
@@ -716,8 +723,7 @@ class TestCommands:
             pytest.raises(WorkspaceError, match='without recording an exit status'),
         ):
             await backend.run(f'echo $$ > {survivor_pid}; kill -9 $PPID; exec sleep 30', shell=True)
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(survivor_pid.read_text().strip()), 0)
+        await _assert_process_terminated(int(survivor_pid.read_text().strip()))
 
         # If a launch times out before completing, stop keeps `$D/stop` so a late launch is fenced and never runs.
         sandbox = await backend.get_sandbox()
@@ -776,8 +782,7 @@ class TestCommands:
                 shell=True,
                 timeout=1,
             )
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(pid_file.read_text().strip()), 0)
+        await _assert_process_terminated(int(pid_file.read_text().strip()))
 
         # Undecodable base64 tail reads as empty rather than crashing.
         sandbox = await backend.get_sandbox()
