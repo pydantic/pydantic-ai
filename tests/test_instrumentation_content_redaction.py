@@ -1409,13 +1409,16 @@ async def test_url_derived_mcp_id_in_a_load_record_is_never_recorded(include_con
 async def test_url_derived_mcp_ids_are_masked_when_a_hook_rebuilds_the_parameters(
     hook: str, include_content: bool
 ) -> None:
-    """Parameters a hook builds itself don't say which ids are URL-derived; the run still does."""
+    """Parameters a hook builds itself don't say which ids are URL-derived or from content; the run still does."""
     server = FastMCP('test', instructions='server guidance')
 
     async def rebuild(_: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
         parameters = request_context.model_request_parameters
         request_context.model_request_parameters = ModelRequestParameters(
-            function_tools=parameters.function_tools, instruction_parts=parameters.instruction_parts
+            function_tools=parameters.function_tools,
+            instruction_parts=parameters.instruction_parts,
+            deferred_capability_ids=parameters.deferred_capability_ids,
+            deferred_capabilities=parameters.deferred_capabilities,
         )
         return request_context
 
@@ -1434,7 +1437,10 @@ async def test_url_derived_mcp_ids_are_masked_when_a_hook_rebuilds_the_parameter
         if hook == 'before_model_request'
         else Hooks[object](prepare_model_request=rebuild)
     )
-    agent = Agent(FunctionModel(respond), capabilities=[capability, hooks, Instrumentation(settings=settings)])
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[capability, DeferredContentIdCapability(), hooks, Instrumentation(settings=settings)],
+    )
     await agent.run('go', message_history=history)
 
     recorded = [dict(span.attributes or {}) for span in exporter.get_finished_spans()]
@@ -1448,6 +1454,30 @@ async def test_url_derived_mcp_ids_are_masked_when_a_hook_rebuilds_the_parameter
                     del part['content']
                 attributes['model_request_parameters'] = json.dumps(parameters)
     assert 'sentinel-host.example' not in str(recorded)
+    assert (SECRETS['content_id'] in str(recorded)) == include_content
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_content_ids_are_masked_when_a_model_rebuilds_the_parameters(include_content: bool) -> None:
+    """Parameters a model's customization builds itself don't say which ids come from content; the request still does."""
+
+    class RebuildsParameters(TestModel):
+        def customize_request_parameters(
+            self, model_request_parameters: ModelRequestParameters
+        ) -> ModelRequestParameters:
+            return ModelRequestParameters(
+                deferred_capability_ids=model_request_parameters.deferred_capability_ids,
+                deferred_capabilities=model_request_parameters.deferred_capabilities,
+            )
+
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(
+        RebuildsParameters(call_tools=[]),
+        capabilities=[DeferredContentIdCapability(), Instrumentation(settings=settings)],
+    )
+    await agent.run('go')
+
+    check(exporter, include_content, {'content_id'})
 
 
 @pytest.mark.parametrize('include_content', [True, False])
