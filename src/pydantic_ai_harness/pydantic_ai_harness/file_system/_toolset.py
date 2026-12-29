@@ -593,8 +593,8 @@ def _sort_key(path: str) -> list[str]:
     return path.split('/')
 
 
-def _model_safe_filename(filename: str | bytes, root: str, *, paths: WorkspacePaths = posixpath) -> str:
-    """Return the path relative to the workspace root.
+def _model_safe_filename(filename: str | bytes, root: str, *, start: str, paths: WorkspacePaths = posixpath) -> str:
+    """Return the path relative to `start`: the working directory for the model, the root for an event.
 
     Paths not inside the root become `_OUTSIDE_WORKSPACE`; values that are
     not paths at all become `_NOT_A_PATH`.
@@ -607,21 +607,21 @@ def _model_safe_filename(filename: str | bytes, root: str, *, paths: WorkspacePa
         return raw
     path = paths.normpath(raw)
     if _contains(paths, root, path):
-        return _relative(paths, path, root)
+        return _relative(paths, path, start)
     return _OUTSIDE_WORKSPACE
 
 
-def _sanitize_recoverable_error(error: BaseException, root: str, *, paths: WorkspacePaths = posixpath) -> str:
+def _sanitize_recoverable_error(error: BaseException, root: str, *, cwd: str, paths: WorkspacePaths = posixpath) -> str:
     """Render a recoverable error without exposing absolute paths outside the root.
 
     Errors without an OS-supplied `filename` keep their original message.
     OS errors keep `errno` and `strerror`, with the path rewritten relative
-    to `root` (see `_model_safe_filename` for the fallback placeholders).
+    to `cwd`, as the model's own paths are (see `_model_safe_filename` for the fallback placeholders).
     """
     if not isinstance(error, OSError) or error.filename is None:
         return str(error)
 
-    filename = _model_safe_filename(error.filename, root, paths=paths)
+    filename = _model_safe_filename(error.filename, root, start=cwd, paths=paths)
     return f'[Errno {error.errno}] {error.strerror}: {filename!r}'
 
 
@@ -640,7 +640,9 @@ def _recoverable(
         except WorkspaceError as exc:
             raise_tool_failure(exc)
         except _RECOVERABLE_ERRORS as exc:
-            raise ModelRetry(_sanitize_recoverable_error(exc, scope.bounds.root, paths=scope.paths)) from exc
+            raise ModelRetry(
+                _sanitize_recoverable_error(exc, scope.bounds.root, cwd=scope.bounds.cwd, paths=scope.paths)
+            ) from exc
         except OSError as exc:
             reason = _recoverable_reason(exc)
             if reason is None:
@@ -957,7 +959,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         location instead of assuming the event came from its own root.
         """
         return _EventLocation(
-            path=_model_safe_filename(resolved, scope.bounds.root, paths=scope.paths), root_dir=scope.bounds.root
+            path=_model_safe_filename(resolved, scope.bounds.root, start=scope.bounds.root, paths=scope.paths),
+            root_dir=scope.bounds.root,
         )
 
     async def _safe_resolve(self, scope: _Scope, path: str, *, write: bool = False, check_allowed: bool = True) -> str:
@@ -1345,7 +1348,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             try:
                 parent_entry = await scope.workspace.stat(parent)
             except FileNotFoundError as exc:
-                parent_rel = scope.relative(parent, scope.bounds.root)
+                parent_rel = scope.relative(parent, scope.bounds.cwd)
                 raise FileNotFoundError(
                     f"Parent directory '{parent_rel}' does not exist. Create the parent directory first."
                 ) from exc
@@ -2702,7 +2705,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 parts.append(f'hash: {bytes_hash(raw)}')
 
         if (target := await self._symlink_target(scope, resolved)) is not None:
-            parts.append(f'symlink_target: {_model_safe_filename(target, scope.bounds.root, paths=scope.paths)}')
+            shown = _model_safe_filename(target, scope.bounds.root, start=scope.bounds.cwd, paths=scope.paths)
+            parts.append(f'symlink_target: {shown}')
 
         return '\n'.join(parts)
 

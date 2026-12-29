@@ -1346,6 +1346,22 @@ class TestWriteFile:
         with pytest.raises(ModelRetry, match="Parent directory 'deep/nested' does not exist"):
             await toolset.write_file('deep/nested/file.txt', 'deep\n', workspace=ws)
 
+    @pytest.mark.parametrize('root_dir', ['/', '..'])
+    async def test_write_missing_parent_outside_the_working_directory_names_a_path_that_reaches_it(
+        self, tmp_path: Path, root_dir: str
+    ) -> None:
+        (tmp_path / 'project').mkdir()
+        ws = LocalWorkspaceBackend(tmp_path / 'project')
+        toolset = FileSystem[None](root_dir=root_dir).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        target = str(tmp_path / 'new' / 'file.txt')
+        with pytest.raises(ModelRetry) as error:
+            await toolset.write_file(target, 'x\n', workspace=ws)
+        assert str(error.value) == "Parent directory '../new' does not exist. Create the parent directory first."
+        await toolset.create_directory('../new', workspace=ws)
+        await toolset.write_file(target, 'x\n', workspace=ws)
+        assert (tmp_path / 'new' / 'file.txt').read_text() == 'x\n'
+
     async def test_write_overwrite(
         self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
     ) -> None:
@@ -2588,6 +2604,19 @@ class TestFileInfo:
         assert 'symlink_target: hello.txt' in result
         _assert_no_host_root(result, fs_root)
 
+    @pytest.mark.parametrize('root_dir', ['/', '..'])
+    async def test_info_symlink_outside_the_working_directory_names_a_path_that_reaches_it(
+        self, tmp_path: Path, root_dir: str
+    ) -> None:
+        (tmp_path / 'project').mkdir()
+        (tmp_path / 'shared.txt').write_text('shared\n')
+        (tmp_path / 'project' / 'link.txt').symlink_to(tmp_path / 'shared.txt')
+        ws = LocalWorkspaceBackend(tmp_path / 'project')
+        toolset = FileSystem[None](root_dir=root_dir).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        assert 'symlink_target: ../shared.txt' in (await toolset.file_info('link.txt', workspace=ws)).splitlines()
+        assert 'shared' in await toolset.read_file('../shared.txt', workspace=ws)
+
     async def test_info_symlink_through_a_wrapped_workspace(
         self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
     ) -> None:
@@ -3073,32 +3102,45 @@ class TestModelSafeRecoverableErrors:
             await toolset.write_file('hello.txt/nested', 'x', workspace=ws)
         _assert_no_host_root(str(exc_info.value), fs_root)
 
+    @pytest.mark.parametrize('root_dir', ['/', '..'])
+    async def test_path_outside_the_working_directory_is_named_from_it(self, tmp_path: Path, root_dir: str) -> None:
+        (tmp_path / 'project').mkdir()
+        locked = tmp_path / 'locked.txt'
+        locked.write_text('x\n')
+        denied = PermissionError(errno.EACCES, 'Permission denied', str(locked))
+        ws = FailingWorkspace(tmp_path / 'project', {'read_bytes': denied}, where='locked.txt')
+        toolset = FileSystem[None](root_dir=root_dir).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        with pytest.raises(ModelRetry) as error:
+            await toolset.read_file(str(locked), workspace=ws)
+        assert str(error.value) == f"[Errno {errno.EACCES}] Permission denied: '../locked.txt'"
+
     def test_outside_root_path_is_redacted(self, fs_root: Path) -> None:
         real_root = str(fs_root)
         outside = fs_root.parent / 'private' / 'secret.txt'
         error = FileNotFoundError(errno.ENOENT, 'No such file or directory', str(outside))
-        message = _sanitize_recoverable_error(error, real_root)
+        message = _sanitize_recoverable_error(error, real_root, cwd=real_root)
         assert str(outside) not in message
         assert _OUTSIDE_WORKSPACE in message
 
     def test_relative_filename_is_preserved(self, fs_root: Path) -> None:
         real_root = str(fs_root)
         error = PermissionError(errno.EACCES, 'Permission denied', 'hello.txt')
-        message = _sanitize_recoverable_error(error, real_root)
+        message = _sanitize_recoverable_error(error, real_root, cwd=real_root)
         assert message == f"[Errno {errno.EACCES}] Permission denied: 'hello.txt'"
 
     def test_non_path_filename_is_labeled(self, fs_root: Path) -> None:
         real_root = str(fs_root)
         error = OSError(errno.ENOENT, 'No such file or directory')
         error.filename = object()
-        message = _sanitize_recoverable_error(error, real_root)
+        message = _sanitize_recoverable_error(error, real_root, cwd=real_root)
         assert _NOT_A_PATH in message
 
     def test_dot_segments_are_normalized(self, fs_root: Path) -> None:
         # Containment is textual, so a path spelled with `..` is normalized before it is compared.
         spelled = f'{fs_root}/subdir/../hello.txt'
         error = FileNotFoundError(errno.ENOENT, 'No such file or directory', spelled)
-        message = _sanitize_recoverable_error(error, str(fs_root))
+        message = _sanitize_recoverable_error(error, str(fs_root), cwd=str(fs_root))
         assert str(fs_root) not in message
         assert "'hello.txt'" in message
 

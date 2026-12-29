@@ -387,8 +387,9 @@ calls to other tools. Raise `max_retries` for long runs, or use [Coder](coder.md
 reports a tool's last error to the model once its retries run out.
 
 When an OS error supplies a filename, `FileSystem` reports it relative to
-`root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
-applies the same rule to absolute symlink targets.
+the working directory, so the model can pass it back to a tool; paths outside
+`root_dir` become `<outside-workspace>`. `file_info` applies the same rule to
+absolute symlink targets.
 
 ## Security model
 
