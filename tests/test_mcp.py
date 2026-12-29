@@ -1644,7 +1644,8 @@ class TestMCPToolsetIntegration:
 
     @pytest.mark.subprocess(reason='a real stdio peer that exits during a call')
     @pytest.mark.parametrize('stand_in', [False, True])
-    async def test_crashed_stdio_server(self, stand_in: bool, monkeypatch: pytest.MonkeyPatch):
+    @pytest.mark.parametrize('from_config', [False, True])
+    async def test_crashed_stdio_server(self, from_config: bool, stand_in: bool, monkeypatch: pytest.MonkeyPatch):
         """Restarted at the next call where the SDK says the connection closed (`mcp` 2.4+, or stood in for)."""
         if stand_in:
             monkeypatch.setattr(mcp_module, '_CONNECTION_CLOSED_ERRORS', McpError)
@@ -1657,7 +1658,10 @@ class TestMCPToolsetIntegration:
             "mcp.tool(name='crash')(lambda: os._exit(1))\n"
             "mcp.run(show_banner=False, log_level='CRITICAL')\n"
         )
-        toolset = MCPToolset(StdioTransport(command=sys.executable, args=['-c', script]))
+        config = {'mcpServers': {'crashing': {'command': sys.executable, 'args': ['-c', script]}}}
+        toolset = MCPToolset(
+            MCPConfigTransport(config) if from_config else StdioTransport(command=sys.executable, args=['-c', script])
+        )
         try:
             async with toolset:
                 first = await toolset.direct_call_tool('pid', {})

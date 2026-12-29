@@ -1626,8 +1626,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             return True
         # Over Streamable HTTP, a response stream that's cut short raises this too, on a session that lives on.
         return isinstance(error, _CONNECTION_CLOSED_ERRORS) and isinstance(
-            self.client.transport, (StdioTransport, SSETransport)
+            self._server_transport(), (StdioTransport, SSETransport)
         )
+
+    def _server_transport(self) -> ClientTransport:
+        """The client's transport, or the one inside it for a config naming a single server."""
+        transport = self.client.transport
+        if isinstance(transport, MCPConfigTransport) and len(transport.config.mcpServers) == 1:
+            return transport.transport
+        return transport
 
     @property
     def _initialized(self) -> bool:
@@ -1683,9 +1690,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         Only a kept-alive stdio session keeps its connection, and returns a run.
         """
-        transport = self.client.transport
-        if isinstance(transport, MCPConfigTransport) and len(transport.config.mcpServers) == 1:
-            transport = transport.transport
+        transport = self._server_transport()
         # A kept-alive stdio transport starts a connection task that outlives this run, and
         # `asyncio.create_task` snapshots the current context into it: the run's
         # `RunContext` would pin the agent, toolset and transport until the server stops,
