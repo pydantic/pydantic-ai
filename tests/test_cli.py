@@ -1596,6 +1596,20 @@ def test_clai_web_markup_host_prints_literally(
     assert f';{link}\x1b\\' in capfd.readouterr().out
 
 
+def test_clai_web_ipv6_url(mocker: MockerFixture, capfd: CaptureFixture[str], env: TestEnv):
+    # The server binds the bare address, but both the printed URL and the terminal link need brackets.
+    run = mocker.patch('uvicorn.run')
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert cli(['web', '-m', 'test', '--host', '::1']) == 0
+    assert run.call_args.kwargs['host'] == '::1'
+    assert 'Open your browser at: http://[::1]:7932' in capfd.readouterr().out
+
+    env.set('FORCE_COLOR', '1')
+    assert cli(['web', '-m', 'test', '--host', '::1']) == 0
+    assert ';http://[::1]:7932\x1b\\' in capfd.readouterr().out
+
+
 def test_run_web_command_memory_tool(mocker: MockerFixture, capfd: CaptureFixture[str]):
     """Test run_web_command warns about memory tool requiring agent configuration."""
 

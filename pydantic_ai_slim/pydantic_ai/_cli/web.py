@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from rich.console import Console
 from rich.markup import escape
+from rich.style import Style
+from rich.text import Text
 
 from pydantic_ai import Agent
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
@@ -81,10 +83,12 @@ def run_web_command(
 
     agent_desc = agent_path or 'generic agent'
     console.print(f'\n[green]Starting chat UI for {escape(agent_desc)}...[/green]')
-    url = f'http://{host}:{port}'
-    # `escape()` can't protect a tag's parameter, where a bracket ends the tag early or stops it from being one.
-    link = url.replace('[', '%5B').replace(']', '%5D')
-    console.print(f'Open your browser at: [link={link}]{escape(url)}[/link]')
+    # Escape brackets from the CLI argument, but keep the ones delimiting an IPv6 literal in the URL.
+    authority = '[{}]' if ':' in host and not host.startswith('[') else '{}'
+    url = f'http://{authority.format(host)}:{port}'
+    link_host = host.replace('[', '%5B').replace(']', '%5D')
+    link = f'http://{authority.format(link_host)}:{port}'
+    console.print('Open your browser at:', Text(url, style=Style(link=link)))
     console.print('[dim]Press Ctrl+C to stop the server[/dim]\n')
 
     try:
