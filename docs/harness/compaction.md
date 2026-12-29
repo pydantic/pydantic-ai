@@ -663,9 +663,9 @@ When it compacts, it emits a `compact_messages` span with `compaction.strategy='
 
 ### Settings for the record request
 
-`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. A reply cut off at the output token limit before its `<summary>` closes counts as one without a record, and the error says so.
+`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. A reply cut off before its `<summary>` closes counts as one without a record, and the error says it was cut off.
 
-`tool_choice='none'` turns off function tools, not [output tools](../output.md#tool-output), and like any `tool_choice` change it can cost cache reads. What it does to the request depends on the provider:
+`tool_choice='none'` turns off function tools, not [output tools](../output.md#tool-output): with output tools, the request can then declare only those and send a different `tool_choice`. Like any `tool_choice` change, it can cost cache reads. What it does to the request depends on the provider. The table describes requests without output tools:
 
 | Provider | Function tools | Hosted tools, such as web search |
 |---|---|---|

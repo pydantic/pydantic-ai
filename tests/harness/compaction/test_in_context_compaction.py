@@ -1375,7 +1375,10 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
         assert summarize.calls == 1
 
-        with pytest.raises(UnexpectedModelBehavior, match=r'cut off at the output token limit.*`max_tokens`'):
+        with pytest.raises(
+            UnexpectedModelBehavior,
+            match=r"no compaction record with a `<summary>`.*cut off \(finish reason 'length'\).*`max_tokens`",
+        ):
             await agent.run('next', message_history=history(), compact=True)
 
     @pytest.mark.parametrize(

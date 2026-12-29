@@ -7,6 +7,7 @@ the request is recorded like the run's own, and the cancellation of a suspended 
 from __future__ import annotations
 
 import uuid
+import warnings
 from collections.abc import Generator
 from pathlib import Path
 
@@ -22,6 +23,7 @@ except ImportError:  # pragma: lax no cover
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import CompactionThreshold
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -32,6 +34,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.compaction import InContextCompaction
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -146,6 +149,44 @@ async def test_dbos_records_the_record_request_and_replays_it(dbos: DBOS) -> Non
     fork = await dbos.fork_workflow_async(workflow_id, steps[-1][0] + 1)
     assert _contents(await fork.get_result()) == _contents(compacted)
     assert _record_requests == ['explore']
+
+
+async def test_dbos_warns_once_about_a_credential_header_in_model_settings(dbos: DBOS) -> None:
+    """`model_settings` is recorded with the record request, so a credential header in it warns, as the run's would.
+
+    Not a VCR test: the warning is about what DBOS records, not what a provider is sent.
+    """
+
+    def build(name: str, model_settings: ModelSettings | None) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(_respond, model_name=name),
+            name=name,
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                InContextCompaction[None](model_settings=model_settings),
+                DBOSDurability[None](),
+            ],
+        )
+
+    with_header = build('in_context_header', {'extra_headers': {'Authorization': 'a'}})
+    without = build('in_context_no_settings', None)
+
+    @DBOS.workflow(name='in_context_header_workflow')
+    async def run_with_header() -> str:
+        return (await with_header.run('continue', message_history=_history('explore'))).output
+
+    @DBOS.workflow(name='in_context_no_settings_workflow')
+    async def run_without() -> str:
+        return (await without.run('continue', message_history=_history('explore'))).output
+
+    with pytest.warns(PydanticAIDeprecationWarning) as recorded:
+        assert await run_with_header() == 'done'
+    assert [str(warning.message).split("'")[1] for warning in recorded] == ['Authorization']
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', PydanticAIDeprecationWarning)
+        assert await run_without() == 'done'
 
 
 async def test_dbos_records_the_cancellation_of_a_suspended_record(dbos: DBOS) -> None:

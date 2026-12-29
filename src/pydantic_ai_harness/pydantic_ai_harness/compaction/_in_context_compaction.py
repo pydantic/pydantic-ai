@@ -13,7 +13,11 @@ from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
-from pydantic_ai._request_settings import merge_request_settings, sent_request_settings
+from pydantic_ai._request_settings import (
+    merge_request_settings,
+    sent_request_settings,
+    warn_recorded_credential_headers,
+)
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_attribution import record_usage
 from pydantic_ai._usage_reservations import RequestReservation
@@ -316,8 +320,9 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             model_name = request.conversation_request.model.model_name
             message = f'{model_name!r} returned no compaction record with a `<summary>`.'
             if response.finish_reason == 'length':
-                message = (
-                    f'The compaction record from {model_name!r} was cut off at the output token limit. Raise '
+                # Not only the output token limit: OpenAI Responses reports a reasoning deadline this way too.
+                message += (
+                    " The reply was cut off (finish reason 'length'). If it reached the output token limit, raise "
                     '`max_tokens` in `InContextCompaction(model_settings=...)`.'
                 )
             error = UnexpectedModelBehavior(message)
@@ -402,6 +407,9 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             _with_instruction(_without_record_lookalikes(prefix), instruction, ctx.conversation_id), parameters
         )
         settings = _text_settings(merge_request_settings(conversation.settings, self.model_settings), parameters)
+        if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
+            # The unit records these with the request. Core already warns about the conversation's own settings.
+            warn_recorded_credential_headers(self.model_settings)
         # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
         # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
         limits = request_step_usage_limits(ctx)
