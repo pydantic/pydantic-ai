@@ -734,12 +734,12 @@ TOOL_SCHEMA_VALIDATOR = pydantic_core.SchemaValidator(
 # Supports both ${VAR_NAME} and ${VAR_NAME:-default} syntax
 # Group 1: variable name
 # Group 2: the ':-' separator (to detect if default syntax is used)
-# Group 3: the default value (can be empty). It keeps `{...}` pairs that the reference's own '}' follows, as in
-# `${URL:-http://host/{id}}`, and otherwise ends at the first '}'
+# Group 3: the default value (can be empty), up to its first '}'. `_expand_env_references` extends it over any
+# braces the default holds
 # Group 4: the closing '}', empty when the reference is never closed. Matching an unclosed reference
 # (left unexpanded) consumes it, so a later `${` inside it isn't rescanned to the end of the string;
 # requiring the '}' makes expansion quadratic in the string's length.
-_ENV_VAR_PATTERN = re.compile(r'\$\{([^}:]+)(:-((?:[^{}]|\{[^{}]*\})*(?=\})|[^}]*))?(\}?)')
+_ENV_VAR_PATTERN = re.compile(r'\$\{([^}:]+)(:-([^}]*))?(\}?)')
 
 
 _SHUTDOWN_GRACE_SECONDS = 3
@@ -3148,23 +3148,47 @@ def _resource_content_to_pai(
         assert_never(resource)
 
 
-def _substitute_env_var(match: re.Match[str]) -> str:
-    """The replacement for one `_ENV_VAR_PATTERN` match: an unclosed reference stays as written."""
-    if not match.group(4):
-        return match.group(0)
-    var_name = match.group(1)
-    has_default = match.group(2) is not None
-    default_value = match.group(3) if has_default else None
+def _match_braces(value: str) -> dict[int, int]:
+    """Map the index of each `{` in `value` to the index of the `}` that balances it, if one does."""
+    matching: dict[int, int] = {}
+    opened: list[int] = []
+    for index, char in enumerate(value):
+        if char == '{':
+            opened.append(index)
+        elif char == '}' and opened:
+            matching[opened.pop()] = index
+    return matching
 
-    # Check if variable exists in environment
-    if var_name in os.environ:
-        return os.environ[var_name]
-    elif has_default:
-        # Use default value if the :- syntax was present (even if empty string)
-        return default_value or ''
-    else:
-        # No default value and variable not set - raise error
-        raise ValueError(f'Environment variable ${{{var_name}}} is not defined')
+
+def _expand_env_references(value: str) -> str:
+    """Replace each `${VAR}` and `${VAR:-default}` reference in `value`; an unclosed one stays as written."""
+    matching_braces = _match_braces(value)
+    parts: list[str] = []
+    copied = position = 0
+    while match := _ENV_VAR_PATTERN.search(value, position):
+        name, separator, default, closing = match.groups()
+        position = match.end()
+        if not closing:
+            continue
+        if separator:
+            # A default can hold braces of its own, as in `${URL:-http://host/{id}}`, so the reference ends at
+            # the '}' that balances its '{'. When none does, as in `${VAR:-{}`, it ends at the first '}'.
+            start = match.start(3)
+            end = matching_braces.get(value.rfind('{', match.start(), start))
+            if end is not None:
+                default = value[start:end]
+                position = end + 1
+        if name in os.environ:
+            replacement = os.environ[name]
+        elif separator:
+            # Use the default if the :- syntax was present (even if empty string)
+            replacement = default
+        else:
+            raise ValueError(f'Environment variable ${{{name}}} is not defined')
+        parts += value[copied : match.start()], replacement
+        copied = position
+    parts.append(value[copied:])
+    return ''.join(parts)
 
 
 def _expand_env_vars(value: Any) -> Any:
@@ -3183,11 +3207,7 @@ def _expand_env_vars(value: Any) -> Any:
         ValueError: If an environment variable is not defined and no default value is provided.
     """
     if isinstance(value, str):
-        # Find all environment variable references in the string
-        # Supports both ${VAR_NAME} and ${VAR_NAME:-default} syntax
-        value = _ENV_VAR_PATTERN.sub(_substitute_env_var, value)
-
-        return value
+        return _expand_env_references(value)
     elif isinstance(value, dict):
         return {k: _expand_env_vars(v) for k, v in value.items()}  # type: ignore[misc]
     elif isinstance(value, list):
