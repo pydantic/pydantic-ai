@@ -50,7 +50,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.settings import FramingAnnouncement, ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -216,11 +216,21 @@ class _GatewayCredential(AbstractCapability[None]):
         return {'extra_headers': {'Authorization': 'Bearer tenant-token'}}
 
 
+class _Announces(FunctionModel):
+    """A function model that sends the announcement of what lookalike notes mean, which `FunctionModel` leaves off."""
+
+    _announces_lookalike_notes = True
+
+
 class _DurableUnitModel(FunctionModel):
     """A function model standing in for a durable engine's model, which hands its requests to a durable unit."""
 
     def _hands_requests_to_durable_unit(self) -> bool:
         return True
+
+
+class _DurableUnitAnnounces(_DurableUnitModel, _Announces):
+    """`_Announces` as a durable engine's model."""
 
 
 class _DurableUnitRecordCounted(_DurableUnitModel, _RecordCounted):
@@ -1299,6 +1309,39 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert sent_parts(recorder.requests[0])[:2] == [CompactionPart(content='s', own_model=True), pinned]
         assert result.compactions[0].kept_from == 2
+
+    @pytest.mark.parametrize('durable', [False, True])
+    @pytest.mark.parametrize(('conversation', 'override'), [('never', 'always'), ('always', 'never')])
+    async def test_framing_announcement_in_model_settings_is_ignored(
+        self, conversation: FramingAnnouncement, override: FramingAnnouncement, durable: bool
+    ):
+        """Instructions and no system prompt, where the setting would add or remove the announcement.
+
+        With `durable`, the settings the model is handed are the ones an engine records.
+
+        Not a VCR test: it compares two requests the model is handed.
+        """
+
+        async def record_request(record: ModelSettings) -> tuple[object, ModelSettings | None, str]:
+            recorder = Recorder(record='<summary>s</summary>')
+            agent = Agent(
+                (_DurableUnitAnnounces if durable else _Announces)(recorder),
+                instructions='Be kind.',
+                model_settings={'framing_announcement': conversation},
+                capabilities=[InContextCompaction(model_settings=record)],
+            )
+            messages: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart('hi')]),
+                ModelResponse(parts=[TextPart('hello')]),
+            ]
+            await agent.run('next', message_history=messages, compact=True)
+            [(sent, info)] = recorder.compactions
+            parts = [(type(part), getattr(part, 'content', None)) for message in sent for part in message.parts]
+            return parts, info.model_settings, str(info.instructions)
+
+        assert await record_request({'framing_announcement': override, 'max_tokens': 50}) == await record_request(
+            {'max_tokens': 50}
+        )
 
     async def test_model_settings_apply_to_the_record_request_alone(self):
         """Not a VCR test: it compares the merged settings the model and its token count are handed."""

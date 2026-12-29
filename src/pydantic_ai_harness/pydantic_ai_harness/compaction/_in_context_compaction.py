@@ -281,7 +281,8 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
 
     They're merged over the conversation's settings, `extra_headers` header by header, so a setting not named here
     stays the conversation's. A `tool_choice` that forces a call is relaxed like the conversation's, and the settings
-    the run's capabilities add with `resolve_model_settings` still come last.
+    the run's capabilities add with `resolve_model_settings` still come last. `framing_announcement` in
+    `model_settings` is ignored.
     """
 
     id: str | None = 'in_context_compaction'
@@ -406,7 +407,11 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         sent = model.prepare_messages(
             _with_instruction(_without_record_lookalikes(prefix), instruction, ctx.conversation_id), parameters
         )
-        settings = _text_settings(merge_request_settings(conversation.settings, self.model_settings), parameters)
+        overrides = None
+        if self.model_settings is not None:
+            overrides = self.model_settings.copy()
+            overrides.pop('framing_announcement', None)
+        settings = _text_settings(merge_request_settings(conversation.settings, overrides), parameters)
         if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
             # The unit records these with the request. Core already warns about the conversation's own settings.
             warn_recorded_credential_headers(self.model_settings)
