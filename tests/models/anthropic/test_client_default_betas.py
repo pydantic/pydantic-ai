@@ -118,24 +118,62 @@ async def test_client_default_beta_is_counted_with_ours(allow_model_requests: No
     assert sent.header_lines == [['b-client,b-setting,token-counting-2024-11-01']]
 
 
+@pytest.mark.parametrize('header_name', SPELLINGS)
 @pytest.mark.parametrize(
-    'settings,body_field',
+    'settings,body_field_with_client_betas,body_field_without_client_betas',
     [
-        pytest.param({'max_tokens': 16}, None, id='no betas of ours'),
-        pytest.param({'max_tokens': 16, 'anthropic_betas': ['b-setting']}, ['b-setting'], id='betas of ours'),
+        pytest.param({'max_tokens': 16}, ['b-client'], None, id='no betas of ours'),
+        pytest.param(
+            {'max_tokens': 16, 'anthropic_betas': ['b-setting']},
+            ['b-client', 'b-setting'],
+            ['b-setting'],
+            id='anthropic_betas',
+        ),
+        pytest.param(
+            {'max_tokens': 16, 'anthropic_context_management': {'edits': [{'type': 'compact_20260112'}]}},
+            ['b-client', 'compact-2026-01-12'],
+            ['compact-2026-01-12'],
+            id='anthropic_context_management',
+        ),
     ],
 )
-async def test_bedrock_client_default_beta_stays_out_of_the_body(
-    allow_model_requests: None, settings: AnthropicModelSettings, body_field: list[str] | None
+async def test_bedrock_client_default_beta_matches_sdk_behavior(
+    allow_model_requests: None,
+    header_name: str,
+    settings: AnthropicModelSettings,
+    body_field_with_client_betas: list[str],
+    body_field_without_client_betas: list[str] | None,
 ):
-    """The legacy Bedrock API reads betas from the body alone, where the SDK moves only per-request ones.
+    """On `anthropic` >= 2.23, Bedrock moves client `default_headers` betas into the body, so ours merge with them.
 
-    Verified live: a beta Bedrock rejects in the body is ignored in a client's `default_headers`. Sending the client's
-    betas in the body would apply betas that never applied on this client.
+    On earlier SDK versions that ignore Bedrock `default_headers` betas, the client's betas stay out of the body.
     """
+    from pydantic_ai.models.anthropic import _bedrock_moves_default_header_betas  # pyright: ignore[reportPrivateUsage]
+
     sent = SentBetas()
     client = AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')
 
-    await Agent(sent.model(client, {'anthropic-beta': 'b-client'})).run('hello', model_settings=settings)
+    await Agent(sent.model(client, {header_name: 'b-client'})).run('hello', model_settings=settings)
 
-    assert sent.body_fields == [body_field]
+    expected = (
+        body_field_with_client_betas if _bedrock_moves_default_header_betas() else body_field_without_client_betas
+    )
+    assert sent.body_fields == [expected]
+
+
+async def test_bedrock_client_default_beta_skipped_when_sdk_does_not_move_them(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+):
+    """When the installed SDK does not move Bedrock default_headers betas into the body, `_client_default_betas` is empty."""
+    import pydantic_ai.models.anthropic as anthropic_mod
+
+    monkeypatch.setattr(anthropic_mod, '_bedrock_moves_default_header_betas', lambda: False)
+    client = AsyncAnthropicBedrock(
+        aws_access_key='x',
+        aws_secret_key='x',
+        aws_region='us-east-1',
+        default_headers={'anthropic-beta': 'b-client'},
+    )
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
+
+    assert model._client_default_betas() == set()  # pyright: ignore[reportPrivateUsage]

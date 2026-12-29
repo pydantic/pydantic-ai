@@ -5,7 +5,7 @@ import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never, cast, overload
 
@@ -932,6 +932,34 @@ def _thinking_off_config(
         # Omitting `thinking` leaves it on for these models.
         return {'type': 'disabled'}
     return OMIT
+
+
+@cache
+def _bedrock_moves_default_header_betas() -> bool:
+    """Whether the installed `anthropic` SDK moves a Bedrock client's `default_headers` betas into the request body.
+
+    `anthropic` 2.23 started passing the client's custom headers into Bedrock option preparation, so
+    `default_headers['anthropic-beta']` is moved into `anthropic_beta` in the body unless a per-request header
+    replaces it. Earlier SDK versions ignore `default_headers['anthropic-beta']` on Bedrock.
+    """
+    try:
+        from anthropic._models import FinalRequestOptions
+
+        client = AsyncAnthropicBedrock(
+            aws_access_key='x',
+            aws_secret_key='x',
+            aws_region='us-east-1',
+            default_headers={'anthropic-beta': '_probe'},
+        )
+        prepare = getattr(client, '_prepare_bedrock_options', None)
+        if prepare is None:
+            return False
+        options = prepare(
+            FinalRequestOptions.construct(method='post', url='/v1/messages', json_data={'model': 'claude'})
+        )
+        return isinstance(options.json_data, dict) and options.json_data.get('anthropic_beta') == ['_probe']
+    except Exception:
+        return False
 
 
 @dataclass(init=False)
@@ -2534,10 +2562,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _client_default_betas(self) -> set[str]:
         """The betas in the client's `default_headers`, which a request's own `anthropic-beta` header replaces.
 
-        The legacy Bedrock API reads betas from the request body alone, and the SDK moves only a request's own betas
-        there, so a beta in that client's headers never applies and isn't added.
+        The legacy Bedrock API reads betas from the request body alone. `anthropic` 2.23 started moving a Bedrock
+        client's `default_headers` betas into the body unless a per-request header replaces them, so on those SDK
+        versions we merge them like `AsyncAnthropic`. Earlier SDK versions ignore a Bedrock client's `default_headers`
+        betas, so we leave them out there.
         """
-        if isinstance(self.client, AsyncAnthropicBedrock):
+        if isinstance(self.client, AsyncAnthropicBedrock) and not _bedrock_moves_default_header_betas():
             return set()
         beta_header = ''
         for name, value in self.client.default_headers.items():
