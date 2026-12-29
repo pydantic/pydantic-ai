@@ -1223,7 +1223,7 @@ async def test_root_level_input_is_serialized_once_per_distinct_value():
 
 
 @pytest.mark.parametrize('args', [{'a': 'oops'}, '{"a": "oops"}'], ids=['dict', 'json'])
-async def test_a_root_level_input_repeated_after_a_field_level_error_is_serialized_once(args: str | dict[str, Any]):
+async def test_a_root_level_input_repeated_after_a_field_level_error_is_serialized_once(args: str | dict[str, str]):
     """A field's type error ahead of the missing fields doesn't make each of them carry the whole arguments.
 
     Not a VCR test: it pins the retry content built from scripted invalid arguments; the model is a `FunctionModel`.
