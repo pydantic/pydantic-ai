@@ -1946,6 +1946,18 @@ def _render_assertions_only(baseline_case: ReportCase, new_case: ReportCase) -> 
     return trim_trailing_whitespace(output)
 
 
+def _render_diff_table(baseline: EvaluationReport, report: EvaluationReport, *, ascii_only: bool) -> str:
+    return render_table(
+        report.console_table(
+            baseline,
+            include_input=False,
+            include_total_duration=True,
+            score_configs={},
+            ascii_only=ascii_only,
+        )
+    )
+
+
 async def test_assertions_diff_pairs_reordered_assertions_by_name(sample_report_case: ReportCase):
     """Reordering evaluators between runs must not hide a flipped assertion behind identical marks."""
     baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
@@ -2118,18 +2130,7 @@ async def test_diff_table_shows_non_finite_durations_without_a_difference(sample
         cases=[replace(sample_report_case, task_duration=float('inf'), total_duration=float('nan'))], name='new'
     )
 
-    def durations_only(ascii_only: bool) -> str:
-        return render_table(
-            report.console_table(
-                baseline,
-                include_input=False,
-                include_total_duration=True,
-                score_configs={},
-                ascii_only=ascii_only,
-            )
-        )
-
-    assert durations_only(ascii_only=False) == snapshot("""\
+    assert _render_diff_table(baseline, report, ascii_only=False) == snapshot("""\
                                       Evaluation Diff: base → new
 ┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━┓
 ┃ Case ID   ┃ Scores       ┃ Labels                 ┃ Metrics         ┃ Assertions ┃         Durations ┃
@@ -2141,7 +2142,7 @@ async def test_diff_table_shows_non_finite_durations_without_a_difference(sample
 │           │              │                        │                 │            │ total: 1.0s → nan │
 └───────────┴──────────────┴────────────────────────┴─────────────────┴────────────┴───────────────────┘
 """)
-    assert durations_only(ascii_only=True) == snapshot("""\
+    assert _render_diff_table(baseline, report, ascii_only=True) == snapshot("""\
                                       Evaluation Diff: base -> new
 ┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┓
 ┃ Case ID   ┃ Scores       ┃ Labels                 ┃ Metrics         ┃ Assertions ┃          Durations ┃
