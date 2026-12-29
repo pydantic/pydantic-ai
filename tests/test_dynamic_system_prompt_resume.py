@@ -220,6 +220,11 @@ async def test_resumed_run_recording_an_unload_has_the_same_messages(path: Liter
 
 @pytest.mark.moves_cache_prefix(reason='a rewrite-mode dynamic system prompt changes the start of the history')
 async def test_prompt_rerun_reads_deps_the_resumed_tool_changed():
+    """The re-run reuses the context the tool step built before the tools ran, whose `deps` are live.
+
+    A prompt function sees what the resumed tool changed in `deps`, not a value from before the call.
+    """
+
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert system_prompts(messages) == ['QUOTE=25']
         return ModelResponse(parts=[TextPart('done')])
