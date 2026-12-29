@@ -1098,6 +1098,50 @@ async def test_openrouter_streamed_reasoning_without_details_is_preserved(allow_
     ]
 
 
+@pytest.mark.parametrize(
+    ('usage_cost', 'expected'),
+    [
+        pytest.param({'cost': 0}, {'cost': 0.0}, id='reported-zero'),
+        pytest.param({}, {}, id='not-reported'),
+    ],
+)
+async def test_openrouter_streamed_cost_in_provider_details(
+    allow_model_requests: None, usage_cost: dict[str, float], expected: dict[str, float]
+) -> None:
+    """A streamed usage chunk's reported cost of 0 is kept in `provider_details`, and a missing one stays missing.
+
+    Mock-based rather than VCR — no recorded OpenRouter stream completes with a cost of 0.
+    """
+
+    def chunk(choices: list[dict[str, Any]], usage: dict[str, float] | None = None) -> ChatCompletionChunk:
+        return _OpenRouterChatCompletionChunk.model_validate(
+            {
+                'id': 'gen-123',
+                'choices': choices,
+                'created': 1704067200,
+                'model': 'openai/gpt-5.6-luna',
+                'object': 'chat.completion.chunk',
+                'provider': 'OpenAI',
+                'usage': usage,
+            }
+        )
+
+    mock_client = MockOpenAI.create_mock_stream(
+        [
+            chunk([{'index': 0, 'delta': {'role': 'assistant', 'content': 'Hi'}, 'finish_reason': 'stop'}]),
+            chunk([], {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2, **usage_cost}),
+        ]
+    )
+    model = OpenRouterModel('openai/gpt-5.6-luna', provider=OpenRouterProvider(openai_client=mock_client))
+
+    async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+        async for _ in stream:
+            pass
+
+    provider_details = stream.get().provider_details or {}
+    assert {key: value for key, value in provider_details.items() if key == 'cost'} == expected
+
+
 @pytest.mark.vcr(ignore_hosts=['openrouter.example'])
 async def test_openrouter_earlier_tool_call_turn_renders_the_same_after_later_reasoning(
     allow_model_requests: None,
