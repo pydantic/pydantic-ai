@@ -519,6 +519,18 @@ def outside_tool_call_scope() -> Generator[None]:
         _TOOL_CALL_SCOPE.set(previous)
 
 
+def _with_wrapped(leaves: list[AbstractCapability[Any]]) -> list[AbstractCapability[Any]]:
+    """`leaves`, and what the wrappers among them wrap: a wrapper stands in the run's tree for the leaf it wraps."""
+    from .capabilities.wrapper import WrapperCapability
+
+    found = list(leaves)
+    for leaf in leaves:
+        while isinstance(leaf, WrapperCapability):
+            leaf = leaf.wrapped
+            found.append(leaf)
+    return found
+
+
 class CapabilityStateValues:
     """One run's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values, by capability.
 
@@ -612,26 +624,37 @@ class CapabilityStateValues:
     def apply_held_merges(self, root_capability: AbstractCapability[Any], *, run_ended: bool = False) -> None:
         """Make the held writes, in the order they were first made, leaving alone state written since.
 
-        Unlike `apply_writes`, this never raises for a conflict: a state that a call running again has already changed
-        keeps that call's value.
+        Unlike `apply_writes`, this never raises: a state that a call running again has already changed keeps that
+        call's value, and one whose capability isn't found among the run's stays unchanged.
         """
+        if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+            return  # A call reads and writes its own copies: the writes wait for the run's code.
         held, self._held_merges = self._held_merges, []
         history: dict[str, list[tuple[int, Any, Any]]] = {}
         for merged in held:
             for key, write in merged.items():
                 history.setdefault(key, []).append(write)
         for key, writes in history.items():
-            capability, state = self._resolve(root_capability, key)
+            try:
+                capability, state = self._resolve(root_capability, key, through_wrappers=True)
+            except UserError:
+                continue  # Such as a capability only a tool holds, which the run doesn't list.
             if run_ended and state.scope == 'activation':
                 continue  # Deactivating the capabilities dropped it.
-            start = value = state._dump(self.get(capability, state))  # pyright: ignore[reportPrivateUsage]
-            # A clock that jumps back between two parallel calls may drop the later write.
-            for _, base, written in sorted(writes, key=lambda write: write[0]):
-                # A write from `start` again means its call never saw the writes before it, such as after two crashes.
-                if state._same_value(base, value) or state._same_value(base, start):  # pyright: ignore[reportPrivateUsage]
-                    value = written
-            if not state._same_value(value, start):  # pyright: ignore[reportPrivateUsage]
-                self.set(capability, state, state._load(value))  # pyright: ignore[reportPrivateUsage]
+            self._replay(capability, state, writes)
+
+    def _replay(
+        self, capability: AbstractCapability[Any], state: CapabilityState[Any], writes: list[tuple[int, Any, Any]]
+    ) -> None:
+        """Make `writes` to one state in the order they were first made, skipping those made over another value."""
+        start = value = state._dump(self.get(capability, state))  # pyright: ignore[reportPrivateUsage]
+        # A clock that jumps back between two parallel calls may drop the later write.
+        for _, base, written in sorted(writes, key=lambda write: write[0]):
+            # A write from `start` again means its call never saw the writes before it, such as after two crashes.
+            if state._same_value(base, value) or state._same_value(base, start):  # pyright: ignore[reportPrivateUsage]
+                value = written
+        if not state._same_value(value, start):  # pyright: ignore[reportPrivateUsage]
+            self.set(capability, state, state._load(value))  # pyright: ignore[reportPrivateUsage]
 
     @contextmanager
     def tool_call_scope(self) -> Generator[None]:
@@ -783,13 +806,16 @@ class CapabilityStateValues:
                 log[1][key] = (time.time_ns(), copy.base, value)
 
     def _resolve(
-        self, root_capability: AbstractCapability[Any], key: str
+        self, root_capability: AbstractCapability[Any], key: str, *, through_wrappers: bool = False
     ) -> tuple[AbstractCapability[Any], CapabilityState[Any]]:
         """The capability and state a durable unit named `key`, among this run's capabilities."""
         from .capabilities.abstract import leaf_capabilities
 
         capabilities = [capability for capability, _ in self._values.values()]
-        capabilities.extend(self._handle(capability) for capability in leaf_capabilities(root_capability))
+        leaves = leaf_capabilities(root_capability)
+        if through_wrappers:
+            leaves = _with_wrapped(leaves)
+        capabilities.extend(self._handle(capability) for capability in leaves)
         # The current copy of each instance `for_run` made one of, which can be a container the run's tree doesn't list.
         capabilities.extend(
             handle for handle, source in self._namers.values() if self._handles[id(source)][1] is handle

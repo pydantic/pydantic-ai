@@ -33,6 +33,7 @@ from pydantic_ai.capabilities import (
     SetToolMetadata,
     Toolset,
     ValidatedToolArgs,
+    WrapperCapability,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.durable_exec._toolset import CallToolResult
@@ -1171,6 +1172,77 @@ async def test_dbos_after_run_reads_what_recovered_calls_changed(dbos: DBOS, kin
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
     await _recovered_copy_state(kind, 'end a', 'end')
     assert copy_state.ended == [['a', 'b']]
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_leaves_the_state_of_a_call_that_is_running_alone(
+    dbos: DBOS, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    A tool that runs alone, called by the parallel call that runs again, reads that call's own state.
+    """
+    copy_state.nested_reads.clear()
+    state, _ = await _recovered_copy_state(kind, 'held a', 'b')
+    assert copy_state.nested_reads == [[]]
+    assert state == (['a'], [])
+
+
+@pytest.mark.parametrize(
+    'registered,expected',
+    [pytest.param(True, ['a', 'b'], id='wrapped'), pytest.param(False, list[str](), id='not-registered')],
+)
+async def test_dbos_recovery_of_state_only_the_tools_read(dbos: DBOS, registered: bool, expected: list[str]) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    The capability is registered inside a `WrapperCapability`, or not at all, and nothing but the skipped tools read
+    it before the recovery restores what they changed.
+    """
+    capability = copy_state.Notes(id='wrapped')
+    crashes: list[bool] = [True]
+    ended: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('change', {'text': text}, text) for text in ('a', 'b')])
+        if crashes.pop() if crashes else False:
+            raise copy_state.ProcessCrash
+        return ModelResponse(parts=[TextPart('done')])
+
+    def change(ctx: RunContext[None], text: str) -> str:
+        capability.notes(ctx).append(text)
+        return text
+
+    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        ended.append(sorted(capability.notes(ctx)))
+        return result
+
+    capabilities: list[AbstractCapability[None]] = [
+        InMemoryProvider('tools_only', in_unit=lambda: DBOS.step_id is not None).capability(),
+        Hooks(after_run=after_run),
+        DBOSDurability[None](),
+    ]
+    if registered:
+        capabilities.append(WrapperCapability(capability))
+    agent = Agent(
+        FunctionModel(model),
+        name=f'dbos_tools_only_state_{registered}',
+        deps_type=type(None),
+        tools=[change],
+        capabilities=capabilities,
+    )
+
+    @DBOS.workflow(name=f'tools_only_state_{registered}')
+    async def tools_only_state() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = f'tools-only-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await tools_only_state()
+    handle: WorkflowHandleAsync[str] = await DBOS.resume_workflow_async(workflow_id)
+
+    assert await handle.get_result() == 'done'
+    assert ended == [expected]
 
 
 @dataclass

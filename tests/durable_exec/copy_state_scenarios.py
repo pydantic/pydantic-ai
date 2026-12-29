@@ -90,6 +90,8 @@ seen: list[tuple[list[str], list[str]]] = []
 ended: list[list[str]] = []
 """The state `after_run` sees at each run's end."""
 finished: dict[str, asyncio.Event] = {}
+nested_reads: list[object] = []
+"""What a tool that runs alone read when a parallel call called it."""
 
 
 def notes(ctx: RunContext[None], id: str) -> list[str]:
@@ -165,6 +167,10 @@ async def a(ctx: RunContext[None]) -> str:
 async def b(ctx: RunContext[None]) -> str:
     crashes.reached('b')
     case, _ = _scenario(ctx.prompt)
+    if case == 'held':
+        assert ctx.tool_manager is not None
+        nested_reads.append(await ctx.tool_manager.handle_call(ToolCallPart('alone', {}, tool_call_id='nested')))
+        return 'b'
     notes(ctx, 'other' if case == 'different' else 'notes').append('b')
     return 'b'
 
