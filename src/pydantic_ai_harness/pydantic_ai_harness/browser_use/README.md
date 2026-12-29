@@ -372,9 +372,7 @@ on what your callables return (distinct endpoints, profiles, and credentials);
 a shared static `browser_profile`, `user_data_dir`, `cdp_url`, or
 `agent_settings` output path (`file_system_path`, `save_conversation_path`,
 `generate_gif`) is still shared across calls (`file_system_path` is wiped on
-each agent start). Errors and tool results returned by the harness
-strip credentials from `cdp_url`, though `browser-use`'s own logger may still
-log the URL unless filtered.
+each agent start).
 
 - Requires `session_scope='call'` (combining per-run callables with
   `session_scope='agent'` raises `UserError`).
