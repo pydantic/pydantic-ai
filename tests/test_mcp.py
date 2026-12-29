@@ -1391,21 +1391,6 @@ class TestMCPToolsetIntegration:
             await toolset.direct_call_tool('ping', {})
             assert len(pings) == 2
 
-    async def test_user_supplied_client_lost_between_calls_keeps_its_error(self, monkeypatch: pytest.MonkeyPatch):
-        """A `Client` passed in and lost with no failed request is reconnected, or fails as a request on it would."""
-        server = _RestartableServer()
-        client = Client(
-            StreamableHttpTransport('http://testserver/mcp', httpx_client_factory=server.http_client_factory)
-        )
-        toolset = MCPToolset(client)
-        async with server, toolset:
-            monkeypatch.setattr(client, 'is_connected', lambda: False)
-            monkeypatch.setattr(client, 'ping', AsyncMock(side_effect=ValueError('what a request would raise')))
-            assert await toolset.direct_call_tool('ping', {}) == 'pong'
-            server.down = True
-            with pytest.raises(ValueError, match='what a request would raise'):
-                await toolset.direct_call_tool('ping', {})
-
     async def test_reconnect_refreshes_the_cached_lists(self):
         server = _RestartableServer()
         toolset = MCPToolset('http://testserver/mcp', http_client=server.http_client)
@@ -1631,8 +1616,10 @@ class TestMCPToolsetIntegration:
                         await toolset.direct_call_tool('ping', {})
                     server.down = False
                     for _ in range(2):
-                        with pytest.raises(server.connect_error):
+                        with pytest.raises(server.connect_error) as exc_info:
                             await toolset.direct_call_tool('ping', {})
+                        # No reconnect was tried, so nothing is chained to the client's own error.
+                        assert not isinstance(exc_info.value.__cause__, RuntimeError)
 
     async def test_session_opened_outside_a_run_is_reopened_outside_one(self, monkeypatch: pytest.MonkeyPatch):
         server = _RestartableServer()

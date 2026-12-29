@@ -1154,6 +1154,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # What closing a lost session raised, which leaving the toolset raises unless it was replaced.
     _close_error: Exception | None = None
     _opened_in_run: bool = False
+    # Whether the caller had already entered the `Client` when the toolset first opened it. Such a session is theirs
+    # to end: it can't be reconnected while they hold it.
+    _caller_entered_client: bool = False
     # The longest a ping may hold up the requests waiting behind it for `_enter_lock`.
     _liveness_ping_timeout: float = 5.0
 
@@ -1676,6 +1679,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them,
         # unless it replaces a lost session that was opened outside any run, as by `async with agent:`.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
+        if not self._initialized:
+            # The first open decides how a lost session is replaced.
+            self._caller_entered_client = self.client.is_connected()
+            self._opened_in_run = get_current_run_context() is not None
         reopens_outside_run = self._initialized and not self._opened_in_run
         session_run_context = get_current_run_context() if keeps_connection and not reopens_outside_run else None
         detached = keeps_connection or reopens_outside_run
@@ -1710,6 +1717,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._enter_lock:
             failures = self._request_failures
             if self._exit_stack is not None:
+                if self._caller_entered_client:
+                    return
                 if failures != self._checked_failures:
                     if (error := await self._ping_error()) is None:
                         self._checked_failures = failures
@@ -1717,10 +1726,6 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     self._lost_error = error
                 elif self.client.is_connected():
                     return
-                elif self._client_source is None:
-                    # A `Client` the caller passed in may be one they entered too, which can't be reconnected: keep
-                    # the error its requests raise, for that case.
-                    self._lost_error = await self._ping_error()
                 lost, self._exit_stack = self._exit_stack, None
                 with anyio.CancelScope(shield=True):
                     try:
@@ -1813,8 +1818,6 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                                 UserWarning,
                                 stacklevel=3,
                             )
-            if not self._initialized:
-                self._opened_in_run = get_current_run_context() is not None
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
