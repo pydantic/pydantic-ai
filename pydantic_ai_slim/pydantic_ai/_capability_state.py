@@ -609,7 +609,7 @@ class CapabilityStateValues:
         """
         self._held_merges.append(merged)
 
-    def apply_held_merges(self, root_capability: AbstractCapability[Any]) -> None:
+    def apply_held_merges(self, root_capability: AbstractCapability[Any], *, run_ended: bool = False) -> None:
         """Make the held writes, in the order they were first made, leaving alone state written since.
 
         Unlike `apply_writes`, this never raises for a conflict: a state that a call running again has already changed
@@ -622,7 +622,10 @@ class CapabilityStateValues:
                 history.setdefault(key, []).append(write)
         for key, writes in history.items():
             capability, state = self._resolve(root_capability, key)
+            if run_ended and state.scope == 'activation':
+                continue  # Deactivating the capabilities dropped it.
             start = value = state._dump(self.get(capability, state))  # pyright: ignore[reportPrivateUsage]
+            # A clock that jumps back between two parallel calls may drop the later write.
             for _, base, written in sorted(writes, key=lambda write: write[0]):
                 # A write from `start` again means its call never saw the writes before it, such as after two crashes.
                 if state._same_value(base, value) or state._same_value(base, start):  # pyright: ignore[reportPrivateUsage]

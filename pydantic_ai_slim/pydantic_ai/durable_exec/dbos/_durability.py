@@ -740,10 +740,15 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             self._apply_held_merges(ctx)
         return await super().wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
 
-    def _apply_held_merges(self, ctx: RunContext[AgentDepsT]) -> None:
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        # The run can end on the step whose parallel calls made them, such as with an output tool.
+        self._apply_held_merges(ctx, run_ended=True)
+        return result
+
+    def _apply_held_merges(self, ctx: RunContext[AgentDepsT], *, run_ended: bool = False) -> None:
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
             assert ctx.root_capability is not None
-            run_state.apply_held_merges(ctx.root_capability)
+            run_state.apply_held_merges(ctx.root_capability, run_ended=run_ended)
 
     async def wrap_run(
         self,

@@ -1,7 +1,8 @@
 """Parallel tool calls that change `tool_access='copy'` state under `DBOSDurability`, in a run with a workspace.
 
 `test_dbos_workspace.py` runs these in-process. Run as a module, it kills its own process partway through a run, and
-a second process recovers the workflow: `python -m tests.durable_exec.copy_state_scenarios <dir> first|recover <kind>`.
+a second process recovers the workflow:
+`python -m tests.durable_exec.copy_state_scenarios <dir> first|recover <kind> same|end`.
 """
 
 from __future__ import annotations
@@ -16,7 +17,18 @@ from typing import Any, Literal
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, ModelRetry, RunContext, TextPart, Tool, ToolCallPart
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    ModelMessage,
+    ModelResponse,
+    ModelRetry,
+    RunContext,
+    TextPart,
+    Tool,
+    ToolCallPart,
+    ToolOutput,
+)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityState,
@@ -33,8 +45,8 @@ from tests.dbos_utils import launch_dbos
 
 from ..workspace_fakes import InMemoryProvider
 
-Kind = Literal['plain', 'step']
-"""Whether each tool is itself a `@DBOS.step`."""
+Kind = Literal['plain', 'step', 'exhaustive']
+"""Whether each tool is itself a `@DBOS.step`, or function tools run beside the output tool."""
 
 
 @dataclass
@@ -51,14 +63,19 @@ class ProcessCrash(BaseException):
     """Stands in for the process dying: DBOS leaves the workflow `PENDING` for recovery."""
 
 
+Point = Literal['model', 'b', 'output', 'end']
+
+
 @dataclass
 class Crashes:
     """Where the next run of a scenario stops, once."""
 
-    at: Literal['model', 'b'] | None = None
+    at: Point | None = None
     kill: bool = False
+    output_error: BaseException | None = None
+    """What the output function raises once the run has recovered."""
 
-    def reached(self, point: Literal['model', 'b']) -> None:
+    def reached(self, point: Point) -> None:
         if self.at != point:
             return
         self.at = None
@@ -70,6 +87,8 @@ class Crashes:
 crashes = Crashes()
 seen: list[tuple[list[str], list[str]]] = []
 """The two states at each model request that follows tool calls."""
+ended: list[list[str]] = []
+"""The state `after_run` sees at each run's end."""
 finished: dict[str, asyncio.Event] = {}
 
 
@@ -119,6 +138,18 @@ class _WriteFirst(AbstractCapability[None]):
             seen.append((list(notes(ctx, 'notes')), list(notes(ctx, 'other'))))
         return request_context
 
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        ended.append(list(notes(ctx, 'notes')))
+        crashes.reached('end')
+        return result
+
+
+def finish(response: int) -> int:
+    crashes.reached('output')
+    if crashes.output_error is not None:
+        raise crashes.output_error
+    return response
+
 
 async def a(ctx: RunContext[None]) -> str:
     notes(ctx, 'notes').append('a')
@@ -154,16 +185,21 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
     case, _ = _scenario(prompt)
     names = ['a', 'b', 'alone'] if case == 'alone' else ['a', 'b']
-    return ModelResponse(parts=[ToolCallPart(name, {}, tool_call_id=name) for name in names])
+    calls = [ToolCallPart(name, {}, tool_call_id=name) for name in names]
+    if case == 'end':
+        calls.append(ToolCallPart('final_result', {'response': 1}, tool_call_id='output'))
+    return ModelResponse(parts=calls)
 
 
-def _agent(kind: Kind, tools: dict[str, Callable[..., Any]]) -> Agent[None, str]:
+def _agent(kind: Kind, tools: dict[str, Callable[..., Any]]) -> Agent[None, str | int]:
     if kind == 'step':
         tools = {name: DBOS.step(name=f'copy_state_{name}')(tool) for name, tool in tools.items()}
     return Agent(
         FunctionModel(_model),
         name=f'dbos_copy_state_{kind}',
         deps_type=type(None),
+        output_type=[str, ToolOutput(finish, name='final_result')],
+        end_strategy='exhaustive' if kind == 'exhaustive' else 'graceful',
         tools=[*(Tool(tool, name=name) for name, tool in tools.items()), Tool(inner), Tool(alone, sequential=True)],
         capabilities=[
             InMemoryProvider('copy_state', in_unit=lambda: DBOS.step_id is not None).capability(),
@@ -175,7 +211,9 @@ def _agent(kind: Kind, tools: dict[str, Callable[..., Any]]) -> Agent[None, str]
     )
 
 
-agents: dict[Kind, Agent[None, str]] = {kind: _agent(kind, {'a': a, 'b': b}) for kind in ('plain', 'step')}
+agents: dict[Kind, Agent[None, str | int]] = {
+    kind: _agent(kind, {'a': a, 'b': b}) for kind in ('plain', 'step', 'exhaustive')
+}
 
 
 @DBOS.workflow()
@@ -190,7 +228,21 @@ async def copy_state_workflow(kind: Kind, prompt: str) -> list[str]:
     ]
 
 
-async def _main(directory: Path, phase: str, kind: Kind) -> None:  # pragma: no cover
+@DBOS.workflow()
+async def copy_state_error_workflow(prompt: str) -> str:
+    """Return what the run raised.
+
+    The workflow catches it because DBOS 3.4.0 leaves a resumed workflow that raises `CancelledError` `PENDING`,
+    with its result never arriving.
+    """
+    try:
+        await agents['plain'].run(prompt)
+    except (ValueError, asyncio.CancelledError) as error:
+        return repr(error)
+    return 'no error'  # pragma: no cover
+
+
+async def _main(directory: Path, phase: str, kind: Kind, case: str) -> None:  # pragma: no cover
     config: DBOSConfig = {
         'name': 'pydantic_copy_state_kill',
         'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}',
@@ -199,15 +251,16 @@ async def _main(directory: Path, phase: str, kind: Kind) -> None:  # pragma: no 
     launch_dbos(config)
     try:
         if phase == 'first':
-            crashes.at, crashes.kill = 'model', True
+            crashes.at, crashes.kill = 'end' if case == 'end' else 'model', True
             with SetWorkflowID('killed'):
-                await copy_state_workflow(kind, 'same a')
+                await copy_state_workflow(kind, f'{case} a')
+            print(f'UNREACHED {ended}')
         else:
             await (await DBOS.retrieve_workflow_async('killed')).get_result()
-            print(f'SEEN {seen[-1][0]}')
+            print(f'SEEN {ended[-1] if case == "end" else seen[-1][0]}')
     finally:
         DBOS.destroy()
 
 
 if __name__ == '__main__':  # pragma: no cover
-    asyncio.run(_main(Path(sys.argv[1]), sys.argv[2], 'step' if sys.argv[3] == 'step' else 'plain'))
+    asyncio.run(_main(Path(sys.argv[1]), sys.argv[2], 'step' if sys.argv[3] == 'step' else 'plain', sys.argv[4]))

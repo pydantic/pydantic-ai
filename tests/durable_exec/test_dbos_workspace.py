@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import anyio
 import pytest
@@ -1022,15 +1022,20 @@ async def test_dbos_workflow_recorded_before_the_token_patch_replays_without_the
 
 
 async def _recovered_copy_state(
-    kind: copy_state.Kind, prompt: str, crash_at: Literal['model', 'b']
+    kind: copy_state.Kind, prompt: str, crash_at: copy_state.Point
 ) -> tuple[tuple[list[str], list[str]], list[str]]:
-    """The states the model request after the tool calls sees once the workflow that crashed recovers."""
+    """The states the model request after the tool calls sees once the workflow that crashed recovers.
+
+    A run that ends with its tool calls has no such request: what `after_run` saw is in `copy_state.ended`.
+    """
+    copy_state.ended.clear()
     copy_state.seen.clear()
     copy_state.finished.clear()
     copy_state.crashes.at = crash_at
     workflow_id = f'copy-state-{uuid.uuid4()}'
     with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
         await copy_state.copy_state_workflow(kind, prompt)
+    copy_state.ended.clear()
     copy_state.seen.clear()
     copy_state.finished.clear()
     # A restarted process recovers every pending workflow, the calls' own included: resuming the run's alone would
@@ -1040,7 +1045,7 @@ async def _recovered_copy_state(
             await DBOS.resume_workflow_async(unit.workflow_id)
     handle: WorkflowHandleAsync[list[str]] = await DBOS.resume_workflow_async(workflow_id)
     read_alone = await handle.get_result()
-    return copy_state.seen[-1], read_alone
+    return copy_state.seen[-1] if copy_state.seen else ([], []), read_alone
 
 
 @pytest.mark.parametrize('kind', ['plain', 'step'])
@@ -1160,15 +1165,45 @@ async def test_dbos_recovery_of_a_result_recorded_without_the_state_writes(
     assert sorted(seen[-1]) == ['go', 'note a', 'note b']
 
 
+@pytest.mark.parametrize('kind', ['plain', 'step', 'exhaustive'])
+async def test_dbos_after_run_reads_what_recovered_calls_changed(dbos: DBOS, kind: copy_state.Kind) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    await _recovered_copy_state(kind, 'end a', 'end')
+    assert copy_state.ended == [['a', 'b']]
+
+
+@pytest.mark.parametrize(
+    'error',
+    [pytest.param(ValueError('output failed'), id='error'), pytest.param(asyncio.CancelledError(), id='cancelled')],
+)
+async def test_dbos_recovered_run_that_fails_at_its_end_keeps_its_own_error(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    monkeypatch.setattr(copy_state.crashes, 'output_error', None)
+    copy_state.finished.clear()
+    copy_state.crashes.at = 'output'
+    workflow_id = f'copy-state-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await copy_state.copy_state_error_workflow('end a')
+
+    copy_state.crashes.output_error = error
+    handle: WorkflowHandleAsync[str] = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == repr(error)
+
+
 @pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')
+@pytest.mark.parametrize('case', ['same', 'end'])
 @pytest.mark.parametrize('kind', ['plain', 'step'])
-def test_dbos_recovery_of_a_killed_process_keeps_what_parallel_calls_changed(tmp_path: Path, kind: str) -> None:
+def test_dbos_recovery_of_a_killed_process_keeps_what_parallel_calls_changed(
+    tmp_path: Path, kind: str, case: str
+) -> None:
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
     env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
 
     def run(phase: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(tmp_path), phase, kind],
+            [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(tmp_path), phase, kind, case],
             cwd=Path(__file__).parents[2],
             env=env,
             capture_output=True,
