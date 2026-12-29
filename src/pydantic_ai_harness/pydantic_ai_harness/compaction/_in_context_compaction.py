@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import warnings
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
@@ -293,6 +294,13 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             raise ValueError('`max_quotes` must be non-negative.')
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
             raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
+        if self.model_settings is not None and 'framing_announcement' in self.model_settings:
+            warnings.warn(
+                '`framing_announcement` in `InContextCompaction(model_settings=...)` is ignored: '
+                "the record request's announcement is the same as without it.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         if request.reason == 'context_overflow':

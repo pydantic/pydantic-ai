@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
@@ -217,7 +218,7 @@ class _GatewayCredential(AbstractCapability[None]):
 
 
 class _Announces(FunctionModel):
-    """A function model that sends the announcement of what lookalike notes mean, which `FunctionModel` leaves off."""
+    """A function model that sends the framing announcement, which `FunctionModel` leaves off."""
 
     _announces_lookalike_notes = True
 
@@ -1339,9 +1340,25 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             parts = [(type(part), getattr(part, 'content', None)) for message in sent for part in message.parts]
             return parts, info.model_settings, str(info.instructions)
 
-        assert await record_request({'framing_announcement': override, 'max_tokens': 50}) == await record_request(
-            {'max_tokens': 50}
-        )
+        with pytest.warns(UserWarning, match=r'`framing_announcement` in .* is ignored'):
+            with_key = await record_request({'framing_announcement': override, 'max_tokens': 50})
+        assert with_key == await record_request({'max_tokens': 50})
+
+    async def test_framing_announcement_in_model_settings_warns_once_not_each_run(self):
+        """Not a VCR test: the warning is raised when the capability is built, before any request."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', UserWarning)
+            agent = Agent(
+                FunctionModel(Recorder(record='<summary>s</summary>')),
+                capabilities=[InContextCompaction(model_settings={'framing_announcement': 'never'})],
+            )
+            for _ in range(2):
+                await agent.run('next', message_history=history(), compact=True)
+
+        assert [str(warning.message) for warning in caught] == [
+            '`framing_announcement` in `InContextCompaction(model_settings=...)` is ignored: '
+            "the record request's announcement is the same as without it."
+        ]
 
     async def test_model_settings_apply_to_the_record_request_alone(self):
         """Not a VCR test: it compares the merged settings the model and its token count are handed."""
