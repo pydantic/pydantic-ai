@@ -123,25 +123,10 @@ _HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusEr
 )
 
 
-# How the MCP SDK reports a session that ended, as opposed to an error the server answered with:
-# - `mcp` 2.4+ raises these subclasses of `MCPError` (`mcp/shared/exceptions.py`): the connection closed, or a
-#   Streamable HTTP server no longer has the session.
-_LOST_SESSION_ERROR_NAMES = frozenset({'ConnectionClosedError', 'SessionNotFoundError'})
-# - Older releases have no such classes, only codes: `CONNECTION_CLOSED` (-32000), and on `mcp` 1.x the 32600 its
-#   transport makes up for a session the server answers 404 for (`mcp/client/streamable_http.py`
-#   `_send_session_terminated_error`; positive, so not JSON-RPC's `INVALID_REQUEST`). `mcp` 2.0-2.3 reports that
-#   404 as an ordinary `INVALID_REQUEST`, which can't be told apart from an answer, so the session is kept.
-_LOST_SESSION_ERROR_CODES = frozenset({-32000, 32600})
-
-
-def _session_is_lost(error: Exception) -> bool:
-    """Whether what a ping raised shows that the session is gone, rather than being the server's answer."""
-    if not isinstance(error, McpError):
-        return True
-    if _LOST_SESSION_ERROR_NAMES & {cls.__name__ for cls in type(error).__mro__}:
-        return True
-    # With the classes, the same codes on a plain `MCPError` are the server's own.
-    return not hasattr(mcp_exceptions, 'ConnectionClosedError') and error.error.code in _LOST_SESSION_ERROR_CODES
+# The classes `mcp` 2.4+ raises itself for a closed connection and for a session the server no longer has. A server's
+# error answer is a plain `MCPError`. Older releases have neither class, and `isinstance(error, ())` is false.
+_CONNECTION_CLOSED_ERRORS: type[Exception] | tuple[()] = getattr(mcp_exceptions, 'ConnectionClosedError', ())
+_SESSION_NOT_FOUND_ERRORS: type[Exception] | tuple[()] = getattr(mcp_exceptions, 'SessionNotFoundError', ())
 
 
 def _status_error_at_origin(
@@ -1166,21 +1151,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
 
-    # How many requests have raised, and how many of them the session has been checked after. A count, not a
-    # flag, so a request that fails while a ping is in flight is checked in turn.
-    _request_failures: int = 0
-    _checked_failures: int = 0
-    # What a call on a lost session raises, kept while reconnecting fails, and why the last attempt failed.
+    # Whether a request has raised on the open session.
+    _request_failed: bool = False
+    # What requests raise while the session is lost and can't be reopened.
     _lost_error: Exception | None = None
+    # Why the last reconnect failed.
     _connect_error: Exception | None = None
     # What closing a lost session raised, which leaving the toolset raises unless it was replaced.
     _close_error: Exception | None = None
+    # Whether the session was first opened inside an agent run.
     _opened_in_run: bool = False
     # Whether the caller had already entered the `Client` when the toolset first opened it. Such a session is theirs
     # to end: it can't be reconnected while they hold it.
     _caller_entered_client: bool = False
-    # The longest a ping may hold up the requests waiting behind it for `_enter_lock`.
-    _liveness_ping_timeout: float = 5.0
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -1626,15 +1609,25 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         """Wrap a request to the server, raising a lost session's error if it couldn't be replaced."""
         if self._exit_stack is None and self._lost_error is not None:
             raise self._lost_error.with_traceback(None) from self._connect_error
+        session = self._exit_stack
         try:
             yield
-        except ToolError:
-            # A tool's own error: the server ran the call and answered. Any other error may come from a lost session,
-            # which can't be told apart from an error the server answered without matching codes or messages.
+        except Exception as e:
+            # A failure from a session that has since been replaced says nothing about the new one.
+            if self._exit_stack is session:
+                self._request_failed = True
+                if self._shows_lost_session(e):
+                    self._lost_error = e
             raise
-        except Exception:
-            self._request_failures += 1
-            raise
+
+    def _shows_lost_session(self, error: Exception) -> bool:
+        """Whether what a request raised is the SDK's own word that the session is gone."""
+        if isinstance(error, _SESSION_NOT_FOUND_ERRORS):
+            return True
+        # Over Streamable HTTP, a response stream that's cut short raises this too, on a session that lives on.
+        return isinstance(error, _CONNECTION_CLOSED_ERRORS) and isinstance(
+            self.client.transport, (StdioTransport, SSETransport)
+        )
 
     @property
     def _initialized(self) -> bool:
@@ -1734,11 +1727,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     async def _ensure_session(self) -> None:
         """Open the session unless it's open and alive."""
         async with self._enter_lock:
-            failures = self._request_failures
             if self._exit_stack is not None:
-                if self._caller_entered_client:
-                    return
-                if not await self._session_lost(failures):
+                if not self._session_lost():
                     return
                 lost, self._exit_stack = self._exit_stack, None
                 with anyio.CancelScope(shield=True):
@@ -1753,9 +1743,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 if self._lost_error is None:
                     raise
                 # `_request` raises `_lost_error` where the request is made, so it's handled as that error is.
+                if self._connect_error and self._close_error and isinstance(self._lost_error, McpError):
+                    # A dead session answers with the SDK's error until its task has ended, and from then on raises
+                    # what ended it, which is what closing it raised.
+                    self._lost_error = self._close_error
                 self._connect_error = e
                 return
-            self._checked_failures = failures
+            self._request_failed = False
             self._lost_error = self._connect_error = self._close_error = None
             if reopening:
                 # The new session may be to a restarted server, which can list different things.
@@ -1763,40 +1757,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 self._invalidate_resources_cache()
                 self._invalidate_prompts_cache()
 
-    async def _session_lost(self, failures: int) -> bool:
-        """Whether the open session must be replaced, keeping what a request on it raises.
-
-        It must if the client reports it disconnected, or a request failed and a ping shows it's gone.
-        """
-        unchecked = failures != self._checked_failures
-        if not self.client.is_connected():
-            # No ping: on a disconnected client it can hang until it times out, which proves nothing.
-            if unchecked:
-                try:
-                    # Raises what a request would: the error that ended the connection, or that there's none.
-                    _ = self.client.session
-                except Exception as e:
-                    self._lost_error = e
-            return True
-        if not unchecked:
+    def _session_lost(self) -> bool:
+        """Whether the open session must be replaced, keeping what a request on it raises."""
+        if self._caller_entered_client:
             return False
-        if (error := await self._ping_error()) is None:
-            self._checked_failures = failures
-            return False
-        self._lost_error = error
+        if self.client.is_connected():
+            return self._lost_error is not None
+        if self._lost_error is None and self._request_failed:
+            try:
+                # Raises what a request would: the error that ended the connection, or that there's none.
+                _ = self.client.session
+            except Exception as e:
+                self._lost_error = e
         return True
-
-    async def _ping_error(self) -> Exception | None:
-        """What a ping of the server raises if the session is gone, or `None` if it may be alive."""
-        try:
-            with anyio.fail_after(self._liveness_ping_timeout):
-                await self.client.ping()
-        except TimeoutError:
-            return None
-        except Exception as e:
-            # A server or gateway may answer `ping` with an error, and the session still works.
-            return e if _session_is_lost(e) else None
-        return None
 
     async def _open_session(self) -> None:
         """Connect to the server and record what it says about itself; the caller holds `_enter_lock`."""
@@ -1876,7 +1849,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         elif self._close_error is not None:
                             raise self._close_error
                     finally:
-                        self._checked_failures = self._request_failures
+                        self._request_failed = False
                         self._lost_error = self._connect_error = self._close_error = None
                         self._exit_stack = None
                         self._server_info = None
@@ -2388,11 +2361,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         """
         resource_uri = uri if isinstance(uri, str) else uri.uri
         async with self._connected():
-            # Outside `_request`: a URI that's invalid here never reaches the server.
-            url = AnyUrl(resource_uri)
             try:
                 with self._request():
-                    contents = await self.client.read_resource(url)
+                    contents = await self.client.read_resource(AnyUrl(resource_uri))
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
 
@@ -2460,8 +2431,6 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             MCPError: If the server returns an error.
         """
         async with self._connected():
-            # Outside `_request`, as in `read_resource`. The string is passed on: FastMCP normalizes it itself.
-            AnyUrl(uri)
             try:
                 with self._request():
                     result = await self.client.read_resource_mcp(uri)

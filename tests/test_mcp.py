@@ -211,13 +211,6 @@ def make_mcp_error(code: int, message: str) -> McpError:
     return cast(Any, McpError)(mcp_types.ErrorData(code=code, message=message))
 
 
-def lost_session_error(class_name: str, code: int) -> McpError:
-    """An error of the class `mcp` 2.4+ raises for a lost session, under its name on any SDK version."""
-    error = make_mcp_error(code, 'lost')
-    error.__class__ = type(class_name, (type(error),), {})
-    return error
-
-
 def wrap_server_notification(notification: Any) -> Any:
     """Wrap a notification in the SDK v1 root model; SDK v2 delivers the value unwrapped."""
     if MCP_SDK_V2:
@@ -1364,7 +1357,10 @@ class TestMCPToolsetIntegration:
         assert not toolset.is_running
         assert not toolset.client.is_connected()
 
-    async def test_request_failing_during_a_ping_is_checked_too(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_failure_from_a_replaced_session_is_not_held_against_the_new_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(mcp_module, '_SESSION_NOT_FOUND_ERRORS', McpError)
         server: FastMCP[None] = FastMCP('healthy')
 
         @server.tool
@@ -1373,32 +1369,16 @@ class TestMCPToolsetIntegration:
 
         toolset = MCPToolset(server)
         async with toolset:
-            ping_server = toolset.client.ping
-            pinging, release = anyio.Event(), anyio.Event()
-            pings: list[None] = []
-
-            async def held_ping() -> Any:
-                pings.append(None)
-                pinging.set()
-                await release.wait()
-                return await ping_server()
-
-            with pytest.raises(MCPError):
-                await toolset.get_prompt('missing')
-
-            async def fail_during_the_ping() -> None:
-                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
-                    await pinging.wait()
-                # A request already past the session check, failing while the ping is in flight.
-                with pytest.raises(ValueError):
-                    with toolset._request():  # pyright: ignore[reportPrivateUsage]
-                        raise ValueError('failed during the ping')
-                release.set()
-
-            monkeypatch.setattr(toolset.client, 'ping', held_ping)
-            await asyncio.gather(toolset.direct_call_tool('ping', {}), fail_during_the_ping())
-            await toolset.direct_call_tool('ping', {})
-            assert len(pings) == 2
+            session = toolset.client.session
+            with pytest.raises(McpError):
+                with toolset._request():  # pyright: ignore[reportPrivateUsage]
+                    with monkeypatch.context() as patch:
+                        patch.setattr(toolset.client, 'is_connected', lambda: False)
+                        await toolset.direct_call_tool('ping', {})
+                    session = toolset.client.session
+                    raise make_mcp_error(-32600, 'Session not found')
+            assert await toolset.direct_call_tool('ping', {}) == 'pong'
+            assert toolset.client.session is session
 
     async def test_reconnect_refreshes_the_cached_lists(self):
         server = _RestartableServer()
@@ -1438,17 +1418,26 @@ class TestMCPToolsetIntegration:
                         await toolset.direct_call_tool('ping', {})
         assert not toolset.is_running
 
-    async def test_call_that_lost_its_reply_is_not_sent_again(self):
+    async def test_call_whose_response_stream_is_cut_is_not_sent_again(self, monkeypatch: pytest.MonkeyPatch):
+        """The session lives on, so it's kept, even though `mcp` 2.4+ reports a closed connection."""
+        # `McpError` stands in for the SDK's class, so this holds on releases without it.
+        monkeypatch.setattr(mcp_module, '_CONNECTION_CLOSED_ERRORS', McpError)
         server = _RestartableServer()
-        toolset = MCPToolset('http://testserver/mcp', http_client=server.http_client)
+        toolset = MCPToolset(
+            'http://testserver/mcp',
+            http_client=server.http_client,
+            read_timeout=1,  # real-wait: `mcp` 1.x only notices a cut stream by timing out
+        )
         async with server, toolset:
             await toolset.list_tools()
-            server.drop_reply = True
-            with pytest.raises(ModelRetry, match='Connection closed'):
+            session = toolset.client.session
+            server.cut_stream = True
+            with pytest.raises(ModelRetry):
                 await toolset.direct_call_tool('ping', {})
             assert server.tool_calls == 1
-            server.drop_reply = False
+            server.cut_stream = False
             assert await toolset.direct_call_tool('ping', {}) == 'pong'
+            assert toolset.client.session is session
             assert server.tool_calls == 2
 
     async def test_connection_lost_between_calls_is_replaced(self, monkeypatch: pytest.MonkeyPatch):
@@ -1477,14 +1466,15 @@ class TestMCPToolsetIntegration:
             server.down = False
             assert (await agent.run('ping')).output == '{"ping":"pong"}'
 
-    async def test_dropped_stateful_session_is_replaced_at_the_next_call(self):
-        """The client still reports connected after the server forgot its session, so a ping decides."""
+    async def test_forgotten_stateful_session(self):
+        """The client still reports connected, so only the SDK's `SessionNotFoundError` (`mcp` 2.4+) shows it."""
         server = _RestartableServer(stateless=False)
         toolset = MCPToolset(
             make_legacy_client(
                 StreamableHttpTransport('http://testserver/mcp', httpx_client_factory=server.http_client_factory)
             )
         )
+        replaced = hasattr(mcp_exceptions, 'SessionNotFoundError')
         async with server, toolset:
             assert await toolset.direct_call_tool('ping', {}) == 'pong'
             await server.restart()
@@ -1492,13 +1482,11 @@ class TestMCPToolsetIntegration:
                 await toolset.direct_call_tool('ping', {})
             assert toolset.client.is_connected()
             server.refuse_sessions = True
-            # A reconnect that fails keeps raising what a call on the dropped session raises.
+            # A reconnect that fails keeps raising what a call on the forgotten session raises.
             with pytest.raises(ModelRetry, match=r'Session (not found|terminated)') as exc_info:
                 await toolset.direct_call_tool('ping', {})
             server.refuse_sessions = False
-            # `mcp` 2.0-2.3 reports a forgotten session as an ordinary error answer, so it's kept, as before.
-            replaced = not MCP_SDK_V2 or hasattr(mcp_exceptions, 'SessionNotFoundError')
-            # The connect error is chained below the dropped session's error only when a reconnect was tried.
+            # The connect error is chained below that error only when a reconnect was tried.
             assert isinstance(error := exc_info.value.__cause__, McpError)
             assert (error.__cause__ is not None) is replaced
             with contextlib.nullcontext() if replaced else pytest.raises(ModelRetry):
@@ -1506,34 +1494,54 @@ class TestMCPToolsetIntegration:
         assert server.tool_calls == (2 if replaced else 1)
 
     @pytest.mark.parametrize(
-        ('make_error', 'lost'),
+        ('lost_errors', 'replaced'),
         [
-            pytest.param(lambda: ConnectionError('gone'), True, id='not-an-mcp-error'),
-            pytest.param(lambda: lost_session_error('ConnectionClosedError', -32000), True, id='closed-class'),
-            pytest.param(lambda: lost_session_error('SessionNotFoundError', -32600), True, id='not-found-class'),
-            # Without the SDK's classes (`mcp` before 2.4), the code is all there is.
-            pytest.param(lambda: make_mcp_error(-32000, 'closed'), None, id='closed-code'),
-            pytest.param(lambda: make_mcp_error(32600, 'terminated'), None, id='v1-terminated-code'),
-            pytest.param(lambda: make_mcp_error(-32600, 'Invalid request'), False, id='invalid-request'),
-            pytest.param(lambda: make_mcp_error(-32601, 'Method not found'), False, id='no-ping'),
-            pytest.param(lambda: make_mcp_error(-32603, 'Server error'), False, id='internal-error'),
+            pytest.param('_SESSION_NOT_FOUND_ERRORS', True, id='session-not-found'),
+            # Replaced only on stdio and SSE: this server is reached in memory.
+            pytest.param('_CONNECTION_CLOSED_ERRORS', False, id='connection-closed'),
         ],
     )
-    async def test_only_a_lost_session_is_replaced(
-        self, monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception], lost: bool | None
-    ):
-        if lost is None:
-            lost = not hasattr(mcp_exceptions, 'ConnectionClosedError')
+    async def test_lost_session_errors(self, monkeypatch: pytest.MonkeyPatch, lost_errors: str, replaced: bool):
+        """The SDK's classes are stood in for by `McpError`, so this holds on releases without them."""
+        monkeypatch.setattr(mcp_module, lost_errors, McpError)
         toolset = MCPToolset(FastMCP('healthy'))
         async with toolset:
             session = toolset.client.session
-            monkeypatch.setattr(toolset.client, 'ping', AsyncMock(side_effect=make_error()))
             with pytest.raises(MCPError):
                 await toolset.get_prompt('missing')
             await toolset.list_prompts()
-            assert (toolset.client.session is not session) is lost
+            assert (toolset.client.session is not session) is replaced
 
-    async def test_disconnected_client_is_replaced_without_a_ping(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_later_failed_reconnects_raise_what_closing_the_dead_session_raised(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A dead session answers with the SDK's error first, and then raises what ended it."""
+        monkeypatch.setattr(mcp_module, '_SESSION_NOT_FOUND_ERRORS', McpError)
+        close_error = ValueError('what ended the session')
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            raise close_error
+
+        toolset = MCPToolset(FastMCP('ending', lifespan=lifespan))
+
+        def refuse_to_connect(**kwargs: Any) -> Any:
+            raise ConnectionError('server is away')
+
+        with pytest.raises(ValueError) as exc_info:
+            async with toolset:
+                with pytest.raises(MCPError):
+                    await toolset.get_prompt('missing')
+                monkeypatch.setattr(toolset.client.transport, 'connect_session', refuse_to_connect)
+                with pytest.raises(MCPError):
+                    await toolset.list_prompts()
+                for _ in range(2):
+                    with pytest.raises(ValueError, match='what ended the session'):
+                        await toolset.list_prompts()
+        assert exc_info.value is close_error
+
+    async def test_disconnected_client_is_replaced(self, monkeypatch: pytest.MonkeyPatch):
         server: FastMCP[None] = FastMCP('healthy')
 
         @server.tool
@@ -1544,89 +1552,10 @@ class TestMCPToolsetIntegration:
         async with toolset:
             with pytest.raises(MCPError):
                 await toolset.get_prompt('missing')
-            monkeypatch.setattr(toolset.client, 'ping', anyio.sleep_forever)
             monkeypatch.setattr(toolset.client, 'is_connected', lambda: False)
             session = toolset.client.session
             assert await toolset.direct_call_tool('ping', {}) == 'pong'
             assert toolset.client.session is not session
-
-    async def test_invalid_uri_is_not_a_failed_request(self, monkeypatch: pytest.MonkeyPatch):
-        toolset = MCPToolset(FastMCP('healthy'))
-        async with toolset:
-            ping = AsyncMock()
-            monkeypatch.setattr(toolset.client, 'ping', ping)
-            for read in (toolset.read_resource, toolset.read_resource_for_app):
-                with pytest.raises(ValueError):
-                    await read('not a uri')
-            await toolset.list_prompts()
-            ping.assert_not_called()
-
-    async def test_tool_error_is_not_followed_by_a_ping(self, monkeypatch: pytest.MonkeyPatch):
-        server: FastMCP[None] = FastMCP('failing')
-
-        @server.tool
-        def boom() -> str:
-            raise ValueError('boom')
-
-        cases: list[tuple[Literal['retry', 'error'], type[Exception]]] = [('retry', ModelRetry), ('error', ToolError)]
-        for behavior, error in cases:
-            toolset = MCPToolset(server, tool_error_behavior=behavior)
-            async with toolset:
-                ping = AsyncMock()
-                monkeypatch.setattr(toolset.client, 'ping', ping)
-                for _ in range(2):
-                    with pytest.raises(error):
-                        await toolset.direct_call_tool('boom', {})
-                ping.assert_not_awaited()
-
-    @pytest.mark.parametrize('legacy', [False, True])
-    async def test_failed_request_keeps_a_session_that_answers_a_ping(
-        self, legacy: bool, monkeypatch: pytest.MonkeyPatch
-    ):
-        server: FastMCP[None] = FastMCP('healthy')
-
-        @server.prompt
-        def greet() -> str:
-            return 'hello'
-
-        @server.tool
-        def ping() -> str:
-            return 'pong'
-
-        toolset = MCPToolset(make_legacy_client(server) if legacy else server)
-        async with toolset:
-            session = toolset.client.session
-            ping_server = toolset.client.ping
-            pings: list[None] = []
-
-            async def recording_ping() -> Any:
-                pings.append(None)
-                return await ping_server()
-
-            monkeypatch.setattr(toolset.client, 'ping', recording_ping)
-            with pytest.raises(MCPError):
-                await toolset.get_prompt('missing')
-            assert await toolset.direct_call_tool('ping', {}) == 'pong'
-            assert await toolset.direct_call_tool('ping', {}) == 'pong'
-            assert toolset.client.session is session
-            assert len(pings) == 1
-
-    async def test_unanswered_ping_keeps_the_session(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(MCPToolset, '_liveness_ping_timeout', 0)
-        server: FastMCP[None] = FastMCP('slow')
-
-        @server.tool
-        def ping() -> str:
-            return 'pong'
-
-        toolset = MCPToolset(server)
-        async with toolset:
-            monkeypatch.setattr(toolset.client, 'ping', anyio.sleep_forever)
-            with pytest.raises(ModelRetry):
-                await toolset.direct_call_tool('missing', {})
-            session = toolset.client.session
-            assert await toolset.direct_call_tool('ping', {}) == 'pong'
-            assert toolset.client.session is session
 
     async def test_concurrent_calls_reconnect_once_from_any_task(self, monkeypatch: pytest.MonkeyPatch):
         """A task other than the opener reconnects, once, and the outer exit is clean."""
@@ -1714,7 +1643,12 @@ class TestMCPToolsetIntegration:
         assert all(run_context is None for run_context in opened_in)
 
     @pytest.mark.subprocess(reason='a real stdio peer that exits during a call')
-    async def test_crashed_stdio_server_is_restarted_at_the_next_call(self):
+    @pytest.mark.parametrize('stand_in', [False, True])
+    async def test_crashed_stdio_server(self, stand_in: bool, monkeypatch: pytest.MonkeyPatch):
+        """Restarted at the next call where the SDK says the connection closed (`mcp` 2.4+, or stood in for)."""
+        if stand_in:
+            monkeypatch.setattr(mcp_module, '_CONNECTION_CLOSED_ERRORS', McpError)
+        replaced = stand_in or hasattr(mcp_exceptions, 'ConnectionClosedError')
         script = (
             'import os\n'
             'from fastmcp import FastMCP\n'
@@ -1729,7 +1663,9 @@ class TestMCPToolsetIntegration:
                 first = await toolset.direct_call_tool('pid', {})
                 with pytest.raises(ModelRetry, match='Connection closed'):
                     await toolset.direct_call_tool('crash', {})
-                assert await toolset.direct_call_tool('pid', {}) != first
+                # `mcp` 1.x raises `ClosedResourceError` once the connection is gone.
+                with contextlib.nullcontext() if replaced else pytest.raises((ModelRetry, anyio.ClosedResourceError)):
+                    assert await toolset.direct_call_tool('pid', {}) != first
         finally:
             await toolset.client.transport.close()
 
@@ -4572,7 +4508,7 @@ class _RestartableServer:
         self.stateless = stateless
         self.down = False
         self.stall: anyio.Event | None = None
-        self.drop_reply = False
+        self.cut_stream = False
         self.refuse_sessions = False
         self.upgraded = False
         self.tool_calls = 0
@@ -4629,8 +4565,12 @@ class _RestartableServer:
             raise self.connect_error('All connection attempts failed')
 
         async def reply(message: Any) -> None:
-            if self.drop_reply:
-                raise self.connect_error('connection dropped before the reply')
+            if self.cut_stream:
+                # The request is handled, then its response stream ends without the response.
+                if message['type'] == 'http.response.start':
+                    message = {**message, 'status': 200, 'headers': [(b'content-type', b'text/event-stream')]}
+                else:
+                    message = {**message, 'body': b''}
             await send(message)
 
         await self._served(scope, receive, reply)
