@@ -23,7 +23,12 @@ class RenamedToolset(WrapperToolset[AgentDepsT]):
         return type(self) is RenamedToolset and self.wrapped._lists_without_user_functions()
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        original_to_new_name_map = {v: k for k, v in self.name_map.items()}
+        original_to_new_name_map: dict[str, str] = {}
+        dropped: list[tuple[str, str]] = []
+        for new, original in self.name_map.items():
+            if original in original_to_new_name_map:
+                dropped.append((original_to_new_name_map[original], original))
+            original_to_new_name_map[original] = new
         original_tools = await super().get_tools(with_tool_name_layer(ctx, original_to_new_name_map))
         tools: dict[str, ToolsetTool[AgentDepsT]] = {}
         for original_name, tool in original_tools.items():
@@ -42,17 +47,15 @@ class RenamedToolset(WrapperToolset[AgentDepsT]):
                 )
             else:
                 tools[original_name] = tool
-        self._warn_dropped_names(original_tools, original_to_new_name_map)
+        self._warn_dropped_names(original_tools, dropped)
         return tools
 
     def _warn_dropped_names(
-        self, original_tools: dict[str, ToolsetTool[AgentDepsT]], original_to_new_name_map: dict[str, str]
+        self, original_tools: dict[str, ToolsetTool[AgentDepsT]], overwritten: list[tuple[str, str]]
     ) -> None:
-        """Warn about the `name_map` entries that give a listed tool a new name that isn't used."""
+        """Warn about the overwritten `(new, original)` name pairs whose original tool is listed."""
         dropped = ', '.join(
-            f'{new!r} for tool {original!r}'
-            for new, original in self.name_map.items()
-            if original in original_tools and original_to_new_name_map.get(original, new) != new
+            f'{new!r} for tool {original!r}' for new, original in overwritten if original in original_tools
         )
         if dropped:
             warnings.warn(

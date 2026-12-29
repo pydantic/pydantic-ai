@@ -2231,6 +2231,27 @@ async def test_renamed_toolset_warns_about_a_name_added_after_construction():
     assert list(tools) == ['y']
 
 
+async def test_renamed_toolset_warning_ignores_a_name_added_while_listing():
+    """The warning reads `name_map` as it was when the listing read it.
+
+    Here the wrapped toolset's `get_tools` adds an entry while `RenamedToolset` awaits it.
+    Not a VCR test: there's no model request. Warnings are errors in this test suite.
+    """
+    name_map = {'x': 'foo'}
+
+    class EditingToolset(WrapperToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            name_map['y'] = 'foo'
+            return await super().get_tools(ctx)
+
+    def foo() -> str:
+        return 'foo'  # pragma: no cover
+
+    tools = await EditingToolset(FunctionToolset[None]([foo])).renamed(name_map).get_tools(build_run_context(None))
+
+    assert list(tools) == ['x']
+
+
 async def test_renamed_toolset_name_collision_raises_before_the_warning():
     """A map that drops a name and collides with another tool raises the collision error.
 
