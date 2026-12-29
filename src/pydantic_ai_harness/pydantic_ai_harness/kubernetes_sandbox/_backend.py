@@ -216,15 +216,6 @@ class _SandboxResource(BaseModel):
         return reason == 'PodSucceeded' or (reason == 'PodFailed' and self.spec.failed_pod_policy != 'Recreate')
 
 
-def _gone_reason(sandbox: object | None) -> str | None:
-    """Why the Sandbox object read from the API server, `None` for a 404, is gone for good, if it is."""
-    if sandbox is None:
-        return 'its Sandbox was deleted'
-    if _SandboxResource.model_validate(sandbox).pod_ended_for_good:
-        return 'its pod ended and is not being replaced'
-    return None
-
-
 @dataclass(frozen=True)
 class _Session:
     """A sandbox the backend has claimed or attached to, with the parts of its SDK handle that operations use."""
@@ -546,7 +537,7 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
             if await client.k8s_helper.get_sandbox_claim(claim_name, namespace) is None:
                 raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} no longer exists') from error
             sandbox_id = await self._resolve_sandbox_of_claim(client, ref)
-            if gone := _gone_reason(await client.k8s_helper.get_sandbox(sandbox_id, namespace)):
+            if gone := self._gone_reason(await client.k8s_helper.get_sandbox(sandbox_id, namespace)):
                 raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} is gone: {gone}') from error
             raise
 
@@ -564,7 +555,7 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
             if claim.status.ready_reason not in TERMINAL_CLAIM_READY_REASONS - {'PodFailed', 'PodSucceeded'}:
                 bound = claim.status.sandbox
                 found = await client.k8s_helper.get_sandbox(bound.name, namespace) if bound else None
-                if _gone_reason(found) is None:
+                if self._gone_reason(found) is None:
                     raise
             raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} is gone: {claim_error}') from claim_error
 
@@ -611,6 +602,15 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
         logger.info('Claimed Kubernetes sandbox %s', ref.id)
         return ref, sandbox
 
+    @staticmethod
+    def _gone_reason(sandbox: object | None) -> str | None:
+        """Why the Sandbox object read from the API server, `None` for a 404, is gone for good, if it is."""
+        if sandbox is None:
+            return 'its Sandbox was deleted'
+        if _SandboxResource.model_validate(sandbox).pod_ended_for_good:
+            return 'its pod ended and is not being replaced'
+        return None
+
     async def _raise_if_gone(self, session: _Session, error: Exception | None) -> None:
         """Raise `WorkspaceUnavailableError` if the sandbox is gone; otherwise return, leaving the outcome as it is."""
         # A lost connection looks the same whether the pod was deleted or the network blinked, so
@@ -622,7 +622,7 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
         gone: str | None = None
         with anyio.move_on_after(_API_SERVER_TIMEOUT, shield=True) as scope:
             try:
-                gone = _gone_reason(await sandbox.k8s_helper.get_sandbox(sandbox.sandbox_id, sandbox.namespace))
+                gone = self._gone_reason(await sandbox.k8s_helper.get_sandbox(sandbox.sandbox_id, sandbox.namespace))
             except Exception:
                 logger.warning(
                     'Could not ask the API server whether Kubernetes sandbox %s still exists',
