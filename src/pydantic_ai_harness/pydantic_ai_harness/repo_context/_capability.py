@@ -50,7 +50,7 @@ from pydantic_ai_harness._workspace import (
 )
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
-from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace
+from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace, Question
 from pydantic_ai_harness.repo_context._loader import (
     ContextFile,
     ContextSource,
@@ -61,8 +61,11 @@ from pydantic_ai_harness.repo_context._loader import (
     dir_context_file_path,
     directories_up_to,
     discover_autoload_files,
+    extra_source_path,
+    file_questions,
     find_dir_context_file,
     find_root,
+    look_ahead_for_files,
     render_context_file,
     resolve_extra_sources,
 )
@@ -132,6 +135,10 @@ load: a run a durable engine recorded before it replays without them, so the cop
 _LOAD_ONCE_PATCH = 'pydantic_ai_harness:repo_context_load_once'
 """The durable replay patch for asking the workspace about each path once while a run's files load: a run a durable
 engine recorded before it replays with the repeated calls it made."""
+_LOOK_AHEAD_PATCH = 'pydantic_ai_harness:repo_context_look_ahead'
+"""The durable replay patch for making a load's independent workspace calls side by side: a run a durable engine recorded
+before it replays with the calls one after another. A run that takes it looks up each path once too, so it isn't asked
+`_LOAD_ONCE_PATCH`."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
@@ -507,6 +514,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return DurableTraits(
             deferred_replay_patches=(
                 _PREPARE_ON_ACTIVATE_PATCH,
+                _LOOK_AHEAD_PATCH,
                 _LOAD_ONCE_PATCH,
                 _NESTED_AUTHORITY_PATCH,
                 _GITMODULES_PATCH,
@@ -515,7 +523,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         )
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        if patch_id == _LOAD_ONCE_PATCH:
+        if patch_id in (_LOOK_AHEAD_PATCH, _LOAD_ONCE_PATCH):
             return self.autoload_instructions or self.nested_traversal
         # The nested-traversal patches are only asked with nested traversal on.
         return patch_id == _PREPARE_ON_ACTIVATE_PATCH or self.nested_traversal
@@ -533,21 +541,17 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._lowered = ctx.workspace.authority != 'operator'
         return run
 
-    async def _start_nested_traversal(
-        self, ctx: RunContext[AgentDepsT], state: _RunState, workspace: Workspace
-    ) -> None:
-        """Ask the replay patches nested traversal follows, and read the submodules `.gitmodules` records.
+    async def _start_nested_traversal(self, ctx: RunContext[AgentDepsT], state: _RunState) -> bool:
+        """Ask the replay patches nested traversal follows, and return whether the run reads `.gitmodules`.
 
         Asked once, at the same point of every run, before any traversal reads a nested file.
         """
         state.by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
         if not state.by_authority:
-            return
+            return False
         reads_gitmodules = await replay_patched(ctx, _GITMODULES_PATCH)
         state.states_files = await replay_patched(ctx, _STATE_PATCH)
-        if reads_gitmodules:
-            working_dir = await self._working_dir(state, workspace)
-            state.recorded_submodules = await _read_gitmodules(workspace, working_dir)
+        return reads_gitmodules
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
@@ -575,10 +579,24 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         state.unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         workspace = ctx.workspace
-        if self._needs_replay_patch(ctx, _LOAD_ONCE_PATCH) and await replay_patched(ctx, _LOAD_ONCE_PATCH):
-            workspace = LoadOnceWorkspace(workspace)
+        ahead: LoadOnceWorkspace | None = None
+
+        def ends_run(error: Exception) -> bool:
+            durability = ctx.durability
+            return durability.is_suspension_error(error) or isinstance(error, durability.nondeterminism_error_types)
+
+        if self._needs_replay_patch(ctx, _LOOK_AHEAD_PATCH):
+            if await replay_patched(ctx, _LOOK_AHEAD_PATCH):
+                workspace = ahead = LoadOnceWorkspace(workspace, looks_ahead=True, ends_run=ends_run)
+            elif await replay_patched(ctx, _LOAD_ONCE_PATCH):
+                workspace = LoadOnceWorkspace(workspace, looks_ahead=False, ends_run=ends_run)
+        reads_gitmodules = self.nested_traversal and await self._start_nested_traversal(ctx, state)
+        if ahead is not None:
+            # After the patches, which mustn't race another durable unit.
+            await self._look_ahead(state, ahead, reads_gitmodules=reads_gitmodules)
+        if reads_gitmodules:
+            state.recorded_submodules = await _read_gitmodules(workspace, await self._working_dir(state, workspace))
         if self.nested_traversal:
-            await self._start_nested_traversal(ctx, state, workspace)
             state.stated_files = _stated_files(ctx.messages)
         state.excluded_files = await self._resolve_excluded_files(workspace)
         if self.nested_traversal and not self._lowered:
@@ -592,6 +610,32 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._loaded_file_labels = ()
         if state.stated_files:
             await self._reconcile_stated_files(state, workspace)
+
+    async def _look_ahead(self, state: _RunState, workspace: LoadOnceWorkspace, *, reads_gitmodules: bool) -> None:
+        """Ask side by side everything the load asks whatever the other answers are, in the order the load asks it.
+
+        Only following a file's links is asked early: the load asks it once it knows the file is there.
+        """
+        working_dir = await self._working_dir(state, workspace)
+        questions: list[Question] = []
+        if reads_gitmodules:
+            questions.append(('read_bytes', str(working_dir / '.gitmodules')))
+        for path in self.exclude_files:
+            questions.append(('realpath', workspace_path(Path(path))))
+        if self.nested_traversal and not self._lowered:
+            questions.append(('realpath', str(working_dir)))
+        if self.autoload_instructions:
+            if self.home_dir is not None:
+                questions.append(('realpath', workspace_path(Path(self.home_dir))))
+            elif self.walk_up == 'repo_root' and self.root_markers:
+                questions.append(('exists', str(working_dir / self.root_markers[0])))
+            for root in self.autoload_symlink_roots:
+                questions.append(('realpath', workspace_path(Path(root))))
+            for source in self.extra_sources:
+                questions.append(('stat', str(await extra_source_path(workspace, source))))
+            for filename in self.filenames[:1]:
+                questions += file_questions(working_dir / filename)
+        await workspace.ask_together(questions)
 
     async def _autoload(self, state: _RunState, workspace: Workspace) -> None:
         """Load Strategy 1's files: those at `'operator'` for the instructions, the rest as data or named there."""
@@ -673,6 +717,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         elif self.walk_up == 'all':
             top = Path(working_dir.anchor)
         symlink_roots = await _resolve_symlink_roots(workspace, self.autoload_symlink_roots)
+        if isinstance(workspace, LoadOnceWorkspace) and workspace.looks_ahead:
+            directories = directories_up_to(working_dir, top)
+            await look_ahead_for_files(workspace, directories, self.extra_sources, self.filenames)
         resolved_extras = await resolve_extra_sources(
             workspace, working_dir, self.extra_sources, self.filenames, autoload_symlink_roots=symlink_roots
         )

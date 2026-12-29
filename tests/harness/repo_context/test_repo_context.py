@@ -8,13 +8,14 @@ import re
 import shutil
 import sys
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
+import anyio.lowlevel
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
@@ -73,6 +74,7 @@ from pydantic_ai_harness.repo_context._loader import (
     discover_autoload_files,
     find_dir_context_file,
 )
+from tests.conftest import assert_cancellation_leaks_no_tasks
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
 
@@ -1090,6 +1092,7 @@ class TestDeferredLoad:
         # Asked as the run starts, and the prepare one again at the load, which reads the same answer.
         assert asked == [
             'pydantic_ai_harness:repo_context_prepare_on_activate',
+            'pydantic_ai_harness:repo_context_look_ahead',
             'pydantic_ai_harness:repo_context_load_once',
             'pydantic_ai_harness:repo_context_nested_file_authority',
             'pydantic_ai_harness:repo_context_gitmodules_submodules',
@@ -1143,7 +1146,15 @@ class TestDeferredLoad:
             assert {prepare, *nested} <= set(seen_asked[0]) and asked.count(prepare) == 1
         else:
             # Without nested traversal, the load asks only these, so that's all the run asks.
-            assert seen_asked[0] == asked == [prepare, 'pydantic_ai_harness:repo_context_load_once']
+            assert (
+                seen_asked[0]
+                == asked
+                == [
+                    prepare,
+                    'pydantic_ai_harness:repo_context_look_ahead',
+                    'pydantic_ai_harness:repo_context_load_once',
+                ]
+            )
 
     async def test_a_copy_in_a_deferred_group_loads_its_files_and_asks_its_patches_as_the_run_starts(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4634,6 +4645,7 @@ class TestDurableReplayPatch:
     ) -> None:
         asked, calls, notes = await self._run(tmp_path, monkeypatch, patched=False)
         assert asked == [
+            'pydantic_ai_harness:repo_context_look_ahead',
             'pydantic_ai_harness:repo_context_load_once',
             'pydantic_ai_harness:repo_context_nested_file_authority',
         ]
@@ -4722,7 +4734,7 @@ class TestDurableReplayPatch:
     ) -> None:
         asked, calls, notes = await self._run(tmp_path, monkeypatch, patched=True)
         assert asked == [
-            'pydantic_ai_harness:repo_context_load_once',
+            'pydantic_ai_harness:repo_context_look_ahead',
             'pydantic_ai_harness:repo_context_nested_file_authority',
             'pydantic_ai_harness:repo_context_gitmodules_submodules',
             'pydantic_ai_harness:repo_context_nested_file_state',
@@ -4764,6 +4776,7 @@ class TestDurableReplayPatch:
             capabilities=[FileSystem(), RepoContext(autoload_instructions=False)],
         ).run('go', workspace=workspace)
         assert asked == [
+            'pydantic_ai_harness:repo_context_look_ahead',
             'pydantic_ai_harness:repo_context_load_once',
             'pydantic_ai_harness:repo_context_nested_file_authority',
             'pydantic_ai_harness:repo_context_gitmodules_submodules',
@@ -5041,11 +5054,52 @@ class TestDurableReplayPatch:
 
 
 class _LoadLog(_CallLog):
-    """`_CallLog` with `exists`, which the walk-up asks for the repository root's markers."""
+    """`_CallLog` with `exists`, which the walk-up asks for the repository root's markers, that also counts waits.
+
+    Calls started together share one of `waits`: the first lets the others that are ready to run start, then they all
+    go on. Each call in `errors` raises its error.
+    """
+
+    def __init__(
+        self, wrapped: Workspace, root: Path, *, errors: Mapping[tuple[str, str], Exception] | None = None
+    ) -> None:
+        super().__init__(wrapped, root)
+        self.waits: list[list[tuple[str, str]]] = []
+        self._errors = errors or {}
+        self._started: anyio.Event | None = None
+
+    async def _round_trip(self, name: str, path: str) -> None:
+        self._log(name, path)
+        call = self.calls[-1]
+        if self._started is not None:
+            self.waits[-1].append(call)
+            await self._started.wait()
+        else:
+            self.waits.append([call])
+            started = self._started = anyio.Event()
+            try:
+                await anyio.lowlevel.checkpoint()
+            finally:
+                self._started = None
+                started.set()
+        if call in self._errors:
+            raise self._errors[call]
 
     async def exists(self, path: str) -> bool:
-        self._log('exists', path)
+        await self._round_trip('exists', path)
         return await self.wrapped.exists(path)
+
+    async def realpath(self, path: str) -> str:
+        await self._round_trip('realpath', path)
+        return await self.wrapped.realpath(path)
+
+    async def stat(self, path: str) -> FileEntry:
+        await self._round_trip('stat', path)
+        return await self.wrapped.stat(path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        await self._round_trip('read_bytes', path)
+        return await self.wrapped.read_bytes(path)
 
 
 class _LinkedBackend(LocalWorkspaceBackend):
@@ -5071,18 +5125,25 @@ class TestLoadOnce:
     Not VCR tests: they count the calls made to the workspace, which no model request shows.
     """
 
-    _PATCH = 'pydantic_ai_harness:repo_context_load_once'
+    _LOAD_ONCE = 'pydantic_ai_harness:repo_context_load_once'
+    _LOOK_AHEAD = 'pydantic_ai_harness:repo_context_look_ahead'
 
     async def _load(
-        self, monkeypatch: pytest.MonkeyPatch, workspace: _LoadLog, repo: RepoContext[object], *, patched: bool
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        workspace: _LoadLog,
+        repo: RepoContext[object],
+        *,
+        before: Collection[str] = (),
     ) -> tuple[str | None, list[tuple[str, str, Authority]]]:
-        """The instructions and the files sent as data to the run's one model request."""
+        """The instructions and the files sent as data to the one request of a run recorded `before` some patches."""
 
         async def _patched(self: RunDurability, patch_id: str) -> bool:
-            return patched or patch_id != TestLoadOnce._PATCH
+            return patch_id not in before
 
         monkeypatch.setattr(RunDurability, '_patched', _patched)
         workspace.calls.clear()
+        workspace.waits.clear()
         result = await Agent(FunctionModel(stream_function=_done), capabilities=[repo]).run('go', workspace=workspace)
         requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
         data: list[tuple[str, str, Authority]] = [
@@ -5099,7 +5160,7 @@ class TestLoadOnce:
         _write(root / 'AGENTS.md', 'Root rules.')
         workspace = _LoadLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
 
-        before = await self._load(monkeypatch, workspace, RepoContext(), patched=False)
+        before = await self._load(monkeypatch, workspace, RepoContext(), before=[self._LOOK_AHEAD, self._LOAD_ONCE])
         # What a run recorded before the patch replays.
         assert workspace.calls == snapshot(
             [
@@ -5117,7 +5178,7 @@ class TestLoadOnce:
             ]
         )
 
-        after = await self._load(monkeypatch, workspace, RepoContext(), patched=True)
+        after = await self._load(monkeypatch, workspace, RepoContext(), before=[self._LOOK_AHEAD])
         assert workspace.calls == snapshot(
             [
                 ('read_bytes', './.gitmodules'),
@@ -5128,6 +5189,7 @@ class TestLoadOnce:
                 ('read_bytes', './AGENTS.md'),
             ]
         )
+        assert len(workspace.waits) == len(workspace.calls)
         assert after == before
         assert after[0] is not None and 'Root rules.' in after[0]
 
@@ -5167,11 +5229,13 @@ class TestLoadOnce:
             ],
         )
 
-        before = await self._load(monkeypatch, workspace, repo, patched=False)
+        before = await self._load(monkeypatch, workspace, repo, before=[self._LOOK_AHEAD, self._LOAD_ONCE])
         repeated = Counter(workspace.calls)
-        after = await self._load(monkeypatch, workspace, repo, patched=True)
+        after = await self._load(monkeypatch, workspace, repo, before=[self._LOOK_AHEAD])
+        once = Counter(workspace.calls)
 
         assert after == before
+        assert await self._load(monkeypatch, workspace, repo) == before
         assert after[0] is not None
         assert re.findall(r'<context-file path="(.*?)">\n(.*)', after[0]) == snapshot(
             [
@@ -5184,16 +5248,137 @@ class TestLoadOnce:
         )
         assert after[1] == snapshot([('../CLAUDE.md', 'Packages rules.', 'none')])
         # The same questions, each asked once.
-        assert Counter(workspace.calls) == Counter(set(repeated))
+        assert once == Counter(set(repeated))
         assert repeated.total() > 2 * len(repeated)
+        # Asked side by side they are still asked once each, and so is where a file leads that turns out to be missing.
+        together = Counter(workspace.calls)
+        assert together.total() == len(together)
+        assert once - together == Counter()
+        assert sorted(together - once) == snapshot([('realpath', './packages/AGENTS.md')])
+        assert (once.total(), len(workspace.waits)) == ((41, 16) if commands else (36, 11))
+        assert max(len(wait) for wait in workspace.waits) == 8
 
     async def test_a_later_run_looks_again(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """An answer is kept for one load only, so one capability's next run finds a file created since."""
         root = tmp_path.resolve()
         workspace = _LoadLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
         repo = RepoContext[object]()
-        first, _ = await self._load(monkeypatch, workspace, repo, patched=True)
+        first, _ = await self._load(monkeypatch, workspace, repo)
         assert first is not None and 'New rules.' not in first
         _write(root / 'AGENTS.md', 'New rules.')
-        second, _ = await self._load(monkeypatch, workspace, repo, patched=True)
+        second, _ = await self._load(monkeypatch, workspace, repo)
         assert second is not None and 'New rules.' in second
+
+    async def test_independent_calls_are_made_side_by_side(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each list is one wait. A new list here is one more round trip before the first request of every run."""
+        root = tmp_path.resolve()
+        (root / '.git').mkdir()
+        _write(root / 'AGENTS.md', 'Root rules.')
+        workspace = _LoadLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
+        instructions, _ = await self._load(monkeypatch, workspace, RepoContext())
+        assert instructions is not None and 'Root rules.' in instructions
+        assert workspace.waits == snapshot(
+            [
+                [
+                    ('read_bytes', './.gitmodules'),
+                    ('realpath', '.'),
+                    ('exists', './.git'),
+                    ('stat', './AGENTS.md'),
+                    ('realpath', './AGENTS.md'),
+                ],
+                [('read_bytes', './AGENTS.md')],
+            ]
+        )
+
+        # A file below `'operator'`, with the working directory as an extra source as well, takes no more waits.
+        backend = LocalWorkspaceBackend(working_dir=root)
+        lowered = _LoadLog(AuthorityWorkspace(Workspace(backend), authority='none'), root)
+        _, data = await self._load(monkeypatch, lowered, RepoContext(extra_sources=['.']))
+        assert data == snapshot([('AGENTS.md', 'Root rules.', 'none')])
+        assert len(lowered.waits) == snapshot(2)
+
+    async def test_a_refused_link_target_is_never_read(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root = tmp_path.resolve()
+        _write(root / 'secrets.txt', 'Not instructions.')
+        _write(root / 'CLAUDE.md', 'Fallback rules.')
+        backend = _LinkedBackend(root, {root / 'AGENTS.md': root / 'secrets.txt'})
+        workspace = _LoadLog(Workspace(backend), root)
+        instructions, _ = await self._load(monkeypatch, workspace, RepoContext())
+        assert instructions is not None and 'Fallback rules.' in instructions
+        assert [path for name, path in workspace.calls if name == 'read_bytes'] == ['./.gitmodules', './CLAUDE.md']
+
+    @pytest.mark.parametrize(
+        'failing',
+        [
+            [('stat', './app/AGENTS.md'), ('exists', './app/.git')],
+            [('realpath', './app/AGENTS.md'), ('realpath', './app/rules')],
+            [('read_bytes', './app/AGENTS.md'), ('read_bytes', './AGENTS.md')],
+            [('stat', './app/AGENTS.md'), ('read_bytes', './AGENTS.md')],
+            [('stat', './app/rules/AGENTS.md'), ('stat', './AGENTS.md')],
+        ],
+        ids=['stat-and-exists', 'realpaths', 'reads', 'stat-and-earlier-read', 'extra-and-ancestor'],
+    )
+    async def test_the_same_call_fails_the_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: list[tuple[str, str]]
+    ) -> None:
+        """With several calls failing, the run raises the error it raises when they're made one after another."""
+        root = tmp_path.resolve()
+        app = root / 'app'
+        (root / '.git').mkdir()
+        _write(root / 'AGENTS.md', 'Root rules.')
+        _write(app / 'AGENTS.md', 'App rules.')
+        _write(app / 'rules' / 'AGENTS.md', 'More rules.')
+        errors = {call: PermissionError(' '.join(call)) for call in failing}
+        workspace = _LoadLog(Workspace(LocalWorkspaceBackend(working_dir=app)), root, errors=errors)
+        repo = RepoContext[object](extra_sources=['rules'], autoload_symlink_roots=['rules'])
+        with pytest.raises(PermissionError) as one_by_one:
+            await self._load(monkeypatch, workspace, repo, before=[self._LOOK_AHEAD])
+        with pytest.raises(PermissionError) as together:
+            await self._load(monkeypatch, workspace, repo)
+        assert together.value is one_by_one.value
+
+    async def test_a_failed_call_the_load_does_not_need_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Where `AGENTS.md` leads is asked before it's known to be missing."""
+        root = tmp_path.resolve()
+        _write(root / 'CLAUDE.md', 'Fallback rules.')
+        errors = {('realpath', './AGENTS.md'): PermissionError('not needed')}
+        workspace = _LoadLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root, errors=errors)
+        instructions, _ = await self._load(monkeypatch, workspace, RepoContext())
+        assert instructions is not None and 'Fallback rules.' in instructions
+        assert ('realpath', './AGENTS.md') in workspace.calls
+
+    @pytest.mark.parametrize('call', [('realpath', './app/AGENTS.md'), ('realpath', '.')], ids=['unneeded', 'needed'])
+    async def test_a_durable_engines_signal_ends_the_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: tuple[str, str]
+    ) -> None:
+        """An error an engine suspends a run with goes straight out, even from a call the load turns out not to need."""
+
+        class Suspend(Exception):
+            pass
+
+        def is_suspension_error(self: RunDurability, error: BaseException) -> bool:
+            return isinstance(error, Suspend)
+
+        monkeypatch.setattr(RunDurability, 'is_suspension_error', is_suspension_error)
+        root = tmp_path.resolve()
+        (root / '.git').mkdir()
+        (root / 'app').mkdir()
+        _write(root / '.github' / 'rules.md', 'Root rules.')
+        backend = LocalWorkspaceBackend(working_dir=root / 'app')
+        workspace = _LoadLog(Workspace(backend), root, errors={call: Suspend('suspended')})
+        with pytest.raises(Suspend):
+            await self._load(monkeypatch, workspace, RepoContext(filenames=['AGENTS.md', '.github/rules.md']))
+        assert workspace.calls.count(call) == 1
+
+    async def test_a_cancelled_load_leaves_no_call_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path.resolve()
+        (root / '.git').mkdir()
+        _write(root / 'AGENTS.md', 'Root rules.')
+        workspace = _LoadLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
+        await assert_cancellation_leaks_no_tasks(lambda: self._load(monkeypatch, workspace, RepoContext()))

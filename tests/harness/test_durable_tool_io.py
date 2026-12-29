@@ -582,12 +582,20 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
-async def test_dbos_recovers_a_repo_context_load_recorded_before_it_looked_up_each_path_once(
-    dbos: DBOS, repo: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ('unasked', 'recorded_calls'),
+    [
+        (['pydantic_ai_harness:repo_context_look_ahead', 'pydantic_ai_harness:repo_context_load_once'], 12),
+        (['pydantic_ai_harness:repo_context_look_ahead'], 7),
+    ],
+    ids=['before-each-path-was-looked-up-once', 'before-calls-were-made-side-by-side'],
+)
+async def test_dbos_recovers_a_repo_context_load_recorded_before_a_patch(
+    dbos: DBOS, repo: Path, monkeypatch: pytest.MonkeyPatch, unasked: list[str], recorded_calls: int
 ) -> None:
-    """A workflow recorded before `RepoContext` looked up each path once recovers with the repeated calls it recorded.
+    """A workflow recorded before `RepoContext` made fewer calls, or made them side by side, recovers with its own.
 
-    Answering `False` for the patch stands in for the code before the upgrade, which never asked it. Not a VCR test:
+    Answering `False` for a patch stands in for the code before the upgrade, which never asked it. Not a VCR test:
     it pins the steps DBOS records as a run starts, not a model's behavior.
     """
     repo_agent = Agent(
@@ -597,17 +605,16 @@ async def test_dbos_recovers_a_repo_context_load_recorded_before_it_looked_up_ea
         capabilities=[LocalWorkspace[None](repo), RepoContext[None](), DBOSDurability[None]()],
     )
     engine = DBOSEngine()
-    marker = 'pydantic_ai_harness:repo_context_load_once'
     patch = DBOS.patch_async
 
     async def before_the_patch(patch_name: str) -> bool:
-        return patch_name != marker and await patch(patch_name)
+        return patch_name not in unasked and await patch(patch_name)
 
     with monkeypatch.context() as before_upgrade:
         before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
         recorded = await engine.run(repo_agent, 'go')
     assert recorded.output == 'done'
-    assert recorded.units.count('capability__workspace.call') == snapshot(12)
+    assert recorded.units.count('capability__workspace.call') == recorded_calls
 
     # After every step, before the model request, and in the middle of the load.
     last = len(recorded.units)
@@ -618,6 +625,10 @@ async def test_dbos_recovers_a_repo_context_load_recorded_before_it_looked_up_ea
     upgraded = await engine.run(repo_agent, 'go')
     assert upgraded.output == 'done'
     assert upgraded.units.count('capability__workspace.call') == snapshot(7)
+    # Also in the middle of the calls made side by side, whose steps are then found in the order they started in.
+    for after in range(1, len(upgraded.units)):
+        recovered = await engine.recover(upgraded, after=after)
+        assert (recovered.output, recovered.units) == ('done', upgraded.units)
 
 
 async def test_dbos_replay_exports_no_spans_for_a_repo_context_load(
@@ -641,14 +652,15 @@ async def test_dbos_replay_exports_no_spans_for_a_repo_context_load(
     engine = DBOSEngine()
     recorded = await engine.run(agent, 'go')
     assert recorded.output == 'done'
-    assert workspace_spans() == snapshot(
+    # Sorted, as the calls made side by side end in any order.
+    assert sorted(workspace_spans()) == snapshot(
         [
-            'workspace read_bytes',
-            'workspace realpath',
             'workspace exists',
-            'workspace stat',
-            'workspace realpath',
             'workspace read_bytes',
+            'workspace read_bytes',
+            'workspace realpath',
+            'workspace realpath',
+            'workspace stat',
         ]
     )
 
