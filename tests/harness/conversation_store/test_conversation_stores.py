@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
-from unittest.mock import MagicMock
 
 import anyio
 import anyio.to_thread
@@ -35,7 +34,6 @@ from pydantic_ai.conversation_store import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import StatePart, TextPart, ToolCallPart, ToolReturnPart, UserSource
-from pydantic_ai_harness._conversation_search_index import search_backend
 from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource, SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
 from pydantic_ai_harness.media import FileMediaStore, MediaContext, PostgresConnection
@@ -1102,42 +1100,113 @@ async def test_postgres_caller_connection_search_index(monkeypatch: pytest.Monke
     pool.close()
 
 
-def test_search_backend_discovery_and_copy(tmp_path: Path) -> None:
-    """`search_backend` reflects `search_index`, survives shallow copies, and ignores non-indexed stores."""
-    sqlite_off = SqliteConversationStore(database=tmp_path / 'off.db')
-    sqlite_on = SqliteConversationStore(database=tmp_path / 'on.db', search_index=True)
-    assert search_backend(sqlite_off) is None
-    assert search_backend(sqlite_on) is not None
-    assert search_backend(copy.copy(sqlite_on)) is not None
-
+async def test_indexed_store_copy_uses_index_and_unindexed_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shallow copies of indexed stores keep the indexed path, while `search_index=False` and in-memory stores scan."""
     pool = SqlitePool()
     try:
-        pg_off = PostgresConversationStore(pool, table='off')
-        pg_on = PostgresConversationStore(pool, table='on', search_index=True)
-        assert search_backend(pg_off) is None
-        assert search_backend(pg_on) is not None
-        assert search_backend(copy.copy(pg_on)) is not None
+        indexed_stores: list[ConversationStore] = [
+            SqliteConversationStore(database=tmp_path / 'copy_on.db', search_index=True),
+            PostgresConversationStore(pool, table='copy_on', search_index=True),
+        ]
+        for store in indexed_stores:
+            await store.save(
+                Conversation(
+                    conversation_id='conv-decoy',
+                    messages=[ModelRequest.user_text_prompt('unrelated decoy prompt')],
+                )
+            )
+            await store.save(
+                Conversation(
+                    conversation_id='conv-hit',
+                    messages=[ModelRequest.user_text_prompt('shallow copy alpaca')],
+                )
+            )
+
+            copied = copy.copy(store)
+            loaded: list[str] = []
+            real_load = copied.load_entries
+
+            async def _spy_load(
+                conversation_id: str,
+                *,
+                limit: int | None = None,
+                scope: str | None = None,
+                _real: Callable[..., Awaitable[list[ConversationEntry] | None]] = real_load,
+                _loaded: list[str] = loaded,
+            ) -> list[ConversationEntry] | None:
+                _loaded.append(conversation_id)
+                return await _real(conversation_id, limit=limit, scope=scope)
+
+            monkeypatch.setattr(copied, 'load_entries', _spy_load)
+            hits = await ConversationStoreHistorySource(copied, conversation_scope=None).search(
+                'alpaca', conversation_id=None, run_id=None, limit=5, context_lines=0
+            )
+            assert [hit.conversation_id for hit in hits] == ['conv-hit']
+            assert loaded == ['conv-hit']
+
+        unindexed_stores: list[ConversationStore] = [
+            SqliteConversationStore(database=tmp_path / 'copy_off.db'),
+            PostgresConversationStore(pool, table='copy_off'),
+            InMemoryConversationStore(),
+        ]
+        for store in unindexed_stores:
+            await store.save(
+                Conversation(
+                    conversation_id='conv-decoy',
+                    messages=[ModelRequest.user_text_prompt('unrelated decoy prompt')],
+                )
+            )
+            await store.save(
+                Conversation(
+                    conversation_id='conv-hit',
+                    messages=[ModelRequest.user_text_prompt('fallback scan alpaca')],
+                )
+            )
+
+            loaded_unindexed: list[str] = []
+            real_load_unindexed = store.load_entries
+
+            async def _spy_scan(
+                conversation_id: str,
+                *,
+                limit: int | None = None,
+                scope: str | None = None,
+                _real: Callable[..., Awaitable[list[ConversationEntry] | None]] = real_load_unindexed,
+                _loaded: list[str] = loaded_unindexed,
+            ) -> list[ConversationEntry] | None:
+                _loaded.append(conversation_id)
+                return await _real(conversation_id, limit=limit, scope=scope)
+
+            monkeypatch.setattr(store, 'load_entries', _spy_scan)
+            hits = await ConversationStoreHistorySource(store, conversation_scope=None).search(
+                'alpaca', conversation_id=None, run_id=None, limit=5, context_lines=0
+            )
+            assert [hit.conversation_id for hit in hits] == ['conv-hit']
+            assert set(loaded_unindexed) == {'conv-decoy', 'conv-hit'}
     finally:
         pool.close()
 
-    assert search_backend(InMemoryConversationStore()) is None
-    assert search_backend(MagicMock()) is None
 
-
-def test_indexed_stores_are_garbage_collected(tmp_path: Path) -> None:
-    """Discovering a search-index backend must not retain a strong reference to the store."""
+async def test_indexed_stores_are_garbage_collected(tmp_path: Path) -> None:
+    """Running indexed searches must not retain a strong reference to the store."""
     sqlite_store = SqliteConversationStore(database=tmp_path / 'gc.db', search_index=True)
-    assert search_backend(sqlite_store) is not None
+    sqlite_source = ConversationStoreHistorySource(sqlite_store, conversation_scope=None)
+    assert await sqlite_source.search('gc_term', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
     sqlite_ref = weakref.ref(sqlite_store)
-    del sqlite_store
+    del sqlite_source, sqlite_store
 
     pool = SqlitePool()
-    pg_store = PostgresConversationStore(pool, table='gc', search_index=True)
-    assert search_backend(pg_store) is not None
-    pg_ref = weakref.ref(pg_store)
-    del pg_store
+    try:
+        pg_store = PostgresConversationStore(pool, table='gc', search_index=True)
+        pg_source = ConversationStoreHistorySource(pg_store, conversation_scope=None)
+        assert await pg_source.search('gc_term', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
+        pg_ref = weakref.ref(pg_store)
+        del pg_source, pg_store
 
-    gc.collect()
-    assert sqlite_ref() is None
-    assert pg_ref() is None
-    pool.close()
+        gc.collect()
+        assert sqlite_ref() is None
+        assert pg_ref() is None
+    finally:
+        pool.close()

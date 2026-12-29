@@ -499,7 +499,9 @@ async def test_equal_updated_at_breaks_ties_deterministically() -> None:
     assert first == second == ['chat-b']
 
 
-def _match_snapshot(hits: HistoryMatches) -> list[tuple[str | None, int | None, list[list[object]]]]:
+def _match_snapshot(
+    hits: HistoryMatches,
+) -> list[tuple[str | None, int | None, list[list[tuple[str, object, object]]]]]:
     """Extract conversation id, first index, and every part's content for strict scan-vs-index parity checks."""
     return [
         (

@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 import anyio
+import anyio.to_thread
 from pydantic import ValidationError
 
 from pydantic_ai.conversation_store import (
@@ -887,17 +888,13 @@ class _PostgresSearchBackend:
                     connection, cte_sql, cte_args, or_tsquery, run_id, weighted_terms
                 )
             )
-        base_candidates = [
-            IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows
-        ]
-        base_term_dfs = dict(zip(query_terms, term_dfs, strict=True)) if term_tsqueries else None
-        candidates, merged_term_dfs = merge_state_into_search_result(
-            base_candidates,
-            query_terms=query_terms,
-            surviving_state=surviving_state,
-            base_term_dfs=base_term_dfs,
-            searchable_live=searchable_live,
-            max_candidates=MAX_INDEX_CANDIDATES,
+        candidates, merged_term_dfs = await anyio.to_thread.run_sync(
+            _merge_pg_search_result,
+            rows,
+            query_terms,
+            term_dfs if term_tsqueries else None,
+            surviving_state,
+            searchable_live,
         )
         return IndexedSearchResult(
             candidates=candidates,
@@ -1048,19 +1045,7 @@ class _PostgresSearchBackend:
             f'AND state_key = ANY(${mn_pos}::text[])',
             *meta_args,
         )
-        metadata_rows = [
-            StateMetadataRow(
-                entry_id=str(r[0]),
-                ordinal=_as_int(r[1]),
-                record_id=str(r[2]),
-                state_kind=str(r[3]),
-                state_key=str(r[4]),
-                on_change='rewrite' if str(r[5]) == 'rewrite' else 'append',
-                withdrawn=bool(r[6]),
-            )
-            for r in meta_raw
-            if (str(r[3]), str(r[4])) in matching_keys
-        ]
+        metadata_rows = await anyio.to_thread.run_sync(_build_pg_state_metadata, meta_raw, matching_keys)
         state_entry_ids = list(dict.fromkeys(row.entry_id for row in metadata_rows))
         where_sql, owner_args = self._record_filters(scope, conversation_id)
         owner_args.append(state_entry_ids)
@@ -1077,8 +1062,7 @@ class _PostgresSearchBackend:
             'ORDER BY updated_at DESC, conversation_id DESC',
             *owner_args,
         )
-        entry_owners = [(str(eid), str(cid), _as_int(depth)) for eid, cid, depth in owner_rows]
-        return resolve_matching_state_rows(matching_rows, metadata_rows, entry_owners)
+        return await anyio.to_thread.run_sync(_resolve_pg_matching_state, matching_rows, metadata_rows, owner_rows)
 
     async def _fetch_index_candidates(
         self,
@@ -1173,6 +1157,53 @@ def _unpack_pg_stats(row: Sequence[object], run_id: str | None) -> tuple[int, in
     indexed_live = _as_int(row[2])
     total_live = indexed_live if all_indexed_live == total_live_all else None
     return indexed_live, total_live, _as_int(row[3]), _as_int(row[4])
+
+
+def _merge_pg_search_result(
+    rows: Sequence[Sequence[object]],
+    query_terms: Sequence[str],
+    term_dfs: Sequence[int] | None,
+    surviving_state: dict[str, tuple[int, str, int, str]],
+    searchable_live: int,
+) -> tuple[list[IndexedEntryCandidate], dict[str, int] | None]:
+    base_candidates = [IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows]
+    base_term_dfs = dict(zip(query_terms, term_dfs, strict=True)) if term_dfs is not None else None
+    return merge_state_into_search_result(
+        base_candidates,
+        query_terms=query_terms,
+        surviving_state=surviving_state,
+        base_term_dfs=base_term_dfs,
+        searchable_live=searchable_live,
+        max_candidates=MAX_INDEX_CANDIDATES,
+    )
+
+
+def _build_pg_state_metadata(
+    meta_raw: Sequence[Sequence[object]],
+    matching_keys: set[tuple[str, str]],
+) -> list[StateMetadataRow]:
+    return [
+        StateMetadataRow(
+            entry_id=str(r[0]),
+            ordinal=_as_int(r[1]),
+            record_id=str(r[2]),
+            state_kind=str(r[3]),
+            state_key=str(r[4]),
+            on_change='rewrite' if str(r[5]) == 'rewrite' else 'append',
+            withdrawn=bool(r[6]),
+        )
+        for r in meta_raw
+        if (str(r[3]), str(r[4])) in matching_keys
+    ]
+
+
+def _resolve_pg_matching_state(
+    matching_rows: Sequence[MatchingStateRow],
+    metadata_rows: Sequence[StateMetadataRow],
+    owner_rows: Sequence[Sequence[object]],
+) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
+    entry_owners = [(str(eid), str(cid), _as_int(depth)) for eid, cid, depth in owner_rows]
+    return resolve_matching_state_rows(matching_rows, metadata_rows, entry_owners)
 
 
 def _as_int(value: object) -> int:
