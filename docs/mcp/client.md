@@ -243,7 +243,7 @@ The configuration file supports environment variable expansion using the `${VAR}
 When loading this configuration with [`load_mcp_toolsets()`][pydantic_ai.mcp.load_mcp_toolsets]:
 
 - `${VAR}` references are replaced with the corresponding environment variable values.
-- `${VAR:-default}` references use the environment variable value if set, otherwise the default value.
+- `${VAR:-default}` references use the environment variable value if set, otherwise the default value. A default can contain matching braces, as in `${MCP_URL:-http://localhost/{tenant}}`, and a `${VAR}` reference inside a default is left as written.
 
 !!! warning
     If a referenced environment variable using `${VAR}` syntax is not defined, a `ValueError` will be raised. Use the `${VAR:-default}` syntax to provide a fallback value.
