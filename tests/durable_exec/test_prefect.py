@@ -68,6 +68,7 @@ from pydantic_ai import (
     RunContext,
     RunTimedOut,
     StructuredContent,
+    SystemPromptPart,
     TextContent,
     TextPart,
     TextPartDelta,
@@ -930,6 +931,53 @@ async def test_prefect_retried_flow_replays_a_later_attempt_without_new_model_ca
     assert await run_flow() == 'good'
     assert flow_attempts == 2
     assert calls == 2
+
+
+async def test_prefect_flow_retry_of_a_resumed_run_keeps_the_approved_tool_cached() -> None:
+    """A dynamic system prompt re-run after an approved tool leaves that tool's cache key alone when its text changed.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    tool_calls = 0
+    flow_attempts = 0
+    quote = 40
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), name='prefect_resumed_prompt', capabilities=[PrefectDurability()])
+
+    @agent.system_prompt(dynamic=True)
+    def current_quote() -> str:
+        return f'QUOTE={quote}'
+
+    @agent.tool_plain(requires_approval=True)
+    def record_order() -> str:
+        nonlocal tool_calls
+        tool_calls += 1
+        return 'recorded'
+
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[SystemPromptPart('QUOTE=40', dynamic_ref=current_quote.__qualname__), UserPromptPart('Order two.')]
+        ),
+        ModelResponse(parts=[ToolCallPart('record_order', {}, tool_call_id='order')]),
+    ]
+
+    @flow(retries=1, name='test_prefect_flow_retry_of_a_resumed_run')
+    async def run_flow() -> str:
+        nonlocal flow_attempts, quote
+        flow_attempts += 1
+        results = DeferredToolResults(approvals={'order': True})
+        output = (await agent.run(message_history=history, deferred_tool_results=results)).output
+        if flow_attempts == 1:
+            quote = 25
+            raise RuntimeError('retry the flow')
+        return output
+
+    assert await run_flow() == 'done'
+    assert flow_attempts == 2
+    assert tool_calls == 1
 
 
 @pytest.mark.parametrize('where', ['tool-task', 'user-task', 'flow-code'])

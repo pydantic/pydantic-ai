@@ -26,6 +26,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResultEvent,
     AgentStreamEvent,
+    DeferredToolResults,
     FinalResultEvent,
     FunctionToolResultEvent,
     ImageUrl,
@@ -37,6 +38,7 @@ from pydantic_ai import (
     PartDeltaEvent,
     PartStartEvent,
     RunContext,
+    SystemPromptPart,
     TextPart,
     Tool,
     ToolCallPart,
@@ -282,6 +284,7 @@ class App:
     content_flags: dict[bool, ContentFlagScenario]
     cut_short: Scenario
     replay_patch: Scenario
+    resumed_prompt: Scenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -400,6 +403,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         },
         cut_short=_build_cut_short(hatchet),
         replay_patch=_build_replay_patch(hatchet),
+        resumed_prompt=_build_resumed_prompt(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -425,6 +429,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
         *app.cut_short.workflows,
         *app.replay_patch.workflows,
+        *app.resumed_prompt.workflows,
     ]
     return app, workflows
 
@@ -1613,6 +1618,42 @@ async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkey
     ]
 
 
+@pytest.mark.parametrize('recorded_before', [True, False])
+async def test_resumed_dynamic_prompt_replays_along_the_path_it_was_recorded_on(
+    app: App, monkeypatch: pytest.MonkeyPatch, recorded_before: bool
+):
+    """A resumed run recorded before the prompts were re-run after its calls replays without the re-run.
+
+    Not a VCR test: it pins the entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+
+    async def refuse_every_patch(self: HatchetDurability[None], patch_id: str) -> bool:
+        return False
+
+    scenario = app.resumed_prompt
+    with monkeypatch.context() as old_code:
+        if recorded_before:
+            old_code.setattr(HatchetDurability, '_patched', refuse_every_patch)
+        ref = await _trigger(scenario)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    rerun = [] if recorded_before else ['prompt']
+    assert scenario.calls == ['tool', *rerun, 'model']
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+
+    scenario.calls.clear()
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_resumed_prompt'] == first == {'output': 'done'}
+    # The tool and model requests are replayed from their records.
+    assert scenario.calls == rerun
+
+
 async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
     """A patch asked just before one whose marker a run recorded finds that other marker there and is not taken.
 
@@ -2766,6 +2807,47 @@ def _build_replay_patch(hatchet: Hatchet) -> Scenario:
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
         return {'output': (await agent.run(input.prompt)).output}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
+
+
+def _build_resumed_prompt(hatchet: Hatchet) -> Scenario:
+    """A run that resumes an approved tool call, on an agent with a dynamic system prompt."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')
+        return ModelResponse(parts=[TextPart('done')])
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(FunctionModel(respond), name='resumed_prompt', deps_type=type(None), capabilities=[durability])
+
+    @agent.system_prompt(dynamic=True)
+    def current_quote() -> str:
+        calls.append('prompt')
+        return 'QUOTE=25'
+
+    @agent.tool_plain(requires_approval=True)
+    def record_order() -> str:
+        calls.append('tool')
+        return 'recorded'
+
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart('QUOTE=40', dynamic_ref=current_quote.__qualname__),
+                UserPromptPart('Order two.'),
+            ]
+        ),
+        ModelResponse(parts=[ToolCallPart('record_order', {}, tool_call_id='order')]),
+    ]
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_resumed_prompt', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        results = DeferredToolResults(approvals={'order': True})
+        return {'output': (await agent.run(message_history=history, deferred_tool_results=results)).output}
 
     return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
 

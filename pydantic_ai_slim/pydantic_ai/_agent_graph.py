@@ -2184,9 +2184,12 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 # deferred ones pause the run again.
                 index = last_response_index(messages)
                 assert index is not None  # `_answered_at_pause` found it.
+                prompts = await self._prompts_to_rerun_after_resumed_calls(ctx)
                 await _record_unloads_before_resumed_calls(ctx)
                 response, _ = await self._adopt_resumed_response(ctx, messages, index)
-                return CallToolsNode[DepsT, NodeRunEndT](response, _answered_calls=answered_at_pause)
+                return CallToolsNode[DepsT, NodeRunEndT](
+                    response, _answered_calls=answered_at_pause, _prompts_to_rerun=prompts
+                )
             case _messages.ModelRequest() as request if self.user_prompt is None:
                 return await self._trailing_request_node(ctx, messages, request)
             case _messages.ModelResponse() as response:
@@ -2208,13 +2211,9 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             ctx.deps.prompt = prompt
         run_context = build_run_context(ctx)
 
-        # Re-evaluated together, so an appended change is compared against the latest value in either.
-        reevaluated: list[_messages.ModelMessage] = [*messages, next_message]
-        appended_system_prompts = await self._reevaluate_dynamic_prompts(reevaluated, run_context)
-        messages[:] = reevaluated[:-1]
-        next_message = cast(_messages.ModelRequest, reevaluated[-1])
-        if appended_system_prompts:
-            next_message = _with_system_prompt_statements(next_message, appended_system_prompts)
+        next_message = await _rerun_dynamic_prompts(
+            messages, next_message, self.system_prompt_dynamic_functions, run_context
+        )
         return ModelRequestNode[DepsT, NodeRunEndT](request=next_message, is_resuming_without_prompt=True)
 
     async def _continue_from_response(
@@ -2250,7 +2249,9 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 request=_messages.ModelRequest(parts=[]), _resume_suspended=response
             )
         index = len(messages) - 1
+        prompts: dict[str, _system_prompt.SystemPromptRunner[DepsT]] = {}
         if response.tool_calls:
+            prompts = await self._prompts_to_rerun_after_resumed_calls(ctx)
             await _record_unloads_before_resumed_calls(ctx)
         response, run_context = await self._adopt_resumed_response(ctx, messages, index)
         if _after_model_request_skipped(response):
@@ -2263,7 +2264,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
             # the subsequent request after tool results are collected.
-            return CallToolsNode[DepsT, NodeRunEndT](response)
+            return CallToolsNode[DepsT, NodeRunEndT](response, _prompts_to_rerun=prompts)
         if not await _continues_with_a_request(ctx, run_context):
             # No pending tool calls and no instructions — nothing new to send to the model.
             return CallToolsNode[DepsT, NodeRunEndT](response)
@@ -2372,6 +2373,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                     )
                 tool_call_results[part.tool_call_id] = 'skip'
 
+        prompts = await self._prompts_to_rerun_after_resumed_calls(ctx)
         await _record_unloads_before_resumed_calls(ctx)
 
         # Skip ModelRequestNode and go directly to CallToolsNode
@@ -2381,7 +2383,25 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             tool_call_metadata=deferred_tool_results.metadata or None,
             tool_call_answered_by=deferred_tool_results.answered_by or None,
             user_prompt=self.user_prompt,
+            _prompts_to_rerun=prompts,
         )
+
+    async def _prompts_to_rerun_after_resumed_calls(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> dict[str, _system_prompt.SystemPromptRunner[DepsT]]:
+        """The dynamic system prompts to re-run once the calls a resumed run starts with have run.
+
+        Asked before any of them runs, or anything else a durable engine records: a run recorded before the re-run
+        was added replays without it.
+        """
+        if not self.system_prompt_dynamic_functions:
+            return {}
+        from .durable_exec._base import DYNAMIC_PROMPTS_AFTER_RESUMED_CALLS_PATCH
+        from .durable_exec._patches import replay_patched
+
+        if not await replay_patched(build_run_context(ctx), DYNAMIC_PROMPTS_AFTER_RESUMED_CALLS_PATCH):
+            return {}
+        return self.system_prompt_dynamic_functions
 
     async def _reevaluate_dynamic_prompts(
         self, messages: list[_messages.ModelMessage], run_context: RunContext[DepsT]
@@ -2412,6 +2432,25 @@ def _check_results_can_answer(response: _messages.ModelResponse) -> None:
             'tool calls cannot be approved or answered. Resume without `deferred_tool_results`, or with a '
             'new prompt, instead.'
         )
+
+
+async def _rerun_dynamic_prompts(
+    messages: list[_messages.ModelMessage],
+    request: _messages.ModelRequest,
+    runners: dict[str, _system_prompt.SystemPromptRunner[DepsT]],
+    run_context: RunContext[DepsT],
+) -> _messages.ModelRequest:
+    """Re-run the dynamic system prompts of a history and the request about to follow it, and return that request.
+
+    Re-run together, so an appended change is compared against the latest value in either.
+    """
+    reevaluated: list[_messages.ModelMessage] = [*messages, request]
+    statements = await _system_prompt.reevaluate_dynamic_system_prompts(reevaluated, runners, run_context)
+    messages[:] = reevaluated[:-1]
+    request = cast(_messages.ModelRequest, reevaluated[-1])
+    if statements:
+        request = _with_system_prompt_statements(request, statements)
+    return request
 
 
 def _with_system_prompt_statements(
@@ -7473,6 +7512,14 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     Listed by tool name and ID, once per answered call. A model can give several calls the same ID; ones that
     also share a tool name are matched to their results in order.
     """
+    _prompts_to_rerun: dict[str, _system_prompt.SystemPromptRunner[DepsT]] = field(
+        default_factory=dict[str, _system_prompt.SystemPromptRunner[DepsT]], kw_only=True, repr=False
+    )
+    """The dynamic system prompts to re-run with the request that carries the results of `model_response`'s calls.
+
+    Set on the node a resumed run starts with, which no model request preceded in this run. It's on the node, not in
+    the history or the run state, so only that request gets the re-run.
+    """
     _wrapped_events_iterator: AsyncIterator[_messages.AgentStreamEvent] | None = field(
         default=None, init=False, repr=False
     )
@@ -7890,6 +7937,20 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             ) as events:
                 async for event in events:
                     yield event
+
+            if output_final_result:
+                next_request = None
+            else:
+                # Add user prompt if provided, after all tool return parts
+                user_parts: list[_messages.ModelRequestPart] = []
+                if self.user_prompt is not None:
+                    user_parts.append(_messages.UserPromptPart(self.user_prompt))
+                next_request = _messages.ModelRequest(parts=[*output_parts, *user_parts])
+                if self._prompts_to_rerun:
+                    # Inside the `try`: should a prompt function raise, the results of the calls that ran are kept.
+                    next_request = await _rerun_dynamic_prompts(
+                        ctx.state.message_history, next_request, self._prompts_to_rerun, build_run_context(ctx)
+                    )
         except BaseException:
             # Capture the partial tool returns collected so far. State is 'interrupted'
             # so `capture_run_messages` consumers can detect partial state. The user prompt
@@ -7912,15 +7973,11 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
             raise
 
-        if output_final_result:
+        if next_request is None:
             final_result = output_final_result[0]
             self._next_node = self._handle_final_result(ctx, final_result, output_parts)
         else:
-            # Add user prompt if provided, after all tool return parts
-            if self.user_prompt is not None:
-                output_parts.append(_messages.UserPromptPart(self.user_prompt))
-
-            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=output_parts))
+            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](next_request)
 
     async def _process_response_output(
         self,

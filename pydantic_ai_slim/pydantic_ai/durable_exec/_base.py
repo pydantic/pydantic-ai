@@ -444,6 +444,14 @@ model request. The same units follow, but the request carries a refusal in place
 with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
 """
 
+DYNAMIC_PROMPTS_AFTER_RESUMED_CALLS_PATCH = 'pydantic_ai:dynamic_prompts_after_resumed_calls'
+"""Patch ID marking durable histories in which a resumed run re-runs its dynamic system prompts after its calls.
+
+That's a run resumed with `deferred_tool_results`, or from a history that ends in unprocessed tool calls or a pause for
+them. A history recorded before sent the old prompt text in the request that follows those calls, so its replay keeps
+it. Asked through `replay_patched` before any of the calls run, only when the agent has dynamic system prompts.
+"""
+
 SKIP_ALREADY_HELD_AT_END_PATCH = 'pydantic_ai:skip_already_held_at_end'
 """Patch ID marking durable histories in which the final drain ends the run when all it drained is already held.
 
