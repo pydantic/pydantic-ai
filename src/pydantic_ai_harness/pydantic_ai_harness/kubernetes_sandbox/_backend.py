@@ -206,17 +206,23 @@ class _SandboxResource(BaseModel):
     status: _Status = Field(default_factory=_Status)
 
     @property
-    def recreates_failed_pods(self) -> bool:
-        return self.spec.failed_pod_policy == 'Recreate'  # Missing or unknown is the default, `Retain`.
-
-    @property
     def pod_ended_for_good(self) -> bool:
         # agent-sandbox v1.0.11 and v1.0.15: `computeReadyCondition` reports `PodSucceeded` or `PodFailed` only
         # for a pod that is not being deleted (else `PodTerminating`), and `reconcilePod` replaces an ended pod
         # only when it `Failed` and `spec.failedPodPolicy` is `Recreate`.
         # https://github.com/kubernetes-sigs/agent-sandbox/blob/v1.0.15/controllers/sandbox_controller.go
         reason = self.status.ready_reason
-        return reason == 'PodSucceeded' or (reason == 'PodFailed' and not self.recreates_failed_pods)
+        # A missing or unknown policy is the default, `Retain`.
+        return reason == 'PodSucceeded' or (reason == 'PodFailed' and self.spec.failed_pod_policy != 'Recreate')
+
+
+def _gone_reason(sandbox: object | None) -> str | None:
+    """Why the Sandbox object read from the API server, `None` for a 404, is gone for good, if it is."""
+    if sandbox is None:
+        return 'its Sandbox was deleted'
+    if _SandboxResource.model_validate(sandbox).pod_ended_for_good:
+        return 'its pod ended and is not being replaced'
+    return None
 
 
 @dataclass(frozen=True)
@@ -539,32 +545,28 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
             # as in `_raise_if_gone`; any other failure propagates for the caller to retry.
             if await client.k8s_helper.get_sandbox_claim(claim_name, namespace) is None:
                 raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} no longer exists') from error
-            try:
-                sandbox_id = await client.k8s_helper.resolve_sandbox_name(
-                    claim_name, namespace, timeout=_API_SERVER_TIMEOUT
-                )
-            except SandboxClaimFailedError as claim_error:
-                # The claim forwards its Sandbox's `PodFailed`, which the SDK treats as terminal even when
-                # the controller is about to replace the pod (see `_SandboxResource`).
-                claim = _SandboxResource.model_validate(
-                    await client.k8s_helper.get_sandbox_claim(claim_name, namespace) or {}
-                )
-                bound = claim.status.sandbox
-                sandbox = await client.k8s_helper.get_sandbox(bound.name, namespace) if bound else None
-                if (
-                    sandbox is not None
-                    and _SandboxResource.model_validate(sandbox).recreates_failed_pods
-                    and claim.status.ready_reason not in TERMINAL_CLAIM_READY_REASONS - {'PodFailed'}
-                ):
-                    raise
-                raise WorkspaceUnavailableError(
-                    f'Kubernetes sandbox {ref.id!r} is gone: {claim_error}'
-                ) from claim_error
-            if await client.k8s_helper.get_sandbox(sandbox_id, namespace) is None:
-                raise WorkspaceUnavailableError(
-                    f'Kubernetes sandbox {ref.id!r} is gone: its Sandbox was deleted'
-                ) from error
+            sandbox_id = await self._resolve_sandbox_of_claim(client, ref)
+            if gone := _gone_reason(await client.k8s_helper.get_sandbox(sandbox_id, namespace)):
+                raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} is gone: {gone}') from error
             raise
+
+    async def _resolve_sandbox_of_claim(self, client: AsyncSandboxClient[AsyncSandbox], ref: WorkspaceRef) -> str:
+        """The name of the Sandbox the claim `ref` names binds, unless the claim failed for good."""
+        namespace, claim_name = parse_ref(ref)
+        try:
+            return await client.k8s_helper.resolve_sandbox_name(claim_name, namespace, timeout=_API_SERVER_TIMEOUT)
+        except SandboxClaimFailedError as claim_error:
+            # The claim copies its Sandbox's `Ready` condition and can lag it: a `PodFailed` claim may
+            # belong to a pod already being replaced. So for a pod's reason, the Sandbox decides.
+            claim = _SandboxResource.model_validate(
+                await client.k8s_helper.get_sandbox_claim(claim_name, namespace) or {}
+            )
+            if claim.status.ready_reason not in TERMINAL_CLAIM_READY_REASONS - {'PodFailed', 'PodSucceeded'}:
+                bound = claim.status.sandbox
+                found = await client.k8s_helper.get_sandbox(bound.name, namespace) if bound else None
+                if _gone_reason(found) is None:
+                    raise
+            raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} is gone: {claim_error}') from claim_error
 
     async def _claim(self, client: AsyncSandboxClient[AsyncSandbox]) -> tuple[WorkspaceRef, AsyncSandbox]:
         """Claim a sandbox from the warm pool, deleting the claim if it never becomes Ready."""
@@ -620,11 +622,7 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
         gone: str | None = None
         with anyio.move_on_after(_API_SERVER_TIMEOUT, shield=True) as scope:
             try:
-                found = await sandbox.k8s_helper.get_sandbox(sandbox.sandbox_id, sandbox.namespace)
-                if found is None:
-                    gone = 'its Sandbox was deleted'
-                elif _SandboxResource.model_validate(found).pod_ended_for_good:
-                    gone = 'its pod ended and is not being replaced'
+                gone = _gone_reason(await sandbox.k8s_helper.get_sandbox(sandbox.sandbox_id, sandbox.namespace))
             except Exception:
                 logger.warning(
                     'Could not ask the API server whether Kubernetes sandbox %s still exists',

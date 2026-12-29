@@ -375,6 +375,8 @@ class FakeCluster:
         self.ready: dict[str, str | None] = {}
         """The reason of each listed Sandbox's `Ready` condition, `None` for a condition without one.
         A Sandbox that is not listed has no `Ready` condition."""
+        self.claim_ready: dict[str, str | None] = {}
+        """The reason on the claim of each listed Sandbox, where the claim lags the Sandbox's own in `ready`."""
         self.failed_pod_policies: dict[str, str] = {}
         """The `spec.failedPodPolicy` of each listed Sandbox; the field is left out of the others."""
         self.delete_error: Exception | None = None
@@ -386,11 +388,14 @@ class FakeCluster:
     def root(self, namespace: str, claim_name: str) -> Path:
         return (self.base / namespace / claim_name).resolve()
 
-    def ready_conditions(self, sandbox_id: str) -> list[dict[str, str]]:
-        """A Sandbox's `Ready` condition, which the claim that binds it forwards."""
-        if sandbox_id not in self.ready:
+    def claim_reasons(self) -> dict[str, str | None]:
+        """The `Ready` reason each claim forwards, by the name of its Sandbox."""
+        return {**self.ready, **self.claim_ready}
+
+    def ready_conditions(self, reasons: dict[str, str | None], sandbox_id: str) -> list[dict[str, str]]:
+        if sandbox_id not in reasons:
             return []
-        reason = self.ready[sandbox_id]
+        reason = reasons[sandbox_id]
         status = 'True' if reason == 'DependenciesReady' else 'False'
         return [{'type': 'Ready', 'status': status, **({} if reason is None else {'reason': reason})}]
 
@@ -448,7 +453,7 @@ class FakeClient:
             raise SandboxNotFoundError(f"SandboxClaim '{claim_name}' not found in namespace '{namespace}'")
         if sandboxd.sandbox_id in self.cluster.deleted_sandboxes:
             raise SandboxNotFoundError(f"Underlying Sandbox '{sandboxd.sandbox_id}' not found.")
-        if (reason := self.cluster.ready.get(sandboxd.sandbox_id)) in TERMINAL_CLAIM_READY_REASONS:
+        if (reason := self.cluster.claim_reasons().get(sandboxd.sandbox_id)) in TERMINAL_CLAIM_READY_REASONS:
             # The SDK wraps the claim's own failure as it does any failed lookup.
             raise SandboxNotFoundError(f"Sandbox claim '{claim_name}' resolution failed: {reason}")
         return self._handle(claim_name, namespace, sandboxd)
@@ -485,21 +490,21 @@ class FakeK8sHelper:
         return {
             'metadata': {'name': name},
             'spec': {} if policy is None else {'failedPodPolicy': policy},
-            'status': {'conditions': self.cluster.ready_conditions(name)},
+            'status': {'conditions': self.cluster.ready_conditions(self.cluster.ready, name)},
         }
 
     async def get_sandbox_claim(self, name: str, namespace: str) -> dict[str, object] | None:
         sandboxd = self.cluster.claims.get((namespace, name))
         if sandboxd is None:
             return None
-        conditions = self.cluster.ready_conditions(sandboxd.sandbox_id)
+        conditions = self.cluster.ready_conditions(self.cluster.claim_reasons(), sandboxd.sandbox_id)
         status = {'sandbox': {'name': sandboxd.sandbox_id}, 'conditions': conditions}
         return {'metadata': {'name': name}, 'status': status}
 
     async def resolve_sandbox_name(self, claim_name: str, namespace: str, timeout: int) -> str:
         """The name of the Sandbox a claim binds, from the claim's status."""
         sandbox_id = self.cluster.claims[namespace, claim_name].sandbox_id
-        if (reason := self.cluster.ready.get(sandbox_id)) in TERMINAL_CLAIM_READY_REASONS:
+        if (reason := self.cluster.claim_reasons().get(sandbox_id)) in TERMINAL_CLAIM_READY_REASONS:
             raise SandboxClaimFailedError(f"SandboxClaim '{claim_name}' failed with terminal reason {reason}")
         return sandbox_id
 

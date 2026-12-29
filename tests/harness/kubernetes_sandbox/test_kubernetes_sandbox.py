@@ -473,6 +473,41 @@ async def test_a_failed_pod_of_a_deleted_sandbox_is_unavailable(cluster: FakeClu
     await probe.aclose()
 
 
+@pytest.mark.parametrize('reason', ['PodTerminating', 'DependenciesNotReady'])
+async def test_a_stale_failed_claim_of_a_recovering_sandbox_is_retryable(cluster: FakeCluster, reason: str) -> None:
+    probe = KubernetesSandboxBackend(warm_pool='pool')
+    await probe.run(['true'])
+    sandbox_id = _sandboxd(cluster, probe.ref).sandbox_id
+    cluster.claim_ready[sandbox_id] = 'PodFailed'
+    cluster.ready[sandbox_id] = reason
+    with pytest.raises(SandboxClaimFailedError):
+        await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
+    await probe.aclose()
+
+
+async def test_a_failed_sandbox_is_unavailable_before_its_claim_says_so(cluster: FakeCluster) -> None:
+    probe = KubernetesSandboxBackend(warm_pool='pool')
+    await probe.run(['true'])
+    sandbox_id = _sandboxd(cluster, probe.ref).sandbox_id
+    cluster.ready[sandbox_id] = 'PodFailed'
+    cluster.claim_ready[sandbox_id] = 'DependenciesReady'
+    cluster.lookup_error = True
+    with pytest.raises(WorkspaceUnavailableError, match='its pod ended and is not being replaced') as caught:
+        await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
+    assert isinstance(caught.value.__cause__, SandboxNotFoundError)
+    await probe.aclose()
+
+
+async def test_an_expired_claim_needs_no_sandbox_lookup(cluster: FakeCluster) -> None:
+    probe = KubernetesSandboxBackend(warm_pool='pool')
+    await probe.run(['true'])
+    cluster.ready[_sandboxd(cluster, probe.ref).sandbox_id] = 'SandboxExpired'
+    cluster.sandbox_lookup_error = RuntimeError('API server unreachable')
+    with pytest.raises(WorkspaceUnavailableError, match='terminal reason SandboxExpired'):
+        await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
+    await probe.aclose()
+
+
 async def test_a_healthy_pod_runs_commands(cluster: FakeCluster) -> None:
     backend = KubernetesSandboxBackend(warm_pool='pool')
     await backend.run(['true'])
