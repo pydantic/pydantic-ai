@@ -5,7 +5,7 @@ import re
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Protocol
 
 import anyio
 import pytest
@@ -1277,8 +1277,10 @@ async def test_child_workflow_usage_history_recorded_without_unit_usage_counts_i
     outcomes: list[str] = []
     lead = run_lead
 
-    async def recording_run_lead(*args: Any) -> str:
-        outcomes.append(await lead(*args))
+    async def recording_run_lead(
+        agent: Agent[None, str], prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None
+    ) -> str:
+        outcomes.append(await lead(agent, prompt, total_tokens_limit, cost_limit))
         return outcomes[-1]
 
     monkeypatch.setitem(globals(), 'run_lead', recording_run_lead)
