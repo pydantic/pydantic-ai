@@ -65,7 +65,7 @@ from pydantic_graph._utils import (
     AbstractSpan,
     check_event_loop as _graph_check_event_loop,
     get_signature as get_signature,
-    is_runtime_owned_event_loop,
+    is_runtime_owned_event_loop as is_runtime_owned_event_loop,
     run_until_complete as _graph_run_until_complete,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError

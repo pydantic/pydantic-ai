@@ -16,9 +16,8 @@ import logfire_api
 from pydantic import TypeAdapter
 from typing_extensions import ParamSpec, TypeIs
 
-from pydantic_ai._utils import check_event_loop, is_str_dict
+from pydantic_ai._utils import check_event_loop, is_runtime_owned_event_loop, is_str_dict
 from pydantic_ai.exceptions import UserError
-from pydantic_graph._utils import is_runtime_owned_event_loop
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
