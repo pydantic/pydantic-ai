@@ -232,11 +232,11 @@ async def test_label_before_callback_broadcast(builder: Literal['edge', 'decisio
 
         @g.step
         async def left(ctx: StepContext[None, None, int]) -> int:
-            return ctx.inputs  # pragma: no cover
+            return ctx.inputs
 
         @g.step
         async def right(ctx: StepContext[None, None, int]) -> int:
-            return ctx.inputs  # pragma: no cover
+            return ctx.inputs
 
         collect = g.join(reduce_list_append, initial_factory=list[int])
         if builder == 'edge':
@@ -250,7 +250,9 @@ async def test_label_before_callback_broadcast(builder: Literal['edge', 'decisio
                 )
             )
         g.add(entry, g.edge_from(left, right).to(collect), g.edge_from(collect).to(g.end_node))
-        diagrams.append(g.build().render())
+        graph = g.build()
+        assert await graph.run(inputs=1) == [1, 1]
+        diagrams.append(graph.render())
 
     assert diagrams[0] == diagrams[1]
     assert diagrams[0].count(': pre') == 1

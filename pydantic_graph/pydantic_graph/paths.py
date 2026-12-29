@@ -352,7 +352,8 @@ class EdgePathBuilder(Generic[StateT, DepsT, OutputT]):
         """Broadcast this EdgePathBuilder into multiple destinations.
 
         Args:
-            get_forks: The callback that will return a sequence of EdgePaths to broadcast to.
+            get_forks: The callback that will return a sequence of EdgePaths to broadcast to. The builder it receives
+                starts with an empty path: the steps chained before `broadcast` run once, before the fork.
             fork_id: Optional node ID to use for the resulting broadcast fork.
 
         Returns:
