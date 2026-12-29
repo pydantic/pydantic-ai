@@ -57,6 +57,8 @@ from pydantic_ai.durable_exec._toolset import (
     is_tool_return,
     record_child_workflow_usage,
     record_tool_call_result,
+    tool_call_side_effects,
+    with_merged_state,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
@@ -691,12 +693,18 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], run: UnitRunner, body: Callable[[], Awaitable[Any]]
     ) -> Any:
         ran: list[bool] = []
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        assert run_state is not None, 'tool calls are only dispatched from a run'
 
         async def record() -> CallToolResult:
             ran.append(True)
             # `ctx` is the call's own, which the tool receives, so guarding it records what the tool enqueues.
-            with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
-                return await record_tool_call_result(body())
+            with (
+                guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'),
+                run_state.logging_merges() as merged,
+            ):
+                result = await record_tool_call_result(body())
+            return with_merged_state(result, merged)
 
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
         # unit re-applies them as a step's would.
@@ -707,6 +715,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if not ran and is_tool_return(payload):
             # The body counts a successful call as it returns; a replay skipped it.
             record_tool_call(ctx.usage)
+        if not ran and (effects := tool_call_side_effects(payload)) is not None and effects.merged_state:
+            # The body writes its state back to the run as it finishes; a replay skipped it.
+            assert ctx.root_capability is not None
+            run_state.replay_merges(ctx.root_capability, effects.merged_state)
         # Queued and emitted as the tool's own call would have, not as this capability.
         return await self._recorded_tool_result(payload, replace(ctx, _capability=None), run_here=run_here)
 

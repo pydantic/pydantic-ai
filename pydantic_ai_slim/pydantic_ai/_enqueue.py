@@ -19,7 +19,7 @@ from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
 from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
-from ._capability_state import CapabilityStateWrite, StateCopies
+from ._capability_state import CapabilityStateWrite, MergedState, StateCopies
 from ._framing import resembles_frame
 from ._utils import fill_run_metadata, is_str_dict, stable_capability_id
 from ._uuid import uuid7
@@ -838,6 +838,14 @@ class UnitSideEffects:
     """What the unit changed of `tool_access='copy'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
     state key. The container writes each change back unless the run's value changed since the unit started."""
 
+    merged_state: Annotated[MergedState, Field(exclude_if=lambda merged: not merged)] = field(
+        default_factory=dict[str, 'tuple[int, Any]']
+    )
+    """What a tool call that had the run's own values wrote back to them, for a replay that doesn't run it again.
+
+    See `CapabilityStateValues.logging_merges`. Unlike `capability_state`, a run that ran the call already has it.
+    """
+
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
     """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
 
@@ -853,7 +861,7 @@ class UnitSideEffects:
     """
 
     def __bool__(self) -> bool:
-        return bool(self.enqueued or self.emitted or self.capability_state)
+        return bool(self.enqueued or self.emitted or self.capability_state or self.merged_state)
 
 
 RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]
