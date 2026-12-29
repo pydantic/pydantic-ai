@@ -370,7 +370,8 @@ def test_an_object_held_twice_in_one_argument_is_compared_at_each_place():
     shared = Box('a', ['x'])
     trace = in_place([shared, shared], append_second)
 
-    assert masked(trace, {'v': ['A', 'B'], 'keep': 'k'}) == {'v': [REDACTED, REDACTED], 'keep': 'k'}
+    sent = {'label': 'a', 'items': ['x']}
+    assert masked(trace, {'v': [sent, sent], 'keep': 'k'}) == {'v': [REDACTED, REDACTED], 'keep': 'k'}
 
 
 def test_a_str_replaced_by_the_same_text_as_bytes_shows_the_marker():
@@ -488,6 +489,31 @@ def test_a_rejected_call_whose_arguments_are_not_json_and_were_changed_marks_the
     trace.raw_validated({'url': 'x'})
 
     assert json.loads(trace.masked_rejected_arguments(ToolCallPart('tool', '{not json'))) == REDACTED
+
+
+@pytest.mark.parametrize(
+    'sent,before,after,shown',
+    [
+        pytest.param(['z', 'a'], {'a', 'z'}, {'a', 'zz'}, REDACTED, id='set'),
+        pytest.param(['P', 'a'], ['a', 'P'], ['a', 'X'], REDACTED, id='sorted-list'),
+        pytest.param(
+            [{'name': 'P'}, {'name': 'a'}],
+            [Vault(name='a'), Vault(name='P')],
+            [Vault(name='a'), Vault(name='X')],
+            REDACTED,
+            id='models',
+        ),
+        pytest.param([['P', 'a']], [['a', 'P']], [['a', 'X']], REDACTED, id='nested'),
+        pytest.param(['a', 'P'], ['a', 'P'], ['a', 'X'], ['a', REDACTED], id='plain-list'),
+    ],
+)
+def test_a_list_the_validated_items_do_not_line_up_with_is_marked_whole(
+    sent: list[Any], before: Any, after: Any, shown: Any
+):
+    """A set, or a validator that sorts, moves items, so a position in the validated value names another in the model's."""
+    trace = executed({'v': before}, {'v': after})
+
+    assert masked(trace, {'v': sent}) == {'v': shown}
 
 
 class _Credentials(BaseModel):

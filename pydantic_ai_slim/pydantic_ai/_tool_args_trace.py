@@ -187,6 +187,21 @@ def _diff_mapping(before: dict[str, _Comparable], after: dict[str, _Comparable])
     return {k: d for k, d in keyed.items() if d is not None} or None
 
 
+def _lines_up(model: JsonValue, baseline: _Comparable) -> bool:
+    """Whether `baseline` has every value `model` shows at the same place, so a position in one names it in the other."""
+    if model == REDACTED:
+        return True
+    if isinstance(baseline, _Struct):
+        baseline = baseline.fields
+    if isinstance(model, dict):
+        return isinstance(baseline, dict) and all(
+            v == REDACTED or (k in baseline and _lines_up(v, baseline[k])) for k, v in model.items()
+        )
+    if isinstance(model, list):
+        return isinstance(baseline, list) and len(model) == len(baseline) and all(map(_lines_up, model, baseline))
+    return _same_leaf(model, baseline)
+
+
 def _project_mapping(
     model: dict[str, JsonValue], diff: dict[str | int, _Diff], baseline: dict[str, _Comparable]
 ) -> JsonValue:
@@ -203,6 +218,9 @@ def _project(model: JsonValue, diff: _Diff, baseline: _Comparable) -> JsonValue:
     `baseline` is in the validated representation and `model` is what the model sent, so their keys can differ
     (an alias, an ignored field), so in a mapping with a change the model's keys that `baseline` does not have are
     marked too: a changed key the model did not send may have come from any of them.
+
+    A change inside a list is found by position. A set, or a validator that sorts, moves the items, so unless they
+    line up with the model's, the whole list is marked.
     """
     if diff is None:
         return model
@@ -210,7 +228,7 @@ def _project(model: JsonValue, diff: _Diff, baseline: _Comparable) -> JsonValue:
         return REDACTED
     if isinstance(model, dict) and isinstance(baseline, dict):
         return _project_mapping(model, diff, baseline)
-    if isinstance(model, list) and isinstance(baseline, list) and len(model) == len(baseline):
+    if isinstance(model, list) and isinstance(baseline, list) and _lines_up(model, baseline):
         return [_project(m, diff.get(i), b) for i, (m, b) in enumerate(zip(model, baseline))]
     return REDACTED
 

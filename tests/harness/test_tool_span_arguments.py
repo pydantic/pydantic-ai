@@ -8,15 +8,16 @@ from typing import Any
 
 import pytest
 from opentelemetry.context import Context
-from opentelemetry.sdk.trace import Span, SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 
-from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import Tool, ToolAnnotations
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import (
     BackgroundTools,
@@ -41,6 +42,12 @@ Build = Callable[[Path], Sequence[AbstractCapability[Any]]]
 class _RecordStarts(SpanProcessor):
     def __init__(self) -> None:
         self.arguments: list[object] = []
+        self.ended: list[object] = []
+
+    def on_end(self, span: ReadableSpan) -> None:
+        attributes = span.attributes or {}
+        if attributes.get('gen_ai.tool.name') == 'probe':
+            self.ended.append(attributes.get('gen_ai.tool.call.arguments'))
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
         attributes = span.attributes or {}
@@ -119,3 +126,31 @@ async def test_pending_tool_span_of_a_limited_delegate_has_the_arguments() -> No
     await agent.run('go', usage_limits=UsageLimits(tool_calls_limit=5))
 
     assert starts.arguments == ['{"value":1}']
+
+
+async def test_permissions_with_a_review_keeps_the_arguments_off_the_pending_span() -> None:
+    """`review` gets the arguments the tool will run with, and can edit them."""
+    ran: list[int] = []
+    starts = _RecordStarts()
+
+    async def review(ctx: RunContext[None], call: ToolCallPart) -> bool:
+        assert isinstance(call.args, dict)
+        call.args['value'] = 2
+        return True
+
+    def edited(value: int) -> str:
+        ran.append(value)
+        return 'ok'
+
+    agent = Agent(
+        FunctionModel(_call_probe),
+        deps_type=type(None),
+        tools=[Tool(edited, name='probe', annotations=ToolAnnotations(read_only=False))],
+        capabilities=[_instrumentation(starts), Permissions[None](mode='auto', review=review)],
+    )
+
+    await agent.run('go')
+
+    assert ran == [2]
+    assert starts.arguments == [None]
+    assert starts.ended == ['{"value":"[REDACTED]"}']

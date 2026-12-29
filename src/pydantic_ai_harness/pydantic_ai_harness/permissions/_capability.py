@@ -535,8 +535,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        # These execute hooks hand the arguments on unchanged.
-        return _overrides_any(self, Permissions, _EXECUTED_ARGS_HOOKS)
+        # These execute hooks hand the arguments on unchanged, but `review` gets the live ones and can edit them.
+        return self.review is not None or _overrides_any(self, Permissions, _EXECUTED_ARGS_HOOKS)
 
     @property
     def _can_change_validated_args(self) -> bool:
