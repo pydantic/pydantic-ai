@@ -3101,6 +3101,61 @@ async def test_openai_embedding_non_json_response_body_raises_model_api_error():
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
 
 
+async def _openai_embed_with_indexes(indexes: Sequence[float | None], inputs: list[str]) -> EmbeddingResult:
+    """Embed `inputs` against a response whose n-th item is `[n]` with `indexes[n]`, or no `index` for `None`.
+
+    A mock transport stands in for a cassette because no real provider returns such indexes on demand.
+    """
+    data = [
+        {'object': 'embedding', 'embedding': [float(position)], **({} if index is None else {'index': index})}
+        for position, index in enumerate(indexes)
+    ]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={'object': 'list', 'data': data, 'model': 'text-embedding-3-small'})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='http://localhost/v1',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenAIEmbeddingModel('text-embedding-3-small', provider=OpenAIProvider(openai_client=client))
+        return await model.embed(inputs, input_type='document')
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_openai_embeddings_are_matched_to_inputs_by_index():
+    """https://github.com/pydantic/pydantic-ai/issues/7284"""
+    result = await _openai_embed_with_indexes([2, 0, 1], ['first', 'second', 'third'])
+
+    assert result.embeddings == [[1.0], [2.0], [0.0]]
+    assert result['first'] == [1.0]
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'indexes',
+    [
+        pytest.param([None, None, None], id='all-missing'),
+        pytest.param([2, None, 0], id='one-missing'),
+        pytest.param([0, 0, 0], id='all-zero'),
+        pytest.param([2, 0, 0], id='duplicate'),
+        pytest.param([3, 1, 2], id='gap'),
+        pytest.param([2, False, True], id='booleans'),
+        pytest.param([2.0, 0.0, 1.0], id='floats'),
+        pytest.param([1, 0], id='too-few'),
+        pytest.param([3, 2, 1, 0], id='too-many'),
+        pytest.param([2, 0, 1, 1], id='too-many-with-duplicate'),
+    ],
+)
+async def test_openai_embeddings_keep_response_order_without_usable_indexes(indexes: list[float | None]):
+    """Without a complete set of indexes, the response order stands, without an error."""
+    result = await _openai_embed_with_indexes(indexes, ['first', 'second', 'third'])
+
+    assert result.embeddings == [[float(position)] for position in range(len(indexes))]
+
+
 @pytest.mark.skipif(not google_imports_successful(), reason='google not installed')
 @pytest.mark.parametrize('call', ['embed', 'count_tokens'])
 async def test_google_embedding_non_json_response_body_raises_model_api_error(call: str):
