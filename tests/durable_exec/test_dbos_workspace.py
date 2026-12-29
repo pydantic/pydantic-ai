@@ -1660,15 +1660,182 @@ async def skipped_workspace_workflow() -> str:
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-async def test_dbos_compact_context_call_a_wrapper_answers_is_requested_with_a_workspace(dbos: DBOS) -> None:
-    """With a workspace, a call another capability answers without running it still asks for a compaction."""
+async def test_dbos_compact_context_call_a_wrapper_answers_is_not_requested_with_a_workspace(dbos: DBOS) -> None:
+    """With a workspace too, a call another capability answers without running it asks for nothing."""
     compactions.clear()
     compact_returns.clear()
     provider.reset()
     with SetWorkflowID(str(uuid.uuid4())):
         assert await skipped_workspace_workflow() == 'done'
-    assert compactions == [('model_requested', 'first'), ('model_requested', 'second')]
+    assert compactions == [('model_requested', 'second')]
     assert compact_returns[0] == {'first': 'cached'}
+    assert compact_returns[-1]['second'] == SCHEDULED
+
+
+def _skipped_pair_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _returns(messages)
+    if returns:
+        compact_returns.append(returns)
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[_compact_call('first'), _compact_call('second')])
+
+
+skipped_pair_agent = Agent(
+    FunctionModel(_skipped_pair_model),
+    name='dbos_compaction_skipped_pair',
+    deps_type=type(None),
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        CompactOnRequest[None](),
+        _SkipsFirstCall(),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def skipped_pair_workflow() -> str:
+    return (await skipped_pair_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_parallel_compact_context_call_a_wrapper_answers_is_not_requested(dbos: DBOS) -> None:
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await skipped_pair_workflow() == 'done'
+    assert compactions == [('model_requested', 'second')]
+    assert compact_returns == [{'first': 'cached', 'second': SCHEDULED}]
+
+
+skipped_last_agent = Agent(
+    FunctionModel(_skipped_pair_model),
+    name='dbos_compaction_skipped_last',
+    deps_type=type(None),
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        CompactOnRequest[None](max_per_run=1),
+        _SkipsFirstCall(),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def skipped_last_workflow() -> str:
+    return (await skipped_last_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_compact_context_call_an_inner_capability_answers_keeps_its_place(dbos: DBOS) -> None:
+    """The answered call is still the first of its response, so the call after it is refused."""
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await skipped_last_workflow() == 'done'
+    assert compactions == []
+    assert compact_returns == [
+        {
+            'first': 'cached',
+            'second': 'Not compacted: the limit of 1 compaction requests for this run has been reached.',
+        }
+    ]
+
+
+@dataclass
+class _RetriesFirstReturn(AbstractCapability[None]):
+    """Asks for one retry of `compact_context`, after the hook of a capability listed after this one."""
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if call.tool_name == 'compact_context' and not _was_retried(ctx.messages):
+            raise ModelRetry('again')
+        return result
+
+
+@dataclass
+class _AnswersRetry(AbstractCapability[None]):
+    """Answers the retried `compact_context` call itself, without running it."""
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        if call.tool_name == 'compact_context' and _was_retried(ctx.messages):
+            return 'cached'
+        return await handler(args)
+
+
+def _was_retried(messages: list[ModelMessage]) -> bool:
+    return any(
+        isinstance(part, ToolReturnPart) and part.outcome == 'retried' for message in messages for part in message.parts
+    )
+
+
+def _retried_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'compact_context' and part.outcome != 'retried'
+    ]
+    if returns:
+        compact_returns.append(_returns(messages))
+        return ModelResponse(parts=[TextPart('done')])
+    calls = [_compact_call('first')]
+    # The retry runs alone or alongside another call, as the prompt says.
+    if not _was_retried(messages) or 'beside' in str(messages[0].parts[-1]):
+        calls.append(ToolCallPart('echo', {'label': 'x'}, tool_call_id='echo'))
+    return ModelResponse(parts=calls)
+
+
+retried_agent = Agent(
+    FunctionModel(_retried_model),
+    name='dbos_compaction_retried',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        _RetriesFirstReturn(),
+        CompactOnRequest[None](),
+        _AnswersRetry(),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def retried_workflow(prompt: str) -> str:
+    return (await retried_agent.run(prompt)).output
+
+
+@pytest.mark.parametrize('prompt', ['alone', 'beside'])
+async def test_dbos_compact_context_retry_an_inner_capability_answers_is_not_requested(dbos: DBOS, prompt: str) -> None:
+    """The retried attempt asks for nothing, and neither does the retry under the same call ID."""
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await retried_workflow(prompt) == 'done'
+    assert compactions == []
+    assert compact_returns == [{'first': 'cached'}]
 
 
 @dataclass
@@ -1761,6 +1928,68 @@ async def test_dbos_step_tool_in_a_concurrent_unit_refuses_a_compaction_request(
     with SetWorkflowID(str(uuid.uuid4())):
         with pytest.raises(UserError, match='`request_compaction` is not supported inside a durable'):
             await step_tool_workflow()
+
+
+def _nested_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+    # Alongside `echo`, so each call runs in a unit of its own.
+    first = (
+        gated_call('compaction', 'compact_context', {}, tool_call_id='first')
+        if 'gate' in str(messages[0].parts[-1])
+        else ToolCallPart('compact_in_step', {}, tool_call_id='first')
+    )
+    return ModelResponse(parts=[first, ToolCallPart('echo', {'label': 'x'}, tool_call_id='second')])
+
+
+@DBOS.step()
+async def compact_nested(ctx: RunContext[None]) -> str:
+    """Call `compact_context` under the ID of the call running this."""
+    assert ctx.tool_manager is not None and ctx.tool_call_id is not None
+    return str(await ctx.tool_manager.handle_call(ToolCallPart('compact_context', {}, tool_call_id=ctx.tool_call_id)))
+
+
+async def compact_in_step(ctx: RunContext[None]) -> str:
+    return await compact_nested(ctx)
+
+
+gated_compaction_agent = Agent(
+    FunctionModel(_nested_model),
+    name='dbos_compaction_gated',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        CompactOnRequest[None](id='compaction').with_authority('none'),
+        DBOSDurability[None](),
+    ],
+)
+
+nested_step_agent = Agent(
+    FunctionModel(_nested_model),
+    name='dbos_compaction_nested_step',
+    deps_type=type(None),
+    tools=[echo, compact_in_step],
+    capabilities=[provider.capability(), _Compactor(), CompactOnRequest[None](), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def nested_compaction_workflow(how: str) -> None:
+    agent = gated_compaction_agent if how == 'gate' else nested_step_agent
+    await agent.run(how)
+
+
+@pytest.mark.parametrize('how', ['gate', 'step'])
+async def test_dbos_unit_refuses_a_compact_context_call_nested_under_the_calls_id(dbos: DBOS, how: str) -> None:
+    """A `compact_context` call made by another call under its ID, through a gate tool or from a step, raises."""
+    compactions.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(UserError, match='`request_compaction` is not supported inside a durable'):
+            await nested_compaction_workflow(how)
+    assert compactions == []
 
 
 @dataclass

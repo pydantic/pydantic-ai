@@ -129,6 +129,16 @@ class CompactionRequests:
     _unmerged: bool = dataclasses.field(default=False, init=False, repr=False, compare=False)
     """Whether `_in_call_order` has requests that `_pending` doesn't yet hold."""
 
+    deferred: set[str] = dataclasses.field(default_factory=set[str], init=False, repr=False, compare=False)
+    """The IDs of the tool calls whose compaction decision a durable unit left to the run."""
+
+    def defer(self, tool_call_id: str) -> None:
+        """Leave the compaction decision of the call to the run's code."""
+        self.deferred.add(tool_call_id)
+
+    def reject_nested(self) -> None:
+        """Raise inside a durable unit, for a request from a call nested under the ID of the unit's call."""
+
     @classmethod
     def __get_pydantic_core_schema__(cls, source: type[Any], handler: GetCoreSchemaHandler) -> CoreSchema:
         # Stored with the run's state in the shape it always had: the reason and focus of a request for any capability.

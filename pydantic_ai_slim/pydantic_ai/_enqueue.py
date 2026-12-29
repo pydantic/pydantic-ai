@@ -844,6 +844,9 @@ class UnitSideEffects:
     ] = ()
     """The reason and focus of each `ctx.request_compaction()`, in a unit that records them."""
 
+    compaction_deferred: Annotated[bool, Field(exclude_if=lambda deferred: not deferred)] = False
+    """Whether a hook in the unit left a compaction decision to the run."""
+
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
     """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
 
@@ -859,7 +862,8 @@ class UnitSideEffects:
     """
 
     def __bool__(self) -> bool:
-        return bool(self.enqueued or self.emitted or self.capability_state or self.compaction_requests)
+        changed = self.enqueued or self.emitted or self.capability_state
+        return bool(changed or self.compaction_requests or self.compaction_deferred)
 
 
 RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]

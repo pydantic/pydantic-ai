@@ -855,6 +855,10 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
     for pending in effects.enqueued:
         ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
+    if effects.compaction_deferred:
+        requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
+        assert requests is not None and ctx.tool_call_id is not None, 'only a tool call defers a decision'
+        requests.defer(ctx.tool_call_id)
     for reason, focus in effects.compaction_requests:
         requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
         assert requests is not None, 'a durable unit carries compaction requests only from a run'
@@ -965,9 +969,20 @@ class CompactionRequestGuard(CompactionRequests):
         self._message = message
         self._record = record
 
-    def request(self, requested: RequestedCompaction) -> None:
+    def _recording_effects(self) -> UnitSideEffects:
+        """The effects of the unit's recorded result, or a `UserError` where nothing added to them would be read."""
         if self._record is None or not self._record() or (effects := recorded_unit_side_effects()) is None:
             raise UserError(self._message)
+        return effects
+
+    def reject_nested(self) -> None:
+        raise UserError(self._message)
+
+    def defer(self, tool_call_id: str) -> None:
+        self._recording_effects().compaction_deferred = True
+
+    def request(self, requested: RequestedCompaction) -> None:
+        effects = self._recording_effects()
         if requested.capabilities is not None:
             raise UserError(
                 "`request_compaction(capability=...)` is not supported inside a durable unit: the unit's recorded "
