@@ -68,14 +68,20 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
     the agent has no model of its own, the first usable one serves the run, and the others are fallen back to
     when it fails. When the agent has a model, it's attempted first and the usable candidates follow it.
 
-    ```python
+    ```python {run_agent="agent"}
     from pydantic_ai import Agent
     from pydantic_ai.capabilities import ModelFromCredentials
 
     # The default candidates: one model per major provider, the Pydantic AI Gateway first.
     agent = Agent(capabilities=[ModelFromCredentials()])
+    ```
 
-    # Your own candidates, in your order.
+    Or your own candidates, in your order:
+
+    ```python {run_agent="agent"}
+    from pydantic_ai import Agent
+    from pydantic_ai.capabilities import ModelFromCredentials
+
     agent = Agent(capabilities=[ModelFromCredentials('anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol')])
     ```
     """

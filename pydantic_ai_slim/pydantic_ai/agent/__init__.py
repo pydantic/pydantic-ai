@@ -3400,7 +3400,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         I/O directly.
 
         Example:
-        ```python
+        ```python {run_agent="agent"}
         from pydantic_ai import Agent, RunContext
 
         agent = Agent('test', deps_type=str)
