@@ -203,33 +203,46 @@ def _lines_up(model: JsonValue, baseline: _Comparable) -> bool:
 
 
 def _project_mapping(
-    model: dict[str, JsonValue], diff: dict[str | int, _Diff], baseline: dict[str, _Comparable]
+    model: dict[str, JsonValue],
+    diff: dict[str | int, _Diff],
+    baseline: dict[str, _Comparable],
+    *,
+    parameters: bool,
+    lined_up: bool,
 ) -> JsonValue:
-    """Mark each changed key, and every model key the baseline lacks: it may be the one a changed key came from."""
+    """Mark each changed key, and each other key that may be where a changed value came from.
+
+    That is a key the baseline lacks, and, except among the tool's own `parameters`, one whose sent value is not the
+    baseline's, as when a model validator moves it to the changed key. Parameters are left out so a converted one,
+    such as a date, is not marked whenever a hook changes another.
+    """
     return {
-        k: _project(v, diff[k], baseline.get(k)) if k in diff else (v if k in baseline else REDACTED)
+        k: _project(v, diff[k], baseline.get(k), lined_up=lined_up)
+        if k in diff
+        else (v if k in baseline and (parameters or lined_up or _lines_up(v, baseline[k])) else REDACTED)
         for k, v in model.items()
     }
 
 
-def _project(model: JsonValue, diff: _Diff, baseline: _Comparable) -> JsonValue:
+def _project(
+    model: JsonValue, diff: _Diff, baseline: _Comparable, *, parameters: bool = False, lined_up: bool = False
+) -> JsonValue:
     """The model's value with `'[REDACTED]'` wherever `diff`, a change to `baseline`, touches it.
 
-    `baseline` is in the validated representation and `model` is what the model sent, so their keys can differ
-    (an alias, an ignored field), so in a mapping with a change the model's keys that `baseline` does not have are
-    marked too: a changed key the model did not send may have come from any of them.
+    `baseline` is in the validated representation and `model` is what the model sent, so their keys and values can
+    differ (an alias, an ignored or moved field, a conversion), which `_project_mapping` marks beside a change.
 
     A change inside a list is found by position. A set, or a validator that sorts, moves the items, so unless they
-    line up with the model's, the whole list is marked.
+    line up with the model's, the whole list is marked. `lined_up` says an enclosing list already checked that.
     """
     if diff is None:
         return model
     if isinstance(diff, _Changed):
         return REDACTED
     if isinstance(model, dict) and isinstance(baseline, dict):
-        return _project_mapping(model, diff, baseline)
-    if isinstance(model, list) and isinstance(baseline, list) and _lines_up(model, baseline):
-        return [_project(m, diff.get(i), b) for i, (m, b) in enumerate(zip(model, baseline))]
+        return _project_mapping(model, diff, baseline, parameters=parameters, lined_up=lined_up)
+    if isinstance(model, list) and isinstance(baseline, list) and (lined_up or _lines_up(model, baseline)):
+        return [_project(m, diff.get(i), b, lined_up=True) for i, (m, b) in enumerate(zip(model, baseline))]
     return REDACTED
 
 
@@ -316,4 +329,6 @@ class ToolArgsTrace:
             return safe_to_json(REDACTED).decode()
         masked = _project(_model_json(call), raw_diff, model)
         baseline, validated_diff = _unwrap_single_parameter(masked, self._baseline, validated_diff)
-        return safe_to_json(_project(masked, validated_diff, baseline)).decode()
+        # Unwrapping a single model parameter leaves its fields, which are not the tool's parameters.
+        parameters = baseline is self._baseline
+        return safe_to_json(_project(masked, validated_diff, baseline, parameters=parameters)).decode()

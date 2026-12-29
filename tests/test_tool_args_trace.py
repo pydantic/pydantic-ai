@@ -11,6 +11,7 @@ import warnings
 from collections import OrderedDict, deque
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, NamedTuple
 
 import pytest
@@ -514,6 +515,62 @@ def test_a_list_the_validated_items_do_not_line_up_with_is_marked_whole(
     trace = executed({'v': before}, {'v': after})
 
     assert masked(trace, {'v': sent}) == {'v': shown}
+
+
+@dataclass
+class Link:
+    url: str | None = None
+    link: str | None = None
+
+
+@pytest.mark.parametrize(
+    'sent,shown',
+    [
+        pytest.param({'url': 'P'}, {'url': REDACTED}, id='only-parameter-is-a-model'),
+    ],
+)
+def test_a_key_beside_a_change_in_a_mapping_is_marked_when_validation_moved_its_value(
+    sent: dict[str, Any], shown: dict[str, Any]
+):
+    """A model validator moved the value of `url` to `link`, and a hook replaced `link`."""
+    trace = executed({'v': Link(link='P')}, {'v': Link(link='X')})
+
+    assert masked(trace, sent) == shown
+
+
+def test_a_key_beside_a_change_in_a_nested_dict_is_marked_when_validation_moved_its_value():
+    trace = executed({'v': {'url': None, 'link': 'P'}}, {'v': {'url': None, 'link': 'X'}})
+
+    assert masked(trace, {'v': {'url': 'P'}}) == {'v': {'url': REDACTED}}
+
+
+def test_a_converted_parameter_is_not_marked_beside_a_changed_parameter():
+    day = date(2026, 1, 1)
+    trace = executed({'day': day, 'url': 'u'}, {'day': day, 'url': 'x'})
+
+    assert masked(trace, {'day': '2026-01-01', 'url': 'u'}) == {'day': '2026-01-01', 'url': REDACTED}
+
+
+@pytest.mark.parametrize('depth', [2, 20])
+def test_a_nested_list_is_checked_for_lining_up_only_once(monkeypatch: pytest.MonkeyPatch, depth: int):
+    """Checking again at every level would cost the depth times the size."""
+    checked: list[object] = []
+    lines_up = _tool_args_trace._lines_up  # pyright: ignore[reportPrivateUsage]
+
+    def counting(model: Any, baseline: Any) -> bool:
+        checked.append(model)
+        return lines_up(model, baseline)
+
+    def nest(leaf: str) -> Any:
+        value: Any = leaf
+        for _ in range(depth):
+            value = [value]
+        return value
+
+    monkeypatch.setattr(_tool_args_trace, '_lines_up', counting)
+
+    assert masked(executed({'v': nest('a')}, {'v': nest('b')}), {'v': nest('a')}) == {'v': nest(REDACTED)}
+    assert len(checked) == depth + 1
 
 
 class _Credentials(BaseModel):

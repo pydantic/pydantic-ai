@@ -384,6 +384,12 @@ class _SessionPermissions(Permissions[AgentDepsT]):
 
     denials: _Denials = field(repr=False, compare=False)
 
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # `review` is set, but `session_permissions`' callback and everything it hands the call to only read the
+        # arguments, so the pending `execute_tool` span can keep them.
+        return _overrides_any(self, _SessionPermissions, _EXECUTED_ARGS_HOOKS)
+
 
 def session_permissions(
     mode: Callable[[], PermissionMode],

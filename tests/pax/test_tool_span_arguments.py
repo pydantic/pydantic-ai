@@ -16,6 +16,7 @@ from pydantic_ai_pax.runtime.permissions import (
     KeepDelegatesChecked,
     ToolHoldGuard,
     _SessionPermissions,  # pyright: ignore[reportPrivateUsage]
+    session_permissions,
 )
 from pydantic_ai_pax.runtime.plugin_loading import LoadAuthoredPlugin
 from pydantic_ai_pax.runtime.speculative_mode import ShowSandboxCalls
@@ -47,6 +48,13 @@ def test_pass_through_capability_cannot_change_the_arguments(cls: type[AbstractC
 
     subclass = type('Rewrites', (cls,), {'wrap_tool_execute': wrap_tool_execute})
     assert _predicates(subclass.__new__(subclass)) == (True, False)
+
+
+def test_the_session_permissions_cannot_change_the_arguments_though_they_review_calls() -> None:
+    permissions = session_permissions(lambda: 'auto')[0]
+
+    assert permissions.review is not None
+    assert _predicates(permissions) == (False, False)
 
 
 def test_full_access_computer_use_answers_for_what_it_wraps() -> None:
