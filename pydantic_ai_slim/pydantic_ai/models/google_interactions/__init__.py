@@ -622,7 +622,7 @@ class GoogleInteractionsModel(Model[Client]):
             response_format = {
                 'type': 'text',
                 'mime_type': 'application/json',
-                'schema_': params.output_object.json_schema,
+                'schema_': _google_common.map_response_schema(params.output_object),
             }
         elif params.output_mode == 'prompted':
             response_format = {'type': 'text', 'mime_type': 'application/json'}

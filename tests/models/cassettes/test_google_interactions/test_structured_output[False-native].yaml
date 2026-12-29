@@ -7,11 +7,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - "350"
+      - "405"
       content-type:
       - application/json
       host:
@@ -20,11 +20,6 @@ interactions:
       type: json
       content:
         model: gemini-3.8-flash
-        input:
-        - content:
-          - text: Name the capital city of France and its country.
-            type: text
-          type: user_input
         response_format:
           mime_type: application/json
           schema:
@@ -37,8 +32,15 @@ interactions:
             - name
             - country
             type: object
+            title: City
+            description: A city and its country.
           type: text
         store: false
+        input:
+        - type: user_input
+          content:
+          - type: text
+            text: Name the capital city of France and its country.
   response:
     status: 200
     headers:
@@ -47,7 +49,7 @@ interactions:
       content-type:
       - application/json
       server-timing:
-      - gfet4t7; dur=3041
+      - gfet4t7; dur=4919
       transfer-encoding:
       - chunked
       vary:
@@ -59,7 +61,7 @@ interactions:
       content:
         status: completed
         usage:
-          total_tokens: 153
+          total_tokens: 199
           total_input_tokens: 11
           input_tokens_by_modality:
           - modality: text
@@ -67,14 +69,14 @@ interactions:
           total_cached_tokens: 0
           total_output_tokens: 9
           total_tool_use_tokens: 0
-          total_thought_tokens: 133
-          initial_input_tokens: 75
-        created: 2026-11-05T15:00:40Z
-        updated: 2026-11-05T15:00:40Z
+          total_thought_tokens: 179
+          initial_input_tokens: 11
+        created: 2026-12-29T14:40:43Z
+        updated: 2026-12-29T14:40:43Z
         service_tier: standard
         steps:
         - signature: >-
-            EpwECpkEAWkUfRNXABpitzw5trx8XzU6TIvWPDSGEs6S0PzdnjXRltuLTmbER3F2OYhXwWpfxJf95GHZJrSATIq2MGCSvKamoTVE9t4c9Hj64JUVZ1mSaAYfW8hV6LI2jgBHPqGiN8aW+dvNUt9Sx/qoIzrXKmFQgnjI5eNBDkcde+ZoMV6t6jyrA/OE3xGKAxKqWQfy1DmiE36QIFdqhbragDlecCTA9/qo/HF9QbzbxOgmfx3f7aqt3omdGyHxtniD+h0dwHJ0etEooVaewz+CxPrzJXhMaDIDLhcGtmmfLiPZeOBsKIE71kOSGv28M+XZakyorUb1Qr16COSKNHCeO3DS+JrfEh2X+biE/tkgGe+044GDV+jEbUpEIhN7TaZ6t737mG1eAG+ef35oxad6dbSp5T7d5RuHPVWSduAnVmeZE9oQhK7XjKjHPbGfy6bgzAIV1fFx+kmrqEmixf6ftoPWtaywaImGocRmmZ63AQF8cEX4cvskLQSd/BtTurvvHWI9KU94lge72G124AX6aIs1EYDahrsS9qOEnja6LcwXIQ52hDzp3WYRpBHOYpoArP7JfBxGbgcH+gPpaFtlZD3v/3hu7jNPU7gCbN+Fsn1swgdr72E2ZrPGjbWhvrEQovPa5dkm/z2/+9UN+22VBrOAhl3V5YkFPqwdQAUvxh5tcyB6VHHqQXVZA7RVY64hNZYPpqUwgl7qjfhS
+            EosGCogGAVjVB3u1saJr8Xzpi5ktILQV09/BQufK6BDGOoLOlSin4P414+fjTVR5WjdfVV07/kt0nRnBaByiEQdQtiNzE1T5NgShQRLh2Y7OL5Nb3z7u+J57pQ98WxijYSCOFcz0arbfd9/7yM0UiEuNAYGdwYtRjaUe2dtghzH5liWt6EI/IQZfxV0Lx6ZVts/6lOCbzpGfn3T8W7Q3dkeyH9bpbAjB0ZMBXBWF0NBd1HxuhRTCxL5S9n314lC6CALr/XNzWLyfX9ZliaSndVxxNIoFF1oaFBqe8MsMGE624XsQecPbz3e2B0PRLQjtdv2yebwkNIR+9bB1tcFvHTWAxalwaYT0HgcKUbkVvr+bH9YkEGcZHrMkoRLYVs2RLfPbnANtfZHjcUQtVM0aU7kQ6FwjeiNObsq6rLaOwfPQ00jGzG+jX2lo+EgveC4JTOvxhImfvK1yyCf6/lYkmvFVVRKHCKBXOZu7ILc4T2etaeA0ImsFfk5zBXEmVz28nUKxFcnbuWftd7m2MW3RtIpcCa9oF+ee84gxr8obdWci9TGRojeeCBXZHeEFDcasTdDXz49ixqGtSClv1TxlnkcTvlLmG+dvqadkXjH7T1TDmLChrqhCIF0pbNiQ9XGVWET1LEt2/wkoZZLMCfTGUhCjppCzCY5QNUMrhRmCYL+yopxptb5rQkrgqAJMhrvtXIi3Rk0w7Loy/Rsl2OGUoGeimxC5SB3rGhOZHdMoYQ8QK/GRbZ6tjdk+OVD3XjjZibC5bPKRb/xGevGyHZs5BCePnBXNkQoiUoF/NebHjKuZaHL3Ym/LMrtfHwE0dDrC8LAhKnV85pi+7xmNYfAt6pxobpANzU+UbT+w/zJKhzZRIfqjYcvmCChXI+xuBxV614d5upS7SqCIC/XsnQ4IUnHSEqcJguad8JhIog8q6uuuLfzjD2XcVX+Nmm+aUYZdw3jHWchuGGeTOh+aIbqXfr6asvAq3c3JtkYxSZz7E9+Bfv3uU4+1Pw293hNdFuFeviqWkX05lqkcEOTJKPQ=
           type: thought
         - content:
           - text: "{\"name\":\"Paris\",\"country\":\"France\"}"
@@ -82,4 +84,4 @@ interactions:
           type: model_output
         object: interaction
         model: gemini-3.8-flash
-  recorded_at: 2026-11-05T15:00:40.103557+00:00
+  recorded_at: 2026-12-29T14:40:43.390244+00:00
