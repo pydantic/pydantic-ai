@@ -1115,9 +1115,16 @@ class _JsonSchemaTestData:
             maximum = self._tightest_bound(maximum, math.ceil(exc_max) - 1, min)
 
         if minimum is not None and maximum is not None and minimum != maximum:
-            # Already a multiple, so it skips `_multiple_of`, whose float division loses multiples of a step like `0.1`.
-            if (multiple := self._seeded_multiple(schema, minimum, maximum)) is not None:
-                return multiple
+            step = self._finite_bound(schema, 'multipleOf')
+            if step is not None and step > 0:
+                # Pick among the multiples themselves: rounding each value of the range to a multiple afterwards gives
+                # neighbouring seeds the same one, which a unique array can't use. The integer multiples of a step p/q
+                # in lowest terms are the multiples of p, and a float is read as its shortest decimal spelling.
+                unit = step if isinstance(step, int) else Fraction(str(step)).numerator
+                first, last = -(-minimum // unit), maximum // unit
+                if first <= last:
+                    # Returned without `_multiple_of`, whose float division loses multiples of a step like `0.1`.
+                    return (first + self.seed % (last - first + 1)) * unit
         return self._multiple_of(self._seeded_int(minimum, maximum), schema)
 
     def _seeded_int(self, minimum: int | None, maximum: int | None) -> int:
@@ -1136,21 +1143,6 @@ class _JsonSchemaTestData:
         elif maximum is not None:
             return maximum - self.seed
         return self.seed
-
-    def _seeded_multiple(self, schema: dict[str, Any], minimum: int, maximum: int) -> int | None:
-        """The seed's pick among the schema's `multipleOf` multiples in a range, or `None` when it has none.
-
-        Rounding each value of the range to a multiple afterwards gives neighbouring seeds the same one, which a
-        unique array can't use.
-        """
-        step = self._finite_bound(schema, 'multipleOf')
-        if step is None or step <= 0:
-            return None
-        # The integer multiples of a step p/q in lowest terms are the multiples of p. A float is read as its shortest
-        # decimal spelling: `0.1` means a tenth, not the binary fraction nearest it.
-        unit = step if isinstance(step, int) else Fraction(str(step)).numerator
-        first, last = -(-minimum // unit), maximum // unit
-        return (first + self.seed % (last - first + 1)) * unit if first <= last else None
 
     def _number_gen(self, schema: dict[str, Any]) -> float:
         """Generate a float from a JSON Schema number."""
