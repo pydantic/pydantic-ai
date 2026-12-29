@@ -2196,6 +2196,7 @@ def test_inline_defs_keeps_the_other_keywords_of_a_ref_under_not_that_already_re
     walked = _DropMinimumTransformer(schema).walk()
 
     validator = validator_for(walked)(walked)
+    assert validator.is_valid({'guard': {'a': 1}})
     assert validator.is_valid({'guard': {'b': 1}})
     assert not validator.is_valid({'guard': {'a': 1, 'b': 1}})
 
