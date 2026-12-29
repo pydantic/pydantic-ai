@@ -2173,7 +2173,7 @@ def _replace_capability_context(
         # A group member is itself to its hooks and events; only its gate is the group's.
         capability = capability.wrapped
     if type(ctx) is RunContext:
-        cap_ctx = ctx._shallow_copy()  # pyright: ignore[reportPrivateUsage]
+        cap_ctx = copy(ctx)
         cap_ctx.capability_active = capability_active
         cap_ctx._capability = capability  # pyright: ignore[reportPrivateUsage]
         return cap_ctx

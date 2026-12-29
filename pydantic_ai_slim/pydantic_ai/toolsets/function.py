@@ -871,7 +871,23 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             max_retries = tool.max_retries if tool.max_retries is not None else self.max_retries
             if max_retries is None:
                 max_retries = ctx.max_retries
-            tool_def = await self._prepared_tool_def(ctx, tool, original_name, max_retries)
+            # `retries` is keyed by the name the model calls the tool by, computed here by applying
+            # the layers `PrefixedToolset` and `RenamedToolset` pushed, innermost first, the way they
+            # name the tools they list. That name is wrong when the tool's own `prepare` renames it,
+            # or when a wrapper other than `PrefixedToolset` and `RenamedToolset` renames tools,
+            # nested inside or around them, whether or not it calls `super().get_tools()`. If it
+            # then names an unrelated tool, `prepare` reads that tool's count.
+            exposed = _exposed_tool_name(original_name, ctx._tool_name_path)  # pyright: ignore[reportPrivateUsage]
+            run_context = replace(
+                ctx,
+                tool_name=original_name,
+                retry=ctx.retries.get(exposed, 0),
+                max_retries=max_retries,
+                _tool_name_path=(),
+                # A listing nested in a tool call must not inherit that call's tool manager name.
+                _dispatched_tool_name=None,
+            )
+            tool_def = await tool.prepare_tool_def(run_context)
             if not tool_def:
                 continue
 
@@ -884,31 +900,6 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
 
             tools[new_name] = self._tool_for(tool, tool_def, max_retries, original_name)
         return tools
-
-    async def _prepared_tool_def(
-        self, ctx: RunContext[AgentDepsT], tool: Tool[AgentDepsT], original_name: str, max_retries: int
-    ) -> ToolDefinition | None:
-        """The definition `tool` is listed with at this step, or `None` when its `prepare` leaves it out."""
-        if tool.prepare is None and type(tool).prepare_tool_def is Tool.prepare_tool_def:
-            # Nothing reads the context, so don't build one for each tool at every step.
-            return tool.tool_def
-        # `retries` is keyed by the name the model calls the tool by, computed here by applying
-        # the layers `PrefixedToolset` and `RenamedToolset` pushed, innermost first, the way they
-        # name the tools they list. That name is wrong when the tool's own `prepare` renames it,
-        # or when a wrapper other than `PrefixedToolset` and `RenamedToolset` renames tools,
-        # nested inside or around them, whether or not it calls `super().get_tools()`. If it
-        # then names an unrelated tool, `prepare` reads that tool's count.
-        exposed = _exposed_tool_name(original_name, ctx._tool_name_path)  # pyright: ignore[reportPrivateUsage]
-        run_context = replace(
-            ctx,
-            tool_name=original_name,
-            retry=ctx.retries.get(exposed, 0),
-            max_retries=max_retries,
-            _tool_name_path=(),
-            # A listing nested in a tool call must not inherit that call's tool manager name.
-            _dispatched_tool_name=None,
-        )
-        return await tool.prepare_tool_def(run_context)
 
     def tool_for_tool_def(
         self, tool_def: ToolDefinition, *, ctx: RunContext[AgentDepsT], original_name: str | None = None
