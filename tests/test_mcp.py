@@ -5254,9 +5254,10 @@ class TestLoadMCPToolsets:
         """`${VAR_NAME}` references in the config are resolved from `os.environ`; default-syntax
         (`${VAR_NAME:-fallback}`) returns the fallback when unset; missing required vars raise. A reference that's
         never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding.
+        When the variable is set, a default with braces of its own is dropped up to the `}` that balances its
+        reference.
 
-        A default with braces of its own ends at the `}` that balances its reference, and a
-        reference inside it stays literal. With no such `}`, the default ends at its first one."""
+        Not a VCR test: expansion happens while the config file is loaded, and no request is made."""
         monkeypatch.setenv('MCP_TEST_TOKEN', 'secret-value')
         config = {
             'mcpServers': {
@@ -5272,11 +5273,7 @@ class TestLoadMCPToolsets:
                         'X-Default-Then-Unclosed': '${MCP_TEST_UNSET:-$5} ${MCP_TEST_TOKEN',
                         'X-Set-Braces': '${MCP_TEST_TOKEN:-http://localhost/{tenant}}',
                         'X-Set-Nested': '${MCP_TEST_TOKEN:-${MCP_TEST_UNSET}}',
-                        'X-Unset-Braces': '${MCP_TEST_UNSET:-{"a":{"b":1}}} ${MCP_TEST_TOKEN}',
-                        'X-Unset-Nested': '${MCP_TEST_UNSET:-a ${MCP_TEST_TOKEN} b}',
                         'X-Set-Ref-After-Braces': '${MCP_TEST_TOKEN:-{x}${MCP_TEST_UNSET}}',
-                        'X-Unset-Ref-After-Braces': '${MCP_TEST_UNSET:-{x}${MCP_TEST_TOKEN}}',
-                        'X-Unmatched-Brace': '${MCP_TEST_UNSET:-{}',
                     },
                 },
                 # `args` is the list-valued field, so it covers expansion inside a list.
@@ -5301,11 +5298,7 @@ class TestLoadMCPToolsets:
             'X-Default-Then-Unclosed': '$5 ${MCP_TEST_TOKEN',
             'X-Set-Braces': 'secret-value',
             'X-Set-Nested': 'secret-value',
-            'X-Unset-Braces': '{"a":{"b":1}} secret-value',
-            'X-Unset-Nested': 'a ${MCP_TEST_TOKEN} b',
             'X-Set-Ref-After-Braces': 'secret-value',
-            'X-Unset-Ref-After-Braces': '{x}${MCP_TEST_TOKEN}',
-            'X-Unmatched-Brace': '{',
         }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
 
@@ -5313,6 +5306,52 @@ class TestLoadMCPToolsets:
         assert isinstance(stdio, MCPToolset)
         assert isinstance(stdio.client.transport, StdioTransport)
         assert stdio.client.transport.args == ['-m', 'secret-value']
+
+    @pytest.mark.parametrize(
+        'value,expected',
+        [
+            ('http://${PORT}/x', 'http://9/x'),
+            ('${U:-h}:${PORT:-80}', 'h:9'),
+            ('${U:-d}', 'd'),
+            ('${U', '${U'),
+            ('${U:-x', '${U:-x'),
+            ('${U:-}', ''),
+            ('${U:-a}b}', 'ab}'),
+            ('${U:-http://localhost/{tenant}}', 'http://localhost/{tenant}'),
+            ('${U:-{"a":{"b":1}}}', '{"a":{"b":1}}'),
+            ('${U:-${PORT}}', '${PORT}'),
+            ('${U:-${U2}}', '${U2}'),
+            ('${U:-${U2:-x}}', '${U2:-x}'),
+            ('${U:-pre ${PORT} post}', 'pre ${PORT post}'),
+            ('${U:-{a}', '{a'),
+            ('${U:-{}', '{'),
+            ('${U:-{} ${PORT}', '{ 9'),
+            ('${U:-{} text }', '{ text }'),
+            ('${U:-{} ${PORT} }', '{ 9 }'),
+            ('${U:-https://host/{tenant}/${PORT}}', 'https://host/{tenant/9}'),
+            ('{"mode":"${U:-{}","port":"${PORT}"}', '{"mode":"{","port":"9"}'),
+        ],
+    )
+    async def test_load_mcp_toolsets_unset_env_var_default_ends_at_first_brace(
+        self, monkeypatch: pytest.MonkeyPatch, value: str, expected: str
+    ):
+        """With the variable unset, a default ends at its first `}` and the rest of the string is expanded as usual,
+        whatever braces the default holds. Configs rely on these results, odd as some are.
+
+        Not a VCR test: expansion happens while the config file is loaded, and no request is made."""
+        monkeypatch.delenv('U', raising=False)
+        monkeypatch.delenv('U2', raising=False)
+        monkeypatch.setenv('PORT', '9')
+        config = {'mcpServers': {'alpha': {'command': 'python', 'args': [value]}}}
+        with TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / 'mcp.json'
+            config_path.write_text(json.dumps(config), encoding='utf-8')
+            toolsets = load_mcp_toolsets(config_path)
+
+        wrapped = toolsets[0].wrapped  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(wrapped, MCPToolset)
+        assert isinstance(wrapped.client.transport, StdioTransport)
+        assert wrapped.client.transport.args == [expected]
 
     async def test_load_mcp_toolsets_undefined_env_var_raises(self):
         """A `${VAR}` reference without a default and not set in the environment raises a clear `ValueError`."""

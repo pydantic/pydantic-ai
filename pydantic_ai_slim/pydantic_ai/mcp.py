@@ -734,8 +734,8 @@ TOOL_SCHEMA_VALIDATOR = pydantic_core.SchemaValidator(
 # Supports both ${VAR_NAME} and ${VAR_NAME:-default} syntax
 # Group 1: variable name
 # Group 2: the ':-' separator (to detect if default syntax is used)
-# Group 3: the default value (can be empty), up to its first '}'. `_expand_env_references` extends a default that
-# opens braces of its own
+# Group 3: the default value (can be empty), up to its first '}'. When the variable is set,
+# `_expand_env_references` skips on past a default that opens braces of its own
 # Group 4: the closing '}', empty when the reference is never closed. Matching an unclosed reference
 # (left unexpanded) consumes it, so a later `${` inside it isn't rescanned to the end of the string;
 # requiring the '}' makes expansion quadratic in the string's length.
@@ -3166,24 +3166,24 @@ def _closing_braces(value: str) -> dict[int, int]:
 def _expand_env_references(value: str) -> str:
     """Replace each `${VAR}` and `${VAR:-default}` reference in `value`; an unclosed one stays as written.
 
-    A default with braces of its own, as in `${URL:-http://host/{id}}`, ends at the `}` that balances the `{` of its
-    `${`, and stays literal. When none does, as in `${VAR:-{}`, it ends at its first `}`.
+    A default ends at its first `}`. When the variable is set and the default has braces of its own, as in
+    `${URL:-http://host/{id}}`, the reference instead ends at the `}` that balances the `{` of its `${`, if one does,
+    so that none of the default is left behind. When the variable is unset, what follows that first `}` is read as
+    the rest of the string, which keeps a default's own braces in the result.
     """
     closing_braces = _closing_braces(value)
     parts: list[str] = []
     copied = 0
     for match in _ENV_VAR_PATTERN.finditer(value):
         name, separator, default, closing = match.groups()
-        # A match before `copied` is a reference inside the default of the previous one.
+        # A match before `copied` is a reference inside the skipped default of the previous one.
         if match.start() < copied or not closing:
             continue
         end = match.end()
-        if separator and '{' in default and (closing_brace := closing_braces.get(match.start() + 1)) is not None:
-            default = value[match.start(3) : closing_brace]
-            end = closing_brace + 1
-
         if name in os.environ:
             replacement = os.environ[name]
+            if separator and '{' in default and (closing_brace := closing_braces.get(match.start() + 1)) is not None:
+                end = closing_brace + 1
         elif separator:
             # Use the default if the `:-` syntax was present, even if it's an empty string
             replacement = default
