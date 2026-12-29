@@ -2026,8 +2026,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """
         by_reason: dict[str, list[str | None]] = {}
         for entry in unreadable:
-            path = scope.absolute(cwd, entry.path)
-            by_reason.setdefault(entry.reason, []).append(self._walk_entry(scope, path, cwd, include_hidden=True))
+            path = self._ripgrep_entry(scope, cwd, Record(path=entry.path, text=''), include_hidden=True)
+            by_reason.setdefault(entry.reason, []).append(path)
         for reason, paths in by_reason.items():
             named = [path for path in paths if path is not None]
             shown = ', '.join(named[:_MAX_UNREADABLE_NAMED]) + (', ...' if len(named) > _MAX_UNREADABLE_NAMED else '')

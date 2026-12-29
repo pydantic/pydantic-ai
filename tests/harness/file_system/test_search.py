@@ -406,6 +406,29 @@ async def test_posix_grep_skips_an_unreadable_file(tmp_path: Path, no_rg_path: s
         locked.chmod(0o644)
 
 
+@pytest.mark.skipif(
+    os.name == 'nt' or getattr(os, 'geteuid', lambda: 1)() == 0,
+    reason='root reads a mode-000 file, and Windows does not enforce POSIX file modes',
+)
+@pytest.mark.parametrize('root_dir', ['/', '..'])
+async def test_unreadable_file_outside_the_working_directory_is_named_from_it(
+    tmp_path: Path, no_rg_path: str, root_dir: str
+) -> None:
+    (tmp_path / 'project').mkdir()
+    locked = tmp_path / 'locked.txt'
+    locked.write_text('needle\n')
+    locked.chmod(0)
+    tools = FileSystem[None](root_dir=root_dir).get_toolset()
+    assert isinstance(tools, FileSystemToolset)
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'project', env={'PATH': no_rg_path}))
+    try:
+        assert await tools.search_files('needle', path='..', workspace=workspace) == (
+            'No matches found.\n[1 path could not be read (Permission denied): ../locked.txt]'
+        )
+    finally:
+        locked.chmod(0o644)
+
+
 async def test_posix_search_reads_each_unreadable_record(tmp_path: Path, no_rg_path: str) -> None:
     """Each NUL-terminated record the search script writes for a file it could not read is named once.
 
