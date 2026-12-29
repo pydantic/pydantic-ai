@@ -54,7 +54,7 @@ class SettingsSource:
 
     def current(self, row: FieldRow) -> str:
         """The active value as the user would type it."""
-        return shown(self._context.settings.model_dump()[SETTING_FIELDS[row.key]])
+        return shown(self._context.value(row.key))
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Why `text` is not a valid value for the row, or `None` if it is."""

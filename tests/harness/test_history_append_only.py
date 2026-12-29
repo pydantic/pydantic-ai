@@ -47,9 +47,9 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
     SystemReminders,
 )
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, PeerSender, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
-from pydantic_ai_harness.report_stale_files import StaleFilesPart
+from pydantic_ai_harness.report_stale_files import StaleFilesState
 from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
@@ -68,11 +68,11 @@ from ..append_only import (
     ConversationResult,
     Fixture,
     Known,
-    Provider,
     Scenario,
     Turn,
     build_capabilities,
     check_conversation,
+    collect_provider_xfails,
     discover_capabilities,
     inject_clock,
     run_conversation,
@@ -483,9 +483,9 @@ ALLOWED: dict[str, Allowed] = {
         records=('request-scoped system prompt',),
         providers=('openai-responses', 'openai-chat'),
     ),
-    'ReportStaleFiles': Allowed(
-        'Request-scoped stale-file notice: sent for one request, then left out. Anthropic clears it natively with '
-        '`clear_at`; elsewhere it is a request-only tail',
+    'Freehand': Allowed(
+        'Request-scoped per-turn status meter (`FreehandMeterPart`): sent for one request, then left out. Anthropic '
+        'clears it natively with `clear_at`; elsewhere it is a request-only tail',
         (('messages', 'system-prompt'),),
         tail=True,
         records=('request-scoped system prompt',),
@@ -616,13 +616,14 @@ def _peer_message(
 ) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A peer message that arrives between the runs enters the second run's history once, as peer data."""
     network = InMemoryPeerNetwork()
-    inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
-    view = network.join(handle='self', inbox=inbox)
-    sender = network.join(handle='ops')
 
     async def send() -> None:
-        (recipient,) = await sender.peers()
-        await sender.send(recipient.id, _PEER_NOTE, key='ops:1')
+        await network.deliver(
+            sender=PeerSender(id='ops', handle='ops'),
+            recipient='self',
+            text=_PEER_NOTE,
+            idempotency_key='ops:1',
+        )
 
     def delivered_once(result: ConversationResult) -> None:
         parts = [
@@ -631,7 +632,7 @@ def _peer_message(
         assert len(parts) == 1, f'expected the peer message in history once, found {len(parts)}'
         assert read_peer_message(parts[0]) is not None, f'expected a peer message, found {parts[0]!r}'
 
-    return [Peers(network=view, inbox=inbox)], Scenario(between_runs=send), delivered_once
+    return [Peers(network=network, address='self')], Scenario(between_runs=send), delivered_once
 
 
 def _stale_files(
@@ -649,9 +650,10 @@ def _stale_files(
             part
             for message in result.history
             for part in getattr(message, 'parts', ())
-            if isinstance(part, StaleFilesPart)
+            if isinstance(part, StaleFilesState)
         ]
-        assert parts, 'expected a stale-file notice in the second run'
+        # A withdrawal is a `StaleFilesState` too, so look for a statement that names the file.
+        assert any(part.text and 'notes.md' in part.text for part in parts), 'expected a stale-file notice'
 
     scenario = Scenario(
         state_calls=(
@@ -795,49 +797,65 @@ def test_every_table_entry_names_a_capability():
     assert not stale, f'entries for capabilities that no longer exist: {sorted(stale)}'
 
 
-@pytest.mark.parametrize('name', sorted(CAPABILITIES.keys() - UNBUILDABLE))
-def test_only_coder_repairs_tool_arguments_by_default(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_only_coder_repairs_tool_arguments_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """`Coder` is the one capability that turns `RepairToolArguments` on; every other one leaves arguments as sent."""
-    case = CASES[name]
-    skip_unless_installed(name, case.requires)
-    for key, value in case.env.items():
-        monkeypatch.setenv(key, value)
-    if name in CONVERSATIONS:
-        capabilities = CONVERSATIONS[name](tmp_path)[0]
-    else:
-        capabilities = build_capabilities(name, CAPABILITIES[name].load, CASES[name].fixture, tmp_path)
-    leaves = [leaf for capability in capabilities for leaf in leaf_capabilities(capability)]
-    repairs = any(isinstance(leaf, RepairToolArguments) for leaf in leaves)
-    assert repairs == (name in {'Coder', 'RepairToolArguments'})
+    skipped: list[str] = []
+    for name in sorted(CAPABILITIES.keys() - UNBUILDABLE):
+        case = CASES[name]
+        try:
+            skip_unless_installed(name, case.requires)
+        except pytest.skip.Exception as exc:  # pragma: lax no cover
+            skipped.append(f'{name}: {exc}')
+            continue
+        with monkeypatch.context() as mp:
+            for key, value in case.env.items():
+                mp.setenv(key, value)
+            case_dir = tmp_path / name
+            case_dir.mkdir()
+            if name in CONVERSATIONS:
+                capabilities = CONVERSATIONS[name](case_dir)[0]
+            else:
+                capabilities = build_capabilities(name, CAPABILITIES[name].load, CASES[name].fixture, case_dir)
+            leaves = [leaf for capability in capabilities for leaf in leaf_capabilities(capability)]
+            repairs = any(isinstance(leaf, RepairToolArguments) for leaf in leaves)
+            assert repairs == (name in {'Coder', 'RepairToolArguments'}), name
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
-@pytest.mark.parametrize('provider', PROVIDERS)
-@pytest.mark.parametrize(
-    'name',
-    sorted(CAPABILITIES.keys() - UNBUILDABLE)
-    + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys() | (CONVERSATIONS.keys() & UNBUILDABLE)),
+_ALL_CASE_NAMES: list[str] = sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(
+    VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys() | (CONVERSATIONS.keys() & UNBUILDABLE)
 )
+
+
+@pytest.mark.parametrize('name', _ALL_CASE_NAMES)
 async def test_conversation_only_appends(
-    name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
 ):
     if (case := CASES.get(name)) is not None:
         skip_unless_installed(name, case.requires)
         for key, value in case.env.items():
             monkeypatch.setenv(key, value)
-    check: Callable[[ConversationResult], None] | None = None
-    if name in CONVERSATIONS:
-        capabilities, scenario, check = CONVERSATIONS[name](tmp_path)
-    elif name in VARIANTS:
-        fixture, scenario = VARIANTS[name]
-        capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, tmp_path)
-    else:
-        # A case's build may write the files its stand-ins read, so it runs off the event loop.
-        capabilities = await anyio.to_thread.run_sync(
-            build_capabilities, name, CAPABILITIES[name].load, CASES[name].fixture, tmp_path
-        )
-        scenario = SCENARIOS.get(name, Scenario())
-    clock = inject_clock(monkeypatch)
-    result = await run_conversation(provider, capabilities, scenario, clock)
-    if check is not None:
-        check(result)
-    check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name))
+    with collect_provider_xfails() as check_provider:
+        for provider in PROVIDERS:
+            provider_dir = tmp_path / provider
+            provider_dir.mkdir()
+            check: Callable[[ConversationResult], None] | None = None
+            if name in CONVERSATIONS:
+                capabilities, scenario, check = CONVERSATIONS[name](provider_dir)
+            elif name in VARIANTS:
+                fixture, scenario = VARIANTS[name]
+                capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
+            else:
+                # A case's build may write the files its stand-ins read, so it runs off the event loop.
+                capabilities = await anyio.to_thread.run_sync(
+                    build_capabilities, name, CAPABILITIES[name].load, CASES[name].fixture, provider_dir
+                )
+                scenario = SCENARIOS.get(name, Scenario())
+            with monkeypatch.context() as mp:
+                clock = inject_clock(mp)
+                result = await run_conversation(provider, capabilities, scenario, clock)
+            if check is not None:
+                check(result)
+            with check_provider(provider):
+                check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name))

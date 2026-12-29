@@ -15,8 +15,13 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
-from .._file_input import files_outside_media_types
+from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
+from .._http import (
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
 from ..exceptions import (
@@ -75,8 +80,12 @@ from ..native_tools import (
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
+    _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
+    _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
+    _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
+    _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
 )
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ServiceTier, ThinkingEffort, ToolChoiceScalar
@@ -101,6 +110,10 @@ from ._tool_choice import ResolvedToolChoice, resolve_tool_choice
 from ._transport_errors import transport_error_message
 
 try:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client, errors
     from google.genai.types import (
         Blob,
@@ -165,7 +178,6 @@ from . import _google_computer
 
 if TYPE_CHECKING:
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
-
 
 _FILE_SEARCH_QUERY_PATTERN = re.compile(r'file_search\.query\(query=(["\'])((?:\\.|(?!\1)[^\\])*)\1\)')
 
@@ -441,13 +453,49 @@ def _resolve_google_cloud_service_tier(model_settings: GoogleModelSettings) -> G
     return 'pt_then_on_demand'
 
 
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `google.genai` lets through unwrapped too.
+# TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
+_MAPPED_API_ERRORS = (
+    errors.APIError,
+    httpx2.TransportError,
+    httpx2.HTTPStatusError,
+    _LegacyTransportError,
+    _LegacyHTTPStatusError,
+    GoogleAuthTransportError,
+    GoogleAuthRefreshError,
+)
+"""The errors `_map_api_error` maps, caught at every `GoogleModel` call site."""
+
+
+def _map_google_credential_error(
+    model_name: str, e: GoogleAuthTransportError | GoogleAuthRefreshError
+) -> ModelAPIError:
+    """Map a failed credential refresh, which `google.genai` surfaces as google-auth's own error (#17379).
+
+    See `google_credential_error` for the transient/permanent split.
+    """
+    return _model_errors.google_credential_error(
+        model_name,
+        e,
+        permanent=isinstance(e, GoogleAuthRefreshError)
+        and not e.retryable  # pyright: ignore[reportUnknownMemberType]
+        and not isinstance(e.__cause__, GoogleAuthTransportError),
+    )
+
+
 def _map_api_error(
-    e: errors.APIError | httpx2.TransportError | httpx2.HTTPStatusError,
+    e: errors.APIError
+    | httpx2.TransportError
+    | httpx2.HTTPStatusError
+    | _LegacyTransportError
+    | _LegacyHTTPStatusError
+    | GoogleAuthTransportError
+    | GoogleAuthRefreshError,
     model_name: str,
     model_id_namespace: str = 'google',
 ) -> ModelAPIError:
     """Map a `google.genai` API error or a transport failure to the pydantic-ai exception to raise in its place."""
-    if isinstance(e, httpx2.HTTPStatusError):
+    if isinstance(e, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
         # A retrying transport raises this for a status it gave up on, and `google.genai` lets it through unwrapped.
         body, status, message = _model_errors.google_transport_error_fields(e.response)
         return _http_error(
@@ -459,10 +507,12 @@ def _map_api_error(
             body=body,
             headers=dict(e.response.headers),
         )
-    if isinstance(e, httpx2.TransportError):
+    if isinstance(e, httpx2.TransportError | _LegacyTransportError):
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
-        timeout = isinstance(e, httpx2.TimeoutException)
+        timeout = isinstance(e, httpx2.TimeoutException | _LegacyTimeoutException)
         return _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout)
+    if isinstance(e, (GoogleAuthTransportError, GoogleAuthRefreshError)):
+        return _map_google_credential_error(model_name, e)
     if (status_code := e.code) >= 400:
         headers = dict(e.response.headers) if e.response is not None else None  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
         # An error chunk inside a stream comes with the stream's own 200 response; its `code` is the error's status.
@@ -522,7 +572,7 @@ def _http_error(
 def _map_api_errors(model_name: str, model_id_namespace: str) -> Generator[None]:
     try:
         yield
-    except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+    except _MAPPED_API_ERRORS as e:
         raise _map_api_error(e, model_name, model_id_namespace) from e
 
 
@@ -759,8 +809,16 @@ class GoogleModel(Model[Client]):
         user who has checked it there can turn it back on with `profile=`.
 
         The Gemini API rejects `presence_penalty` and `frequency_penalty` for every model (verified live 2026-11-04),
-        while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads more
-        image and document media types than the Gemini API.
+        while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads TIFF
+        images, which the Gemini API rejected for Gemini 2.5. For Gemini 3 and `gemini-4-argon` it rejects the Word and
+        Excel documents the Gemini API reads, so those are left out there.
+
+        On Google Cloud, Gemini 3.5 Flash and Flash-Lite keep sending `temperature`, `top_p` and `top_k`:
+        Google Cloud documents them ignored only from Gemini 3.6 Flash on
+        (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>),
+        unlike the Gemini API, which documents the 3.5 models as ignoring them too. A user who has checked a
+        model on Google Cloud can turn the omission back on with `profile=`.
+
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.
@@ -773,7 +831,22 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
-            return _with_google_cloud_media_types(profile)
+            profile = _with_google_cloud_media_types(profile)
+            profile = _with_google_cloud_sampling_params(profile, self._model_name)
+            # A Gemini model is one `google_model_profile` judged, which sets its image types. The 400 was recorded
+            # for Gemini, so a model it didn't judge keeps its documents.
+            if profile.get('supported_image_media_types') is None or not _google_cloud_rejects_office_documents(
+                self._model_name
+            ):
+                return profile
+            # Vertex AI answers Word, Excel and PowerPoint files with a 400 for these models, where the Gemini API reads
+            # them (`tests/models/test_file_format_support.py`, and Google's document understanding page). Set here
+            # rather than in `google_cloud_model_profile`, as that's where it was recorded: gateways that reuse that
+            # profile weren't probed.
+            documents = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            return merge_profile(
+                profile, ModelProfile(supported_document_media_types=documents - _OFFICE_DOCUMENT_MEDIA_TYPES)
+            )
         profile = merge_profile(
             profile, GoogleModelProfile(google_supports_batch_api=True, google_supports_penalties=False)
         )
@@ -792,9 +865,12 @@ class GoogleModel(Model[Client]):
         return profile
 
     def _unsupported_settings(self) -> frozenset[str]:
-        if self.profile.get('google_supports_penalties', True):
-            return self.unsupported_settings
-        return self.unsupported_settings | {'frequency_penalty', 'presence_penalty'}
+        unsupported = self.unsupported_settings
+        if not self.profile.get('google_supports_penalties', True):
+            unsupported = unsupported | {'frequency_penalty', 'presence_penalty'}
+        if not self.profile.get('google_ignores_sampling_params', False):
+            return unsupported
+        return unsupported | _IGNORED_SAMPLING_PARAMS
 
     @cached_property
     def profile(self) -> GoogleModelProfile:
@@ -1014,7 +1090,7 @@ class GoogleModel(Model[Client]):
                     contents=contents,
                     config=config,
                 )
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
         if response.total_tokens is None:
             raise UnexpectedModelBehavior(  # pragma: no cover
@@ -1249,7 +1325,7 @@ class GoogleModel(Model[Client]):
         try:
             with map_decode_errors(self._model_name, errors.UnknownApiResponseError):
                 return await func(model=self._model_name, contents=contents, config=config)  # pyright: ignore[reportReturnType]
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
 
     def _settings_overriding_thinking(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
@@ -1338,6 +1414,7 @@ class GoogleModel(Model[Client]):
 
         http_options = _request_http_options(self.client, model_settings, headers)
         supports_penalties = 'presence_penalty' not in self._unsupported_settings()
+        sampling_params_supported = 'temperature' not in self._unsupported_settings()
 
         # See `GoogleModelSettings.google_cached_content` for why these three fields are stripped.
         _warn_on_cached_content_strips(cached_content, system_instruction, tools)
@@ -1345,9 +1422,9 @@ class GoogleModel(Model[Client]):
         config = GenerateContentConfigDict(
             http_options=http_options,
             system_instruction=None if cached_content else system_instruction,
-            temperature=model_settings.get('temperature'),
-            top_p=model_settings.get('top_p'),
-            top_k=model_settings.get('top_k'),
+            temperature=model_settings.get('temperature') if sampling_params_supported else None,
+            top_p=model_settings.get('top_p') if sampling_params_supported else None,
+            top_k=model_settings.get('top_k') if sampling_params_supported else None,
             max_output_tokens=model_settings.get('max_tokens'),
             stop_sequences=model_settings.get('stop_sequences'),
             presence_penalty=model_settings.get('presence_penalty') if supports_penalties else None,
@@ -1468,7 +1545,7 @@ class GoogleModel(Model[Client]):
         try:
             with map_decode_errors(self._model_name, errors.UnknownApiResponseError):
                 first_chunk = await peekable_response.peek()
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
         if isinstance(first_chunk, _utils.Unset):
             raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
@@ -1487,16 +1564,53 @@ class GoogleModel(Model[Client]):
         streamed_response.canonical_system = self._canonical_system_stamp
         return streamed_response
 
+    @property
+    def _sends_tool_combination_parts(self) -> bool:
+        """Whether this model takes `tool_call` and `tool_response` parts, for native tools other than code execution.
+
+        Google Cloud (Vertex) has no such parts (the SDK raises on them), so native tool parts from Gemini API history
+        are left out there, like they are on models without tool combination.
+        """
+        return self.profile.get('google_supports_tool_combination', False) and not self._is_google_cloud
+
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A step from `GoogleInteractionsModel` shares the canonical system but comes from another API. Of the rest, a
+        # part `_content_model_response` sends back, and the ones it leaves out on purpose: media processing, which
+        # Gemini rejects, and a part rebuilt from grounding metadata, whose ID Gemini never issued. A Gemini 3 search
+        # with a real ID on a model without tool combination is left out for want of a wire shape, so it goes as a
+        # function tool call.
+        # An own part of a kind with no wire shape counts too, for the mapping to raise on.
+        if not super()._owns_native_tool_part(response, part) or _is_interactions_step(part):
+            return False
+        return (
+            part.tool_name == _MEDIA_PROCESSING_TOOL_NAME
+            or part.tool_call_id.startswith(_utils.TOOL_CALL_ID_PREFIX)
+            or _replays_native_part(
+                part,
+                response,
+                self.accepts_stateless_artifacts,
+                supports_tool_combination=self._sends_tool_combination_parts,
+            )
+        )
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # A part of a kind with no wire shape isn't sent back: from another provider name, it goes as a function tool
+        # call.
+        return _has_wire_shape(part) and _replays_native_part(
+            part,
+            response,
+            self.accepts_stateless_artifacts,
+            supports_tool_combination=self._sends_tool_combination_parts,
+        )
+
     async def _map_messages(
         self,
         messages: list[ModelMessage],
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[ContentDict | None, list[ContentUnionDict]]:
-        # Google Cloud (Vertex) has no `tool_call`/`tool_response` parts (the SDK raises on them), so native tool
-        # parts from Gemini API history are dropped there, like they are on models without tool combination.
-        supports_tool_combination = self.profile.get('google_supports_tool_combination', False) and not (
-            self._is_google_cloud
-        )
+        supports_tool_combination = self._sends_tool_combination_parts
         contents: list[ContentDict] = []
         system_parts: list[PartDict] = []
         computer = _requested_native_computer(model_request_parameters)
@@ -1847,7 +1961,7 @@ class GeminiStreamedResponse(StreamedResponse):
             # Same fallback and exclusion as in `GoogleModel._process_response`.
             if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
                 _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._model_id_namespace) from e
 
     def _map_chunk(self, chunk: GenerateContentResponse) -> Iterator[ModelResponseStreamEvent]:
@@ -2269,19 +2383,9 @@ def _content_model_response(
                     # The signature attaches to the _next_ part, not the thinking part itself.
                     pending_thinking_signature = item.signature
                 part = _thinking_part_dict(item, item_signature)
-            case NativeToolCallPart():
-                part = _native_tool_call_part_dict(
-                    item,
-                    accepts(m, item) and not _is_interactions_step(item),
-                    item_signature,
-                    supports_tool_combination=supports_tool_combination,
-                )
-            case NativeToolReturnPart():
-                part = _native_tool_return_part_dict(
-                    item,
-                    accepts(m, item) and not _is_interactions_step(item),
-                    item_signature,
-                    supports_tool_combination=supports_tool_combination,
+            case NativeToolCallPart() | NativeToolReturnPart():
+                part = _native_part_dict(
+                    item, m, accepts, item_signature, supports_tool_combination=supports_tool_combination
                 )
             case FilePart():
                 inline_data_dict: BlobDict = {'data': item.content.data, 'mime_type': item.content.media_type}
@@ -2301,6 +2405,22 @@ def _content_model_response(
     if not parts:
         return None
     return ContentDict(role='model', parts=parts)
+
+
+def _native_part_dict(
+    item: NativeToolCallPart | NativeToolReturnPart,
+    m: ModelResponse,
+    accepts: _StatelessArtifactPredicate,
+    signature: bytes | None,
+    *,
+    supports_tool_combination: bool,
+) -> PartDict | None:
+    """Native tool `item` of `m` as a Gemini part, where `_replays_native_part` sends it back, or `None`."""
+    if not _replays_native_part(item, m, accepts, supports_tool_combination=supports_tool_combination):
+        return None
+    if isinstance(item, NativeToolCallPart):
+        return _native_tool_call_part_dict(item, signature)
+    return _native_tool_return_part_dict(item, signature)
 
 
 def _decode_inline_thought_signature(
@@ -2361,59 +2481,74 @@ def _is_interactions_step(item: NativeToolCallPart | NativeToolReturnPart) -> bo
     """Whether `item` came from `GoogleInteractionsModel`, which shares the `google` canonical system.
 
     Interactions native steps include tools and result shapes GenerateContent can't replay, such as remote MCP calls
-    or a string code execution result, so they're omitted, as Interactions omits GenerateContent's native parts.
+    or a string code execution result, so they go as function tool calls (`Model._native_tool_parts_as_tool_calls`),
+    as GenerateContent's native parts do on Interactions.
     """
     return 'google_interactions_step_index' in (item.provider_details or {})
 
 
-def _native_tool_call_part_dict(
-    item: NativeToolCallPart,
-    accepted: bool,
-    signature: bytes | None,
+def _replays_native_part(
+    item: NativeToolCallPart | NativeToolReturnPart,
+    m: ModelResponse,
+    accepts: _StatelessArtifactPredicate,
     *,
     supports_tool_combination: bool,
-) -> PartDict | None:
-    if not accepted:
-        return None
-    if item.tool_name == CodeExecutionTool.kind:
-        return _attach_signature({'executable_code': cast(ExecutableCodeDict, item.args_as_dict())}, signature)
+) -> bool:
+    """Whether native tool `item` of `m` goes back to Gemini: the one rule `_content_model_response` maps by.
+
+    `GoogleModel._replays_native_tool_part` asks it too, so a part from another provider name that isn't sent back goes
+    as a function tool call instead (`Model._native_tool_parts_as_tool_calls`). A kind with no wire shape gets
+    through, for the mapping to raise on: `GoogleModel` only lets this model's own part of such a kind reach it, and
+    sends any other as a function tool call.
+    """
+    if not accepts(m, item) or _is_interactions_step(item):
+        return False
     if item.tool_name == _MEDIA_PROCESSING_TOOL_NAME:
         # Gemini rejects replayed media-processing steps with HTTP 400; follow-ups with the original video reprocess it.
         # TODO: Remove after full-replay rechecks succeed: https://github.com/pydantic/pydantic-ai/issues/10226
-        return None
+        return False
+    if item.tool_name == CodeExecutionTool.kind and (
+        isinstance(item, NativeToolCallPart) or isinstance(item.content, dict)
+    ):
+        # `executable_code` and `code_execution_result` parts, which every Gemini model takes.
+        return True
+    if item.tool_name not in _NATIVE_TOOL_NAME_TO_TOOL_TYPE:
+        return True
+    return _can_echo_server_side_tool_part(item.tool_call_id, supports_tool_combination=supports_tool_combination)
+
+
+def _has_wire_shape(item: NativeToolCallPart | NativeToolReturnPart) -> bool:
+    """Whether native tool `item` has a Gemini part to go back as: a code execution call or result, or a `tool_type`."""
+    if item.tool_name == CodeExecutionTool.kind and (
+        isinstance(item, NativeToolCallPart) or isinstance(item.content, dict)
+    ):
+        return True
+    return item.tool_name in _NATIVE_TOOL_NAME_TO_TOOL_TYPE
+
+
+def _native_tool_call_part_dict(item: NativeToolCallPart, signature: bytes | None) -> PartDict:
+    """`item` as a Gemini part, for a call `_replays_native_part` sends back."""
+    if item.tool_name == CodeExecutionTool.kind:
+        return _attach_signature({'executable_code': cast(ExecutableCodeDict, item.args_as_dict())}, signature)
     tool_type = _NATIVE_TOOL_NAME_TO_TOOL_TYPE.get(item.tool_name)
-    if tool_type is None:  # pragma: no cover
+    if tool_type is None:
         raise UnexpectedModelBehavior(f'Unknown native tool name: {item.tool_name!r}')
-    if not _can_echo_server_side_tool_part(item.tool_call_id, supports_tool_combination=supports_tool_combination):
-        return None
     part: PartDict = {
         'tool_call': {'id': item.tool_call_id, 'tool_type': tool_type, 'args': item.args_as_dict()},
     }
     return _attach_signature(part, signature)
 
 
-def _native_tool_return_part_dict(
-    item: NativeToolReturnPart,
-    accepted: bool,
-    signature: bytes | None,
-    *,
-    supports_tool_combination: bool,
-) -> PartDict | None:
-    if not accepted:
-        return None
+def _native_tool_return_part_dict(item: NativeToolReturnPart, signature: bytes | None) -> PartDict:
+    """`item` as a Gemini part, for a result `_replays_native_part` sends back."""
     if item.tool_name == CodeExecutionTool.kind and isinstance(item.content, dict):
         return _attach_signature(
             {'code_execution_result': cast(CodeExecutionResultDict, item.content)},  # pyright: ignore[reportUnknownMemberType]
             signature,
         )
-    if item.tool_name == _MEDIA_PROCESSING_TOOL_NAME:
-        # See the media-processing call-side comment above.
-        return None
     tool_type = _NATIVE_TOOL_NAME_TO_TOOL_TYPE.get(item.tool_name)
-    if tool_type is None:  # pragma: no cover
+    if tool_type is None:
         raise UnexpectedModelBehavior(f'Unknown native tool name: {item.tool_name!r}')
-    if not _can_echo_server_side_tool_part(item.tool_call_id, supports_tool_combination=supports_tool_combination):
-        return None
     response: dict[str, Any] = item.content if _utils.is_str_dict(item.content) else {'result': item.content}
     if item.tool_name == WebSearchTool.kind:
         # Added from the grounding metadata by `_fill_web_search_return_sources`; Gemini didn't send it.

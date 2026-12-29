@@ -16,6 +16,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     Instrumentation,
     NativeCompaction,
     ProcessHistory,
@@ -28,7 +30,12 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness import Coder
-from pydantic_ai_harness.compaction import FallbackCompaction, RelevanceCompaction, SlidingWindowCompaction
+from pydantic_ai_harness.compaction import (
+    ClearToolResults,
+    FallbackCompaction,
+    RelevanceCompaction,
+    SlidingWindowCompaction,
+)
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings
 from pydantic_ai_pax.cli import headless
@@ -49,6 +56,7 @@ from tests.pax.test_coder_plugin import _ReportedInput  # pyright: ignore[report
 
 CURATED = {
     'coder',
+    'freehand',
     'ask_user',
     'repo_context',
     'compaction',
@@ -96,6 +104,7 @@ OPT_IN = {
     'aoe',
     'browser',
     'day_ai',
+    'freehand',
     'github',
     'google_workspace',
     'grain',
@@ -641,10 +650,24 @@ class _RecordCompactions(AbstractCapability[None]):
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The chain is listed before `coder`, whose `ClearToolResults` answers whenever it has old tool results to clear.
+    """The summarizer runs in a tool loop, and `coder`'s small clears don't rewrite the cache before it.
 
-    The first handler to answer a compaction request wins, so with `coder` first the summarizer never ran in a tool loop.
+    Before `ClearToolResults` declined small threshold clears, the first handler to answer a compaction request won, so
+    with `coder` first the summarizer never ran in a tool loop. Between `coder`'s 70% and the chain's threshold,
+    clearing one result at a time frees less than a quarter of the history, so `ClearToolResults` is asked and declines,
+    and nothing compacts until the summarizer's threshold.
     """
+    asked: list[tuple[str, bool]] = []
+    compact_history = ClearToolResults.compact_history
+
+    async def recording(
+        self: ClearToolResults[object], ctx: RunContext[object], request: CompactionRequest
+    ) -> CompactionResult | None:
+        result = await compact_history(self, ctx, request)
+        asked.append((request.reason, result is None))
+        return result
+
+    monkeypatch.setattr(ClearToolResults, 'compact_history', recording)
     usage = [10_000] * 8 + [72_000, 78_000, 84_000, 88_000, 92_000, 96_000, 97_000, 98_000]
     requests = 0
 
@@ -662,7 +685,11 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
         profile=ModelProfile(context_window=100_000),
     )
     recorded = _RecordCompactions()
-    monkeypatch.chdir(tmp_path)
+    # `list_files` runs in an empty project, not in `HOME`: the files Pax writes there come and go as it runs (a
+    # search index lock, live-session state), and how much clearing their listings frees decides the fraction.
+    project = tmp_path / 'project'
+    project.mkdir()
+    monkeypatch.chdir(project)
     monkeypatch.setenv('HOME', str(tmp_path))
     inputs(monkeypatch, ['go', '/exit'])
     await chat(
@@ -679,4 +706,5 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
         ],
     )
     assert 'summarizing' in recorded.handlers
-    assert 'clear_tool_results' in recorded.handlers[: recorded.handlers.index('summarizing')]
+    assert 'clear_tool_results' not in recorded.handlers[: recorded.handlers.index('summarizing')]
+    assert ('threshold', True) in asked, '`ClearToolResults` was asked at a threshold and declined the small clear'

@@ -485,7 +485,7 @@ When no capability supplies the workspace:
 - `workspace=` with a `WorkspaceRef` or `'new'` raises `UserError`.
 - Without a reference, the run has no workspace, and tools that use it raise `WorkspaceUnavailableError`.
 
-In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every run in that directory,
+In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every non-realtime run in that directory,
 whatever the agent's capability, the history or `workspace=` say. `LocalWorkspaceBackend` is the class that
 does `LocalWorkspace`'s work, without the capability around it.
 

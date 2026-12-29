@@ -5,14 +5,12 @@ import re
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import partial
-from typing import Protocol
 
 from anyio import to_thread
 from prompt_toolkit import PromptSession
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter, ValidationError
-from typing_extensions import deprecated
 
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.credential_store import (
     PLUGIN_KEY_PREFIX,
     credential_lock,
@@ -88,14 +86,6 @@ def forget_connection(*, account: str) -> None:
     busy = f'Another Pax process is updating the {account} login. Try again.'
     with key_transaction(), credential_lock(account=account, busy=busy):
         delete_credentials(account=account)
-
-
-class SecretPrompt(Protocol):
-    """The masked input used by provider connection flows."""
-
-    async def prompt_async(self, label: str, /, *, is_password: bool = False) -> str:
-        """Read a value without recording it in command history."""
-        ...
 
 
 def normalize_name(*, name: str) -> str:
@@ -220,6 +210,18 @@ class _SavedKeyRef(BaseModel):
 
     token: KeyReference
     setup: str | None = None
+
+
+def referenced_key_name(raw: str) -> str | None:
+    """The `/keys` entry a saved credential's JSON references, or `None` for an inline token.
+
+    Raises `ValueError` when `raw` is not JSON.
+    """
+    data = json.loads(raw)
+    try:
+        return _SavedKeyRef.model_validate(data).token.name
+    except ValidationError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -361,21 +363,3 @@ async def set_api_key(*, args: list[str]) -> str:
     except (EOFError, KeyboardInterrupt):
         return 'API key entry cancelled.'
     return await to_thread.run_sync(partial(save_key, name=name, value=value), abandon_on_cancel=True)
-
-
-@deprecated(
-    '`prompt_api_key` is deprecated, use `choose_key` from `pydantic_ai_pax.plugins`.',
-    category=PydanticAIDeprecationWarning,
-)
-async def prompt_api_key(*, prompt: SecretPrompt, label: str, optional: bool = False) -> str | KeyReference | None:
-    """Return a saved-key reference or a masked inline value; None means cancellation.
-
-    Asks through the running command's `Dialogs`, so `prompt` is unused.
-    """
-    from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
-    from pydantic_ai_pax.ui.menus.key_picker import answer_kind, ask_key
-
-    with telemetry.span('key prompt', label=label) as span:
-        choice = await ask_key(label=label, dialogs=command_dialogs(), optional=optional)
-        span.set('answer', answer_kind(choice))
-        return choice

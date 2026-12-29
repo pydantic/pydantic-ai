@@ -265,7 +265,7 @@ def _model(provider: CapturedProvider, capture: _Capture, profile: ModelProfile 
     if provider == 'huggingface':
         return HuggingFaceModel(
             'Qwen/Qwen3-235B-A22B',
-            provider=HuggingFaceProvider(hf_client=capture.huggingface_client(), api_key='test'),
+            provider=HuggingFaceProvider(hf_client=capture.huggingface_client()),
             profile=profile,
         )
     if provider == 'xai':

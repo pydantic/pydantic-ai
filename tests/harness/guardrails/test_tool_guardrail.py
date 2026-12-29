@@ -172,13 +172,13 @@ class TestArgumentGuard:
         returns = [
             part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
         ]
-        assert [part.content for part in returns] == ['not allowed']
+        assert [(part.content, part.outcome) for part in returns] == [('not allowed', 'denied')]
 
     async def test_bare_false_blocks_with_the_default_message(self):
         with pytest.raises(SkipToolExecution) as exc_info:
             await _guard_args(ToolGuardrail(guard=lambda call: False), {})
 
-        assert exc_info.value.result == 'Tool call blocked by tool guardrail.'
+        assert exc_info.value.result == ToolDenied('Tool call blocked by tool guardrail.')
 
     async def test_replace_substitutes_arguments(self):
         def redact(call: ToolCallInfo) -> GuardrailResult:
@@ -328,7 +328,7 @@ class TestHumanInTheLoop:
         with pytest.raises(SkipToolExecution) as exc_info:
             await _guard_args(guard, {}, ctx=ctx)
 
-        assert exc_info.value.result == 'the window closed while you were deciding'
+        assert exc_info.value.result == ToolDenied('the window closed while you were deciding')
 
     async def test_an_async_guard_approves_in_process_without_ending_the_run(self):
         """The blocking-prompt shape: the guard awaits a human and the run never unwinds."""

@@ -3,6 +3,7 @@
 from pydantic_ai_pax.config import PluginSettings
 
 DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
+    PluginSettings(id='freehand', factory='pydantic_ai_pax.builtin_plugins.freehand', enabled=False),
     PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(
         id='coder',
@@ -61,9 +62,8 @@ Most are integrated with the shell; other harness capabilities are added on purp
 module unless Pax ships them as curated built-ins.
 
 `coder` leaves out its own `RepoContext` and `DetectLoops` because `repo_context` and `detect_loops` bind them.
-`compaction` runs alongside `coder` and is listed first: the first compaction handler to answer a request wins, and `coder`'s
-`ClearToolResults` answers whenever it has old tool results to clear, so in a tool loop the `compaction` chain (native compaction, then the summarizer) would almost
-never run after it; see `plugins.compatibility`.
+`compaction` runs alongside `coder` and is listed first, so its chain (native compaction, then the summarizer) is asked
+before `coder`'s `ClearToolResults`, which clears where the chain declines; see `plugins.compatibility`.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
 

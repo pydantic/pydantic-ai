@@ -124,9 +124,9 @@ _MESSAGE_REFS_ADAPTER: TypeAdapter[MessageRefs] = TypeAdapter(MessageRefs)
 def dump_message_refs(message_keys: list[str], instruction_keys: Iterable[str]) -> str:
     """Serialize a snapshot's message and instruction SHA-256 references."""
     refs: MessageRefs = {'message_refs': message_keys}
-    sorted_inst = sorted(instruction_keys)
-    if sorted_inst:
-        refs['instruction_refs'] = sorted_inst
+    sorted_instructions = sorted(instruction_keys)
+    if sorted_instructions:
+        refs['instruction_refs'] = sorted_instructions
     return json.dumps(refs)
 
 
@@ -140,8 +140,8 @@ def snapshot_refs(messages_text: str) -> MessageRefs | None:
 
 def collect_snapshot_refs(messages_texts: Iterable[object]) -> tuple[set[str], set[str]]:
     """Collect the distinct message and instruction SHA-256 keys referenced across serialized snapshots."""
-    msg_refs: set[str] = set()
-    inst_refs: set[str] = set()
+    message_refs: set[str] = set()
+    instruction_refs: set[str] = set()
     for text in messages_texts:
         if not isinstance(text, str):
             continue
@@ -150,9 +150,9 @@ def collect_snapshot_refs(messages_texts: Iterable[object]) -> tuple[set[str], s
         except ValueError:
             continue
         if parsed is not None:
-            msg_refs.update(parsed['message_refs'])
-            inst_refs.update(parsed.get('instruction_refs', ()))
-    return msg_refs, inst_refs
+            message_refs.update(parsed['message_refs'])
+            instruction_refs.update(parsed.get('instruction_refs', ()))
+    return message_refs, instruction_refs
 
 
 def referenced_history_json(refs: list[str], stored: dict[str, str]) -> str:

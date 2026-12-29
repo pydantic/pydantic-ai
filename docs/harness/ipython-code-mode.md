@@ -12,7 +12,14 @@ description: "Let a local Pydantic AI agent run Python and call its tools from a
 !!! warning "Not a sandbox: do not serve it from a webserver"
     Model-written code runs as a full Python process with the permissions of the user running the agent: it can read and write files, reach the network, read environment variables and credentials, and start processes. Do not run `IPythonCodeMode` in a webserver, or anywhere it handles untrusted input such as user prompts, documents, or web pages, unless the whole agent runs inside a sandbox (a container or VM with only the access it needs). For production and web-facing agents, use the Monty-based [Code Mode](code-mode.md).
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
+The kernel always runs on this machine. A run whose workspace is not this machine's own writable folder is refused with [UserError][pydantic_ai.exceptions.UserError] before any code runs, until the kernel can run through the workspace. Use `IPythonCodeMode` with a local or windows, writable workspace (`LocalWorkspace`, or `WindowsWorkspace` on Windows) or no workspace at all, and [Code Mode](code-mode.md) where the workspace is not this machine's own folder.
+
+Refused, with the reason named:
+
+- another provider's workspace (not local or windows: container, VM, remote sandbox), bubblewrap-wrapped, attached with no ref, read-only, an explicit [UnavailableWorkspace][pydantic_ai.workspaces.UnavailableWorkspace], or a workspace that reports no environment;
+- a realtime session whose agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
+
+Not detected: a custom wrapper of your own that confines commands over a local workspace; a backend of your own whose ref names the provider `local` or `windows` but runs elsewhere; a run or realtime session continuing a history that names a sandbox workspace, with no workspace capability or override.
 
 ```mermaid
 flowchart TB
@@ -135,7 +142,7 @@ Printed output combines `stdout`, `stderr`, and the text of non-image displays, 
 
 Code that raises returns a model retry with the printed output and the traceback, and counts toward `max_retries` (default 3). The kernel keeps the state the code built before the error.
 
-`timeout` (default 60 seconds) bounds each `run_code` call, not counting time spent in tool calls. Code still running then is interrupted with `KeyboardInterrupt`, the model gets a retry saying so, and the kernel keeps its state. Code that ignores the interrupt for 5 more seconds gets its kernel shut down. If the kernel process exits, for example because the code crashed it or called `os._exit()`, the model gets a retry saying its state is gone. Either way, the next call starts a fresh kernel. Pass `timeout=None` to remove the limit.
+`timeout` (default 60 seconds) bounds each `run_code` call, not counting time spent in tool calls. Code still running then is interrupted with `KeyboardInterrupt`, the model gets a retry saying so, and the kernel keeps its state. Code that ignores the interrupt for 5 more seconds gets its kernel shut down. A killed kernel that doesn't exit can hold up shutdown for up to 30 more seconds. If the kernel process exits, for example because the code crashed it or called `os._exit()`, the model gets a retry saying its state is gone. Either way, the next call starts a fresh kernel. Pass `timeout=None` to remove the limit.
 
 On Python 3.14, an interrupt that lands while the code is printing can leave the kernel's output stream locked, because of a CPython bug ([python/cpython#148874](https://github.com/python/cpython/issues/148874)). The code then hangs, so its kernel is shut down 5 seconds later, as for code that ignores the interrupt, and the next call starts a fresh kernel without the state. In code that prints in a tight loop, about 3% of interrupts end this way. Python 3.11 to 3.13 are not affected, and Python 3.15 fixes the bug. To avoid it, run the agent on one of those versions, or pass `IPythonKernel` a [`kernel_name`](#keep-the-kernel-across-runs) whose kernelspec runs on one.
 
@@ -144,6 +151,8 @@ The model can pass `restart: true` with its code to restart the kernel and clear
 ## The kernel
 
 Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in a private temporary directory that only the user running the agent can access. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
+
+With a `LocalWorkspace`, or `WindowsWorkspace` on Windows, the kernel a run starts runs in the workspace's working directory with the environment the workspace gives commands, as [`Shell`](shell.md)'s commands get: the few host variables the workspace passes on, such as `PATH` and `HOME`, plus the workspace's own `env`. Model code then opens the workspace's files by relative path, and does not see the agent process's other environment variables, such as API keys. With no workspace, the kernel runs in the agent process's working directory with its full environment. A kernel you pass in with `kernel=` keeps the `cwd` and `env` you give it, whatever the run's workspace.
 
 ### Keep the kernel across runs
 
@@ -181,6 +190,10 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 
 Deferred like Code Mode, with `IPythonCodeMode(id='code', defer_loading=True)`, its wrapper is skipped until the model loads it: the agent's tools are offered and called directly, and move behind `run_code` on the request after the load. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets). While `IPythonCodeMode` is part of the agent, loaded or deferred, no tool is recorded as [no longer available](../tools-advanced.md#mid-run-tool-removals): a tool it moved leaves the tools the model is sent without leaving the run, so a call to a tool that really left is refused as an unknown tool.
+
+## Two of them
+
+`IPythonCodeMode` declares the default `id` `'ipython_code_mode'`. Two on one agent that share it are one configuration stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them would keep one of two kernels and widen what one of them moves behind `run_code`. To keep two, give each its own `id` and wrap them in [PrefixTools](../capabilities/prefix-tools.md), since both register `run_code`.
 
 ## Telemetry
 

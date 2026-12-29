@@ -1,5 +1,6 @@
 """MCP configuration, storage, lifecycle, and core-managed tool execution."""
 
+import asyncio
 import io
 import json
 import logging
@@ -27,6 +28,7 @@ import pydantic_ai_pax.mcp as mcp_package
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai import Agent
 from pydantic_ai._mcp_compat import MCP_SDK_V2
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.commands import Commands
@@ -715,6 +717,43 @@ async def test_a_server_that_cannot_connect_does_not_fail_the_prompt(tmp_path: P
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
     assert result.output == 'success (no tool calls)'
     assert '! broken' in await plugin.commands.execute_async('/mcp')
+
+
+@pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
+@pytest.mark.parametrize('cancel_with', ['task', 'scope'])
+async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_with: Literal['task', 'scope']
+) -> None:
+    """A start cancelled while listing tools closes the server: by `Task.cancel()`, or by a cancelled AnyIO scope."""
+    script, pid_file = write_server(tmp_path)
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
+    # Hold tools/list after the stdio toolset has been entered.
+    list_tools_started = anyio.Event()
+
+    async def stalled_list_tools(self: MCPToolset[None]) -> None:
+        list_tools_started.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(MCPToolset, 'list_tools', stalled_list_tools)
+
+    if cancel_with == 'task':
+        start = asyncio.create_task(servers.start('local'))
+        await list_tools_started.wait()
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+    else:
+        # Level-triggered: every await in the scope, the close included unless shielded, is cancelled.
+        async with anyio.create_task_group() as group:
+            group.start_soon(servers.start, 'local')
+            await list_tools_started.wait()
+            group.cancel_scope.cancel()
+
+    assert_exited(pid_file)
+    # `/mcp start` only awaits `servers.start`, so this is what its dashboard shows: no live connection.
+    assert servers.state(servers.get('local')) == 'ready'
 
 
 async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:

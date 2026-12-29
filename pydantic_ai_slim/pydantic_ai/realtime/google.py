@@ -1581,7 +1581,7 @@ class GoogleRealtimeModel(RealtimeModel):
             history_in_client_content = _has_function_parts(seed)
             config = self._config(
                 instructions,
-                model_request_parameters.function_tools,
+                model_request_parameters.declared_function_tools,
                 model_settings=settings,
                 native_tools=model_request_parameters.native_tools,
                 resumption_handle=handle,
@@ -1617,7 +1617,9 @@ class GoogleRealtimeModel(RealtimeModel):
                 async_tool_calls=self._async_tool_calls(settings),
                 non_blocking_tools=self._long_running_non_blocking_tools(
                     settings,
-                    resolve_advertised_tools(model_request_parameters.function_tools, settings.get('tool_choice'))[0],
+                    resolve_advertised_tools(
+                        model_request_parameters.declared_function_tools, settings.get('tool_choice')
+                    )[0],
                 ),
                 text_output=settings.get('output_modality', 'audio') == 'text',
                 vertexai=client.vertexai,

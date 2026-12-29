@@ -7,7 +7,7 @@ import gc
 import os
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,6 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox, E2BSandboxBackend
 from tests.conftest import Instrumented
@@ -51,21 +50,6 @@ def test_env_is_not_shown_in_repr() -> None:
     assert secret not in repr(capability)
     assert secret not in str(capability)
     assert secret not in repr(E2BSandboxBackend(env={'TOKEN': secret}))
-
-
-def test_network_is_a_deprecated_name_for_network_options() -> None:
-    with pytest.warns(
-        HarnessDeprecationWarning,
-        match=r'`E2BSandbox\(network=\.\.\.\)` has been renamed to `E2BSandbox\(network_options=\.\.\.\)`',
-    ):
-        capability = E2BSandbox[None](network={'allow_public_traffic': False})
-    assert capability.network_options == {'allow_public_traffic': False}
-    assert capability.network is None
-    assert replace(capability).network_options == {'allow_public_traffic': False}
-    assert replace(capability, network_options=None).network_options is None
-    assert replace(capability, network_options={}).network_options == {}
-    with pytest.raises(TypeError, match='Pass `network_options` only'):
-        E2BSandbox[None](network={}, network_options={})
 
 
 def test_root_package_exports_the_capability_and_backend() -> None:
@@ -149,7 +133,7 @@ async def test_a_capability_can_use_each_users_client_from_deps(fake_e2b: FakeE2
 def test_agent_spec_schema_publishes_every_field_but_the_client_and_network_options() -> None:
     """`from_spec` lists its fields by hand, so each new field must be added there too.
 
-    `network_options` is code-only, and `network` is its deprecated name.
+    `network_options` is code-only.
     """
     definitions = AgentSpec.model_json_schema_with_capabilities([E2BSandbox])['$defs']
     assert sorted(definitions['spec_params_E2BSandbox']['properties']) == [
@@ -171,7 +155,6 @@ def test_agent_spec_schema_publishes_every_field_but_the_client_and_network_opti
     assert published == {field.name for field in fields(E2BSandbox) if field.init} - {
         'client',
         'network_options',
-        'network',
     }
 
 

@@ -525,7 +525,7 @@ def test_unentered_huggingface_model_gets_new_client_on_new_event_loop(
     asyncio.run(run_entered())
 
     # A client that was passed in is never replaced.
-    provider = HuggingFaceProvider(hf_client=hf_client, api_key='test-key')
+    provider = HuggingFaceProvider(hf_client=hf_client)
     agent = Agent(HuggingFaceModel('Qwen/Qwen3-8B', provider=provider))
     assert _run_on_new_event_loops(agent, count=1) == ['Paris']
     assert provider.client is hf_client
@@ -596,7 +596,7 @@ async def test_huggingface_provider_closes_its_client_on_exit_in_cancelled_scope
 @pytest.mark.skipif(not huggingface_imports_successful(), reason='huggingface_hub not installed')
 async def test_huggingface_provider_leaves_passed_in_client_open(huggingface_http_clients: list[httpx.AsyncClient]):
     hf_client = AsyncInferenceClient(base_url='https://hf.example.com/v1', api_key='test-key')
-    provider = HuggingFaceProvider(hf_client=hf_client, api_key='test-key')
+    provider = HuggingFaceProvider(hf_client=hf_client)
     agent = Agent(HuggingFaceModel('Qwen/Qwen3-8B', provider=provider))
 
     async with agent:

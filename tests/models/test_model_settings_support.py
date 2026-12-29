@@ -630,7 +630,7 @@ async def huggingface_probe(settings: ModelSettings, shape: RequestShape = PLAIN
     # does with native output. The settings checks here run against this profile too.
     model = HuggingFaceModel(
         'Qwen/Qwen3.5-397B-A17B',
-        provider=HuggingFaceProvider(api_key=PROBE_KEY, hf_client=cast(AsyncInferenceClient, recorder)),
+        provider=HuggingFaceProvider(hf_client=cast(AsyncInferenceClient, recorder)),
     )
     observed = await run_probe_request(model, settings, shape)
     return ProbeResult(
@@ -877,7 +877,11 @@ def _google_decisions(client: httpx2.AsyncClient) -> Model:
 
 
 def _google_interactions(client: httpx2.AsyncClient) -> Model:
-    return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client))
+    # An uncovered model, so the probe exercises the class's full capability: on the covered models
+    # `temperature` and `top_p` are no longer forwarded.
+    return GoogleInteractionsModel(
+        'gemini-3-flash-preview', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client)
+    )
 
 
 def _typesafe(client: httpx2.AsyncClient) -> Model:

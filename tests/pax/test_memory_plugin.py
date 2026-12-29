@@ -30,6 +30,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from tests.pax.home import fake_home
 
 [DECLARATION] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'memory']
 MEMORY_TOOLS = {'write_memory', 'read_memory', 'delete_memory', 'search_memory'}
@@ -182,7 +183,7 @@ async def test_switched_off_it_adds_nothing(tmp_path: Path, repository: Path) ->
 
 
 async def test_no_memory_in_the_home_folder(tmp_path: Path) -> None:
-    home = Path.home()
+    home = fake_home()
     home.mkdir(parents=True, exist_ok=True)
     shell, requests = await session(tmp_path, home)
     try:

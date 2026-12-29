@@ -16,10 +16,10 @@ from pydantic_ai._function_schema import (
     extract_return_schema_type,
     find_typed_parameter,
     function_schema,
-    is_call_ctx,
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._utils import get_signature, is_call_ctx
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.capabilities.wrapper import WrapperCapability
@@ -629,7 +629,7 @@ async def _call_durable_operation(
     """Call a `@durable_operation` method through the run's dispatcher, or inline when it has none."""
     target = marker.function
     # Bind the call so context parameters are visible regardless of calling style.
-    bound = inspect.signature(target).bind(capability, *args, **kwargs)
+    bound = get_signature(target).bind(capability, *args, **kwargs)
 
     # Find the explicit or ambient run context that selects durable dispatch.
     ctx: RunContext[Any] | None = get_current_run_context()

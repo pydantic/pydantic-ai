@@ -24,7 +24,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from anyio import to_thread
+from anyio import CancelScope, get_cancelled_exc_class, to_thread
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import MCP, AbstractCapability, CombinedCapability
@@ -195,6 +195,12 @@ class MCPServers:
         try:
             await stack.enter_async_context(connection.toolset)
             listed = await connection.toolset.list_tools()
+        except get_cancelled_exc_class():
+            # Shielded, like `MCPToolset.__aexit__`: a cancelled AnyIO scope would cut the close short and orphan a
+            # stdio server, which `stop` and `close` can't reach before `connection.stack` is set.
+            with CancelScope(shield=True):
+                await stack.aclose()
+            raise
         except Exception as exc:  # noqa: BLE001 -- any connection failure is reported, not raised.
             await stack.aclose()
             required = _sign_in_required(exc)
@@ -262,10 +268,11 @@ class MCPServers:
         Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it is
         capped at the authority the session gives its folder's files (`workspace_authority`), which folder trust sets,
         as for the instruction files Pax reads from the folder and the folders above it, and at `'none'` if the folder
-        no longer resolves to the session's, say after it was replaced by a symlink. A file found in a folder above
-        the session's that has a trust decision of its own, outside a Git repository, is also capped at that
-        folder's (`scope_authority`). Accepting the file with `/mcp trust` lets its servers run; it doesn't raise the
-        ceiling.
+        no longer resolves to the session's, say after it was replaced by a symlink. A file in a folder of another
+        trust scope is also capped at that folder's decision (`scope_authority`). This happens when a repository's
+        root is a folder trust never extends to, such as a home directory under Git: a session below it finds the
+        home directory's file, but its trust covers only its own folder. Accepting the file with `/mcp trust` lets its
+        servers run; it doesn't raise the ceiling.
         """
         if entry.source != 'project' or entry.path is None:
             return 'operator'
@@ -484,7 +491,7 @@ class _OnDemandToolset(AbstractToolset[None]):
     attach: Callable[[], Awaitable[AbstractToolset[None] | None]]
 
     @property
-    def id(self) -> str | None:  # pragma: no cover -- only durable execution, which Pax does not use, asks.
+    def id(self) -> str | None:
         return None
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:

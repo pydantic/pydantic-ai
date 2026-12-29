@@ -9,10 +9,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import queue
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
@@ -42,6 +43,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai.capabilities import (
     Capability,
     DurableTraits,
@@ -222,6 +224,8 @@ class Scenario:
     run: Standalone[Prompt, dict[str, Any]]
     calls: list[str]
     workflows: list[Any]
+    outputs: queue.Queue[dict[str, Any]] = field(default_factory=queue.Queue[dict[str, Any]])
+    """What each execution of the durable task returned, so a test can wait for a replay to finish."""
 
 
 @dataclass
@@ -267,6 +271,7 @@ class App:
     run_after_run_failing: Standalone[Prompt, dict[str, str]]
     unserializable: Scenario
     late_stream_failure: Scenario
+    fallback: Scenario
     retrying: Scenario
     cancelling: StreamScenario
     parallel: StreamScenario
@@ -382,6 +387,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         run_after_run_failing=run_after_run_failing,
         unserializable=_build_unserializable(hatchet),
         late_stream_failure=_build_late_stream_failure(hatchet),
+        fallback=_build_fallback(hatchet),
         retrying=_build_retrying(hatchet),
         cancelling=_build_cancelling(hatchet),
         parallel=_build_parallel(hatchet),
@@ -408,6 +414,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *after_run_durability.workflows,
         *app.unserializable.workflows,
         *app.late_stream_failure.workflows,
+        *app.fallback.workflows,
         *app.retrying.workflows,
         *app.cancelling.workflows,
         *app.parallel.workflows,
@@ -521,6 +528,50 @@ def _build_late_stream_failure(hatchet: Hatchet) -> Scenario:
         return {'output': output, 'requests': usage.requests, 'output_tokens': usage.output_tokens}
 
     return Scenario(run=run, calls=backup_streamed, workflows=[run, *durability.workflows])
+
+
+def _build_fallback(hatchet: Hatchet) -> Scenario:
+    """A model that always fails, with a `ModelFallback` to a backup model that calls a tool, then answers.
+
+    The backup's first response records the primary's failed attempt, and the next model request task's input carries
+    it in the message history.
+    """
+    calls: list[str] = []
+
+    def unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('primary')
+        raise ModelHTTPError(status_code=503, model_name='primary', body='unavailable')
+
+    def backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('backup')
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('look_up', {})])
+
+    durability = HatchetDurability[Any](hatchet, models={'backup': FunctionModel(backup, model_name='backup')})
+    agent = Agent(
+        FunctionModel(unavailable, model_name='primary'),
+        name='fallback',
+        capabilities=[ModelFallback('backup'), durability],
+    )
+
+    @agent.tool_plain
+    async def look_up() -> str:
+        calls.append('look_up')
+        return 'found'
+
+    @hatchet.durable_task(name='pydantic_ai_test_fallback', input_validator=Prompt, idempotency=one_run_per_prompt())
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        result = await agent.run(input.prompt)
+        failed_attempts = [
+            (attempt.model_name, attempt.timestamp.isoformat(), attempt.duration.total_seconds())
+            for message in result.all_messages()
+            if isinstance(message, ModelResponse)
+            for attempt in message.failed_attempts or []
+        ]
+        return {'output': result.output, 'failed_attempts': failed_attempts}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
 
 
 def _build_retrying(hatchet: Hatchet) -> Scenario:
@@ -655,6 +706,32 @@ def _build_parallel(hatchet: Hatchet) -> StreamScenario:
     return StreamScenario(run=run, durability=durability, workflows=[run, *durability.workflows])
 
 
+def _build_execution_mode(hatchet: Hatchet) -> Scenario:
+    """One run in the default parallel execution mode and one in `'sequential'` mode, recording the mode each runs in."""
+    calls: list[str] = []
+
+    class ReadsMode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            assert ctx.tool_manager is not None
+            calls.append(ctx.tool_manager.get_parallel_execution_mode())
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        TestModel(custom_output_text='done'),
+        name='execution_mode',
+        deps_type=type(None),
+        capabilities=[durability, ReadsMode()],
+    )
+
+    @hatchet.durable_task(name='pydantic_ai_test_execution_mode', input_validator=Prompt)
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        await agent.run(input.prompt)
+        with agent.parallel_tool_call_execution_mode('sequential'):
+            return {'output': (await agent.run(input.prompt)).output}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
+
+
 def _durable_run(
     hatchet: Hatchet,
     name: str,
@@ -758,6 +835,24 @@ def _build_rebuilt_dynamic_tool(hatchet: Hatchet, rebuilt: str) -> Scenario:
         _call_then_answer({'refund': {'amount': 5}}),
         name=f'rebuilt_dynamic_tool_{rebuilt}',
         toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
+def _build_dynamic_toolset_replay(hatchet: Hatchet) -> Scenario:
+    """A `DynamicToolset` tool whose schema and call arguments have keys out of the order Hatchet stores them in."""
+    calls: list[str] = []
+
+    async def book(quantity: int, sku: str) -> str:
+        calls.append('book')
+        return f'booked {quantity} of {sku}'
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer({'book': {'quantity': 2, 'sku': 'a'}}),
+        name='dynamic_toolset_replay',
+        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([book]), id='dynamic')],
         capabilities=[durability],
     )
     return _scenario(hatchet, agent, durability, calls)
@@ -1264,6 +1359,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
             f'rebuilt_dynamic_tool_{rebuilt}': _build_rebuilt_dynamic_tool(hatchet, rebuilt)
             for rebuilt in ('requires_approval', 'other_arguments')
         },
+        'dynamic_toolset_replay': _build_dynamic_toolset_replay(hatchet),
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
@@ -1288,6 +1384,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'computed_field_argument': _build_computed_field_argument(hatchet),
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
+        'execution_mode': _build_execution_mode(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
         **{
@@ -1422,6 +1519,37 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
 
     assert replayed == first
     assert (app.calls.model_requests, app.calls.tools) == (requests, tools)
+
+
+async def test_fallback_run_recovers_with_its_failed_attempts(app: App):
+    """A run that fell back from a failing model replays the failed attempts as they were recorded.
+
+    Each failed attempt keeps the timing its model request task measured, so the next model request task gets the
+    same input on replay, rather than one with the attempt timed again, which Hatchet rejects as nondeterministic.
+    Not a VCR test: it pins what Hatchet records and replays; the models are `FunctionModel`s.
+    """
+    scenario = app.fallback
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    assert first['output'] == 'done'
+    # The primary failed for each of the two model requests, and the backup answered both.
+    assert [model_name for model_name, _, _ in first['failed_attempts']] == ['primary', 'primary']
+    assert scenario.calls == ['primary', 'backup', 'look_up', 'primary', 'backup']
+
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await durable_event_log(app.hatchet, task_run.external_id)
+    # Branch from after the last task, so the durable task runs again and replays every one.
+    after_last = max(entry.node_id for entry in log) + 1
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=after_last, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_fallback'] == first
+    # Every model request and tool call was replayed, not run again.
+    assert scenario.calls == ['primary', 'backup', 'look_up', 'primary', 'backup']
 
 
 async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
@@ -1622,6 +1750,12 @@ async def test_parallel_tool_results_are_published_in_call_order(app: App):
         events = [event async for event in app.parallel.durability.stream_agent_events(ref.workflow_run_id)]
     results = [event.part.tool_name for event in events if isinstance(event, FunctionToolResultEvent)]
     assert results == ['first', 'second']
+
+
+async def test_a_sequential_run_stays_sequential(app: App):
+    """A durable task orders a run's tool events by call, unless the run executes its tool calls one at a time."""
+    assert await _run(app, 'execution_mode') == {'output': 'done'}
+    assert app.scenarios['execution_mode'].calls == ['parallel_ordered_events', 'sequential']
 
 
 async def test_strict_deps_cross_the_task_boundary(app: App):
@@ -2320,6 +2454,30 @@ async def test_tools_of_capability_without_id_replay(app: App):
     assert scenario.calls == ['note']
 
 
+async def test_dynamic_toolset_tools_replay(app: App):
+    """A durable task whose agent uses a `DynamicToolset` replays its child tasks' results after a reset.
+
+    The dynamic tool's schema reaches the model request's input from the discovery task's result, and the call's
+    arguments from the model request's result, so they only match the recorded inputs if both come out the same
+    whether read live or back from Hatchet's storage.
+    """
+    scenario = app.scenarios['dynamic_toolset_replay']
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await durable_event_log(app.hatchet, task_run.external_id)
+    await app.hatchet.runs.aio_reset_durable_task(
+        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+    assert outputs['pydantic_ai_test_dynamic_toolset_replay'] == first == {'output': 'book=booked 2 of a'}
+    assert scenario.calls == ['book']
+
+
 async def _child_task_count(app: App, scenario: Scenario) -> int:
     """How many child tasks a run of `scenario`'s durable task started, from the durable task's event log."""
     ref = await _trigger(scenario)
@@ -2482,6 +2640,28 @@ def test_model_error_keeps_what_its_stream_produced(output_mode: StructuredOutpu
     assert resolved_output_mode(rebuilt) == output_mode
 
 
+def test_model_error_keeps_its_attempt_timing():
+    """A model error crosses the task with the timing of the request it ended, which the run records on the attempt.
+
+    A unit test: `test_fallback_run_recovers_with_its_failed_attempts` shows a replay needs it, and an error a task
+    encoded before the timing was carried, which no run of this version can produce, still rebuilds without it.
+    """
+    timing = AttemptTiming(datetime(2026, 12, 23, 12, 0, tzinfo=UTC), timedelta(milliseconds=250))
+    error = ModelHTTPError(status_code=503, model_name='primary', body='unavailable')
+    mark_attempt_timing(error, timing)
+    message = _model_error_message(error)
+    rebuilt = _rebuild_error(TaskRunError(message, 'NonRetryableError', '', None))
+    assert rebuilt is not None
+    assert attempt_timing(rebuilt) == timing
+
+    prefix, _, encoded = message.partition(':')
+    payload = json.loads(encoded)
+    del payload['payload']['attempt_timing']
+    older = _rebuild_error(TaskRunError(f'{prefix}:{json.dumps(payload)}', 'NonRetryableError', '', None))
+    assert isinstance(older, ModelHTTPError)
+    assert attempt_timing(older) is None
+
+
 def test_operation_unknown_to_this_version_has_no_summary_metadata():
     """An operation kind added to core after this backend gets no dashboard metadata rather than failing.
 
@@ -2637,28 +2817,41 @@ def _build_cut_short(hatchet: Hatchet) -> Scenario:
 
     durability = HatchetDurability[Any](hatchet, event_stream_handler=record)
     agent = Agent(FunctionModel(stream_function=stream), name='cut_short', capabilities=[CutShort(), durability])
+    outputs: queue.Queue[dict[str, Any]] = queue.Queue()
 
     @hatchet.durable_task(name='pydantic_ai_test_cut_short', input_validator=Prompt)
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         states.append(_CutShortState(cut=input.prompt != 'finish'))
         result = await agent.run(input.prompt)
-        return {'output': result.output, 'rejected': states[-1].rejected}
+        output = {'output': result.output, 'rejected': states[-1].rejected}
+        outputs.put(output)
+        return output
 
-    return Scenario(run=run, calls=handled, workflows=[run, *durability.workflows])
+    return Scenario(run=run, calls=handled, workflows=[run, *durability.workflows], outputs=outputs)
 
 
 async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
-    """Reset the cut short scenario's durable task to after its last child task, and return what the replay returns."""
-    await finished_in_olap(app.hatchet, workflow_run_id)
+    """Reset the cut short scenario's durable task to after its last child task, and return what the replay returns.
+
+    It waits for the replay itself to finish: the run's result reference can still hold the first run's result, so a
+    test waiting on it could end before the replay started, and the replay would then run alongside the next test's
+    run of this durable task and take its place as the latest state, cutting that run's stream short.
+
+    Callers call `finished_in_olap` before `aio_result()`, while the run still has its child tasks to go: opened
+    afterwards its stream ends at once, and the event log read below can still 404 in OLAP (#19684).
+    """
+    outputs = app.cut_short.outputs
+    # Every earlier execution put its output before it returned, so these are all from runs that finished.
+    while not outputs.empty():
+        outputs.get_nowait()
     details = await app.hatchet.runs.aio_get_details(workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = await durable_event_log(app.hatchet, task_run.external_id)
     await app.hatchet.runs.aio_reset_durable_task(
         task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
     )
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        outputs = await app.hatchet.runs.get_run_ref(workflow_run_id).aio_result()
-    return outputs['pydantic_ai_test_cut_short']
+    # A thread blocked on `Queue.get` can't be cancelled, so the queue itself times out.
+    return await anyio.to_thread.run_sync(lambda: outputs.get(timeout=READINESS_WAIT_TIMEOUT))
 
 
 async def test_replay_past_cut_short_stream_rejection(app: App):
@@ -2670,6 +2863,7 @@ async def test_replay_past_cut_short_stream_rejection(app: App):
     scenario = app.cut_short
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='cut'), wait_for_result=False)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     assert first['output'] == 'Blocked.'
@@ -2686,6 +2880,7 @@ async def test_replay_of_stream_recorded_without_its_timing(app: App, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(HatchetDurability, '_times_streamed_responses', False)
         ref = await scenario.run.aio_run(Prompt(prompt='finish'), wait_for_result=False)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
     assert first == {'output': 'Leaked answer.', 'rejected': []}

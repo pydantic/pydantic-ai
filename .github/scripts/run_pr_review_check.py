@@ -180,6 +180,44 @@ def build_prompt(
     return prompt
 
 
+# A finding that says a Python file doesn't parse. Models on the review chain have quoted text that isn't in the file,
+# such as `mat'...'` for `match=f'...'`, and reported it as a syntax error.
+SYNTAX_ERROR_CLAIM = re.compile(
+    r'\bsyntax\s*error\b|\binvalid\s+(python\s+)?syntax\b|\bis\s+(not\s+valid|invalid)\s+python\b', re.I
+)
+
+
+def misquoted_match(finding: ReviewFinding, head: Path | None) -> bool:
+    """Verify the specific `mat` misquote against the reported line, not just a mention of SyntaxError."""
+    if (
+        head is None
+        or finding.side != 'RIGHT'
+        or not finding.path.endswith('.py')
+        or not SYNTAX_ERROR_CLAIM.search(finding.body)
+    ):
+        return False
+    quote = re.search(r"""\bmat(['"])""", finding.body)
+    if not quote:
+        return False
+    file = head / finding.path
+    try:
+        if not file.is_file() or file.resolve() != file.absolute():
+            return False
+        source = file.read_bytes()
+        line = source.split(b'\n')[finding.line - 1].decode()
+        if (
+            not line.lstrip().startswith('with pytest.raises(')
+            or f', match=f{quote[1]}' not in line
+            or quote[0] in line
+        ):
+            return False
+        # Compile without executing. Parsing alone accepts e.g. a repeated keyword argument.
+        compile(source, finding.path, 'exec', dont_inherit=True)
+    except (IndexError, OSError, RuntimeError, SyntaxError, ValueError):
+        return False
+    return True
+
+
 def check_result(
     check: ReviewCheck,
     files: list[str],
@@ -187,6 +225,7 @@ def check_result(
     usage: Usage,
     *,
     changed: Mapping[str, frozenset[tuple[str, int]]],
+    head: Path | None = None,
 ) -> tuple[CheckResult, str]:
     """Validate the model's result; a spent budget is an incomplete review, never a crash."""
     outcome: Literal['COMPLETE', 'INCOMPLETE'] = 'INCOMPLETE'
@@ -215,10 +254,12 @@ def check_result(
             # either leaves this job, so the publisher can fail a blocking one.
             # The labeler reports areas, never findings.
             for finding in [] if check.name == AREA_LABELER.name else result.findings:
-                if finding.path in files and (finding.side, finding.line) in changed.get(finding.path, frozenset()):
-                    findings.append(finding)
-                else:
+                if finding.path not in files or (finding.side, finding.line) not in changed.get(
+                    finding.path, frozenset()
+                ):
                     dropped[finding.severity] += 1
+                elif check.name != 'tests-and-dependencies' or not misquoted_match(finding, head):
+                    findings.append(finding)
             coverage, private_report = result.coverage, result.private_report
             if check.name == AREA_LABELER.name:
                 areas, private_report = [c for c in result.areas if c.area in AREA_IDS][:MAX_CLAIMS], ''
@@ -313,7 +354,7 @@ def main() -> None:
             configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
             restart_errors=RESTART_ERRORS,
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
-            validate=lambda served: check_result(check, files, stream, served, changed=changed),
+            validate=lambda served: check_result(check, files, stream, served, changed=changed, head=head),
             # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
             correct=correction_runner(CORRECTION, cwd=workspace, deadline=deadline),
         )
@@ -325,7 +366,7 @@ def main() -> None:
             'pr_review_checks.cache_read_tokens': usage.tokens_by_kind['cache.read'],
             'pr_review_checks.seconds': usage.seconds,
         }
-        result, private_report = check_result(check, files, stream, usage, changed=changed)
+        result, private_report = check_result(check, files, stream, usage, changed=changed, head=head)
         values |= {
             'pr_review_checks.outcome': result.outcome,
             'pr_review_checks.findings': len(result.findings),

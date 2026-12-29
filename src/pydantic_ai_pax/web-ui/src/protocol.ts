@@ -3,7 +3,7 @@
 /** The wire version the page names in the WebSocket URL; a page without it gets the tags from before it. */
 export const PROTOCOL = 2
 
-export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool'
+export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool' | 'compaction' | 'task_report'
 export type ToolState = 'running' | 'done' | 'error' | 'interrupted'
 
 export interface Diff {
@@ -16,6 +16,9 @@ export interface SubCall {
   id: string
   name: string
   args: string
+  /** `name` and `args` as a card shows them until the call has a result; absent when they do not differ. */
+  shown_name?: string
+  shown_args?: string
   state: ToolState
   text: string
   output: string
@@ -27,6 +30,9 @@ export interface Item {
   text: string
   name: string
   args: string
+  /** `name` and `args` as a card shows them until the call has a result; absent when they do not differ. */
+  shown_name?: string
+  shown_args?: string
   state: ToolState
   output: string
   exit_code: number | null
@@ -247,14 +253,16 @@ export type ItemMessage =
   | { type: 'item'; item: Item }
   | { type: 'text_delta'; id: string; text: string }
   | { type: 'tool_output'; id: string; text: string }
-  | { type: 'args_delta'; id: string; text: string }
-  | { type: 'tool_args'; id: string; args: string }
+  | { type: 'args_delta'; id: string; text: string; shown_text?: string }
+  | { type: 'tool_args'; id: string; args: string; shown_args?: string }
   | { type: 'sub_call'; id: string; call: SubCall }
   | { type: 'sub_call_output'; id: string; call_id: string; text: string }
   | { type: 'sub_call_done'; id: string; call_id: string; text: string; state: ToolState }
   | { type: 'tool_done'; id: string; text: string; state: ToolState }
   | { type: 'shell_done'; id: string; exit_code: number | null }
   | { type: 'diff'; id: string; diff: Diff }
+  | { type: 'compaction_done'; id: string; name: string; text: string }
+  | { type: 'compaction_skipped'; id: string }
 
 /** A transcript's item, turn, and question messages, which the session and the orchestrator chat both get. */
 export type ChatMessage =
@@ -468,12 +476,8 @@ export interface PluginRow {
   error: string | null
   notice: string | null
   provides: string
-  /** It has a settings menu. */
-  has_menu: boolean
-  /** That menu is declared, so this page shows it; otherwise it opens in the terminal. */
+  /** It declares a settings menu, which this page shows. */
   settings_menu: boolean
-  /** Whether this Pax has a terminal for an undeclared menu to open in; `pax --web` has none. */
-  terminal: boolean
   form: PluginForm | null
   /** The plugin serving this page, which the page must not turn off, reload, or reconfigure. */
   serving: boolean

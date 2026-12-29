@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import SkipModelRequest, UserError
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
+    CompactionSurvival,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -100,6 +101,17 @@ def parent_message(text: str) -> ParentMessagePart:
     return ParentMessagePart(content=text, source=_DELEGATING_AGENT)
 
 
+_INSTRUCTIONS_SURVIVAL = CompactionSurvival(keep_latest_by=())
+"""How the part holding a created agent's instructions survives a compaction: it's put back for the rest of the
+conversation, which gets the instructions only once, as the agent's own instructions would be on every request. The
+kind declares no policy, so a task or message on its own is compacted like any prompt."""
+
+
+def _instructions_message(text: str) -> ParentMessagePart:
+    """`text` holding the instructions the delegating model wrote for an agent it created, kept across compaction."""
+    return ParentMessagePart(content=text, source=_DELEGATING_AGENT, compaction_survival=_INSTRUCTIONS_SURVIVAL)
+
+
 _INPUT_BLOCKED_KEY = 'input_guardrail'
 """Key on the `metadata` of the refusal that ends a sub-agent's run on a task an `InputGuardrail` blocked.
 
@@ -136,8 +148,9 @@ def _with_note(request: ModelRequest) -> ModelRequest:
         return request
     first = blocked[0]
     if isinstance(first, ParentMessagePart):
-        # Made from the blocked part, keeping its timestamp and record id, so every replay rebuilds the same part.
-        note = replace(first, content=BLOCKED_TASK_NOTE)
+        # Made from the blocked part, keeping its timestamp and record id, so every replay rebuilds the same part. A
+        # compaction drops it like any message: it holds none of the instructions the blocked part may have carried.
+        note = replace(first, content=BLOCKED_TASK_NOTE, compaction_survival=None)
     else:
         stamp = first.timestamp
         record_id = str(uuid5(NAMESPACE_URL, f'pydantic-ai-harness:blocked-task:{stamp.isoformat()}'))
@@ -234,5 +247,8 @@ class DelegatedTask(AbstractCapability[Any]):
         if self.task_authority == 'user':
             # The instructions of a created agent can't carry the user's authority any more than the operator's.
             assert self.instructions is not None
-            return [parent_message(self.instructions), prompt]
-        return [parent_message(task if self.instructions is None else f'{self.instructions}\n\n{task}')]
+            return [_instructions_message(self.instructions), prompt]
+        if self.instructions is None:
+            return [parent_message(task)]
+        # One part, as the agent has always read it, so the task is kept with the instructions.
+        return [_instructions_message(f'{self.instructions}\n\n{task}')]

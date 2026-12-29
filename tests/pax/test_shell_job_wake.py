@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import sys
+from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
 
@@ -35,8 +36,10 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from tests.harness.shell._context import (
+    bounded_until,
     fake_job as _fake_job,
     job_notices as _job_notices,
+    kill_jobs,
     open_gate as _open_gate,
     release_fifo as _release_fifo,
     streamed,
@@ -46,6 +49,13 @@ from tests.pax.test_live_prompt import editor
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
 _requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
+
+
+@pytest.fixture(autouse=True)
+def _end_shell_jobs(tmp_path: Path) -> Iterator[None]:
+    """Signal the process group of each job a test leaves running, where its handle records one."""
+    yield
+    kill_jobs(tmp_path)
 
 
 def marker_tool(agent: Agent[None, str]) -> None:
@@ -1234,13 +1244,16 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
                 parts=[ToolCallPart('shell', {'command': f'kill -0 {pid}', 'mode': 'foreground'}, tool_call_id='probe')]
             )
         if turn_step == 3:
-            pid = _extract_pid(messages[:-2])
-            wait_stop = (
-                f'kill -- -{pid}; '
-                f"while grep -q '"
-                + '"exit_code": null'
-                + f"' {shlex.quote(status_path)} 2>/dev/null; do sleep 0.01; done"
+            running = f'grep -q \'"exit_code": null\' {shlex.quote(status_path)} 2>/dev/null'
+            # The stop command the background call's result told the model to run.
+            stop = next(
+                part.content.split('supervisor; use `', 1)[1].split('`', 1)[0]
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart) and part.tool_call_id == 'bg_1' and isinstance(part.content, str)
             )
+            wait_stop = f'{stop}; {bounded_until(f"! {running}")}'
             return ModelResponse(
                 parts=[ToolCallPart('shell', {'command': wait_stop, 'mode': 'foreground'}, tool_call_id='stop_it')]
             )
@@ -1662,3 +1675,86 @@ async def test_a_session_watching_a_job_is_not_idle(tmp_path: Path) -> None:
         shell.shell_jobs.clear(conversation_id=conversation_id)
         assert shell.idle
     await shell.close('exit')
+
+
+async def test_background_shell_job_waits_after_interrupt_and_empty_enter_continues(tmp_path: Path) -> None:
+    """Interrupting lists running shell jobs, holds their completion notice, and empty Enter delivers it.
+
+    Not a VCR test: drives a fake background shell job and local scripted model through the shell and editor.
+    """
+    finished = anyio.Event()
+    streaming = anyio.Event()
+    woken_done = anyio.Event()
+    calls = 0
+
+    async def status_fn() -> tuple[bool, int | None]:
+        return (False, 0) if finished.is_set() else (True, None)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            cid = shell.session.summary.id
+            shell.shell_jobs.on_job_started(
+                _fake_job(job_id='8' * 32, conversation_id=cid, tool_call_id='call_bg_int', status=status_fn)
+            )
+            streaming.set()
+            await anyio.sleep_forever()
+        woken_done.set()
+        return ModelResponse(parts=[TextPart('Saw background shell job finish.')])
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(streamed(respond), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, force_terminal=True, width=200),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start build')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                assert (
+                    'Still running in background: 1 shell job (echo hi). Ctrl+X stops all of it.' in output.getvalue()
+                )
+                # Job finishes while paused: notice waits instead of auto-restarting the agent.
+                finished.set()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while not shell.shell_jobs.waiting(shell.session.summary.id):
+                        await anyio.lowlevel.checkpoint()
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 1
+                assert 'background shell output' in live.notice
+                # Empty Enter resumes and delivers the held shell-job notice.
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await woken_done.wait()
+                await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+
+    assert calls == 2
+    assert len(_job_notices(shell.session.messages)) == 1

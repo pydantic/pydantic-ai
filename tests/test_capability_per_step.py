@@ -30,6 +30,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     DynamicCapability,
     NativeTool,
+    WrapperCapability,
     durable_operation,
 )
 from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability
@@ -1177,6 +1178,31 @@ async def test_factory_is_called_once_per_step_including_a_resumed_suspended_res
     )
     assert result.output == 'pausedresumed'
     assert steps == snapshot([0, 1])
+
+
+@pytest.mark.parametrize('wrapper_id', [None, 'outer'])
+async def test_factory_keeps_its_attribution_on_every_step_under_a_wrapper(wrapper_id: str | None) -> None:
+    """A later step's factory call is attributed as the first step's was: to an id'd wrapper the run knows it by."""
+    attributed: list[tuple[int, str | None]] = []
+
+    def capability_for_step(ctx: RunContext[object]) -> Capability[object] | None:
+        attributed.append((ctx.run_step, ctx.attributed_capability_id))
+        return make_refunds()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = responses(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('refund_status', {'order_id': 'A1'}, tool_call_id='status')])
+        return make_text_response('done')
+
+    dynamic = DynamicCapability(capability_for_step, per_run_step=True, id='dynamic')
+    agent = Agent(FunctionModel(model_fn), capabilities=[WrapperCapability(id=wrapper_id, wrapped=dynamic)])
+    result = await agent.run('Refund order A1')
+    assert result.output == 'done'
+    owner = wrapper_id or 'dynamic'
+    assert attributed == [(0, owner), (1, owner), (2, owner), (3, owner)]
 
 
 @dataclass

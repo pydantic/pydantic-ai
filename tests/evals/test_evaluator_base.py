@@ -1,7 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
-from collections.abc import Awaitable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -13,6 +13,7 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from pydantic_evals import Case, Dataset
     from pydantic_evals.evaluators._run_evaluator import run_evaluator
     from pydantic_evals.evaluators.context import EvaluatorContext
     from pydantic_evals.evaluators.evaluator import (
@@ -20,6 +21,7 @@ with try_import() as imports_successful:
         EvaluationResult,
         Evaluator,
         EvaluatorFailure,
+        EvaluatorOutput,
     )
     from pydantic_evals.otel._errors import SpanTreeRecordingError
 
@@ -479,3 +481,84 @@ async def test_run_evaluator_without_an_evaluator_span_leaves_the_current_span_a
         for span in capfire.exporter.exported_spans
         if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
     ] == [('request', StatusCode.UNSET, 0)]
+
+
+class BoolScalar:
+    """Has the shape of a NumPy scalar, so the conversion is tested on installs without NumPy."""
+
+    def __init__(self, value: object, ndim: int = 0):
+        self.value = value
+        self.ndim = ndim
+
+    def item(self) -> object:
+        return self.value
+
+
+def _returning(output: object) -> Evaluator:
+    """Build an evaluator that returns `output`, which may be outside the declared return type, as NumPy values are."""
+
+    @dataclass
+    class Returning(Evaluator):
+        def evaluate(self, ctx: EvaluatorContext) -> EvaluatorOutput:
+            return output  # pyright: ignore[reportReturnType]
+
+    return Returning()
+
+
+BOOL_LIKE_FACTORIES = [
+    pytest.param(lambda: BoolScalar(False), id='stand-in'),
+    pytest.param(lambda: pytest.importorskip('numpy').bool_(False), id='numpy-bool'),
+    pytest.param(lambda: pytest.importorskip('numpy').array(False), id='numpy-0d-array'),
+]
+
+
+# A bool-like value is outside `EvaluationReason`'s declared type, and converting it is what is under test.
+@pytest.mark.parametrize('make_false', BOOL_LIKE_FACTORIES)
+async def test_bool_like_false_fails_the_report(make_false: Callable[[], object]):
+    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
+    value = make_false()
+    shapes: list[tuple[object, str, str | None]] = [
+        (value, 'Returning', None),
+        (EvaluationReason(value=value, reason='why'), 'Returning', 'why'),  # pyright: ignore[reportArgumentType]
+        ({'check': value}, 'check', None),
+        ({'check': EvaluationReason(value=value, reason='why')}, 'check', 'why'),  # pyright: ignore[reportArgumentType]
+    ]
+
+    async def task(inputs: str) -> str:
+        return inputs
+
+    for output, name, reason in shapes:
+        dataset = Dataset(name='bool-like', cases=[Case(name='case', inputs='x')], evaluators=[_returning(output)])
+        report = await dataset.evaluate(task, progress=False)
+        case = report.cases[0]
+        assert [(key, result.value, result.reason) for key, result in case.assertions.items()] == [
+            (name, False, reason)
+        ]
+        # `0.0 == False`, so the equality above does not tell a score from an assertion.
+        assert case.assertions[name].value is False
+        assert case.scores == {}
+        with pytest.raises(AssertionError):
+            report.assert_passed()
+
+
+async def test_numpy_integer_scalar_stays_a_score():
+    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
+    np = pytest.importorskip('numpy')
+    results = await run_evaluator(_returning(np.int64(3)), _make_context())
+    assert isinstance(results, list)
+    assert [(result.value, type(result.value)) for result in results] == [(3.0, float)]
+
+
+@pytest.mark.parametrize(
+    'make_value',
+    [
+        pytest.param(lambda: BoolScalar(True, ndim=1), id='stand-in-1d'),
+        pytest.param(lambda: BoolScalar('yes'), id='stand-in-non-bool-item'),
+        pytest.param(lambda: pytest.importorskip('numpy').array([True, False]), id='numpy-1d-array'),
+    ],
+)
+async def test_other_array_likes_are_not_converted(make_value: Callable[[], object]):
+    """Not a VCR test: evaluator output validation makes no provider request for a cassette to record."""
+    failure = await run_evaluator(_returning(make_value()), _make_context())
+    assert isinstance(failure, EvaluatorFailure)
+    assert failure.error_type == 'ValueError'

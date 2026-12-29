@@ -76,6 +76,8 @@ class GitHubSettings(BaseModel):
 class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
     """`GitHub` with a token resolved from `gh` or `/keys` on every run, and a settings menu."""
 
+    _mcp_server = 'GitHub'
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
         auth = (
