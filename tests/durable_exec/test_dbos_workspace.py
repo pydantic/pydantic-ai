@@ -1050,8 +1050,8 @@ class _HeldBack(AbstractCapability[None]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         if call.tool_call_id == self.held:
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await self.other_done.wait()
@@ -1081,8 +1081,8 @@ class _Requester(AbstractCapability[None]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         ctx.request_compaction(
             reason='model_requested',
             focus=call.tool_call_id,
@@ -1104,7 +1104,7 @@ class _Recover(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         error: Exception,
-    ) -> Any:
+    ) -> object:
         return 'recovered'
 
 
@@ -1205,7 +1205,7 @@ async def test_dbos_unit_keeps_the_compaction_request_of_a_tool_that_raises(dbos
     ],
 )
 async def test_dbos_concurrent_tool_unit_refuses_a_compaction_request_at_the_call(
-    dbos: DBOS, workflow: Callable[[], Coroutine[Any, Any, str]], message: str
+    dbos: DBOS, workflow: Callable[[], Coroutine[object, object, str]], message: str
 ) -> None:
     provider.reset()
     with SetWorkflowID(str(uuid.uuid4())):
@@ -1335,7 +1335,7 @@ class _AnsweredAfterAnother(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
-    ) -> Any:
+    ) -> object:
         result = await handler(args)
         if call.tool_call_id != 'first':
             self.other_answered.set()
@@ -1348,8 +1348,8 @@ class _AnsweredAfterAnother(AbstractCapability[None]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         if call.tool_call_id == 'first':
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await self.other_answered.wait()
@@ -1600,7 +1600,7 @@ class _SkipsFirstCall(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
-    ) -> Any:
+    ) -> object:
         if call.tool_call_id == 'first':
             return 'cached'
         return await handler(args)
@@ -1757,8 +1757,8 @@ class _RetriesFirstReturn(AbstractCapability[None]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         if call.tool_name == 'compact_context' and not _was_retried(ctx.messages):
             raise ModelRetry('again')
         return result
@@ -1776,7 +1776,7 @@ class _AnswersRetry(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
-    ) -> Any:
+    ) -> object:
         if call.tool_name == 'compact_context' and _was_retried(ctx.messages):
             return 'cached'
         return await handler(args)
@@ -1842,7 +1842,7 @@ async def test_dbos_compact_context_retry_an_inner_capability_answers_is_not_req
 class _AnnotatesReturn(AbstractCapability[None]):
     """Wraps the `compact_context` return, recording the result it was given."""
 
-    seen: list[Any] = field(default_factory=list[Any])
+    seen: list[object] = field(default_factory=list[object])
 
     async def after_tool_execute(
         self,
@@ -1851,8 +1851,8 @@ class _AnnotatesReturn(AbstractCapability[None]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         if call.tool_name != 'compact_context':
             return result
         self.seen.append(result)
@@ -1877,7 +1877,7 @@ annotated_agent = Agent(
 
 
 @DBOS.workflow()
-async def annotated_workflow() -> list[tuple[str, Any]]:
+async def annotated_workflow() -> list[tuple[str, object]]:
     result = await annotated_agent.run('go')
     return [
         (str(part.content), part.metadata)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
@@ -52,7 +51,7 @@ class _AnswersFirstCall(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
-    ) -> Any:
+    ) -> object:
         if call.tool_call_id == 'first':
             return 'cached'
         return await handler(args)
