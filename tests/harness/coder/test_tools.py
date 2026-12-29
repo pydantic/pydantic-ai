@@ -208,11 +208,6 @@ class _PatchRecording(RecordingDurability):
 
 
 class TestCoder:
-    def test_deprecated_workspace_is_ignored(self) -> None:
-        with pytest.warns(Warning, match='workspace'):
-            coder = Coder(workspace='elsewhere')
-        assert coder is not None
-
     @pytest.mark.parametrize('extra_limits', [False, True])
     @pytest.mark.parametrize('recorded_before_skills', [False, True], ids=['new', 'recorded-before-skills'])
     async def test_durable_binding(self, tmp_path: Path, extra_limits: bool, recorded_before_skills: bool) -> None:
@@ -240,12 +235,24 @@ class TestCoder:
             # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts,
             # unless the run was recorded before `Coder` bundled it.
             *[('coder__capability__workspace.call', 'stat')] * (0 if recorded_before_skills else 2),
-            # `RepoContext` asks whether nested files take their own authority, once, before its workspace calls.
+            # `RepoContext` asks whether it looks up each path once, and whether nested files take their own authority,
+            # before its workspace calls.
+            ('patch', 'pydantic_ai_harness:repo_context_load_once'),
             ('patch', 'pydantic_ai_harness:repo_context_nested_file_authority'),
+            # It then asks whether it reads the working directory's `.gitmodules` and whether it states nested files as
+            # keyed state, and reads `.gitmodules`, unless the run was recorded before nested files took their own
+            # authority.
+            *[
+                ('patch', 'pydantic_ai_harness:repo_context_gitmodules_submodules'),
+                ('patch', 'pydantic_ai_harness:repo_context_nested_file_state'),
+                ('coder__capability__workspace.call', 'read_bytes'),
+            ]
+            * (0 if recorded_before_skills else 1),
             # `RepoContext` checks where the working directory leads before trusting nested instruction files.
             ('coder__capability__workspace.call', 'realpath'),
             ('coder__capability__workspace.call', 'exists'),
-            *[('coder__capability__workspace.call', 'stat')] * 4,
+            # A run recorded before it looked up each path once looks for each instruction file twice.
+            *[('coder__capability__workspace.call', 'stat')] * (4 if recorded_before_skills else 2),
             ('coder__model.request_stream', None),
         ]
 

@@ -1249,6 +1249,7 @@ def test_profile_allow_seeding() -> None:
         supports_text_output=True,
         supports_session_seeding=True,
         supports_system_messages=True,
+        supports_context_input=True,
         supports_webrtc=True,
         supports_seeding_images=True,
         supports_seeding_audio=True,

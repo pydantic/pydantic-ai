@@ -32,6 +32,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-search-history',
         'compaction-reset',
         'compaction-native',
+        'compaction-in-context',
         'mcp-defer-loading',
         'mcp-authority',
         'aoe-titles',
@@ -39,6 +40,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'repo-context-global-files',
         'terminal-status-osc',
         'ask-user-unattended',
+        'freehand-purist',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""

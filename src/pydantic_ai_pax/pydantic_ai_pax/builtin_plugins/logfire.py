@@ -144,6 +144,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     at the same instance while it is loaded and restores when it unloads.
     """
 
+    shapes_context = False
+
     scope = 'process'
     """Global instrumentation, configured once for the process; `SessionTracing` keeps a root per session."""
     _active_httpx: ClassVar[list['LogfirePlugin']] = []
@@ -184,7 +186,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 # UI events and handled errors name settings, keys, plugins, and events, such as `sessions.naming`,
                 # `OPENAI_API_KEY`, or `SessionEnd`, that look like secrets. The callback only keeps those names, and
                 # only on Pax's own records, so everything else is scrubbed as usual.
-                scrubbing=logfire.ScrubbingOptions(callback=telemetry.keep_names),
+                # The default patterns miss Agent37's key header. With the capture variable
+                # `OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST` naming it, HTTPX instrumentation exports it
+                # under hyphen and underscore spellings. The anchored pattern matches only the whole attribute name.
+                scrubbing=logfire.ScrubbingOptions(
+                    callback=telemetry.keep_names,
+                    extra_patterns=[r'^http\.request\.header\.x[-_]agent37[-_]key\Z'],
+                ),
                 advanced=logfire.AdvancedOptions(base_url=settings.base_url) if settings.base_url else None,
             )
         finally:

@@ -143,6 +143,10 @@
     {
       "path": "pydantic_ai_slim/pydantic_ai/realtime/settings.py",
       "symbol": "KnownRealtimeTranscriptionModelName"
+    },
+    {
+      "path": "pydantic_ai_slim/pydantic_ai/transcription/__init__.py",
+      "symbol": "KnownTranscriptionModelName"
     }
   ],
   "growing_collections": [

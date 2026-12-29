@@ -150,7 +150,10 @@ async def test_clear_tool_results_does_not_count_from_a_typed_result_that_reads_
     assert [part.content for part in returns] == ['[tool result cleared]', '[tool result cleared]']
     assert [part.metadata for part in returns] == [
         None,
-        {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True},
+        {
+            'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+            'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+        },
     ]
 
 
@@ -173,7 +176,11 @@ async def test_clear_tool_results_marks_cleared_results_alongside_their_metadata
     assert [part.content for part in returns] == ['[tool result cleared]', '[tool result cleared]']
     # A `dict` gains the mark; other metadata is kept as it is.
     assert [part.metadata for part in returns] == [
-        {'source': 'cache', 'pydantic-ai-harness.compaction.cleared-tool-result.v1': True},
+        {
+            'source': 'cache',
+            'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+            'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+        },
         'note',
     ]
 
@@ -231,7 +238,10 @@ async def test_clear_tool_results_clears_a_failed_read(tmp_path: Path) -> None:
         '[tool result cleared]',
         READ_FILE_KIND.id,
     )
-    assert cleared.metadata == {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    assert cleared.metadata == {
+        'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+        'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+    }
     assert (kept.tool_call_id, kept.content) == ('notes', READ)
 
 

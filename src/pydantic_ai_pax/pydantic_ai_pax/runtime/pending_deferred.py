@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelResponse,
@@ -226,12 +227,15 @@ class PendingCheckpoint:
         """The run whose row may exist for the current conversation, so clears skip the table or another run's row."""
         self._ids: frozenset[str] = frozenset()
         """Call IDs of the pause this turn saved."""
+        self._requests: DeferredToolRequests | None = None
+        """The requests of the pause this turn saved, to re-save the row when later content lands at the pause."""
 
     def reset(self) -> None:
         """Forget everything about the conversation left behind (cleared, forked or switched)."""
         self.requests = None
         self._run = None
         self._ids = frozenset()
+        self._requests = None
 
     def end_turn(self) -> None:
         """Stop watching after a turn; a pause it saved is still flagged for the next clear."""
@@ -249,7 +253,7 @@ class PendingCheckpoint:
         A row of an earlier run, a settled row, a live one on a finished turn, or one continued outside its folder
         (not `here`) is never re-asked: the flag has the next clear delete it. A fork leaves the source's row alone.
         """
-        self._run, self._ids = None, frozenset()
+        self._run, self._ids, self._requests = None, frozenset(), None
         if forking or self.store is None:
             return None
         pending = await self.store.get(summary.id)
@@ -266,6 +270,11 @@ class PendingCheckpoint:
         Core yields `DeferredToolResultsEvent` (and this awaits the delete) before running the settled calls, so the
         delete is the barrier that keeps a crash after a call runs from re-asking it. A batch where a sibling already
         ran saves nothing, since resuming would run that sibling again: it keeps the interrupted-history fallback.
+
+        Core drains content enqueued at the pause (such as steering the run took as it paused) into history after it
+        yields `DeferredToolRequestsEvent`, so the first save misses it. Each later `EnqueuedMessagesEvent` for the
+        saved run re-saves the row with the current history, so a resume that takes the row's messages carries that
+        content to the model with the pause, exactly once (#19972).
         """
         if self.store is None or not self.tracking:
             return
@@ -274,6 +283,13 @@ class PendingCheckpoint:
                 await self.delete_strict()
         elif isinstance(event, DeferredToolRequestsEvent) and run_id is not None:
             await self._save(run_id, messages, event.requests)
+        elif (
+            isinstance(event, EnqueuedMessagesEvent)
+            and run_id is not None
+            and self._run == run_id
+            and self._requests is not None
+        ):
+            await self._save(run_id, messages, self._requests)
 
     async def _save(self, run_id: str, messages: Sequence[ModelMessage], requests: DeferredToolRequests) -> None:
         assert self.store is not None
@@ -282,7 +298,7 @@ class PendingCheckpoint:
         if paused is None or not all(p.tool_call_id in ids for p in paused.parts if isinstance(p, ToolCallPart)):
             return
         await self.store.save(self._conversation_id(), run_id=run_id, requests=requests, messages=messages)
-        self._run, self._ids = run_id, frozenset(ids)
+        self._run, self._ids, self._requests = run_id, frozenset(ids), requests
 
     async def clear(self) -> None:
         """Drop the flagged row once a turn settles; a lock defers it to the next turn.
@@ -294,7 +310,7 @@ class PendingCheckpoint:
             return
         pending = await self.store.get(self._conversation_id())
         if pending is not None and pending.run_id != self._run:
-            self._run = None
+            self._run = self._requests = None
             return
         if pending is None or pending.cancelled or await self.store.settle(self._conversation_id()):
             await self.delete()
@@ -306,7 +322,7 @@ class PendingCheckpoint:
         next clear, so a restart before then sees the settle.
         """
         if self._run is not None and self.store is not None and await self.store.settle(self._conversation_id()):
-            self._run = None
+            self._run = self._requests = None
 
     async def drop(self) -> None:
         """Forget the pause after a history replacement, deleting its row when the database allows."""
@@ -318,7 +334,7 @@ class PendingCheckpoint:
         """Delete the row before a restored or approved call runs; a lock error propagates and stops it."""
         assert self.store is not None
         await self.store.delete(self._conversation_id())
-        self._run, self._ids = None, frozenset()
+        self._run, self._ids, self._requests = None, frozenset(), None
 
     async def delete(self) -> None:
         """Delete the row, logging and retrying on a later clear when another Pax holds the database."""
@@ -330,4 +346,4 @@ class PendingCheckpoint:
                 raise
             logging.getLogger(__name__).info('Could not delete the answered pending pause yet; will retry: %s', exc)
         else:
-            self._run = None
+            self._run = self._requests = None

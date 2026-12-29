@@ -96,8 +96,10 @@ The plugin only acts on tests marked with `pytest.mark.eval(dataset, ...)` whose
 The recommended pattern is to mark the task function directly. The marked function receives each
 [`Case.inputs`][pydantic_evals.dataset.Case.inputs] value as its first positional parameter and returns the task
 output. Any other parameters need defaults, as the plugin passes only the inputs; to use pytest fixtures, use a
-[task factory](#use-pytest-fixtures). A marked method's `self` comes first, as usual. Apply the marker to each test function: on a class or module, it's a
-collection error.
+[task factory](#use-pytest-fixtures). A marked method's `self` comes first, as usual, and so does a class method's
+`cls`, which is the collected class. A static method takes neither. Apply the marker to each test function: on a
+class or module, it's a collection error for test functions and plain methods, and it's ignored for static and class
+methods.
 
 ```python
 import pytest

@@ -11,7 +11,6 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._warn import renamed_duration_limit
 from pydantic_ai_harness.dynamic_workflow._toolset import (
     DynamicWorkflowToolset,
     WorkflowAgent,
@@ -58,7 +57,7 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
 
     Read at construction only; later mutation of the passed sequence is ignored. A raw agent is
     shorthand for `WorkflowAgent(agent)`, using the agent's own `name` and `description`; use a
-    `WorkflowAgent` entry for a per-use-site override. Use `reveal()` to add a sub-agent after
+    `WorkflowAgent` entry for a per-use-site override. Use `reveal_permanently()` to add a sub-agent after
     construction.
     """
 
@@ -142,7 +141,6 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
         return DurableTraits(runs_concurrent_work=True)
 
     def __post_init__(self) -> None:
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'DynamicWorkflow')
         validate_workflow_settings(
             max_agent_calls=self.max_agent_calls, resource_limits=self.resource_limits, monty_sandbox=self.monty_sandbox
         )
@@ -158,14 +156,14 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
             return entry
         return WorkflowAgent(agent=entry)
 
-    def reveal(self, agent: AbstractAgent[AgentDepsT, object] | WorkflowAgent[AgentDepsT]) -> None:
+    def reveal_permanently(self, agent: AbstractAgent[AgentDepsT, object] | WorkflowAgent[AgentDepsT]) -> None:
         """Reveal a sub-agent on the next model step.
 
         The sub-agent is announced to the model on the next step and becomes callable then; the
         `run_workflow` description stays frozen at the agents present when the run started. Reveal
         is append-only: a revealed sub-agent cannot be removed for the rest of the run. Its resolved
         name must be a valid, unique sandbox function name, or this raises `UserError` at the call
-        site. If one `DynamicWorkflow` instance is shared across concurrent runs, `reveal()` reaches
+        site. If one `DynamicWorkflow` instance is shared across concurrent runs, `reveal_permanently()` reaches
         all in-flight runs and joins the baseline catalog for runs that start afterwards.
         """
         entry = self._normalize_workflow_agent(agent)
@@ -175,7 +173,7 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
     def get_toolset(self) -> DynamicWorkflowToolset[AgentDepsT]:
         """Provide the orchestration toolset to the agent."""
         return DynamicWorkflowToolset(
-            # Toolsets keep this same list object; `reveal()` appends to it so in-flight
+            # Toolsets keep this same list object; `reveal_permanently()` appends to it so in-flight
             # toolsets can fold in the new sub-agent on the next step.
             agents=self._catalog,
             tool_name=self.tool_name,

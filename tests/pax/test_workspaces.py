@@ -2,11 +2,11 @@
 
 import json
 import os
-import sqlite3
 import stat
 import subprocess
 import threading
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from io import StringIO
 from pathlib import Path
@@ -34,6 +34,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces.registry import (
     workspaces_dir,
 )
 from pydantic_ai_pax.config import private_files
+from pydantic_ai_pax.config.private_files import file_lock
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.plugins.menus import Option
@@ -559,6 +560,11 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     await workspaces.destroy(third.id)
     assert (clone / '.git').is_dir(), 'a stash no remote has'
     git(clone, 'stash', 'drop')
+    git(clone, 'switch', '--detach')
+    git(clone, *identity, 'commit', '--allow-empty', '-m', 'Detached')
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert (clone / '.git').is_dir(), 'a commit only a detached `HEAD` reaches'
+    git(clone, 'switch', 'main')
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert [path.name for path in (directory / 'clones').iterdir()] == ['.locks']
 
@@ -568,15 +574,28 @@ async def test_a_clone_another_pax_is_using_is_kept(
 ) -> None:
     """Not a VCR test: local Git clones and a file lock, with no model request."""
 
-    def busy(path: Path) -> NoReturn:
-        raise sqlite3.OperationalError('database is locked')
+    waits: list[float] = []
+
+    def recorded(path: Path, *, timeout: float) -> AbstractContextManager[None]:
+        waits.append(timeout)
+        return file_lock(path, timeout=0)
 
     workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
     workspace = await workspaces.create(kind='clones')
-    monkeypatch.setattr(backend, 'file_lock', busy)
-    with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
-        await workspaces.create(kind='clones')
-    await workspaces.destroy(workspace.id)
+    [clone] = clones(directory)
+
+    async def create_and_destroy() -> None:
+        with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
+            await workspaces.create(kind='clones')
+        await workspaces.destroy(workspace.id)
+
+    def while_locked() -> None:
+        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock'):
+            monkeypatch.setattr(backend, 'file_lock', recorded)
+            anyio.from_thread.run(create_and_destroy)
+
+    await anyio.to_thread.run_sync(while_locked)
+    assert waits == [20, 0], 'only creating waits for the lock'
     assert await workspaces.listing() == [] and not workspace.path.exists()
     assert clones(directory), 'the clone another Pax is using stays'
 

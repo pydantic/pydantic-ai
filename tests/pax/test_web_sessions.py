@@ -870,7 +870,7 @@ async def test_a_bare_host_asks_as_its_session_and_has_no_default_once_empty(mon
             await anyio.wait_all_tasks_blocked()
             asked = json.loads(client.queue.get_nowait())
             assert (asked['type'], asked['session']) == ('question', host.conversation.conversation_id)
-            service.answerer.reply(REQUEST.id, None)
+            service.answerer.reply(asked['questions']['id'], None)
     monkeypatch.setattr(service.live, 'listing', list)
     with pytest.raises(LookupError, match='No session is open'):
         service.default()
@@ -908,26 +908,6 @@ def test_side_panels_and_command_menus_follow_the_session_named(make_fleet: Make
     assert fleet.post(f'/api/sessions/{b}/input', {'text': '/pick'}).json() == {'menu': 'pick'}
     assert fleet.get(f'/api/sessions/{b}/commands/pick/fields').status_code == 200
     assert fleet.post(f'/api/sessions/{a}/input', {'text': '/pick'}).json() == {'menu': None}
-
-
-def test_a_plugins_own_menu_opens_in_the_session_the_terminal_shows(
-    make_fleet: MakeFleet, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Not in the default session the page opened last, which runs with no terminal."""
-    fleet = make_fleet(builtin=(SHOWN,))
-    live = fleet.launch.process.live
-    live.focused = fleet.launch.loader.live_session.id
-    b = fleet.new('b')
-    assert fleet.service.default().id == b
-    entered: list[tuple[str, str]] = []
-
-    def entering(name: str) -> Callable[[str], None]:
-        return lambda text: entered.append((name, text))
-
-    for name, runtime in fleet.runtimes.items():
-        monkeypatch.setattr(runtime.loader.live_session, 'send_input', entering(name))
-    assert fleet.post('/api/plugins/shown/menu').status_code == 204
-    assert entered == [('home', '/plugins configure shown')]
 
 
 def test_archiving_and_deleting_close_an_idle_session_a_browser_keeps(make_fleet: MakeFleet) -> None:

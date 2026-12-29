@@ -76,7 +76,7 @@ Don't choose a model from memory, and don't copy one from an example. Your train
 
 Ask the [Pydantic AI Model Registry](https://pydantic.dev/models/) API instead. It needs no key:
 
-- **Which model should this agent use?** `POST https://pydantic.dev/models/api/select` with a JSON body: `description` (what the agent does, its tools, who uses it and how often), `code` (the agent's code, if it exists) and `system_prompt` (its instructions, if any). Don't include sensitive data, or send only a high-level `description`. Set `price_appetite` from 1 (the cheapest model that works) to 5 (the best available), `latency: true` for an interactive agent, and `weights: "open"` when the model must be open-weight. It returns up to five models, best first, each with reasons, prices and the model string, and takes up to a minute.
+- **Which model should this agent use?** `POST https://pydantic.dev/models/api/select` with a JSON body: `description` (what the agent does, its tools, who uses it and how often), `code` (the agent's code, if it exists) and `system_prompt` (its instructions, if any). Ask the user before sending repository `code` or `system_prompt`; don't include sensitive data, or send only a high-level `description`. Set `price_appetite` from 1 (the cheapest model that works) to 5 (the best available), `latency: true` for an interactive agent, and `weights: "open"` when the model must be open-weight. It returns up to five models, best first, each with reasons, prices and the model string, and takes up to a minute.
 - **What is model X called, and what does it cost?** `GET https://pydantic.dev/models/api/search?query=<text>`, then `GET https://pydantic.dev/models/api/models/<slug>` for every provider's price and model string.
 
 Add `intent` (what you're trying to do), `stack` (`python,pydantic-ai`) and `harness` (the coding agent and model you are running as) to the query string of every request to <https://pydantic.dev/models/>. The registry's [choose-a-model skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md) covers the rest of the API, and the same operations are tools of its MCP server at `https://pydantic.dev/models/mcp`.
@@ -258,7 +258,7 @@ A spec names a capability by bare class name; only the built-ins resolve by defa
 ### Realtime (speech-to-speech) sessions
 
 For voice models that stream audio over a persistent connection (OpenAI Realtime, Azure OpenAI,
-Gemini Live, xAI Grok Voice, ElevenLabs' Eleven Realtime, or ElevenLabs Agents), use
+Gemini Live, xAI Grok Voice, ElevenLabs' Eleven Realtime, ElevenLabs Agents, or Fish Audio Agents), use
 `agent.realtime().session()` instead of `run()`. It reuses the agent's tools and instructions and runs
 the tool loop for you. Stream input with `send_audio`/`send`, and iterate the
 session to consume the **same part/event vocabulary as a streamed run** — `PartStartEvent` /
@@ -278,7 +278,7 @@ chunks carry no sample-rate metadata.
 On OpenAI GPT-Live, the agent's instructions go to the delegated backend; to change how the voice model speaks
 mid-call, use `session.append_voice_instructions(text)` (at most 500 tokens per call; other models raise `UserError`,
 their voice model takes the agent's instructions). For phone calls over Twilio Media Streams, follow
-`docs/realtime/deployment.md#twilio-media-streams`: convert the line's 8 kHz mu-law, send a `mark` after each chunk
+[Twilio Media Streams](https://pydantic.dev/docs/ai/realtime/deployment/#twilio-media-streams): convert the line's 8 kHz mu-law, send a `mark` after each chunk
 and pass the bytes of acknowledged marks to `interrupt(played_bytes=...)`, and drop pending marks before `clear`
 while still counting their bytes toward later positions.
 After `RealtimeTurnCompleteEvent` (or a greeting's finalized `SpeechPart`), await
@@ -292,6 +292,10 @@ start of that part's audio, and `SpeechPart.timestamps` records them in history.
 ElevenLabs Agents wraps an agent hosted on ElevenLabs, addressed as `elevenlabs-agents:<agent_id>`: the agent must
 permit the conversation overrides the session sends (instructions, voice, ...) in its Security tab, and its client
 tools must match the session's unless `elevenlabs_agents_tool_sync` is `'sync'` (which updates the agent) or `'off'`.
+Fish Audio Agents wraps a published agent hosted on Fish Audio over LiveKit WebRTC, addressed as
+`fishaudio-agents:<agent_id>`: install `pydantic-ai-slim[fishaudio-agents-realtime]`,
+enable any session overrides in the agent's `overrides_allowed`, and reconcile client tools with
+`fishaudio_agents_tool_sync` (`'error'` default, `'sync'`, or `'off'`).
 Eleven Realtime (`elevenlabs:eleven_realtime_v1_mini` / `elevenlabs:eleven_realtime_v1_max`) instead takes its
 instructions, tools, and history from the agent, like OpenAI Realtime; set its voice with `elevenlabs_voice`.
 OpenAI GPT-Live (`openai:gpt-live-1`) splits the agent across two models: the agent's instructions, system prompt
@@ -365,10 +369,13 @@ Key facts for building realtime agents:
 - **Application notes mid-session are `session.send(SystemPromptPart(...), respond=False)`**: not a string,
   which the model takes as the user's words. It goes out on the provider's operator channel (a `system` message on
   OpenAI/Azure, a contextual update on ElevenLabs Agents, a note to GPT-Live's voice model, `<system>`-tagged
-  user text elsewhere), is recorded as a `SystemPromptPart`, and with the default `respond=True` gets a reply.
+  user text elsewhere), is recorded as a `SystemPromptPart`, and with the default `respond=True` gets a reply
+  (Fish Audio Agents has no non-responding context verb, so `respond=False` raises `UserError` there).
 - **Instructions are re-resolved before each model turn**, as in a standard run, and every change is appended (a
   `<pyai:context>` element on the same operator channel, recorded as an `InstructionDeltaPart`; on GPT-Live, appended to
-  the backend's instructions), whatever the block's `on_change`. Only instructions with an id can change: name an
+  the backend's instructions; on Fish Audio Agents, which has no non-responding context verb
+  (`supports_context_input=False`), a mid-session instruction change warns once and keeps the session's
+  opening instructions), whatever the block's `on_change`. Only instructions with an id can change: name an
   instruction function (`@agent.instructions(name=...)`) whose text changes mid-call, or the session warns and keeps
   the text it opened with.
 - **History handoff is the marquee integration**: `session.all_messages()` / `session.new_messages()`

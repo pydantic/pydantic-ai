@@ -8,7 +8,7 @@ import httpx2
 import pytest
 
 from ...conftest import RequestCapture, try_import
-from ..test_anthropic import MockAnthropic, completion_message
+from ..mock_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic import AsyncAnthropic, AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle

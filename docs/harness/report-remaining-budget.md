@@ -69,7 +69,7 @@ The status is enqueued from `before_model_request` as a `RemainingBudgetPart`, a
 
 - Pass the same `SpendLimits` instance the agent carries. Its store is read on every model request, which is one extra read per request for a shared store such as Redis or Postgres.
 - [Warn Near Limits](compaction.md) adds an escalating warning once a threshold is crossed; the two compose.
-- Several `ReportRemainingBudget` on one agent each send their own status.
+- Two `ReportRemainingBudget` on one agent share the default `id` `'report_remaining_budget'` and combine into one status per request; a `spend_limits` only one of them passes is kept. A `ReportRemainingBudget` passed to a run replaces the agent's. To keep two apart, give one its own `id`.
 
 ## Telemetry
 

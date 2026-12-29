@@ -12,7 +12,8 @@ it, and the caller raises it again from the record:
   recorded failure rather than running the step, say a tool that raised `UsageLimitExceeded`, again. The task still
   fails on every remaining attempt. Only an error that rebuilds as its own class is journaled (see
   `journals_failure`), as workflow code that caught it on the first attempt, like `ModelFallback` catching a
-  `ContentFilterError`, must catch it again on a replay.
+  `ContentFilterError`, must catch it again on a replay. The journaled failure keeps what the step's body enqueued
+  and emitted before it raised, so a replay delivers them as the first attempt did.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from typing import TypeGuard
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
+from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY
 from pydantic_ai.exceptions import (
     SuspendedResponseExpired,
     UnexpectedModelBehavior,
@@ -43,6 +45,9 @@ __all__ = (
 )
 
 _FAILURE_KEY = '__pydantic_ai_harness_non_retryable__'
+
+_SIDE_EFFECTS_KEY = 'side_effects'
+"""The key of a journaled failure's record that keeps what the step's body enqueued and emitted before it raised."""
 
 _BUILT_FROM_MESSAGE: dict[str, Callable[[str], Exception]] = {
     error_type.__name__: error_type
@@ -77,7 +82,11 @@ def rebuild_failure(record: Mapping[str, object]) -> Exception:
     """
     type_name, message = str(record.get('type')), str(record.get('message'))
     build = _BUILT_FROM_MESSAGE.get(type_name)
-    return build(message) if build is not None else UserError(f'{type_name}: {message}')
+    error = build(message) if build is not None else UserError(f'{type_name}: {message}')
+    if (side_effects := record.get(_SIDE_EFFECTS_KEY)) is not None:
+        # What the body enqueued and emitted, as `carrying_unit_side_effects` put it on the error the step raised.
+        setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, side_effects)
+    return error
 
 
 def journals_failure(error: Exception) -> bool:
@@ -89,8 +98,15 @@ def journals_failure(error: Exception) -> bool:
 
 
 def recorded_failure(error: Exception) -> dict[str, object]:
-    """The journaled result a step records instead of failing with the non-retryable `error`."""
-    return {_FAILURE_KEY: failure_record(error)}
+    """The journaled result a step records instead of failing with the non-retryable `error`.
+
+    It keeps what the step's body enqueued and emitted before it raised, which the error carries: left on the error,
+    as the attempt that ran the step raises it itself.
+    """
+    record: dict[str, object] = {**failure_record(error)}
+    if (side_effects := error.__dict__.get(FAILED_UNIT_SIDE_EFFECTS_KEY)) is not None:
+        record[_SIDE_EFFECTS_KEY] = side_effects
+    return {_FAILURE_KEY: record}
 
 
 def is_recorded_failure(value: object) -> TypeGuard[dict[str, object]]:

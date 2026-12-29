@@ -337,15 +337,24 @@ async def test_a_replayed_durable_task_does_not_ask_again(app: App, records: Rec
 
 
 async def test_an_evicted_durable_task_resumes_when_the_decision_arrives(app: App, records: Records) -> None:
-    """Hatchet evicts a task that waits past its policy's `ttl`, and runs it again from its event log on the event."""
+    """Hatchet evicts a task that waits past its policy's `ttl`, and runs it again from its event log on the event.
+
+    The `ttl` covers every wait, including the durable task's wait for a child task's result. A child task that takes
+    over a second to be scheduled, as on a loaded runner, evicts the task once more, and the child's result runs it again
+    (#18827). The run doesn't depend on how often that happens, so the test doesn't either. What it pins is that the
+    event ran the task again, and that every run took the recorded steps rather than asking or calling the model again.
+    """
     ref = await start(app.tasks['evicted'])
     token = await _next_token(records)
     # real-wait: the engine evicts the durable task once it has waited for the policy's 1 second `ttl`
     await anyio.sleep(3)
+    started_before_the_event = len(records.invocations)
     await resolve_external_event(app.hatchet, token, DeferredToolResults(approvals={'call-1': True}))
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         assert await ref.aio_result() == {'output': 'success: deleted a.txt'}
-    assert records.invocations == [1, 2], 'Hatchet evicted the durable task and ran it again'
+    runs = len(records.invocations)
+    assert records.invocations == list(range(1, runs + 1)), 'each run of the durable task is one more invocation'
+    assert runs > started_before_the_event, 'Hatchet evicted the durable task and the event ran it again'
     assert records.asked_about == [['call-1']], 'the resumed durable task does not ask again'
     assert records.model_calls == 2, 'the first model response came from the event log'
 

@@ -1,11 +1,14 @@
 """Shared Git diff, base-branch resolution, and temporary-index helpers.
 
-Used by both the web UI Changes panel (`builtin_plugins/web/changes.py`) and
-the TUI `/diffs` review browser (`runtime/diff_review.py`).
+Used by the web UI Changes panel (`builtin_plugins/web/changes.py`), the TUI
+`/diffs` review browser (`runtime/diff_review.py`), and the approval card's
+proposed diff (`runtime/permissions.py`). Also builds unified diff rows from
+two texts (`unified_rows`).
 """
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import shutil
@@ -20,7 +23,7 @@ from typing import Literal
 from anyio import create_task_group, fail_after, open_process, run_process, to_thread
 from anyio.abc import ByteReceiveStream
 
-from pydantic_ai_pax.runtime.git_command import GitError, git_command, git_environment
+from pydantic_ai_pax.runtime.git_command import GitError, git_command, git_environment, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
@@ -104,7 +107,7 @@ def _git_environment(index: Path | None = None, *, isolated: bool = False) -> di
     if isolated:
         env = {**git_environment(), 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1'}
     else:
-        env = {**os.environ, 'LC_ALL': 'C'}
+        env = {**without_api_keys(os.environ), 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     return env
@@ -121,8 +124,8 @@ async def run_git(
     """Return stdout from `git *args` in `workspace`, raising `GitError` on failure or timeout.
 
     `OSError` (such as a missing `git` binary) propagates so callers can report it directly.
-    With `index`, Git uses that index file instead of the repository's own. When `isolated` is
-    true, API-key env vars are filtered, prompts are disabled, and stdin is closed.
+    With `index`, Git uses that index file instead of the repository's own. API-key env vars are
+    always filtered; with `isolated`, prompts are disabled and stdin is closed.
     """
     cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
     command = await _git_command(args)
@@ -658,6 +661,23 @@ def _unquote_git_path(raw: str) -> str:
         unescaped = _GIT_ESCAPE_RE.sub(_decode_git_escape, candidate[1:-1].encode(errors='surrogateescape'))
         return unescaped.decode(errors='surrogateescape')
     return candidate
+
+
+def unified_rows(old: str, new: str, *, context: int = 3) -> list[str]:
+    """The hunk rows of the unified diff from `old` to `new`, to be joined with line feeds; none when they are the same.
+
+    Lines end only at line feeds, as in `git diff`. The row of a last line that lacks one also holds Git's marker,
+    after a line feed.
+    """
+    sides: list[list[str]] = []
+    for text in (old, new):
+        # A line break is left on an unterminated last line alone, so a change to the final one still differs.
+        *lines, last = text.split('\n')
+        sides.append([*lines, f'{last}\n'] if last else lines)
+    # The first two rows are the file headers.
+    before, after = sides
+    rows = list(difflib.unified_diff(before, after, n=context, lineterm=''))[2:]
+    return [f'{row}\\ No newline at end of file' if row.endswith('\n') else row for row in rows]
 
 
 def clip_diff_chars(diff: str, *, max_chars: int = MAX_DIFF_CHARS) -> tuple[str, bool]:

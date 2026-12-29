@@ -59,9 +59,11 @@ deny = DenyUnanswered(
 )
 ```
 
+Two `DenyUnanswered` on one agent share the default `id` `'deny_unanswered'` and combine into one: the later custom `message` and `question_message` win, so a custom message survives a later plain `DenyUnanswered()`. A `DenyUnanswered` passed to a run replaces the agent's. To keep two apart, give one its own `id`.
+
 ## Forwarding to children
 
-[`SubAgents`](subagents.md) delegations and [`DynamicWorkflow`](dynamic-workflow.md) child runs carry the parent run's `DenyUnanswered` into the child's capabilities when it is present, so a delegate that asks a question or requests approval is denied inside the child run too, and the delegation finishes instead of returning a pending child. The handler runs innermost, after every handler that may ask the user, so a present human still wins.
+[`SubAgents`](subagents.md) delegations and [`DynamicWorkflow`](dynamic-workflow.md) child runs carry the parent run's `DenyUnanswered` into the child's capabilities when it is present, so a delegate that asks a question or requests approval is denied inside the child run too, and the delegation finishes instead of returning a pending child. The handler runs innermost, after every handler that may ask the user, so a present human still wins. The parent's `DenyUnanswered` is passed to the child run, so it replaces a `DenyUnanswered` the child's agent carries.
 
 This forwarding is specific to `DenyUnanswered` for now: a general way for capabilities to pass themselves on to child runs is being designed in [#13135](https://github.com/pydantic/pydantic-ai/issues/13135) and will replace it.
 

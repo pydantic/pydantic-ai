@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -641,6 +642,77 @@ async def test_iter_error_caught_without_override_re_raises_on_continue():
             await run.next()
 
 
+@pytest.mark.parametrize(
+    'failing,caught,error_type',
+    [
+        ('reducer', 'inside', ValueError),
+        ('step', 'inside', ValueError),
+        ('reducer', 'outside', ValueError),
+        ('step', 'inside', KeyboardInterrupt),
+        ('step', 'inside', SystemExit),
+        ('reducer', 'inside', KeyboardInterrupt),
+    ],
+    ids=[
+        'reducer',
+        'step',
+        'reducer-caught-outside',
+        'step-keyboard-interrupt',
+        'step-system-exit',
+        'reducer-keyboard-interrupt',
+    ],
+)
+async def test_iter_exit_cancels_waiting_task_after_run_ending_error(
+    failing: str, caught: str, error_type: type[BaseException]
+):
+    """An error that ends the run must not leave exit waiting on other tasks, wherever the caller catches it."""
+    g = GraphBuilder(input_type=list[int], output_type=int)
+    started = anyio.Event()
+    cancelled = anyio.Event()
+
+    @g.step
+    async def work(ctx: StepContext[None, None, int]) -> int:
+        if ctx.inputs == 0:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                cancelled.set()
+        await started.wait()
+        if failing == 'step':
+            raise error_type('bad item')
+        return ctx.inputs
+
+    def combine(total: int, item: int) -> int:
+        raise error_type('bad item')
+
+    collect = g.join(combine, initial=0)
+    g.add(
+        g.edge_from(g.start_node).map().to(work),
+        g.edge_from(work).to(collect),
+        g.edge_from(collect).to(g.end_node),
+    )
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        if caught == 'outside':
+            with pytest.raises(error_type, match='bad item'):
+                async with g.build().iter(inputs=[0, 1]) as run:
+                    async for _event in run:
+                        pass
+        else:
+            async with g.build().iter(inputs=[0, 1]) as run:
+                with pytest.raises(error_type, match='bad item'):
+                    async for _event in run:
+                        pass
+                if failing == 'step':
+                    # Advancing without `override_next` re-raises the step's error and ends the run.
+                    with pytest.raises(error_type, match='bad item'):
+                        await run.next()
+                # The caller's code after the error still runs alongside the unfinished task.
+                await anyio.lowlevel.checkpoint()
+                assert not cancelled.is_set()
+        assert cancelled.is_set()
+
+
 @pytest.mark.parametrize('yield_first', [False, True], ids=['before-first-yield', 'after-first-yield'])
 @pytest.mark.parametrize('use_next', [False, True], ids=['async-for', 'next'])
 @pytest.mark.parametrize(
@@ -719,3 +791,270 @@ async def test_stream_node_error_recoverable_via_override_next():
 
     assert run.output == 99
     assert state.counter == 99
+
+
+@pytest.mark.parametrize('use_next', [False, True], ids=['override_next', 'next'])
+async def test_join_waits_for_resubmitted_task(use_next: bool):
+    """Sending a failed task back to the run keeps the join open until the retry's result arrives."""
+    g = GraphBuilder(input_type=list[int], output_type=list[int])
+    attempts = 0
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, int]) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError
+        return ctx.inputs
+
+    join = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).map(downstream_join_id=join.id).to(probe),
+        g.edge_from(probe).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    async with g.build().iter(inputs=[1]) as run:
+        batch = await run.next()
+        assert not isinstance(batch, EndMarker)
+        with pytest.raises(TimeoutError):
+            await run.next()
+        if use_next:
+            await run.next(batch)
+        else:
+            run.override_next(batch)
+        async for _ in run:
+            pass
+
+    assert run.output == [1]
+    assert attempts == 2
+
+
+@pytest.mark.parametrize('use_next', [False, True], ids=['override_next', 'next'])
+async def test_join_waits_for_every_item_of_a_resubmitted_map(use_next: bool):
+    """A map task sent back to the run is still tracked while it streams, so the join waits for its later items."""
+    first_item_reduced = anyio.Event()
+
+    class FailsOnce:
+        attempts = 0
+
+        async def __aiter__(self) -> AsyncIterator[int]:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TimeoutError
+            yield 1
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_item_reduced.wait()
+            yield 2
+
+    def append(current: list[int], inputs: int) -> list[int]:
+        first_item_reduced.set()
+        return [*current, inputs]
+
+    g = GraphBuilder(input_type=FailsOnce, output_type=list[int])
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    join = g.join(append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).map().to(probe),
+        g.edge_from(probe).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+    source = FailsOnce()
+
+    async with g.build().iter(inputs=source) as run:
+        batch = await anext(run)  # the map task itself
+        assert not isinstance(batch, EndMarker)
+        with pytest.raises(TimeoutError):
+            await run.next()
+        if use_next:
+            await run.next(batch)
+        else:
+            run.override_next(batch)
+        async for _ in run:
+            pass
+
+    assert run.output == [1, 2]
+    assert source.attempts == 2
+
+
+async def test_join_waits_for_every_item_mapped_from_a_step():
+    """A step that fans out to a join gets every item back, including those that finish after the first is reduced."""
+    first_item_reduced = anyio.Event()
+
+    def append(current: list[int], inputs: int) -> list[int]:
+        first_item_reduced.set()
+        return [*current, inputs]
+
+    g = GraphBuilder(output_type=list[int])
+
+    @g.step
+    async def produce(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2, 3]
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, int]) -> int:
+        if ctx.inputs != 1:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_item_reduced.wait()
+        return ctx.inputs
+
+    join = g.join(append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(produce),
+        g.edge_from(produce).map().to(probe),
+        g.edge_from(probe).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    async with g.build().iter() as run:
+        async for _ in run:
+            pass
+
+    assert run.output is not None
+    assert sorted(run.output) == [1, 2, 3]
+
+
+async def test_iter_exit_waits_for_running_step_after_caller_timeout():
+    """A caller's own timeout that interrupts a wait on the run leaves the step running, and exit waits for it."""
+    g = GraphBuilder(output_type=int)
+    finished = anyio.Event()
+    caller = anyio.CancelScope()
+
+    @g.step
+    async def work(ctx: StepContext[None, None, None]) -> int:
+        caller.cancel()  # stands in for the caller's own timeout firing while it waits for this step
+        await anyio.wait_all_tasks_blocked()  # returns once the block's exit is waiting for this step
+        finished.set()
+        return 1
+
+    g.add(g.edge_from(g.start_node).to(work), g.edge_from(work).to(g.end_node))
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            with caller:
+                async for _event in run:
+                    pass
+            assert not finished.is_set()
+        assert finished.is_set()
+
+
+@pytest.mark.parametrize('source', ['step', 'reducer'])
+async def test_iter_exit_waits_for_running_step_after_cancelled_error(source: str):
+    """A reducer's `CancelledError`, or a step's once `next()` raises it again, ends the run and exit waits."""
+    g = GraphBuilder(output_type=list[int])
+    started = anyio.Event()
+    release = anyio.Event()
+    finished = anyio.Event()
+
+    @g.step
+    async def wait(ctx: StepContext[None, None, None]) -> int:
+        started.set()
+        await release.wait()
+        finished.set()
+        return 1
+
+    @g.step
+    async def other(ctx: StepContext[None, None, None]) -> int:
+        await started.wait()
+        if source == 'step':
+            raise asyncio.CancelledError
+        return 1
+
+    def reduce(current: list[int], inputs: int) -> list[int]:
+        raise asyncio.CancelledError
+
+    join = g.join(reduce, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(wait, other),
+        g.edge_from(wait, other).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            with pytest.raises(asyncio.CancelledError):
+                async for _event in run:
+                    pass
+            if source == 'step':
+                with pytest.raises(asyncio.CancelledError):
+                    await run.next()
+            release.set()
+            assert not finished.is_set()
+        assert finished.is_set()
+
+
+async def test_iter_exit_cancels_running_step_after_timeout_in_caller_code():
+    """A timeout around the caller's own code leaves the run between events, so exit cancels the running step."""
+    g = GraphBuilder(output_type=list[int])
+    started = anyio.Event()
+    cancelled = anyio.Event()
+
+    @g.step
+    async def wait(ctx: StepContext[None, None, None]) -> int:
+        try:
+            started.set()
+            await anyio.sleep_forever()
+            return 1  # pragma: no cover
+        finally:
+            cancelled.set()
+
+    @g.step
+    async def quick(ctx: StepContext[None, None, None]) -> int:
+        return 1
+
+    @g.step
+    async def follow(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs  # pragma: no cover
+
+    join = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(wait, quick),
+        g.edge_from(quick).to(follow),
+        g.edge_from(wait, follow).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with g.build().iter() as run:
+            await anext(run)  # the fork
+            await anext(run)  # its two branches, not started yet
+            await anext(run)  # starts them and returns once `quick` finishes
+            await started.wait()
+            with anyio.CancelScope() as caller:
+                caller.cancel()  # stands in for the caller's own timeout firing in its own code
+                await anyio.lowlevel.checkpoint()
+            assert caller.cancelled_caught
+            assert not cancelled.is_set()
+        assert cancelled.is_set()
+
+
+async def test_iter_outer_cancel_stops_step_after_caller_timeout():
+    """Cancelling a scope around the block stops a step that would otherwise keep exit waiting."""
+    g = GraphBuilder(output_type=int)
+    cancelled = anyio.Event()
+    caller = anyio.CancelScope()
+
+    @g.step
+    async def work(ctx: StepContext[None, None, None]) -> int:
+        try:
+            caller.cancel()
+            await anyio.sleep_forever()
+            return 1  # pragma: no cover
+        finally:
+            cancelled.set()
+
+    g.add(g.edge_from(g.start_node).to(work), g.edge_from(work).to(g.end_node))
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        with anyio.CancelScope() as outer:
+            async with g.build().iter() as run:
+                with caller:
+                    async for _event in run:
+                        pass
+                outer.cancel()
+    assert outer.cancelled_caught
+    assert cancelled.is_set()

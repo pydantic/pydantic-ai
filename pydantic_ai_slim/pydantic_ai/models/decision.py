@@ -22,7 +22,7 @@ from typing_extensions import deprecated
 from .. import _utils, usage
 from .._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
 from .._instrumentation import model_attributes, open_request_policy, record_uncaught_errors, safe_to_json
-from .._json_schema import InlinedValues
+from .._json_schema import InlinedValues, definition_key
 from .._output import DEFAULT_OUTPUT_TOOL_DESCRIPTION
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
@@ -694,6 +694,13 @@ class DecisionModel(Model[InterfaceClient]):
         if model_request_parameters is not None and _loads_capabilities(model_request_parameters):
             messages = _without_catalog_changes(messages)
         return super().prepare_messages(messages, model_request_parameters)
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # The state reads every native tool call and result as a tool entry, its images included, whichever provider
+        # ran it, so none goes as a function tool call.
+        return True
 
     @abstractmethod
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
@@ -1866,6 +1873,19 @@ def _schema(node: dict[str, Any] | bool) -> dict[str, Any]:
     return node
 
 
+def _definition_key(ref: str, defs: dict[str, Any]) -> tuple[str, str]:
+    """The key in `defs` that `ref` points at, and the name of a definition there that has no `title`.
+
+    The text after `#/$defs/` is tried as written, even where it is not a valid JSON pointer, such as a `~1` that is
+    part of the name. `definition_key` decodes it only when `defs` has no such key.
+    """
+    token = ref.removeprefix('#/$defs/')
+    if token in defs:
+        return token, ref.rsplit('/', 1)[-1]
+    key = definition_key(ref, defs)
+    return key, key
+
+
 def _resolved(schema: dict[str, Any], root: dict[str, Any] | None = None) -> dict[str, Any]:
     """A schema through its `$ref` to `root`'s `$defs`, with what the referring schema says beside it taking precedence.
 
@@ -1874,7 +1894,9 @@ def _resolved(schema: dict[str, Any], root: dict[str, Any] | None = None) -> dic
     """
     if not (ref := schema.get('$ref')):
         return schema
-    definition = _schema((root or schema)['$defs'][ref.removeprefix('#/$defs/')])
+    defs = (root or schema)['$defs']
+    key, _ = _definition_key(ref, defs)
+    definition = _schema(defs[key])
     return {**definition, **{k: v for k, v in schema.items() if k not in ('$ref', '$defs')}}
 
 
@@ -1913,10 +1935,11 @@ def _enum_description(prop: dict[str, Any] | bool, defs: dict[str, Any]) -> str 
     for ref in refs:
         if not ref:
             continue
-        definition = _schema(defs.get(ref.removeprefix('#/$defs/'), {}))
+        key, name = _definition_key(ref, defs)
+        definition = _schema(defs.get(key, {}))
         doc = definition.get('description')
         if 'enum' in definition and isinstance(doc, str) and doc and doc != own:
-            return f'{definition.get("title") or ref.rsplit("/", 1)[-1]}: {doc}'
+            return f'{definition.get("title") or name}: {doc}'
     return None
 
 
@@ -1931,9 +1954,10 @@ def _ancestor(path: str, raw: dict[str, Any], defs: dict[str, Any]) -> list[str]
     if isinstance(own := raw.get('description'), str) and own:
         entries.append(f'{path}: {own}')
     if ref := raw.get('$ref'):
-        definition = _schema(defs[ref.removeprefix('#/$defs/')])
+        key, name = _definition_key(ref, defs)
+        definition = _schema(defs[key])
         if isinstance(doc := definition.get('description'), str) and doc:
-            entries.append(f'{definition.get("title") or ref.rsplit("/", 1)[-1]}: {doc}')
+            entries.append(f'{definition.get("title") or name}: {doc}')
     return entries
 
 
@@ -1972,7 +1996,8 @@ class _FieldWalk:
     def resolve(self, prop: dict[str, Any] | bool) -> dict[str, Any]:
         prop = _schema(prop)
         if ref := prop.get('$ref'):
-            definition = self.defs[ref.removeprefix('#/$defs/')]
+            key, _ = _definition_key(ref, self.defs)
+            definition = self.defs[key]
             self.inlined.add_copy(definition)
             prop = {**self.resolve(definition), **{k: v for k, v in prop.items() if k != '$ref'}}
         if 'items' in prop:

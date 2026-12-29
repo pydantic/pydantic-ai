@@ -373,20 +373,41 @@ def test_reapplication_is_a_new_first_attempt_request(tmp_path: Path):
     assert replayed.returncode == 1
 
 
+def _job_step(job: dict[str, Any], name: str) -> dict[str, Any]:
+    return next(step for step in job['steps'] if step.get('name') == name)
+
+
 def test_review_jobs_print_their_result_for_the_secret_masker() -> None:
-    """The result reaches the log through `env:`, so the runner's masker shows what it matches."""
+    """Each job prints the result it hands over, so the runner's masker shows what it matches."""
     jobs = _workflow()['jobs']
-    for job, source in (
-        ('review', 'steps.review.outputs.structured_output'),
-        ('douwebot-opencode', 'steps.result.outputs.result'),
-    ):
-        step = next(
-            step for step in jobs[job]['steps'] if step.get('name') == 'Print the review result for the secret masker'
-        )
+    for job in ('review', 'douwebot-opencode'):
+        step = _job_step(jobs[job], 'Print the review result for the secret masker')
         assert step['if'] == 'always()'
         assert step['continue-on-error'] is True
-        assert step['env'] == {'REVIEW_RESULT': '${{ ' + source + ' }}'}
         assert '${{' not in step['run']
+    assert _job_step(jobs['review'], 'Print the review result for the secret masker')['env'] == {
+        'REVIEW_RESULT': '${{ steps.review.outputs.structured_output }}'
+    }
+    # The OpenCode result script writes only the file when given an output path, so the step reads the file.
+    opencode = _job_step(jobs['douwebot-opencode'], 'Print the review result for the secret masker')
+    assert 'env' not in opencode
+    assert '$RUNNER_TEMP/douwebot-result/result.json' in opencode['run']
+
+
+def test_both_review_jobs_run_the_trusted_secret_guard_before_uploading() -> None:
+    """A result holding a secret's value is never uploaded, and the guard is the default branch's copy."""
+    jobs = _workflow()['jobs']
+    claude = _job_step(jobs['review'], 'Save review result')
+    assert 'contents/.github/scripts/douwebot_secret_guard.py?ref=${TRUSTED_REF}' in claude['run']
+    assert claude['env']['TRUSTED_REF'] == '${{ github.event.repository.default_branch }}'
+    assert {'GUARD_CLAUDE_CODE_OAUTH_TOKEN', 'GUARD_GITHUB_TOKEN', 'GUARD_LOGFIRE_TOKEN'} <= set(claude['env'])
+    opencode_steps = [step.get('name') for step in jobs['douwebot-opencode']['steps']]
+    guard = _job_step(jobs['douwebot-opencode'], 'Check the review result for secrets')
+    assert '.github/scripts/douwebot_secret_guard.py' in guard['run']
+    assert {'GUARD_OPENCODE_API_KEY', 'GUARD_REFUSELESS_API_KEY', 'GUARD_LOGFIRE_TOKEN', 'GUARD_GITHUB_TOKEN'} <= set(
+        guard['env']
+    )
+    assert opencode_steps.index('Check the review result for secrets') < opencode_steps.index('Upload review result')
 
 
 def test_workflow_only_publishes_the_successful_review() -> None:
@@ -406,7 +427,22 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert 'douwebot-opencode' in publish['needs']
     publish_step = next(step for step in publish['steps'] if step.get('id') == 'publish')
     assert "needs.douwebot-opencode.result == 'success'" in publish_step['if']
-    assert 'needs.douwebot-opencode.outputs.result' in publish_step['env']['REVIEW_RESULT']
+    # The result travels as an artifact: GitHub drops a job output whose value matches any secret.
+    assert 'result' not in review['outputs']
+    assert 'result' not in fallback['outputs']
+    assert publish_step['env']['REVIEW_RESULT_FILE'] == '${{ runner.temp }}/douwebot-result/result.json'
+    uploads = {
+        job_name: next(step for step in job['steps'] if step.get('uses', '').startswith('actions/upload-artifact@'))
+        for job_name, job in (('review', review), ('douwebot-opencode', fallback))
+    }
+    assert uploads['review']['with']['name'] == 'douwebot-review-result'
+    assert uploads['douwebot-opencode']['with']['name'] == 'douwebot-opencode-result'
+    assert all(upload['with']['if-no-files-found'] == 'error' for upload in uploads.values())
+    downloads = [step for step in publish['steps'] if step.get('uses', '').startswith('actions/download-artifact@')]
+    assert len(downloads) == 2
+    for download in downloads:
+        assert "'douwebot-opencode-result' || 'douwebot-review-result'" in download['with']['name']
+        assert download['with']['path'] == '${{ runner.temp }}/douwebot-result'
     assert (
         publish_step['env']['REVIEW_ENGINE']
         == "${{ needs.review.outputs.fallback != 'true' && 'claude' || needs.douwebot-opencode.outputs.engine }}"

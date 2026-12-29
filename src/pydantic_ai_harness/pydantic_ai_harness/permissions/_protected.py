@@ -13,6 +13,7 @@ from functools import cache
 from typing import NamedTuple
 
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths
+from pydantic_ai_harness._windows_drive import LOCAL_DRIVE
 from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segments
 
 _OPERATORS = ';&|()<>'
@@ -451,14 +452,6 @@ def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool
     return steps
 
 
-_LOCAL_DRIVE = re.compile(r'([\\/]{2}[?.][\\/])?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
-"""A Windows drive on the machine itself: a letter or volume, maybe with the extended-length prefix, or none.
-
-The same allow-list as `_LOCAL_DRIVE` in `pydantic_ai.workspaces._host`, which `host_realpath` uses: any other drive,
-such as a network share or a device path that may reach one, is not looked up.
-"""
-
-
 async def write_locations(workspace: Workspace, path: str) -> list[str] | None:
     """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads.
 
@@ -492,7 +485,7 @@ async def _elsewhere(workspace: Workspace, path: str) -> bool:
     """Whether the Windows `path` is on neither a local drive nor the drive of the working directory, already in use."""
     paths = workspace.paths
     share = paths.splitdrive(path)[0]
-    if _LOCAL_DRIVE.fullmatch(share):
+    if LOCAL_DRIVE.fullmatch(share):
         return False
     root = await working_dir(workspace)
     if root is None:

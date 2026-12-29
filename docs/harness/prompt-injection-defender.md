@@ -87,8 +87,7 @@ replaces the rejected result before the model sees it.
   requires the `prompt-injection-defender-ml` extra. On Python 3.15 that extra
   installs pattern detection only, until ONNX Runtime publishes Python 3.15 wheels.
 - `tools`: classify all tools, selected tool names, or tools accepted by a
-  [`ToolSelector`][pydantic_ai.tools.ToolSelector]. `tool_filter` is its
-  deprecated name and still works, with a warning.
+  [`ToolSelector`][pydantic_ai.tools.ToolSelector].
   A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unscanned with no sign.
 - `on_detection`: run a sync or async callback for each flagged verdict. A
   `ToolReturn` can produce separate verdicts for its return value and additional

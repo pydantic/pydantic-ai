@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import sys
+from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
 
@@ -35,8 +36,10 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from tests.harness.shell._context import (
+    bounded_until,
     fake_job as _fake_job,
     job_notices as _job_notices,
+    kill_jobs,
     open_gate as _open_gate,
     release_fifo as _release_fifo,
     streamed,
@@ -46,6 +49,13 @@ from tests.pax.test_live_prompt import editor
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
 _requires_posix = pytest.mark.skipif(sys.platform == 'win32', reason='FIFO test gate requires POSIX')
+
+
+@pytest.fixture(autouse=True)
+def _end_shell_jobs(tmp_path: Path) -> Iterator[None]:
+    """Signal the process group of each job a test leaves running, where its handle records one."""
+    yield
+    kill_jobs(tmp_path)
 
 
 def marker_tool(agent: Agent[None, str]) -> None:
@@ -1234,13 +1244,16 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
                 parts=[ToolCallPart('shell', {'command': f'kill -0 {pid}', 'mode': 'foreground'}, tool_call_id='probe')]
             )
         if turn_step == 3:
-            pid = _extract_pid(messages[:-2])
-            wait_stop = (
-                f'kill -- -{pid}; '
-                f"while grep -q '"
-                + '"exit_code": null'
-                + f"' {shlex.quote(status_path)} 2>/dev/null; do sleep 0.01; done"
+            running = f'grep -q \'"exit_code": null\' {shlex.quote(status_path)} 2>/dev/null'
+            # The stop command the background call's result told the model to run.
+            stop = next(
+                part.content.split('supervisor; use `', 1)[1].split('`', 1)[0]
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart) and part.tool_call_id == 'bg_1' and isinstance(part.content, str)
             )
+            wait_stop = f'{stop}; {bounded_until(f"! {running}")}'
             return ModelResponse(
                 parts=[ToolCallPart('shell', {'command': wait_stop, 'mode': 'foreground'}, tool_call_id='stop_it')]
             )
@@ -1721,7 +1734,9 @@ async def test_background_shell_job_waits_after_interrupt_and_empty_enter_contin
                 live.feed('escape')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await _wait_until_idle(shell)
-                assert 'Still running in background: background shell jobs.' in output.getvalue()
+                assert (
+                    'Still running in background: 1 shell job (echo hi). Ctrl+X stops all of it.' in output.getvalue()
+                )
                 # Job finishes while paused: notice waits instead of auto-restarting the agent.
                 finished.set()
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
