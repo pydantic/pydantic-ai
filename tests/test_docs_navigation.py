@@ -6,14 +6,7 @@ and an entry whose page does not exist fails the unified-docs build, which runs 
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Iterator
-from pathlib import Path
-
-import yaml
-from pydantic import TypeAdapter
-from typing_extensions import TypedDict
-
-DOCS = Path(__file__).parent.parent / 'docs'
+from .docs_navigation import DOCS, LINKED_PAGES
 
 # Instructions for coding agents working in `docs/`, not pages.
 AGENT_INSTRUCTION_FILES = {'AGENTS.md', 'CLAUDE.md'}
@@ -28,33 +21,15 @@ UNPUBLISHED_PAGES = {
 }
 
 
-class NavigationEntry(TypedDict, total=False):
-    path: str
-    contents: list[NavigationEntry]
-
-
-class Navigation(TypedDict):
-    navigation: list[NavigationEntry]
-
-
-def _linked_paths(entries: list[NavigationEntry]) -> Iterator[str]:
-    for entry in entries:
-        if 'path' in entry:
-            yield entry['path']
-        yield from _linked_paths(entry.get('contents', []))
-
-
-_navigation: object = yaml.safe_load((DOCS / 'navigation.yml').read_text(encoding='utf-8'))
-LINKED = set(_linked_paths(TypeAdapter(Navigation).validate_python(_navigation)['navigation']))
 PAGES = {path.relative_to(DOCS).as_posix() for path in DOCS.rglob('*.md') if path.name not in AGENT_INSTRUCTION_FILES}
 
 
 def test_every_page_is_linked_unless_unpublished():
-    assert sorted(PAGES - LINKED) == sorted(UNPUBLISHED_PAGES), (
+    assert sorted(PAGES - LINKED_PAGES) == sorted(UNPUBLISHED_PAGES), (
         'Link every docs page from `docs/navigation.yml`, or add it to `UNPUBLISHED_PAGES` with the reason it '
         'stays unpublished. Remove an `UNPUBLISHED_PAGES` entry once its page is linked or deleted.'
     )
 
 
 def test_every_linked_page_exists():
-    assert sorted(LINKED - PAGES) == []
+    assert sorted(LINKED_PAGES - PAGES) == []

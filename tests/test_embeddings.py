@@ -21,6 +21,7 @@ import httpx
 import httpx2
 import pytest
 from opentelemetry.trace import StatusCode
+from packaging.version import Version
 from pytest_mock import MockerFixture
 
 from pydantic_ai._utils import BaseExceptionGroup
@@ -45,7 +46,17 @@ from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
-from .conftest import IsDatetime, IsFloat, IsInt, IsList, IsStr, RequestCapture, TestEnv, try_import
+from .conftest import (
+    IsDatetime,
+    IsFloat,
+    IsInt,
+    IsList,
+    IsStr,
+    RequestCapture,
+    TestEnv,
+    caller_client_api_version,
+    try_import,
+)
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -77,7 +88,7 @@ with try_import() as cohere_imports_successful:
 
 with try_import() as bedrock_imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
-    from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+    from botocore.exceptions import ClientError, EndpointConnectionError, HTTPClientError, ReadTimeoutError
     from urllib3 import HTTPResponse
 
     from pydantic_ai.embeddings.bedrock import (
@@ -88,7 +99,8 @@ with try_import() as bedrock_imports_successful:
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as google_imports_successful:
-    from google.genai.types import ContentEmbedding, ContentEmbeddingStatistics, EmbedContentResponse
+    from google.genai import Client, __version__ as google_genai_version
+    from google.genai.types import ContentEmbedding, ContentEmbeddingStatistics, EmbedContentResponse, HttpOptions
 
     from pydantic_ai.embeddings import google as google_embeddings
     from pydantic_ai.embeddings.google import (
@@ -155,6 +167,7 @@ async def test_bedrock_embedding_model_blocks_requests_when_disabled():
             await model.embed('hello', input_type='query')
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not voyageai_installed, reason='voyageai not installed')
 @pytest.mark.usefixtures('voyageai_imported')
 async def test_voyageai_embedding_model_blocks_requests_when_disabled():
@@ -229,6 +242,21 @@ async def test_test_embedding_model_counts_blank_input_as_zero_tokens():
     assert await model.count_tokens('') == snapshot(0)
     result = await model.embed(['', 'hi there'], input_type='document')
     assert result.usage.input_tokens == snapshot(2)
+
+
+async def test_test_embedding_model_returns_a_separate_vector_per_input():
+    """Editing one returned vector must not change the others in the batch.
+
+    Not a VCR test: `TestEmbeddingModel` is in-memory, so there is no provider exchange to record.
+    """
+    embedder = Embedder(TestEmbeddingModel(dimensions=3))
+
+    result = await embedder.embed_documents(['first document', 'second document'])
+
+    first = result.embeddings[0]
+    assert isinstance(first, list)
+    first[0] = 99.0
+    assert result.embeddings == snapshot([[99.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
 
 
 STSB_BERT_TINY_MODEL = 'sentence-transformers-testing/stsb-bert-tiny-safetensors'
@@ -446,6 +474,7 @@ class TestOpenAI:
                 model_name='test-model',
                 provider_name='openai',
                 timestamp=IsDatetime(),
+                usage=RequestUsage(unmeasured_requests=1),
             )
         )
 
@@ -703,6 +732,7 @@ class TestCohere:
         )
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not voyageai_installed, reason='VoyageAI not installed')
 @pytest.mark.usefixtures('voyageai_imported')
 @pytest.mark.vcr
@@ -1693,6 +1723,22 @@ class TestBedrock:
                 await model.embed(['test'], input_type='query')
         assert exc_info.value.__cause__ is error
 
+    async def test_transport_error_redacts_echoed_header_value(self, bedrock_provider: BedrockProvider):
+        """`http.client` echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+        Not a VCR test: a cassette can't replay a botocore error raised before any request, so `invoke_model` is patched.
+        """
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error = HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'"))
+
+        with patch.object(model.client, 'invoke_model', side_effect=error):
+            with pytest.raises(ModelConnectionError) as exc_info:
+                await model.embed(['test'], input_type='query')
+        assert (
+            exc_info.value.message == "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"
+        )
+        assert exc_info.value.__cause__ is error
+
     async def test_count_tokens_not_implemented(self, bedrock_provider: BedrockProvider):
         """Test that count_tokens raises NotImplementedError (Bedrock doesn't support it)."""
         model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
@@ -1756,6 +1802,8 @@ class _GoogleTaskPrefixCase:
     settings: GoogleEmbeddingSettings
     expected_texts: list[str]
     expected_task_type: str | None
+    expected_tokens: int
+    """The `promptTokenCount` the case's cassette records."""
     expected_warning: str | None = None
 
 
@@ -1770,6 +1818,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(),
             expected_texts=['task: search result | query: Hello, world!'],
             expected_task_type=None,
+            expected_tokens=11,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-query',
@@ -1779,6 +1828,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='question answering'),
             expected_texts=['task: question answering | query: Hello, world!'],
             expected_task_type=None,
+            expected_tokens=11,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-document-with-title',
@@ -1788,6 +1838,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='search result', google_title='Greeting'),
             expected_texts=['title: Greeting | text: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-document-no-title',
@@ -1797,6 +1848,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(),
             expected_texts=['title: none | text: hello', 'title: none | text: world'],
             expected_task_type=None,
+            expected_tokens=14,
         ),
         _GoogleTaskPrefixCase(
             id='symmetric-query',
@@ -1806,6 +1858,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='classification'),
             expected_texts=['task: classification | query: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='symmetric-document-ignores-title',
@@ -1815,6 +1868,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='clustering', google_title='ignored'),
             expected_texts=['task: clustering | query: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='symmetric-sentence-similarity-ignores-title',
@@ -1824,6 +1878,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='sentence similarity', google_title='ignored'),
             expected_texts=['task: sentence similarity | query: hello'],
             expected_task_type=None,
+            expected_tokens=8,
         ),
         _GoogleTaskPrefixCase(
             id='asymmetric-document-empty-title',
@@ -1833,6 +1888,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_title=''),
             expected_texts=['title: none | text: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='raw-passthrough',
@@ -1842,6 +1898,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='raw'),
             expected_texts=['title: custom | text: hello'],
             expected_task_type=None,
+            expected_tokens=7,
         ),
         _GoogleTaskPrefixCase(
             id='task-type-ignored-on-embedding-2',
@@ -1851,6 +1908,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='classification', google_task_type='RETRIEVAL_QUERY'),
             expected_texts=['task: classification | query: hello'],
             expected_task_type=None,
+            expected_tokens=7,
             expected_warning='`google_task_type` is not supported by `gemini-embedding-2`',
         ),
         _GoogleTaskPrefixCase(
@@ -1861,6 +1919,7 @@ _GOOGLE_TASK_PREFIX_CASES: list[_GoogleTaskPrefixCase] = (
             settings=GoogleEmbeddingSettings(google_task='classification'),
             expected_texts=['hello'],
             expected_task_type='RETRIEVAL_QUERY',
+            expected_tokens=1,
             expected_warning='`google_task` is only supported by `gemini-embedding-2`',
         ),
     ]
@@ -1911,6 +1970,11 @@ async def test_google_task_prefix(case: _GoogleTaskPrefixCase, gemini_api_key: s
     assert len(result.embeddings) == len(case.inputs)
     # The prefix is applied internally; the user gets their original (non-prefixed) text back.
     assert result.inputs == case.inputs
+    # google-genai before 3.1 has no `usage_metadata` on the response, so the recorded count never reaches us.
+    if 'usage_metadata' in EmbedContentResponse.model_fields:
+        assert result.usage == RequestUsage(input_tokens=case.expected_tokens)
+    else:  # pragma: lax no cover
+        assert result.usage == RequestUsage(unmeasured_requests=1)
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')
@@ -1956,7 +2020,56 @@ def test_google_embedding_usage_presence(provider: str, token_count: int | None)
     usage = google_embeddings._map_usage(response, provider, 'unused', 'unused')  # pyright: ignore[reportPrivateUsage]
 
     assert usage.input_tokens == (token_count or 0)
-    assert usage.unmeasured_requests == int(provider == 'google' and token_count is None)
+    assert usage.unmeasured_requests == int(token_count is None)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')
+@pytest.mark.parametrize('provider_name', ['google', 'google-cloud'])
+@pytest.mark.parametrize(
+    'inputs',
+    [
+        pytest.param(['a'], id='one-text'),
+        pytest.param(
+            ['a', 'b'],
+            # google-genai sends them since https://github.com/googleapis/python-genai/releases/tag/v3.4.0
+            id='several-texts',
+            marks=pytest.mark.skipif(
+                google_imports_successful() and Version(google_genai_version) < Version('3.4'),
+                reason='google-genai before 3.4 refuses several texts for `gemini-embedding-2` on Google Cloud',
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize('token_count', [None, 0, 20])
+async def test_google_cloud_embedding_reported_usage(
+    allow_model_requests: None, provider_name: str, inputs: list[str], token_count: int | None
+):
+    """Usage is measured when Google Cloud's response carries a token count, under either provider name.
+
+    Mocked at the wire: no Google Cloud recording omits the count, and no recording reports zero.
+    """
+    usage_metadata: dict[str, object] = {'trafficType': 'ON_DEMAND'}
+    if token_count is not None:
+        usage_metadata['promptTokenCount'] = token_count
+    embedding = {'values': [1.0]}
+    embeddings = {'embedding': embedding} if len(inputs) == 1 else {'embeddings': [embedding, embedding]}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={**embeddings, 'usageMetadata': usage_metadata})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond), timeout=60) as http_client:
+        provider: GoogleProvider | GoogleCloudProvider = GoogleCloudProvider(api_key='key', http_client=http_client)
+        if provider_name == 'google':
+            provider = GoogleProvider(client=provider.client)
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=provider)
+        result = await Embedder(model).embed_query(inputs)
+
+    # For one text, google-genai copies a non-zero count into the embedding's statistics. Before 3.1 that copy is all
+    # it keeps, so a reported zero is lost there.
+    lost_by_sdk = token_count == 0 and 'usage_metadata' not in EmbedContentResponse.model_fields
+    assert result.usage == RequestUsage(
+        input_tokens=token_count or 0, unmeasured_requests=int(token_count is None or lost_by_sdk)
+    )
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google not installed')
@@ -2069,6 +2182,33 @@ class TestGoogle:
         assert exc_info.value.phase == 'connect'
         assert exc_info.value.message == 'connection refused'
         assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
+
+    async def test_caller_built_client_api_version(self):
+        """A client the caller built without a version embeds and counts tokens on `v1beta`, as the provider's own does.
+
+        Not recorded: the claim is about the request path. See `caller_client_api_version`.
+        """
+        paths: list[str] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            paths.append(request.url.path)
+            if request.url.path.endswith(':countTokens'):
+                return httpx2.Response(200, json={'totalTokens': 4})
+            return httpx2.Response(200, json={'embeddings': [{'values': [0.1]}]})
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+            # A local base URL keeps the cassette engine off the mock transport.
+            http_options = HttpOptions(base_url='http://localhost', httpx_async_client=http_client)
+            client = Client(api_key='test-key', http_options=http_options)
+            embedder = Embedder(GoogleEmbeddingModel('gemini-embedding-2', provider=GoogleProvider(client=client)))
+            await embedder.embed_documents(['Hello, world!'])
+            assert await embedder.count_tokens('Hello, world!') == 4
+
+        api_version = caller_client_api_version()
+        assert paths == [
+            f'/{api_version}/models/gemini-embedding-2:batchEmbedContents',
+            f'/{api_version}/models/gemini-embedding-2:countTokens',
+        ]
 
     async def test_count_tokens_error(self, gemini_api_key: str):
         model = GoogleEmbeddingModel('nonexistent-model', provider=GoogleProvider(api_key=gemini_api_key))
@@ -2190,7 +2330,7 @@ class TestGoogle:
     async def test_vertex_query(
         self, allow_model_requests: None, vertex_provider: GoogleProvider
     ):  # pragma: lax no cover
-        model = GoogleEmbeddingModel('gemini-embedding-001', provider=vertex_provider)
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=vertex_provider)
         embedder = Embedder(model)
         result = await embedder.embed_query('Hello, world!')
         assert result == snapshot(
@@ -2198,8 +2338,41 @@ class TestGoogle:
                 embeddings=IsList(IsList(IsFloat(), length=3072), length=1),
                 inputs=['Hello, world!'],
                 input_type='query',
-                usage=RequestUsage(input_tokens=4),
-                model_name='gemini-embedding-001',
+                usage=RequestUsage(input_tokens=11),
+                model_name='gemini-embedding-2',
+                timestamp=IsDatetime(),
+                provider_name='google-cloud',
+            )
+        )
+
+    @pytest.mark.skipif(
+        not os.getenv('CI', False), reason='Requires properly configured local google vertex config to pass'
+    )
+    # google-genai sends several texts on Google Cloud since https://github.com/googleapis/python-genai/releases/tag/v3.4.0
+    @pytest.mark.skipif(
+        google_imports_successful() and Version(google_genai_version) < Version('3.4'),
+        reason='google-genai before 3.4 refuses several texts for `gemini-embedding-2` on Google Cloud',
+    )
+    @pytest.mark.vcr()
+    async def test_vertex_documents(
+        self, allow_model_requests: None, vertex_provider: GoogleProvider
+    ):  # pragma: lax no cover
+        """Several documents on Google Cloud report their input tokens.
+
+        google-genai 3 sends them to `:batchEmbedContents`, which reports the tokens once for the request. Few
+        `dimensions` keep the recording short.
+        """
+        model = GoogleEmbeddingModel('gemini-embedding-2', provider=vertex_provider)
+        result = await Embedder(model).embed_documents(
+            ['Hello, world!', 'Goodbye, world!'], settings={'dimensions': 128}
+        )
+        assert result == snapshot(
+            EmbeddingResult(
+                embeddings=IsList(IsList(IsFloat(), length=128), length=2),
+                inputs=['Hello, world!', 'Goodbye, world!'],
+                input_type='document',
+                usage=RequestUsage(input_tokens=20),
+                model_name='gemini-embedding-2',
                 timestamp=IsDatetime(),
                 provider_name='google-cloud',
             )
@@ -2271,38 +2444,41 @@ class TestCloudflare:
         assert body['model'] == model_name
 
 
+def _load_stsb_bert_tiny_model():
+    from sentence_transformers import SentenceTransformer
+
+    # The pinned commit revision lets huggingface_hub serve every model file
+    # straight from a warm cache without revalidating it against the Hub.
+    # Construction still fires a few metadata requests (model card, repo tree,
+    # adapter probe); those tolerate Hub HTTP errors, and connection-level
+    # failures fall through to the skip below. CI warms the cache out-of-band
+    # (see ci.yml); a cold cache downloads the model here on first use.
+    try:
+        model = SentenceTransformer(STSB_BERT_TINY_MODEL, revision=STSB_BERT_TINY_REVISION)
+    except (OSError, RuntimeError, httpx.HTTPError) as e:
+        # Skip only when the Hub is unavailable (see `_hf_hub_unavailable`) so a
+        # HF outage never reds the whole suite; anything else (bad pin, auth
+        # problem, corrupt cache, dependency mismatch) fails loudly.
+        if not _hf_hub_unavailable(e):
+            raise
+        pytest.skip(f'sentence-transformers test model unavailable (HF Hub): {e}')
+    # If the model card didn't load, `model_id` is unset and the model reports
+    # its name as 'unknown'. Set it explicitly so the reported name is
+    # deterministic (a no-op when the card did load).
+    model.model_card_data.model_id = STSB_BERT_TINY_MODEL
+    model.model_card_data.generate_widget_examples = False  # Disable widget examples generation for testing
+    return model
+
+
+@pytest.fixture(scope='session')
+def stsb_bert_tiny_model():
+    return _load_stsb_bert_tiny_model()
+
+
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not sentence_transformers_installed, reason='SentenceTransformers not installed')
 @pytest.mark.usefixtures('sentence_transformers_imported')
 class TestSentenceTransformers:
-    def _load_stsb_bert_tiny_model(self):
-        from sentence_transformers import SentenceTransformer
-
-        # The pinned commit revision lets huggingface_hub serve every model file
-        # straight from a warm cache without revalidating it against the Hub.
-        # Construction still fires a few metadata requests (model card, repo tree,
-        # adapter probe); those tolerate Hub HTTP errors, and connection-level
-        # failures fall through to the skip below. CI warms the cache out-of-band
-        # (see ci.yml); a cold cache downloads the model here on first use.
-        try:
-            model = SentenceTransformer(STSB_BERT_TINY_MODEL, revision=STSB_BERT_TINY_REVISION)
-        except (OSError, RuntimeError, httpx.HTTPError) as e:
-            # Skip only when the Hub is unavailable (see `_hf_hub_unavailable`) so a
-            # HF outage never reds the whole suite; anything else (bad pin, auth
-            # problem, corrupt cache, dependency mismatch) fails loudly.
-            if not _hf_hub_unavailable(e):
-                raise
-            pytest.skip(f'sentence-transformers test model unavailable (HF Hub): {e}')
-        # If the model card didn't load, `model_id` is unset and the model reports
-        # its name as 'unknown'. Set it explicitly so the reported name is
-        # deterministic (a no-op when the card did load).
-        model.model_card_data.model_id = STSB_BERT_TINY_MODEL
-        model.model_card_data.generate_widget_examples = False  # Disable widget examples generation for testing
-        return model
-
-    @pytest.fixture(scope='session')
-    def stsb_bert_tiny_model(self):
-        return self._load_stsb_bert_tiny_model()
-
     def test_model_unavailable(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(
             'sentence_transformers.SentenceTransformer', MagicMock(side_effect=httpx.ConnectTimeout('offline'))
@@ -2311,8 +2487,21 @@ class TestSentenceTransformers:
         monkeypatch.setattr(pytest, 'skip', skip)
 
         with pytest.raises(RuntimeError, match='skipped'):
-            self._load_stsb_bert_tiny_model()
+            _load_stsb_bert_tiny_model()
         skip.assert_called_once_with('sentence-transformers test model unavailable (HF Hub): offline')
+
+    def test_model_load_failure_is_not_a_skip(self, monkeypatch: pytest.MonkeyPatch):
+        """The model load is local, so there is no provider request to record: patching `SentenceTransformer` is the only way to reach the re-raise branch."""
+        monkeypatch.setattr(
+            'sentence_transformers.SentenceTransformer', MagicMock(side_effect=OSError('Unable to load weights'))
+        )
+
+        skip = MagicMock(side_effect=AssertionError('a load failure must not skip'))
+        monkeypatch.setattr(pytest, 'skip', skip)
+
+        with pytest.raises(OSError, match='Unable to load weights'):
+            _load_stsb_bert_tiny_model()
+        skip.assert_not_called()
 
     @pytest.fixture
     def embedder(self, stsb_bert_tiny_model: Any) -> Embedder:
@@ -2472,6 +2661,7 @@ class TestSentenceTransformers:
     or not bedrock_imports_successful(),
     reason='some embedding package was not installed',
 )
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.usefixtures('voyageai_imported')
 def test_known_embedding_model_names():  # pragma: lax no cover
     from pydantic_ai.embeddings.voyageai import LatestVoyageAIEmbeddingModelNames
@@ -2909,6 +3099,61 @@ async def test_openai_embedding_non_json_response_body_raises_model_api_error():
 
     assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+async def _openai_embed_with_indexes(indexes: Sequence[float | None], inputs: list[str]) -> EmbeddingResult:
+    """Embed `inputs` against a response whose n-th item is `[n]` with `indexes[n]`, or no `index` for `None`.
+
+    A mock transport stands in for a cassette because no real provider returns such indexes on demand.
+    """
+    data = [
+        {'object': 'embedding', 'embedding': [float(position)], **({} if index is None else {'index': index})}
+        for position, index in enumerate(indexes)
+    ]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={'object': 'list', 'data': data, 'model': 'text-embedding-3-small'})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='http://localhost/v1',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenAIEmbeddingModel('text-embedding-3-small', provider=OpenAIProvider(openai_client=client))
+        return await model.embed(inputs, input_type='document')
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_openai_embeddings_are_matched_to_inputs_by_index():
+    """https://github.com/pydantic/pydantic-ai/issues/7284"""
+    result = await _openai_embed_with_indexes([2, 0, 1], ['first', 'second', 'third'])
+
+    assert result.embeddings == [[1.0], [2.0], [0.0]]
+    assert result['first'] == [1.0]
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'indexes',
+    [
+        pytest.param([None, None, None], id='all-missing'),
+        pytest.param([2, None, 0], id='one-missing'),
+        pytest.param([0, 0, 0], id='all-zero'),
+        pytest.param([2, 0, 0], id='duplicate'),
+        pytest.param([3, 1, 2], id='gap'),
+        pytest.param([2, False, True], id='booleans'),
+        pytest.param([2.0, 0.0, 1.0], id='floats'),
+        pytest.param([1, 0], id='too-few'),
+        pytest.param([3, 2, 1, 0], id='too-many'),
+        pytest.param([2, 0, 1, 1], id='too-many-with-duplicate'),
+    ],
+)
+async def test_openai_embeddings_keep_response_order_without_usable_indexes(indexes: list[float | None]):
+    """Without a complete set of indexes, the response order stands, without an error."""
+    result = await _openai_embed_with_indexes(indexes, ['first', 'second', 'third'])
+
+    assert result.embeddings == [[float(position)] for position in range(len(indexes))]
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='google not installed')

@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import ast
 import inspect
+import re
 import textwrap
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from inline_snapshot import snapshot
 
 import pydantic_ai.agent
+import pydantic_ai.run
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.agent.wrapper import WrapperAgent
@@ -81,6 +84,7 @@ _KW_ONLY_ALLOWLIST: frozenset[str] = frozenset(
         'pydantic_ai.models.fallback.FallbackModel',
         # The capability counterpart, variadic for the same reason: `ModelFallback(m1, m2)`.
         'pydantic_ai.capabilities.model_fallback.ModelFallback',
+        'pydantic_ai.capabilities.model_from_credentials.ModelFromCredentials',
         'pydantic_ai.models.function.DeltaToolCall',
         'pydantic_ai.models.instrumented.InstrumentedModel',
         'pydantic_ai.output.OutputContext',
@@ -147,6 +151,25 @@ def test_agent_module_all_exports_resolve_at_runtime():
     """
     unresolved = [name for name in pydantic_ai.agent.__all__ if not hasattr(pydantic_ai.agent, name)]
     assert unresolved == []
+
+
+def test_names_the_run_api_reference_documents_are_explicitly_exported():
+    """Every `pydantic_ai.run.X` that `docs/api/run.md` documents and `run.py` imports is re-exported as `X as X`.
+
+    A type checker treats a plain import in a `py.typed` package as private, so `from pydantic_ai.run import X`
+    fails type checking for a name the reference documents unless the module re-exports it explicitly (#19951).
+    """
+    docs = Path(__file__).parents[1] / 'docs' / 'api' / 'run.md'
+    documented = set(re.findall(r'^::: pydantic_ai\.run\.(\w+)$', docs.read_text(), re.MULTILINE))
+    tree = ast.parse(inspect.getsource(pydantic_ai.run))
+    imported = {
+        alias.asname or alias.name: alias.asname == alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert documented >= {'EnqueueContent', 'PendingMessage', 'PendingMessagePriority', 'PendingMessagePlacement'}
+    assert sorted(name for name in documented if imported.get(name) is False) == []
 
 
 _AGENT_IMPLEMENTATIONS: dict[str, type] = {
@@ -254,6 +277,7 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
             'capabilities',
             'usage_limits',
             'metadata',
+            'user_id',
             'run_id',
         }
     ),

@@ -135,7 +135,7 @@ ImageGeneration(native=False, local=ImageGenerator('{{ openai:image }}', instrum
 See [Instrumentation](../image-generation.md#instrumentation) for what those spans carry.
 
 !!! warning "Durable execution with Temporal"
-    Generated images have to cross Temporal's activity boundary, where the payload size limit leaves roughly 1.5MB for raw image bytes. A larger image fails with a `UserError` — naming the tool when it came from a local implementation (a `local=` [`ImageGenerator`][pydantic_ai.images.ImageGenerator], a `fallback_image_model`, the subagent fallback, or your own `local=` callable or toolset), or naming the model when the native tool put it on the response. See [Large Payloads](../durable_execution/temporal.md#large-payloads) for the options.
+    Generated images have to cross Temporal's activity boundary, where the payload size limit leaves roughly 1.5MB for raw image bytes. A larger image fails with a `UserError` — naming the tool when it came from a local implementation (a `local=` [`ImageGenerator`][pydantic_ai.images.ImageGenerator], a `fallback_image_model`, the subagent fallback, or your own `local=` callable or toolset), or naming the model when the native tool put it on the response. See [Large Payloads](../harness/temporal.md#large-payloads) for the options.
 
 ## Getting the Generated Image
 
@@ -221,7 +221,7 @@ alternatives: stating more than one raises [`UserError`][pydantic_ai.exceptions.
     [`TemporalRunContext`][pydantic_ai.durable_exec.temporal.TemporalRunContext]. `ctx.deps` crosses that boundary;
     fields such as `ctx.messages` do not. The activity's `ctx.usage` is a copy, so the subagent's usage stays in the
     activity: it is missing from the run's usage, and the run's later limit checks do not count it. See
-    [Agent Run Context and Dependencies](../durable_execution/temporal.md#agent-run-context-and-dependencies).
+    [Agent Run Context and Dependencies](../harness/temporal.md#agent-run-context-and-dependencies).
 
 The subagent speaks the native tool's geometry vocabulary. Direct-only values such as `dimensions`, arbitrary GPT
 Image 2 sizes, and additional aspect ratios are ignored with a warning. Use `native=False` with a direct generator —

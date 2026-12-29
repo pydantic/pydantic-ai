@@ -7,10 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+
 
 @pytest.mark.parametrize(
     'mode',
-    ['unchanged', 'success', 'custom', 'new_imports', 'stock', 'syntax', 'import', 'build', 'harness', 'transcript'],
+    ['unchanged', 'failures_and_new_imports', 'custom', 'stock'],
 )
 @pytest.mark.subprocess(
     reason='reloads the shell in a fresh interpreter so the test process keeps its own module identities'
@@ -20,23 +22,23 @@ def test_reload_running_shell(tmp_path: Path, mode: str) -> None:
     run_script(tmp_path, 'reload_script.py', mode)
 
 
-def run_script(tmp_path: Path, script: str, mode: str) -> None:
+def run_script(tmp_path: Path, script: str, *modes: str) -> None:
     package = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'pydantic_ai_pax'
     shutil.copytree(package, tmp_path / 'pydantic_ai_pax', ignore=shutil.ignore_patterns('__pycache__'))
     result = subprocess.run(
-        [sys.executable, str(Path(__file__).with_name(script)), str(tmp_path), mode],
+        [sys.executable, str(Path(__file__).with_name(script)), str(tmp_path), *modes],
         cwd=tmp_path,
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=READINESS_WAIT_TIMEOUT,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize(
-    'mode',
-    [
+@pytest.mark.subprocess(reason='checks how a fresh interpreter re-imports a changed module graph')
+def test_reload_changed_import_graph(tmp_path: Path) -> None:
+    modes = (
         'relative',
         'annotated',
         'augmented',
@@ -77,8 +79,5 @@ def run_script(tmp_path: Path, script: str, mode: str) -> None:
         'build_error',
         'cycle',
         'syntax',
-    ],
-)
-@pytest.mark.subprocess(reason='checks how a fresh interpreter re-imports a changed module graph')
-def test_reload_changed_import_graph(tmp_path: Path, mode: str) -> None:
-    run_script(tmp_path, 'reload_import_script.py', mode)
+    )
+    run_script(tmp_path, 'reload_import_script.py', *modes)

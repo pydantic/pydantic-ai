@@ -4,8 +4,8 @@
 runs as it would inside a handler. `reenter_running_task` fails that run and re-claims the task,
 as Absurd does on a retry: the new context is hydrated from the checkpoints in Postgres, so a
 replay is Absurd's own. `wake_sleeping_task` moves Absurd's clock past a sleeping task's wake time
-and claims it, as a worker does once the time has come. `checkpoints` reads the checkpoint table
-back.
+and claims it, as a worker does once the time has come. `absurd_clock` sets Absurd's clock for a block.
+`checkpoints` reads the checkpoint table back.
 """
 
 from __future__ import annotations
@@ -97,6 +97,17 @@ async def reenter_running_task(absurd: AsyncAbsurd, task_id: str) -> AsyncGenera
 
 
 @asynccontextmanager
+async def absurd_clock(absurd: AsyncAbsurd, now: datetime) -> AsyncGenerator[None]:
+    """Set Absurd's clock to `now` for the block."""
+    conn = _conn(absurd)
+    await conn.execute("SELECT set_config('absurd.fake_now', %s, false)", (now.isoformat(),))
+    try:
+        yield
+    finally:
+        await conn.execute("SELECT set_config('absurd.fake_now', '', false)")
+
+
+@asynccontextmanager
 async def wake_sleeping_task(absurd: AsyncAbsurd, task_id: str, now: datetime) -> AsyncGenerator[AsyncTaskContext]:
     """Set Absurd's clock to `now`, past the sleeping task's wake time, and enter the run it claims."""
     conn = _conn(absurd)
@@ -119,3 +130,9 @@ async def checkpoints(absurd: AsyncAbsurd, task_id: str) -> dict[str, JsonValue]
         (task_id,),
     )
     return {name: state for name, state in await cursor.fetchall()}
+
+
+def tool_result(stored: JsonValue) -> JsonValue:
+    """The result in a stored tool checkpoint, which also holds the call's arguments."""
+    assert isinstance(stored, dict) and stored.keys() == {'__pydantic_ai_harness_tool_args__', 'checkpoint'}, stored
+    return stored['checkpoint']

@@ -118,8 +118,10 @@ def possible_caches(steps: list[Step], context: dict[str, str] | None = None) ->
     Without `context`, every expression stays as written.
     """
     for step in steps:
-        if step.action.startswith('./'):
-            action = CompositeAction.model_validate(load(GITHUB.parent / step.action / 'action.yml'))
+        if step.action.startswith(('./', '$/')):
+            action = CompositeAction.model_validate(
+                load(GITHUB.parent / step.action.removeprefix('$/') / 'action.yml')
+            )
             called = None if context is None else called_context(action.inputs, step.options, context)
             yield from possible_caches(action.runs.steps, called)
         elif step.action and step.action not in CACHE_INPUTS:

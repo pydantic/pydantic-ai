@@ -1,5 +1,0 @@
-{
-  "against": "v2.78.0",
-  "reason": "Pax 0.x: adds the built-in `terminal_status` plugin (#15297, enabled by default), which writes OSC 7501 status reports to a terminal console; terminals that do not implement OSC 7501 ignore them, and `/plugins disable terminal_status` opts out. Since v2.78.0 this declaration list also gained the built-in `detect_loops` (#15043, enabled by default) and `planning` (#15037, off by default, binding harness `Planning` only after `/plugins enable planning`) plugins. Saved declarations are preserved, and every other declaration is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15297"
-}

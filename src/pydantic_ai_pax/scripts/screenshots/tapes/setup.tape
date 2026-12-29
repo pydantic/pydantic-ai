@@ -22,12 +22,19 @@ Type '/login openai@work' Enter
 Wait+Screen /API key for/
 Type 'sk-demo-not-a-real-key' Enter
 Wait+Screen /openai@work connected/
+# With a key saved, /login offers it first; "Enter a different API key" is the last row.
 Type '/login openai@personal' Enter
-Sleep 2s
+Wait+Screen /Enter a different API key/
+Down
+Enter
+Wait+Screen /API key for openai@personal/
 Type 'sk-demo-not-a-real-key' Enter
 Wait+Screen /openai@personal connected/
 Type '/login anthropic@work' Enter
-Sleep 2s
+Wait+Screen /Enter a different API key/
+Down 2
+Enter
+Wait+Screen /API key for anthropic@work/
 Type 'sk-ant-demo-not-a-real-key' Enter
 Wait+Screen /anthropic@work connected/
 Type '/keys' Enter

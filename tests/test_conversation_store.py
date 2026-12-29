@@ -11,7 +11,7 @@ import asyncio
 import copy
 import dataclasses
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock
 
 import pytest
@@ -196,7 +196,7 @@ async def test_a_fork_shares_the_history_it_keeps() -> None:
     stored_entries = _entry_count(store)
 
     whole = await store.fork(original.conversation_id, new_conversation_id='whole')
-    first_only = await store.fork(original.conversation_id, at=1, scope='user-2')
+    first_only = await store.fork(original.conversation_id, at=1, scope='user-2', source_scope='user-1')
 
     assert whole.messages == original.messages
     assert whole.usage == original.usage
@@ -2454,6 +2454,48 @@ async def test_a_conversation_can_branch_back_to_a_branch_it_left() -> None:
     assert (record.head_id, record.branches) == (original[-1].id, [edited_tip])
 
 
+@pytest.mark.parametrize('leave', ['branch', 'save a rewritten history'])
+@pytest.mark.parametrize('operation', ['branch', 'fork'])
+async def test_returning_to_a_paused_turn_waits_on_its_tool_calls_again(
+    leave: Literal['branch', 'save a rewritten history'], operation: Literal['branch', 'fork']
+) -> None:
+    store = InMemoryConversationStore()
+    agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        return 'deleted'
+
+    paused = await agent.run('delete x')
+    *_, paused_tip = await store.save(paused)
+    loaded = await store.load(paused.conversation_id)
+    assert loaded is not None and loaded.deferred_tool_requests is not None
+    if leave == 'branch':
+        away = await store.branch(loaded.conversation_id, at=1, expected_revision=loaded.revision)
+        await store.save(await Agent(TestModel()).run('another question', conversation=away))
+    else:
+        rewritten: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('an edited first prompt')])]
+        await store.save(
+            Conversation(messages=rewritten, conversation_id=loaded.conversation_id, revision=loaded.revision)
+        )
+    record = await store.read_record(loaded.conversation_id)
+    assert record is not None and record.branches == [paused_tip.id]
+
+    if operation == 'branch':
+        back = await store.branch(loaded.conversation_id, from_entry=paused_tip.id, expected_revision=record.revision)
+    else:
+        back = await store.fork(loaded.conversation_id, from_entry=paused_tip.id)
+
+    assert back.messages == loaded.messages
+    assert back.deferred_tool_requests is not None
+    assert back.deferred_tool_requests == loaded.deferred_tool_requests
+    [call] = back.deferred_tool_requests.approvals
+    resumed = await agent.run(
+        conversation=back, deferred_tool_results=DeferredToolResults(approvals={call.tool_call_id: True})
+    )
+    assert resumed.output == snapshot('{"delete_file":"deleted"}')
+
+
 async def test_branching_needs_exactly_one_known_point() -> None:
     store = InMemoryConversationStore()
     stored = await _stored_conversation(store, turns=1)
@@ -2477,6 +2519,96 @@ async def test_a_fork_can_start_from_a_branch_the_conversation_left() -> None:
 
     assert fork.messages == stored.messages[:2]
     assert fork.usage == RunUsage()
+
+
+Operation = Literal['branch', 'fork']
+DeleteTiming = Literal['before the read', 'after the read']
+
+delete_race_cases = pytest.mark.parametrize(
+    'operation, delete, named_suffix',
+    [
+        ('branch', 'before the read', ''),
+        ('branch', 'after the read', ''),
+        ('fork', 'before the read', ''),
+        # The fork read its history before the delete, so writing the new conversation conflicts.
+        ('fork', 'after the read', '-fork'),
+    ],
+)
+"""Each way a delete can race a return to a left branch. The conflict names the conversation id plus `named_suffix`."""
+
+
+async def _save_left_branch(store: ConversationStore) -> tuple[Conversation, str]:
+    """A saved conversation that has left a branch, and that branch's tip."""
+    original = Conversation(
+        messages=[ModelRequest(parts=[UserPromptPart('first')]), ModelRequest(parts=[UserPromptPart('old branch')])]
+    )
+    tip = (await store.save(original))[-1].id
+    current = await store.branch(original.conversation_id, at=1, expected_revision=original.revision)
+    current.messages.append(ModelRequest(parts=[UserPromptPart('current branch')]))
+    await store.save(current)
+    return current, tip
+
+
+async def _return_to_left_branch(
+    store: ConversationStore, operation: Operation, current: Conversation, tip: str, *, fork_id: str | None = None
+) -> Conversation:
+    if operation == 'branch':
+        return await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+    return await store.fork(current.conversation_id, from_entry=tip, new_conversation_id=fork_id)
+
+
+def _delete_around_tip_read(
+    monkeypatch: pytest.MonkeyPatch, store: ConversationStore, conversation_id: str, tip: str, delete: DeleteTiming
+) -> None:
+    """Delete the conversation just before or just after the history ending in `tip` is read."""
+    read_history = store.read_history
+
+    async def read_around_delete(head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
+        if head_id == tip and delete == 'before the read':
+            await store.delete(conversation_id)
+        history = await read_history(head_id, limit=limit)
+        if head_id == tip and delete == 'after the read':
+            await store.delete(conversation_id)
+        return history
+
+    monkeypatch.setattr(store, 'read_history', read_around_delete)
+
+
+def _read_a_missing_entry_for_tip(monkeypatch: pytest.MonkeyPatch, store: ConversationStore, tip: str) -> None:
+    """Make reading the history ending in `tip` miss an entry, while the conversation stays unchanged."""
+    read_history = store.read_history
+
+    async def read_a_missing_entry(head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
+        return await read_history('missing-entry' if head_id == tip else head_id, limit=limit)
+
+    monkeypatch.setattr(store, 'read_history', read_a_missing_entry)
+
+
+@delete_race_cases
+async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
+    operation: Operation, delete: DeleteTiming, named_suffix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = InMemoryConversationStore()
+    current, tip = await _save_left_branch(store)
+    _delete_around_tip_read(monkeypatch, store, current.conversation_id, tip, delete)
+
+    returned = _return_to_left_branch(store, operation, current, tip, fork_id=f'{current.conversation_id}-fork')
+
+    with pytest.raises(ConversationConflict) as raised:
+        await returned
+    assert raised.value.conversation_id == current.conversation_id + named_suffix
+
+
+@pytest.mark.parametrize('operation', ['branch', 'fork'])
+async def test_an_entry_missing_from_a_left_branch_of_an_unchanged_conversation_is_a_storage_error(
+    operation: Operation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = InMemoryConversationStore()
+    current, tip = await _save_left_branch(store)
+    _read_a_missing_entry_for_tip(monkeypatch, store, tip)
+
+    with pytest.raises(LookupError, match='missing-entry'):
+        await _return_to_left_branch(store, operation, current, tip)
 
 
 async def test_a_save_that_rewrites_the_history_records_the_branch_it_left() -> None:
@@ -2510,6 +2642,13 @@ async def test_a_scope_keeps_a_conversation_to_its_owner() -> None:
         await store.branch(conversation_id, at=0, expected_revision=conversation.revision, scope='bob')
     with pytest.raises(UserError, match='is not in the store'):
         await store.fork(conversation_id, source_scope='bob')
+    with pytest.raises(UserError, match='is not in the store'):
+        # A fork into an owner's scope only copies that owner's conversations, unless `source_scope=` says otherwise.
+        await store.fork(conversation_id, scope='bob')
+    assert (await store.fork(conversation_id, scope='alice')).messages == conversation.messages
+    copied = await store.fork(conversation_id, scope='bob', source_scope='alice')
+    assert (await store.load(copied.conversation_id, scope='bob')) is not None
+    assert (await store.fork(conversation_id, scope='bob', source_scope=None)).messages == conversation.messages
     with pytest.raises(ConversationConflict):
         await store.save(conversation, scope='bob')
     await store.delete(conversation_id, scope='bob')

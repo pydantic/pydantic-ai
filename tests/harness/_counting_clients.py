@@ -172,6 +172,24 @@ class KeenableClient:
         return {'url': url, 'title': 'A', 'content': 'body'}
 
 
+class FirecrawlClient:
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int,
+        full_page: bool,
+        include_domains: Sequence[str],
+        exclude_domains: Sequence[str],
+    ) -> list[dict[str, object]]:
+        REQUESTS['firecrawl.search'] += 1
+        return [{'url': 'https://a.dev', 'title': 'A', 'description': 'excerpt'}]
+
+    async def scrape(self, url: str) -> dict[str, object]:
+        REQUESTS['firecrawl.scrape'] += 1
+        return {'markdown': 'body', 'metadata': {'url': url, 'title': 'A'}}
+
+
 AWS_CLI_COUNT_VARIABLE = 'HARNESS_AWS_CLI_COUNT'
 """The environment variable naming the file the `aws` stand-in appends a line to per run, when it is set."""
 

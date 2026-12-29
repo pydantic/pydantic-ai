@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "The deprecated `BubblewrappedWorkspace(network=)` alias defaults to `None`, so passing it at its old default still warns (#12986).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16799"
+}

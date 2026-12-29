@@ -75,12 +75,14 @@ with try_import() as imports_successful:
         OpenRouterModel,
         OpenRouterModelSettings,
         _map_openrouter_provider_details,  # pyright: ignore[reportPrivateUsage]
+        _map_openrouter_usage,  # pyright: ignore[reportPrivateUsage]
         _openrouter_settings_to_openai_settings,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletion,  # pyright: ignore[reportPrivateUsage]
         _OpenRouterChatCompletionChunk,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.native_tools import OpenRouterWebSearchToolSettings
+    from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 pytestmark = [
@@ -176,6 +178,8 @@ async def test_openrouter_stream_with_native_options(allow_model_requests: None,
         # final usage chunk (which has native_finish_reason: null, see cassette for details)
         assert stream.provider_details['finish_reason'] == 'completed'
         assert stream.finish_reason == snapshot('stop')
+        # OpenRouter's reported `cost` takes precedence over the `genai-prices` estimate.
+        assert stream.usage.cost == snapshot(Decimal('0.00333825'))
 
 
 async def test_openrouter_stream_with_reasoning(allow_model_requests: None, openrouter_api_key: str) -> None:
@@ -433,7 +437,7 @@ async def test_openrouter_video_url_force_download() -> None:
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:video/mp4;base64,AAAA',
             'data_type': 'mp4',
@@ -468,11 +472,11 @@ async def test_openrouter_video_url_force_download() -> None:
 
 
 async def test_openrouter_video_url_no_force_download() -> None:
-    """Test that `force_download=False` does not call `download_item` for `VideoUrl`."""
+    """Test that `force_download=False` does not call `_download_item` for `VideoUrl`."""
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -631,6 +635,73 @@ async def test_openrouter_context_window_exceeded_via_metadata_raw(
     cause = error.__cause__
     assert isinstance(cause, APIError)
     assert error.body == cause.body
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+@pytest.mark.parametrize(
+    ('provider_name', 'raw', 'expected_tool_choices'),
+    [
+        pytest.param(
+            'openrouter',
+            'only "auto" is supported for `tool_choice`',
+            ['required', 'auto'],
+            id='plain_text',
+        ),
+        pytest.param(
+            'openrouter',
+            '{"error": {"message": "Invalid value", "param": "tool_choice"}}',
+            ['required', 'auto'],
+            id='param_in_json',
+        ),
+        pytest.param('openrouter', 'Invalid `temperature`', ['required'], id='unrelated_text'),
+        pytest.param(
+            'openrouter',
+            '{"error": {"message": "Invalid value", "param": "temperature"}}',
+            ['required'],
+            id='unrelated_json',
+        ),
+        pytest.param('openrouter', '{"param": "tool_choice"}', ['required'], id='json_without_error'),
+        pytest.param('openai', 'only "auto" is supported for `tool_choice`', ['required'], id='not_openrouter'),
+    ],
+)
+async def test_openrouter_tool_choice_rejection_via_metadata_raw(
+    allow_model_requests: None,
+    provider_name: Literal['openrouter', 'openai'],
+    raw: str,
+    expected_tool_choices: list[str],
+) -> None:
+    """Only OpenRouter's wrapped `tool_choice` rejection is resent unforced; other 400s raise as they are.
+
+    A mock transport stands in for a cassette: these upstream error shapes can't be provoked on demand.
+    """
+
+    class Answer(BaseModel):
+        answer: str
+
+    tool_choices: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        tool_choices.append(json.loads(request.content)['tool_choice'])
+        error = {'message': 'Provider returned error', 'code': 400, 'metadata': {'raw': raw}}
+        return httpx2.Response(400, json={'error': error})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        provider = (
+            OpenRouterProvider(openai_client=client)
+            if provider_name == 'openrouter'
+            else OpenAIProvider(openai_client=client)
+        )
+        agent = Agent(OpenAIChatModel('openai/gpt-oss-120b', provider=provider), output_type=Answer)
+        with pytest.raises(ModelRequestRejectedError) as exc_info:
+            await agent.run('test')
+
+    assert isinstance(exc_info.value, ModelHTTPError)
+    assert exc_info.value.status_code == 400
+    assert tool_choices == expected_tool_choices
 
 
 async def test_openrouter_usage(allow_model_requests: None, openrouter_api_key: str) -> None:
@@ -1027,6 +1098,50 @@ async def test_openrouter_streamed_reasoning_without_details_is_preserved(allow_
     ]
 
 
+@pytest.mark.parametrize(
+    ('usage_cost', 'expected'),
+    [
+        pytest.param({'cost': 0}, {'cost': 0.0}, id='reported-zero'),
+        pytest.param({}, {}, id='not-reported'),
+    ],
+)
+async def test_openrouter_streamed_cost_in_provider_details(
+    allow_model_requests: None, usage_cost: dict[str, float], expected: dict[str, float]
+) -> None:
+    """A streamed usage chunk's reported cost of 0 is kept in `provider_details`, and a missing one stays missing.
+
+    Mock-based rather than VCR — no recorded OpenRouter stream completes with a cost of 0.
+    """
+
+    def chunk(choices: list[dict[str, Any]], usage: dict[str, float] | None = None) -> ChatCompletionChunk:
+        return _OpenRouterChatCompletionChunk.model_validate(
+            {
+                'id': 'gen-123',
+                'choices': choices,
+                'created': 1704067200,
+                'model': 'openai/gpt-5.6-luna',
+                'object': 'chat.completion.chunk',
+                'provider': 'OpenAI',
+                'usage': usage,
+            }
+        )
+
+    mock_client = MockOpenAI.create_mock_stream(
+        [
+            chunk([{'index': 0, 'delta': {'role': 'assistant', 'content': 'Hi'}, 'finish_reason': 'stop'}]),
+            chunk([], {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2, **usage_cost}),
+        ]
+    )
+    model = OpenRouterModel('openai/gpt-5.6-luna', provider=OpenRouterProvider(openai_client=mock_client))
+
+    async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+        async for _ in stream:
+            pass
+
+    provider_details = stream.get().provider_details or {}
+    assert {key: value for key, value in provider_details.items() if key == 'cost'} == expected
+
+
 @pytest.mark.vcr(ignore_hosts=['openrouter.example'])
 async def test_openrouter_earlier_tool_call_turn_renders_the_same_after_later_reasoning(
     allow_model_requests: None,
@@ -1227,6 +1342,14 @@ async def test_openrouter_google_nested_schema(allow_model_requests: None, openr
 
     responses = [m for m in result.all_messages() if isinstance(m, ModelResponse)]
     assert [(r.provider_details or {}).get('is_byok') for r in responses] == [True, True]
+    # With BYOK, OpenRouter's `cost` is only its own fee (waived here), and the upstream provider bills the inference
+    # to the user's key: `usage.cost` counts both.
+    assert [(r.provider_details or {}).get('cost') for r in responses] == [0.0, 0.0]
+    assert [(r.provider_details or {}).get('upstream_inference_cost') for r in responses] == snapshot(
+        [0.0003253, 0.0002265]
+    )
+    # The fee is zero here, so the run's cost is the upstream costs' sum, which only the BYOK branch counts.
+    assert result.usage.cost == Decimal('0.0003253') + Decimal('0.0002265')
     assert result.usage == snapshot(
         RunUsage(
             details={'reasoning_tokens': 0, 'image_tokens': 0},
@@ -1814,8 +1937,8 @@ async def test_openrouter_mid_conversation_system_prompt_rendering(
     """Each route family renders the same history its own way.
 
     A unit test because the claim is the exact message order sent, which a recorded test only checks when re-recorded.
-    OpenAI routes keep the system message where it was authored. Anthropic routes keep it native only right before
-    generation, so it moves past the user message after it. Other routes get the `<system>`-wrapped fallback.
+    OpenAI routes keep the system message where it was authored. On Anthropic routes it goes right before generation,
+    as on Anthropic's API, so it moves past the user message after it. Other routes get the `<system>`-wrapped fallback.
     """
     client = MockOpenAI.create_mock(_openrouter_completion('Done.'))
     model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=client))
@@ -1831,9 +1954,9 @@ async def test_openrouter_native_mid_conversation_system_prompt(
 ) -> None:
     """A mid-conversation system prompt goes out as a `system` message, and the model acts on it.
 
-    The withdrawal is one both models ignore when the same text arrives as a user message, measured through OpenRouter
-    (0 of 4 on each). On the Anthropic route the message moves past the user prompt that follows it, the only place
-    OpenRouter keeps it native there.
+    The withdrawal is one both models ignore when the same text arrives as a user message (0 of 4 on each, measured
+    through OpenRouter). On the Anthropic route the message moves past the user prompt that follows it, as on
+    Anthropic's own API.
     """
     provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
     model = OpenRouterModel(model_name, provider=provider)
@@ -1901,6 +2024,7 @@ async def test_openrouter_anthropic_system_message_moves_past_tool_results(allow
             ('system', 'Answer in French.'),
             ('assistant', 'Trouvé.'),
             ('user', 'Thanks.'),
+            ('system', 'The following tool(s) are no longer available: `lookup`'),
         ]
     )
 
@@ -2468,6 +2592,25 @@ data: {"error":{"code":"invalid_parameter_error","param":null,"message":"The too
     )
 
 
+async def test_openrouter_resends_unforced_after_upstream_tool_choice_rejection(
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
+) -> None:
+    """Meta only accepts `tool_choice='auto'` for Muse, and OpenRouter wraps its 400 in `metadata.raw`."""
+
+    class Answer(BaseModel):
+        answer: str
+
+    provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
+    agent = Agent(OpenRouterModel('meta/muse-ember-1.1', provider=provider), output_type=Answer)
+
+    # Pinned to Meta: another host, Google Vertex, accepts a forced choice.
+    settings = OpenRouterModelSettings(openrouter_provider={'only': ['meta']})
+    result = await agent.run('What is 2+2?', model_settings=settings)
+
+    assert result.output == snapshot(Answer(answer='4'))
+    assert [body['tool_choice'] for body in request_capture.bodies()] == ['required', 'auto']
+
+
 @pytest.mark.parametrize(
     ('settings', 'expected_tool_choice'),
     [
@@ -2750,6 +2893,10 @@ async def test_openrouter_web_search_tool_usage(
     assert raw_response['usage']['server_tool_use_details'] == {'web_search_requests': 1}
     assert response.provider_details['server_tool_use'] == {'web_search_requests': 1}
     assert 'annotations' not in response.provider_details
+    # OpenRouter's reported `cost` (which includes the web search fee) takes precedence over the `genai-prices`
+    # estimate, which only prices the tokens.
+    assert raw_response['usage']['cost'] == snapshot(0.0133176)
+    assert result.usage.cost == snapshot(Decimal('0.0133176'))
 
 
 _OPENROUTER_WEB_SEARCH_FULL_PARAMS_CASSETTE = (
@@ -3204,7 +3351,7 @@ async def test_openrouter_null_choices_streaming_raises_model_api_error(allow_mo
     """Streaming parity: the same no-completion body is a mapped `ModelAPIError` on the stream too.
 
     `_OpenRouterChatCompletionChunk.choices` is required and non-null, so this chunk is rejected in
-    `OpenRouterStreamedResponse._validate_response` before `OpenAIStreamedResponse` reaches its tolerant
+    `OpenRouterStreamedResponse.validate_chunks` before `OpenAIStreamedResponse` reaches its tolerant
     `if not chunk.choices` guard. It already failed there; what this pins is that it now fails as
     `ModelAPIError` rather than as the raw `ValidationError` this PR removes from the non-streamed path.
 
@@ -3632,3 +3779,66 @@ async def test_eager_input_streaming_sent_to_openrouter(
     assert ('eager_input_streaming' in tool_param) is expected_eager_key
     if expected_eager_key:
         assert tool_param['eager_input_streaming'] is True
+
+
+@pytest.mark.parametrize(
+    'model_name,expected_eager_key',
+    [('~anthropic/claude-haiku-latest', True), ('~openai/gpt-sol-latest', False)],
+    ids=['anthropic-alias', 'non-anthropic-alias'],
+)
+async def test_eager_input_streaming_sent_for_latest_alias(
+    allow_model_requests: None, model_name: str, expected_eager_key: bool
+) -> None:
+    """A `~provider/...` latest alias gets `eager_input_streaming` as its provider's pinned ids do.
+
+    A mock: the request is what's checked, and OpenRouter answers an alias as it does the model it routes to.
+    """
+    mock_client = MockOpenAI.create_mock(_openrouter_completion('ok'))
+    model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=mock_client))
+    my_tool = ToolDefinition(name='get_weather', description='Get weather for a city')
+
+    await model_request(
+        model,
+        [ModelRequest(parts=[UserPromptPart(content='hello')])],
+        model_settings=AnthropicModelSettings(anthropic_eager_input_streaming=True),
+        model_request_parameters=ModelRequestParameters(function_tools=[my_tool], allow_text_output=True),
+    )
+
+    tool_param = get_mock_chat_completion_kwargs(mock_client)[0]['tools'][0]
+    assert ('eager_input_streaming' in tool_param) is expected_eager_key
+
+
+@pytest.mark.parametrize(
+    ('usage', 'cost'),
+    [
+        pytest.param(
+            {'cost': 0.001, 'is_byok': True, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.003'),
+            id='byok-fee-plus-upstream',
+        ),
+        pytest.param(
+            {'cost': 0.001, 'is_byok': False, 'cost_details': {'upstream_inference_cost': 0.002}},
+            Decimal('0.001'),
+            id='not-byok-cost-only',
+        ),
+        pytest.param({'cost': 0.001, 'is_byok': True}, Decimal('0.001'), id='byok-without-upstream'),
+    ],
+)
+def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: Decimal):
+    """`usage.cost` is OpenRouter's `cost`, plus the upstream inference cost when the key is BYOK.
+
+    A unit test rather than VCR: a recorded BYOK response has a waived (zero) fee, so it can't show the fee being added.
+    """
+    response = _OpenRouterChatCompletion.model_validate(
+        {
+            'id': 'gen-1',
+            'provider': 'OpenAI',
+            'object': 'chat.completion',
+            'created': 0,
+            'model': 'openai/gpt-4.1',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2, **usage},
+        }
+    )
+    request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
+    assert request_usage.cost == cost

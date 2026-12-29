@@ -7,19 +7,25 @@ Pure translation, with no server or plugin in it. Wire payloads are kw-only data
 import difflib
 import hashlib
 import json
-from collections.abc import Sequence
+import re
+import weakref
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal, assert_never
+from typing import Annotated, Literal, assert_never
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import Field, JsonValue, TypeAdapter
 from typing_extensions import TypeIs
 
 from pydantic_ai import (
     AgentStreamEvent,
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionStartEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
 )
 from pydantic_ai.messages import (
@@ -28,6 +34,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -49,17 +57,30 @@ from pydantic_ai_harness.file_system import (
 )
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
-from pydantic_ai_harness.sub_agents import DelegationOutcome
+from pydantic_ai_harness.shell._jobs import metadata_exit_code
+from pydantic_ai_harness.sub_agents import DelegationOutcome, ParentMessagePart, TaskOutputPart
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
 from pydantic_ai_pax.runtime.forks import failure_line
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
-from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
-from pydantic_ai_pax.runtime.session import STEERING
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.runtime.session import FORMER_STEERING, STEERING
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
+from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
+from pydantic_ai_pax.ui.rendering.compaction import (
+    compaction_end_label,
+    compaction_part_label,
+    compaction_start_label,
+    compaction_summary,
+    is_effective_compaction,
+)
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
+from pydantic_ai_pax.ui.rendering.task_reports import task_report_body, task_report_label, task_report_outcome
+from pydantic_ai_pax.ui.rendering.tool_output import FileChangeTracker, escape_unprintable
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
 MONTY_TOOL = 'run_code'
@@ -68,7 +89,16 @@ MONTY_TOOL = 'run_code'
 RESULT_CHARS = 20_000
 """The most of a tool result the browser receives; the model's copy is unchanged."""
 
-ItemKind = Literal['user', 'assistant', 'thinking', 'tool']
+_STRING_RUN = re.compile(
+    r'(?:[^"\\]++|\\["\\/bfnrt]'
+    r'|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
+    r'|\\u(?![dD][89a-fA-F])[0-9a-fA-F]{4})*+'
+)
+"""The part of a JSON string's body that is complete: its characters, and its whole escapes and surrogate pairs."""
+_UNFINISHED_ESCAPE = re.compile(r'\\(?:u(?:[0-9a-fA-F]{0,3}|[dD][89abAB][0-9a-fA-F]{2}(?:\\(?:u[0-9a-fA-F]{0,3})?)?))?')
+"""The start of an escape that the next fragment of streamed JSON may complete."""
+
+ItemKind = Literal['user', 'assistant', 'thinking', 'tool', 'compaction', 'task_report']
 ToolState = Literal['running', 'done', 'error', 'interrupted']
 
 
@@ -88,6 +118,10 @@ class SubCall:
     id: str
     name: str
     args: str
+    shown_name: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`name` as a card shows it until the call has a result; sent only when it differs."""
+    shown_args: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`args` as a card shows it until the call has a result; sent only when it differs."""
     state: ToolState = 'running'
     text: str = ''
     """What the tool returned to the script."""
@@ -107,6 +141,10 @@ class Item:
     """The tool's name."""
     args: str = ''
     """The tool's arguments as JSON."""
+    shown_name: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`name` as a card shows it until the call has a result; sent only when it differs."""
+    shown_args: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """`args` as a card shows it until the call has a result; sent only when it differs."""
     state: ToolState = 'done'
     output: str = ''
     """What a shell command printed while it ran."""
@@ -145,9 +183,10 @@ class ApprovalInfo:
     """A tool call `/permissions` holds until the user approves it, which the browser shows as an approval card."""
 
     tool: str
-    action: PermissionAction
+    action: PermissionAction | Literal['tool'] | str
+    """Known actions are `'command'`, `'write'`, and `'tool'`; open on the wire so older clients degrade cleanly."""
     subject: str
-    """The command, or the path the call writes."""
+    """The command, the path the call writes, or the tool call and its arguments."""
     reason: str
     """Why the session's permission mode asks."""
     diff: Diff | None = None
@@ -163,7 +202,9 @@ class Questions:
     asker: str | None = None
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
-    """Set when the question asks to approve a held tool call; its one question's labels approve or deny it."""
+    """Details of a call `/permissions` holds, for its card; its one question's labels approve or deny it."""
+    needs_user_approval: bool = False
+    """Set on every approval the server asks for (a held tool call or a plan), which only the user answers."""
 
 
 @dataclass(kw_only=True)
@@ -379,7 +420,7 @@ def delivered_steering(event: EnqueuedMessagesEvent) -> list[UserPromptPart]:
     return [
         part
         for message in event.messages
-        if isinstance(message, ModelRequest) and message.metadata and message.metadata.get(STEERING)
+        if isinstance(message, ModelRequest) and saved_metadata(message.metadata, STEERING, FORMER_STEERING)
         for part in message.parts
         if isinstance(part, UserPromptPart)
     ]
@@ -439,6 +480,8 @@ class ArgsDelta:
     type: Literal['args_delta'] = 'args_delta'
     id: str
     text: str
+    shown_text: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """What to add to the shown copy of the arguments instead of `text`; sent only when it differs."""
 
 
 @dataclass(kw_only=True)
@@ -448,6 +491,8 @@ class ToolArgs:
     type: Literal['tool_args'] = 'tool_args'
     id: str
     args: str
+    shown_args: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    """The shown copy of `args`, replacing what the deltas built; `None` when it does not differ."""
 
 
 @dataclass(kw_only=True)
@@ -515,6 +560,24 @@ class DiffAdded:
     type: Literal['diff'] = 'diff'
     id: str
     diff: Diff
+
+
+@dataclass(kw_only=True)
+class CompactionDone:
+    """An automatic compaction finished and replaced its running placeholder."""
+
+    type: Literal['compaction_done'] = 'compaction_done'
+    id: str
+    name: str
+    text: str
+
+
+@dataclass(kw_only=True)
+class CompactionSkipped:
+    """A requested compaction did not run, so its running placeholder is removed."""
+
+    type: Literal['compaction_skipped'] = 'compaction_skipped'
+    id: str
 
 
 @dataclass(kw_only=True)
@@ -687,6 +750,9 @@ class SessionsChanged:
     """The saved sessions changed; the sidebar should list them again."""
 
     type: Literal['sessions'] = 'sessions'
+    saved_in: str | None = None
+    """The workspace of the session whose turn was saved, when that is the change, so only pages showing a session
+    there ask for its changes again."""
 
 
 @dataclass(kw_only=True)
@@ -733,6 +799,8 @@ class LiveEntry:
     """Whether it handles input or has some queued, a turn's `TurnEnd` hooks included: Edit and Retry are refused."""
     title: str | None
     workspace: str
+    kept: bool = False
+    """The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -747,7 +815,7 @@ class LiveChanged:
 class Watch:
     """From the browser: the live sessions it shows, replacing the ones it watched; each new one gets a `Snapshot`.
 
-    A connection that never sends one watches the default session, as before Pax ran several.
+    The first is the one the page shows, which archiving and deleting refuse. A connection that never sends one watches the default session, as before Pax ran several.
     """
 
     type: Literal['watch'] = 'watch'
@@ -763,6 +831,8 @@ ItemMessage = (
     | ToolDone
     | ShellDone
     | DiffAdded
+    | CompactionDone
+    | CompactionSkipped
     | SubCallAdded
     | SubCallOutput
     | SubCallDone
@@ -785,7 +855,7 @@ class OrchestratorState:
 
     type: Literal['orchestrator_state'] = 'orchestrator_state'
     enabled: bool
-    """Whether the `workspaces` plugin is on; the orchestrator runs only then."""
+    """Whether the `worktrees` plugin is on; the orchestrator runs only then."""
     running: bool
     model: str | None
     """The model its next turn runs on: the saved default a new session starts with, not a session's own choice."""
@@ -998,12 +1068,8 @@ class PluginRow:
     error: str | None
     notice: str | None
     provides: str
-    has_menu: bool
-    """Whether it has a settings menu."""
     settings_menu: bool
-    """Whether that menu is declared, so this page shows it; otherwise it opens in the terminal."""
-    terminal: bool
-    """Whether this Pax has a terminal for an undeclared menu to open in; `pax --web` has none."""
+    """Whether it declares a settings menu, which this page shows."""
     form: PluginForm | None
     """Its settings while it is on, unless it declares a menu, takes none, or its model has no JSON Schema."""
     serving: bool
@@ -1078,7 +1144,10 @@ class CompletionInfo:
 
 def tool_result_text(part: ToolReturnPart) -> str:
     """What the model got back from a tool, cut to `RESULT_CHARS` for display."""
-    text = part.model_response_str(wrap_if_error=part.outcome != 'retried')
+    return _display_text(part.model_response_str(wrap_if_error=part.outcome != 'retried'))
+
+
+def _display_text(text: str) -> str:
     if len(text) > RESULT_CHARS:
         return text[:RESULT_CHARS] + f'\n… {len(text) - RESULT_CHARS:,} more characters'
     return text
@@ -1119,6 +1188,14 @@ def _edit_diffs(call: EditFileCallPart | None, result: ToolReturnPart) -> list[D
     return diffs
 
 
+def _write_diff(saved: WriteDiff | None, result: ToolReturnPart) -> list[Diff]:
+    """A successful write's saved diff, as the live card received it."""
+    if saved is None or result.outcome != 'success':
+        return []
+    path, diff, truncated = saved
+    return [Diff(path=path, diff=diff, truncated=truncated)]
+
+
 def _lines(text: str) -> list[str]:
     """`text`'s lines as the harness diffs them: split on line feeds only, with none for an empty text."""
     return text.removesuffix('\n').split('\n') if text else []
@@ -1130,28 +1207,20 @@ def image_id(image: BinaryContent) -> str:
 
 
 class ImageIds:
-    """The transcript IDs of a live session's images, each hashed once while the session holds the image."""
+    """The transcript IDs of a live session's images, each hashed once and forgotten once nothing holds the image."""
 
     def __init__(self) -> None:
         """Start knowing no image."""
-        self._known: dict[int, tuple[BinaryContent, str]] = {}
-        """By `id()`, which stays unique as the image is kept here with its ID."""
+        self._known: dict[int, tuple[weakref.ref[BinaryContent], str]] = {}
+        """By `id()`, which stays unique while the image lives."""
 
     def __call__(self, image: BinaryContent) -> str:
         """The ID of `image`."""
-        known = self._known.get(id(image))
+        key = id(image)
+        known = self._known.get(key)
         if known is None:
-            known = self._known[id(image)] = (image, image_id(image))
+            known = self._known[key] = (weakref.ref(image, lambda _: self._known.pop(key, None)), image_id(image))
         return known[1]
-
-    def find(self, wanted: str) -> BinaryContent | None:
-        """The image whose ID is `wanted`, of those the transcript listed and the session still holds."""
-        return next((image for image, known in self._known.values() if known == wanted), None)
-
-    def keep(self, images: Sequence[BinaryContent]) -> None:
-        """Forget every image but `images`, those the session holds now."""
-        held = {id(image) for image in images}
-        self._known = {key: known for key, known in self._known.items() if key in held}
 
 
 def user_images(part: UserPromptPart) -> list[BinaryContent]:
@@ -1166,18 +1235,14 @@ def _is_image(item: UserContent) -> TypeIs[BinaryContent]:
 
 
 def user_text(part: UserPromptPart, *, thumbnails: bool = False) -> str:
-    """A prompt's text, naming the attachments the browser does not show: images too, unless as `thumbnails`.
-
-    Notes telling the model about `/monty` cells are left out: the Monty panel shows those cells.
-    """
+    """A prompt's text, naming the attachments the browser does not show: images too, unless as `thumbnails`."""
     if isinstance(part.content, str):
         return part.content
     return '\n'.join(
         item if isinstance(item, str) else '[image]' if _is_image(item) else f'[{type(item).__name__}]'
         for item in part.content
         # A prompt sent as images alone has an empty text.
-        if not (isinstance(item, str) and (not item or item.startswith(NOTE_PREFIX)))
-        and not (thumbnails and _is_image(item))
+        if item != '' and not (thumbnails and _is_image(item))
     )
 
 
@@ -1193,29 +1258,40 @@ def user_item(part: UserPromptPart, *, id: str, image_ids: ImageIds | None = Non
 
 
 def history_images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
-    """Every image the prompts of a history carry."""
+    """Every image the typed prompts of a history carry, as its transcript lists them."""
     return [
         image
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if is_typed_prompt(part)
         for image in user_images(part)
     ]
 
 
-def history_items(messages: Sequence[ModelMessage], *, image_ids: ImageIds | None = None) -> list[Item]:
+def history_items(
+    messages: Sequence[ModelMessage],
+    *,
+    image_ids: ImageIds | None = None,
+    write_diffs: Mapping[str, WriteDiff] | None = None,
+) -> list[Item]:
     """The transcript items of a saved or finished history, without `history_entries`' usage lines."""
-    return [entry for entry in history_entries(messages, image_ids=image_ids) if isinstance(entry, Item)]
+    entries = history_entries(messages, image_ids=image_ids, write_diffs=write_diffs)
+    return [entry for entry in entries if isinstance(entry, Item)]
 
 
-def history_entries(messages: Sequence[ModelMessage], *, image_ids: ImageIds | None = None) -> list[Item | TurnSummary]:
+def history_entries(
+    messages: Sequence[ModelMessage],
+    *,
+    image_ids: ImageIds | None = None,
+    write_diffs: Mapping[str, WriteDiff] | None = None,
+) -> list[Item | TurnSummary]:
     """The transcript of a saved or finished history: its items, each turn followed by its usage line.
 
     Tool results join their calls; turns are grouped as `/usage` groups them. A live session passes its `image_ids`,
-    so prompts list their images; see `user_item`.
+    so prompts list their images; see `user_item`. `write_diffs` are the saved `write_file` diffs by call ID.
     """
-    history = _HistoryEntriesContext(image_ids=image_ids)
+    history = _HistoryEntriesContext(image_ids=image_ids, write_diffs=write_diffs or {})
     rewindable = {point.message_index for point in rewind_points(messages) if not point.reason}
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest):
@@ -1236,6 +1312,8 @@ class _HistoryEntriesContext:
     """What `history_entries` builds across a history's messages, and what a later message's parts are joined to."""
 
     image_ids: ImageIds | None
+    write_diffs: Mapping[str, WriteDiff]
+    """Each saved `write_file` diff, by its call ID."""
     entries: list[Item | TurnSummary] = field(default_factory=list[Item | TurnSummary])
     tools: dict[str, Item] = field(default_factory=dict[str, Item])
     """Each tool call's item, by its call ID."""
@@ -1251,6 +1329,30 @@ def _end_turn(history: _HistoryEntriesContext) -> None:
         history.entries.append(TurnSummary(id=f'h{len(history.entries)}', usage=usage_info(history.usage)))
 
 
+def _compaction_item(part: CompactionPart, *, id: str) -> Item:
+    """A saved or streamed `CompactionPart` as a collapsible transcript item."""
+    return Item(
+        id=id,
+        kind='compaction',
+        name=compaction_part_label(part),
+        text=_display_text(compaction_summary(part)),
+        state='done',
+    )
+
+
+def _task_report_item(part: TaskOutputPart, *, id: str) -> Item:
+    """A delivered or saved `TaskOutputPart` as a collapsible transcript item."""
+    outcome = task_report_outcome(part)
+    state: ToolState = 'done' if outcome == 'done' else 'interrupted' if outcome == 'cancelled' else 'error'
+    return Item(
+        id=id,
+        kind='task_report',
+        name=task_report_label(part),
+        text=_display_text(task_report_body(part)),
+        state=state,
+    )
+
+
 def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest, *, run_id: str | None) -> None:
     """Add `request`'s typed prompts, the first with `run_id`, and join its tool results to their calls."""
     for part in request.parts:
@@ -1260,6 +1362,24 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case CompactionPart() if is_effective_compaction(part):
+                history.entries.append(_compaction_item(part, id=f'h{len(history.entries)}'))
+            case TaskOutputPart():
+                history.entries.append(_task_report_item(part, id=f'h{len(history.entries)}'))
+            case ParentMessagePart():
+                # A task's message from the agent that delegated it, shown where the prompt it stands for was.
+                history.entries.append(Item(id=f'h{len(history.entries)}', kind='user', text=part.content))
+            case ShellOutputPart():
+                history.entries.append(
+                    Item(
+                        id=f'h{len(history.entries)}',
+                        kind='tool',
+                        name='shell',
+                        args=json.dumps({'command': part.command}),
+                        exit_code=part.exit_code,
+                        text=_display_text(part.content),
+                    )
+                )
             case ToolReturnPart():
                 _join_tool_result(history, part)
             case _:
@@ -1271,11 +1391,14 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
     if tool := history.tools.get(part.tool_call_id):
         tool.text = tool_result_text(part)
         tool.state = tool_result_state(part)
-        tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part)
+        tool.diffs = _edit_diffs(history.edits.get(part.tool_call_id), part) or _write_diff(
+            history.write_diffs.get(part.tool_call_id), part
+        )
+        tool.exit_code = metadata_exit_code(part.metadata)
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
-    """Add `response`'s text, thinking, and tool calls."""
+    """Add `response`'s text, thinking, and tool calls, native ones with their results."""
     for part in response.parts:
         match part:
             case TextPart() if part.content:
@@ -1284,17 +1407,26 @@ def _add_response_entries(history: _HistoryEntriesContext, response: ModelRespon
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='thinking', text=part.content))
             case ToolCallPart():
                 _add_tool_call(history, part)
+            case NativeToolCallPart():
+                _add_tool_call(history, native_call(part))
+            case NativeToolReturnPart():
+                _join_tool_result(history, native_result(part))
+            case CompactionPart() if is_effective_compaction(part):
+                history.entries.append(_compaction_item(part, id=f'h{len(history.entries)}'))
             case _:
                 pass
 
 
 def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
     """Add `part`'s tool item, interrupted until its result joins it."""
+    args = part.args_as_json_str()
     tool = Item(
         id=part.tool_call_id,
         kind='tool',
         name=part.tool_name,
-        args=part.args_as_json_str(),
+        args=args,
+        shown_name=_shown_name(part.tool_name),
+        shown_args=_shown_args(args),
         state='interrupted',
     )
     history.tools[part.tool_call_id] = tool
@@ -1303,12 +1435,19 @@ def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
         history.edits[part.tool_call_id] = part
 
 
-def questions_info(request: AskUserRequest, *, asker: str | None, approval: ApprovalInfo | None = None) -> Questions:
-    """The browser's copy of an `ask_user_question` request, or of the question approving a held call."""
+def questions_info(
+    request: AskUserRequest,
+    *,
+    asker: str | None,
+    approval: ApprovalInfo | None = None,
+    needs_user_approval: bool = False,
+) -> Questions:
+    """The browser's copy of an `ask_user_question` request, or of the question asking for an approval."""
     return Questions(
         id=request.id,
         asker=asker,
         approval=approval,
+        needs_user_approval=needs_user_approval,
         questions=[
             QuestionInfo(
                 header=question.header,
@@ -1319,6 +1458,60 @@ def questions_info(request: AskUserRequest, *, asker: str | None, approval: Appr
             for question in request.questions
         ],
     )
+
+
+def _shown_name(name: str) -> str | None:
+    """A tool's name with unprintable characters escaped, or `None` when it has none."""
+    shown = escape_unprintable(name)
+    return None if shown == name else shown
+
+
+def _shown_args(args: str) -> str | None:
+    """A call's JSON arguments with unprintable characters in their strings escaped, or `None` when they have none."""
+    shown = _ShownJson().add(args)
+    return None if shown == args else shown
+
+
+@dataclass
+class _ShownJson:
+    """The shown copy of JSON text that arrives in fragments, escaping the unprintable characters in its strings.
+
+    An escape cut off by the end of a fragment is held until the rest of it arrives.
+    """
+
+    in_string: bool = False
+    held: str = ''
+
+    def add(self, fragment: str) -> str:
+        text = self.held + fragment
+        self.held = ''
+        shown: list[str] = []
+        position = 0
+        while position < len(text):
+            if not self.in_string:
+                quote = text.find('"', position)
+                end = len(text) if quote < 0 else quote + 1
+                shown.append(text[position:end])
+                self.in_string = quote >= 0
+                position = end
+                continue
+            run = _STRING_RUN.match(text, position)
+            assert run is not None, 'the pattern matches an empty string'
+            # `strict=False`: a model's unfinished arguments may hold raw control characters.
+            written: str = json.loads(f'"{run[0]}"', strict=False)
+            escaped = escape_unprintable(written)
+            shown.append(run[0] if escaped == written else json.dumps(escaped, ensure_ascii=False)[1:-1])
+            position = run.end()
+            if position == len(text):
+                break
+            if text[position] == '"':
+                self.in_string = False
+            elif _UNFINISHED_ESCAPE.fullmatch(text, position):
+                self.held = text[position:]
+                break
+            shown.append(text[position])
+            position += 1
+        return ''.join(shown)
 
 
 class EventTranslator:
@@ -1336,9 +1529,18 @@ class EventTranslator:
         self._scope = scope
         self._parts: dict[int, str] = {}
         self._count = 0
-        self._writes: dict[tuple[str | None, str], FileChangeRequestedEvent] = {}
-        self._streamed: set[str] = set()
+        self._file_changes = FileChangeTracker()
+        self._streamed: dict[str, _ShownJson] = {}
         """`run_code` cells already shown from their streamed part, so their call event only completes them."""
+        self._compaction_id: str | None = None
+        """In-progress compaction item waiting for its `CompactionEndEvent`."""
+
+    def reset(self) -> None:
+        """Forget the ended turn's parts, pending writes and streamed cells; item IDs stay unique."""
+        self._parts.clear()
+        self._file_changes.clear()
+        self._streamed.clear()
+        self._compaction_id = None
 
     def translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
         """The item messages `event` makes; none for an event the browser does not show."""
@@ -1352,45 +1554,136 @@ class EventTranslator:
             for message in messages
         ]
 
+    def _clear_pending_compaction(self) -> list[ItemMessage]:
+        """Remove an unfinished compaction placeholder when compaction was skipped or declined."""
+        if self._compaction_id is None:
+            return []
+        item_id, self._compaction_id = self._compaction_id, None
+        return [CompactionSkipped(id=item_id)]
+
+    def _finish_compaction(self, *, label: str, summary: str) -> list[ItemMessage]:
+        summary = _display_text(summary)
+        if self._compaction_id is not None:
+            item_id, self._compaction_id = self._compaction_id, None
+            return [CompactionDone(id=item_id, name=label, text=summary)]
+        self._count += 1
+        return [
+            ItemAdded(item=Item(id=f'live{self._count}', kind='compaction', name=label, text=summary, state='done'))
+        ]
+
+    def _compaction(self, event: AgentStreamEvent) -> list[ItemMessage] | None:
+        """Translate compaction lifecycle and provider-streamed `CompactionPart` events, or `None` for other events."""
+        if isinstance(event, CompactionStartEvent):
+            if event.cancelled:
+                return []
+            cleared = self._clear_pending_compaction()
+            self._count += 1
+            item_id = f'live{self._count}'
+            self._compaction_id = item_id
+            return [
+                *cleared,
+                ItemAdded(
+                    item=Item(id=item_id, kind='compaction', name=compaction_start_label(event), state='running')
+                ),
+            ]
+        if isinstance(event, CompactionEndEvent):
+            return self._finish_compaction(
+                label=compaction_end_label(event), summary=compaction_summary(event.record.part)
+            )
+        if isinstance(event, PartEndEvent) and isinstance(event.part, CompactionPart):
+            if not is_effective_compaction(event.part):
+                return []
+            return self._finish_compaction(
+                label=compaction_part_label(event.part), summary=compaction_summary(event.part)
+            )
+        return None
+
+    def _enqueued_reports(self, event: EnqueuedMessagesEvent) -> list[ItemMessage]:
+        items: list[ItemMessage] = []
+        for message in event.messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in message.parts:
+                if isinstance(part, TaskOutputPart):
+                    self._count += 1
+                    items.append(ItemAdded(item=_task_report_item(part, id=f'live{self._count}')))
+        return items
+
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
+        event = native_stream_event(event) or event
+        if (compaction := self._compaction(event)) is not None:
+            return compaction
+        if isinstance(event, EnqueuedMessagesEvent):
+            return self._enqueued_reports(event)
         if isinstance(event, PartStartEvent):
-            return self._start(event)
+            return [*self._clear_pending_compaction(), *self._start(event)]
         if isinstance(event, PartDeltaEvent):
             return self._delta(event)
-        if isinstance(event, SandboxCallStartedEvent):
-            call = event.call
-            parent = _parent(call.tool_call_id)
-            sub = SubCall(id=call.tool_call_id, name=call.tool_name, args=call.args_as_json_str())
-            return [] if parent is None else [SubCallAdded(id=parent, call=sub)]
-        if isinstance(event, SandboxCallFinishedEvent):
-            result = event.result
-            parent = _parent(result.tool_call_id)
-            state = tool_result_state(result)
-            done = SubCallDone(id=parent or '', call_id=result.tool_call_id, text=tool_result_text(result), state=state)
-            return [] if parent is None else [done]
+        if isinstance(event, (SandboxCallStartedEvent, SandboxCallFinishedEvent)):
+            return self._sandbox_call(event)
         if isinstance(event, FunctionToolCallEvent):
+            cleared = self._clear_pending_compaction()
             part = event.part
-            if part.tool_call_id in self._streamed:
-                return [ToolArgs(id=part.tool_call_id, args=part.args_as_json_str())]
-            item = Item(id=part.tool_call_id, kind='tool', name=part.tool_name, args=part.args_as_json_str())
-            return [ItemAdded(item=replace(item, state='running'))]
+            args = part.args_as_json_str()
+            if self._streamed.pop(part.tool_call_id, None) is not None:
+                return [*cleared, ToolArgs(id=part.tool_call_id, args=args, shown_args=_shown_args(args))]
+            item = Item(
+                id=part.tool_call_id,
+                kind='tool',
+                name=part.tool_name,
+                args=args,
+                shown_name=_shown_name(part.tool_name),
+                shown_args=_shown_args(args),
+                state='running',
+            )
+            return [*cleared, ItemAdded(item=item)]
         if isinstance(event, FunctionToolResultEvent):
             result = event.part
             state = tool_result_state(result)
-            return [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            messages: list[ItemMessage] = [ToolDone(id=result.tool_call_id, text=tool_result_text(result), state=state)]
+            if (exit_code := metadata_exit_code(result.metadata)) is not None:
+                messages.append(ShellDone(id=result.tool_call_id, exit_code=exit_code))
+            return messages
         return self._harness(event)
+
+    @staticmethod
+    def _sandbox_call(event: SandboxCallStartedEvent | SandboxCallFinishedEvent) -> list[ItemMessage]:
+        if isinstance(event, SandboxCallStartedEvent):
+            call = event.call
+            parent = _parent(call.tool_call_id)
+            args = call.args_as_json_str()
+            sub = SubCall(
+                id=call.tool_call_id,
+                name=call.tool_name,
+                args=args,
+                shown_name=_shown_name(call.tool_name),
+                shown_args=_shown_args(args),
+            )
+            return [] if parent is None else [SubCallAdded(id=parent, call=sub)]
+        result = event.result
+        parent = _parent(result.tool_call_id)
+        state = tool_result_state(result)
+        done = SubCallDone(id=parent or '', call_id=result.tool_call_id, text=tool_result_text(result), state=state)
+        return [] if parent is None else [done]
 
     def _start(self, event: PartStartEvent) -> list[ItemMessage]:
         part = event.part
-        if isinstance(part, ToolCallPart):
-            if part.tool_name != MONTY_TOOL:
-                return []
+        if isinstance(part, ToolCallPart) and part.tool_name == MONTY_TOOL:
             self._parts[event.index] = part.tool_call_id
-            self._streamed.add(part.tool_call_id)
+            stream = self._streamed[part.tool_call_id] = _ShownJson()
             args = part.args if isinstance(part.args, str) else part.args_as_json_str() if part.args else ''
-            item = Item(id=part.tool_call_id, kind='tool', name=MONTY_TOOL, args=args, state='running')
+            shown = stream.add(args)
+            item = Item(
+                id=part.tool_call_id,
+                kind='tool',
+                name=MONTY_TOOL,
+                args=args,
+                shown_args=None if shown == args else shown,
+                state='running',
+            )
             return [ItemAdded(item=item)]
         if not isinstance(part, TextPart | ThinkingPart):
+            self._parts.pop(event.index, None)
             return []
         self._count += 1
         item_id = f'live{self._count}'
@@ -1407,7 +1700,11 @@ class EventTranslator:
             return [TextDelta(id=item_id, text=delta.content_delta)]
         if isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str) and delta.args_delta:
             # A provider that streams arguments as objects sends them whole with the call event instead.
-            return [ArgsDelta(id=item_id, text=delta.args_delta)]
+            text = delta.args_delta
+            # Only a `run_code` cell's part keeps its index without a text or thinking delta.
+            stream = self._streamed.get(item_id)
+            shown = text if stream is None else stream.add(text)
+            return [ArgsDelta(id=item_id, text=text, shown_text=None if shown == text else shown)]
         return []
 
     def _harness(self, event: AgentStreamEvent) -> list[ItemMessage]:
@@ -1419,13 +1716,12 @@ class EventTranslator:
         if isinstance(event, CommandFinishedEvent) and event.tool_call_id is not None:
             return [ShellDone(id=event.tool_call_id, exit_code=event.exit_code)]
         if isinstance(event, FileChangeRequestedEvent) and event.operation == 'write':
-            self._writes[event.tool_call_id, event.path] = event
+            self._file_changes.record(event)
         elif isinstance(event, FileEditedEvent) and event.tool_call_id is not None:
             diff = Diff(path=event.path, diff=event.diff, truncated=event.truncated)
             return [DiffAdded(id=event.tool_call_id, diff=diff)]
         elif isinstance(event, FileWrittenEvent) and event.tool_call_id is not None:
-            request = self._writes.pop((event.tool_call_id, event.path), None)
-            if request is not None and not request.cancelled:
+            if (request := self._file_changes.take_write(event)) is not None:
                 diff = Diff(path=event.path, diff=request.diff, truncated=request.truncated)
                 return [DiffAdded(id=event.tool_call_id, diff=diff)]
         return []
@@ -1460,9 +1756,12 @@ class ItemLog:
             case TextDelta():
                 item.text += message.text
             case ArgsDelta():
+                if message.shown_text is not None or item.shown_args is not None:
+                    shown = item.args if item.shown_args is None else item.shown_args
+                    item.shown_args = shown + (message.text if message.shown_text is None else message.shown_text)
                 item.args += message.text
             case ToolArgs():
-                item.args = message.args
+                item.args, item.shown_args = message.args, message.shown_args
             case ToolOutput():
                 item.output += message.text
             case ToolDone():
@@ -1471,14 +1770,23 @@ class ItemLog:
                 item.exit_code = message.exit_code
             case DiffAdded():
                 item.diffs.append(message.diff)
-            case SubCallAdded():
-                item.calls.append(replace(message.call))
-            case SubCallOutput() | SubCallDone():
-                for call in item.calls:
-                    if call.id == message.call_id:
-                        if isinstance(message, SubCallOutput):
-                            call.output += message.text
-                        else:
-                            call.text, call.state = message.text, message.state
+            case CompactionDone():
+                item.name, item.text, item.state = message.name, message.text, 'done'
+            case CompactionSkipped():
+                self.items.pop(message.id, None)
+            case SubCallAdded() | SubCallOutput() | SubCallDone():
+                self._apply_sub_call(item, message)
             case _:
                 assert_never(message)
+
+    @staticmethod
+    def _apply_sub_call(item: Item, message: SubCallAdded | SubCallOutput | SubCallDone) -> None:
+        if isinstance(message, SubCallAdded):
+            item.calls.append(replace(message.call))
+            return
+        for call in item.calls:
+            if call.id == message.call_id:
+                if isinstance(message, SubCallOutput):
+                    call.output += message.text
+                else:
+                    call.text, call.state = message.text, message.state

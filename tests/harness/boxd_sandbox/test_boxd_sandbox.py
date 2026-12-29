@@ -63,8 +63,8 @@ def test_root_package_exports_the_capability_and_backend() -> None:
     ('settings', 'message'),
     [
         ({'working_dir': 'repo'}, 'working_dir must be an absolute POSIX path'),
-        ({'auto_suspend_timeout': -1}, 'auto_suspend_timeout must be an integer of at least 0'),
-        ({'auto_suspend_timeout': True}, 'auto_suspend_timeout must be an integer of at least 0'),
+        ({'idle_timeout': -1}, 'idle_timeout must be an integer of at least 0'),
+        ({'idle_timeout': True}, 'idle_timeout must be an integer of at least 0'),
         ({'vcpu': 3}, r'^vcpu must be 1, 2, 4, 8 or None, got 3\.$'),
         ({'vcpu': True}, r'^vcpu must be 1, 2, 4, 8 or None, got True\.$'),
         ({'vcpu': '2'}, r"^vcpu must be 1, 2, 4, 8 or None, got '2'\.$"),
@@ -88,7 +88,7 @@ def test_invalid_env_fails_at_construction(env: dict[str, object], error: type[E
 
 async def test_capability_is_lazy_and_forwards_options(host: FakeBoxd, tmp_path: Path) -> None:
     directory = str(tmp_path.resolve() / 'work')
-    capability = BoxdSandbox[None](org='acme', vcpu=2, auto_suspend_timeout=300, working_dir=directory, env={'A': 'b'})
+    capability = BoxdSandbox[None](org='acme', vcpu=2, idle_timeout=300, working_dir=directory, env={'A': 'b'})
     backend = capability.get_workspace(_ctx(), ref=None)
     assert isinstance(backend, BoxdSandboxBackend)
     assert not host.create_names
@@ -246,12 +246,12 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     definitions = AgentSpec.model_json_schema_with_capabilities([BoxdSandbox])['$defs']
     assert sorted(definitions['spec_params_BoxdSandbox']['properties']) == [
         'authority',
-        'auto_suspend_timeout',
         'defer_loading',
         'description',
         'desktop',
         'env',
         'id',
+        'idle_timeout',
         'org',
         'path_authority',
         'secrets',
@@ -267,7 +267,7 @@ def test_from_spec_forwards_the_spec_fields(size: dict[str, Any]) -> None:
         'id': 'sandbox',
         'description': 'a sandbox',
         'org': 'acme',
-        'auto_suspend_timeout': 30,
+        'idle_timeout': 30,
         'working_dir': '/work',
         'env': {'FOO': 'bar'},
         'secrets': ['GH_TOKEN'],

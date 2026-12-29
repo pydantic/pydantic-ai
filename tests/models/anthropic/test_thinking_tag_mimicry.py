@@ -39,7 +39,7 @@ from typing import Literal
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai._framing import second_model_prompt
+from pydantic_ai.framing import second_model_prompt
 
 from ..._inline_snapshot import snapshot
 from ...conftest import try_import

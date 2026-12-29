@@ -169,7 +169,13 @@ class OpenAIEmbeddingModel(EmbeddingModel):
                 headers=dict(e.response.headers),
             ) from e
 
-        embeddings = [item.embedding for item in response.data]
+        # Match by `index` only when the indexes are the input positions, as integers. A compatible server may omit
+        # or repeat them, so keep the response order otherwise.
+        by_position = {item.index: item for item in response.data if type(item.index) is int}
+        data = response.data
+        if len(data) == len(inputs) and by_position.keys() == set(range(len(inputs))):
+            data = [by_position[position] for position in range(len(inputs))]
+        embeddings = [item.embedding for item in data]
 
         return EmbeddingResult(
             embeddings=embeddings,
@@ -209,7 +215,7 @@ def _map_usage(
 ) -> RequestUsage:
     # OpenAI SDK types say CreateEmbeddingResponse.usage will always be set, in reality some OpenAI-compatible APIs omit it.
     if usage is None:
-        return RequestUsage()
+        return RequestUsage(unmeasured_requests=1)
 
     usage_data = usage.model_dump(exclude_none=True)
     details = {k: v for k, v in usage_data.items() if k not in {'prompt_tokens', 'total_tokens'} if isinstance(v, int)}

@@ -10,7 +10,7 @@ from rich.color import Color
 from rich.console import Console
 from rich.syntax import ANSI_LIGHT
 from rich.text import Text
-from termflow.ansi.utils import visible_length
+from termflow.ansi.utils import visible, visible_length
 from termflow.themes import PALETTES
 
 from pydantic_ai import PartStartEvent, TextPart
@@ -74,6 +74,7 @@ def test_roles_support_raw_terminal_surfaces(name: str, truecolor: bool, monkeyp
         assert theme.color('italic') == 'italic'
         for role in (
             theme.ACCENT,
+            theme.SHELL,
             theme.INFO,
             theme.WARNING,
             theme.ERROR,
@@ -81,6 +82,8 @@ def test_roles_support_raw_terminal_surfaces(name: str, truecolor: bool, monkeyp
             theme.THINKING,
             theme.SUGAR,
             theme.LIGHT_PURPLE,
+            theme.DARK_PURPLE,
+            theme.ELEMENT_PURPLE,
         ):
             escape = theme.sgr(role)
             assert escape.startswith('\x1b[') and escape.endswith('m')
@@ -123,7 +126,16 @@ def test_role_and_code_colours_are_readable_on_their_palette(name: str) -> None:
     """Text reaches WCAG AA (4.5:1) on the palette background, or the palette's own text contrast if lower."""
     palette = PALETTES[name]
     floor = min(4.5, _contrast(palette.fg, palette.bg))
-    roles = (theme.ACCENT, theme.INFO, theme.SUCCESS, theme.WARNING, theme.ERROR, theme.MUTED, theme.THINKING)
+    roles = (
+        theme.ACCENT,
+        theme.SHELL,
+        theme.INFO,
+        theme.SUCCESS,
+        theme.WARNING,
+        theme.ERROR,
+        theme.MUTED,
+        theme.THINKING,
+    )
     with theme.use(lambda: name):
         colours = {role: theme.color(role).removeprefix('bold ') for role in roles}
         syntax = theme.syntax_theme()
@@ -266,6 +278,7 @@ async def test_default_theme_reads_on_a_light_background(background: str, monkey
     """Every brand role, in truecolor and as a 256-colour code, and the diff text reach WCAG AA (4.5:1)."""
     roles = (
         theme.ACCENT,
+        theme.SHELL,
         theme.INFO,
         theme.SUCCESS,
         theme.WARNING,
@@ -273,6 +286,7 @@ async def test_default_theme_reads_on_a_light_background(background: str, monkey
         theme.MUTED,
         theme.THINKING,
         theme.SUGAR,
+        theme.LIGHT_PURPLE,
     )
     monkeypatch.setenv('COLORTERM', 'truecolor')
     with theme.use(lambda: 'default', background=background):
@@ -282,8 +296,11 @@ async def test_default_theme_reads_on_a_light_background(background: str, monkey
         monkeypatch.delenv('COLORTERM', raising=False)
         codes = {role: theme.sgr(role) for role in roles}
     assert len(set(colours.values())) == len(roles)  # Still one colour per role.
+    assert len(set(codes.values())) == len(roles)  # And one 256-colour code per role.
     for role, code in codes.items():
-        colours[f'{role} 256'] = Color.from_ansi(int(code.split(';')[-1].rstrip('m'))).get_truecolor().hex
+        ansi_hex = Color.from_ansi(int(code.split(';')[-1].rstrip('m'))).get_truecolor().hex
+        assert ansi_hex.upper() == colours[role].upper()
+        colours[f'{role} 256'] = ansi_hex
     assert {role: colour for role, colour in colours.items() if _contrast(colour, background) < 4.5} == {}
     painted = _hex_colours(rendered)
     assert (colours[theme.MUTED].upper(), '') in painted and '\x1b[2m' not in rendered  # Inline code, not dim.
@@ -372,3 +389,31 @@ def test_an_explicit_palette_keeps_its_own_prompt_tint_on_any_terminal(monkeypat
         chosen = theme.prompt_background()
     with theme.use(lambda: 'tokyo_night', background='#FFFFFF', reported=True):
         assert theme.prompt_background() == chosen
+
+
+@pytest.mark.parametrize('name', ['default', 'github_light'])
+def test_diff_blocks_fill_added_and_removed_rows(name: str) -> None:
+    """`display.diff_blocks` pads changed lines in their colour to the end of their last row; it is off by default."""
+    diff = f'+new\n-{"o" * 30}\n same'
+    with theme.use(lambda: name):
+        colours = theme.diff_theme()
+        added, removed, context = theme.diff_renderer(width=20).render(diff).split('\n')
+        with theme.use(lambda: name, diff_blocks=lambda: True):
+            blocks = theme.diff_renderer(width=20).render(diff).split('\n')
+            assert theme.diff_renderer().render(diff).split('\n') == [added, removed, context]
+    assert blocks == [
+        f'{added}\x1b[48;2;{_rgb(colours.addition)}m{" " * 15}\x1b[0m',
+        f'{removed}\x1b[48;2;{_rgb(colours.deletion)}m{" " * 8}\x1b[0m',
+        context,
+    ]
+    assert [visible_length(line) for line in blocks] == [20, 40, 6]
+
+    # A tab moves to the next 8-column stop in the terminal, so the fill measures the expanded row.
+    with theme.use(lambda: name, diff_blocks=lambda: True):
+        tabbed = theme.diff_renderer(width=20).render('+\tfoo')
+    assert visible(tabbed).startswith('+ \tfoo')
+    assert visible_length(visible(tabbed).expandtabs()) == 20
+
+
+def _rgb(colour: str) -> str:
+    return ';'.join(str(int(colour[index : index + 2], 16)) for index in (1, 3, 5))

@@ -44,6 +44,29 @@ __all__ = (
 # 30s pre-expiry refresh hint (unverified JWT `exp` is a hint, not an authority).
 _TOKEN_EXPIRY_BUFFER = timedelta(seconds=30)
 
+# Request extension naming the headers `OAuthCredentialsAuth` injected. httpx copies a request's extensions onto the
+# requests that follow its redirects.
+_INJECTED_HEADERS_EXTENSION = 'pydantic_ai.oauth_injected_headers'
+
+_UNUSABLE_REFRESH_TOKEN_ERRORS = frozenset(
+    {
+        'invalid_grant',
+        'invalid_refresh_token',
+        'token_expired',
+        'refresh_token_expired',
+        'refresh_token_invalidated',
+        'refresh_token_reused',
+    }
+)
+"""Refresh error codes that mean the user has to sign in again.
+
+Sources: `invalid_grant` is treated as permanent by the Codex CLI (a 400 carrying it in
+`codex-rs/login/src/auth/manager.rs`); `refresh_token_expired`, `refresh_token_reused` and
+`refresh_token_invalidated` are its permanent reasons in `classify_refresh_token_failure`
+(also `manager.rs`). `invalid_refresh_token` and `token_expired` are known only from the
+ChatGPT endpoint and are carried over to Codex by this shared set.
+"""
+
 
 class _CredentialsError(ModelAPIError):
     """Base for OAuth credential failures.
@@ -64,7 +87,7 @@ class _CredentialsError(ModelAPIError):
 class CredentialsRefreshError(_CredentialsError):
     """Exchanging an authorization code or refresh token at the token endpoint failed.
 
-    When the underlying error is `invalid_grant`, the stored grant is no longer usable and a fresh
+    When the message says the grant was rejected, the stored grant is no longer usable and a fresh
     authorization is required (for Codex locally: rerun `codex login`; in an app: rerun your sign-in flow).
     """
 
@@ -151,14 +174,38 @@ def jwt_expires_at(token: str) -> datetime | None:
 
 
 @dataclass
-class _TokenErrorResponse:
-    """An OAuth token-endpoint error body."""
+class _TokenErrorObject:
+    """The nested `error` object OpenAI returns for a rejected refresh grant.
 
-    error: str | None = None
+    The shape follows the Codex CLI's test fixture `try_parse_error_message_extracts_openai_error_message`
+    in `codex-rs/login/src/auth/util.rs`; it is not a recorded response.
+    """
+
+    code: str | None = None
+    message: str | None = None
+
+
+@dataclass
+class _TokenErrorResponse:
+    """An OAuth token-endpoint error body, with either a flat `error` code or a nested error object."""
+
+    error: str | _TokenErrorObject | None = None
     error_description: str | None = None
 
 
 _token_error_response_ta = TypeAdapter(_TokenErrorResponse)
+
+
+def _token_error_detail(body: _TokenErrorResponse, fallback: str) -> tuple[str, str | None]:
+    """The message detail and error code for a token-endpoint error body.
+
+    A flat body keeps its historical detail (`error_description`, then the code itself); a nested
+    body carries its code and message together so neither is truncated away.
+    """
+    if isinstance(body.error, _TokenErrorObject):
+        nested = ': '.join(part for part in (body.error.code, body.error.message) if part)
+        return nested or body.error_description or fallback, body.error.code
+    return body.error_description or body.error or fallback, body.error
 
 
 async def post_token_request(
@@ -173,22 +220,26 @@ async def post_token_request(
     """POST a form-urlencoded OAuth token request and validate the JSON response with `response`.
 
     When `http_client` is given the request goes through it (so custom transports and proxies apply
-    to refreshes too); otherwise an ephemeral client is used. Failures raise
+    to refreshes too); otherwise an ephemeral client is used. Redirects are not followed. Failures raise
     [`CredentialsRefreshError`][pydantic_ai.providers.openai_codex.CredentialsRefreshError], whose
     message says the grant was rejected when the error code is one of `rejected_grant_errors`.
     """
     if http_client is None:
         async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout=30, connect=5)) as client:
-            result = await client.post(url, data=dict(form), headers={'Accept': 'application/json'})
+            result = await client.post(
+                url, data=dict(form), headers={'Accept': 'application/json'}, follow_redirects=False
+            )
     else:
-        result = await http_client.post(url, data=dict(form), headers={'Accept': 'application/json'})
+        result = await http_client.post(
+            url, data=dict(form), headers={'Accept': 'application/json'}, follow_redirects=False
+        )
     if result.status_code != 200:
         try:
             body = _token_error_response_ta.validate_python(result.json())
         except ValueError:
             body = _TokenErrorResponse()
-        detail = body.error_description or body.error or result.text[:200]
-        hint = '; the grant was rejected, rerun the authorization flow' if body.error in rejected_grant_errors else ''
+        detail, error_code = _token_error_detail(body, result.text[:200])
+        hint = '; the grant was rejected, rerun the authorization flow' if error_code in rejected_grant_errors else ''
         raise CredentialsRefreshError(
             f'Token request to {url} failed with status {result.status_code}: {detail}{hint}', provider_name
         )
@@ -217,9 +268,23 @@ class OAuthCredentialsAuth(httpx2.Auth):
         # `httpx.Auth`'s default would send the request unauthenticated; refresh-and-replay is async.
         raise UserError(f'`{type(self._provider).__name__}` requires an async HTTP client to inject credentials.')
 
+    def _targets_provider(self, url: httpx2.URL) -> bool:
+        return url.scheme == 'https' and (url.host, url.port) == self._provider._origin  # pyright: ignore[reportPrivateUsage]
+
+    async def drop_injected_headers_for_other_hosts(self, request: httpx2.Request) -> None:
+        """Request event hook: remove the headers `async_auth_flow` injected from a request to another host.
+
+        httpx runs `auth` once per call and not for the requests a redirect follows. Those copy the
+        headers and extensions of the request before them, except `Authorization`, so this hook runs for every
+        request. It drops only the names recorded on the request by `async_auth_flow`, never a header the caller set.
+        """
+        if not self._targets_provider(request.url):
+            for name in request.extensions.get(_INJECTED_HEADERS_EXTENSION, ()):
+                request.headers.pop(name, None)
+
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         provider = self._provider
-        if request.url.scheme != 'https' or (request.url.host, request.url.port) != provider._origin:  # pyright: ignore[reportPrivateUsage]
+        if not self._targets_provider(request.url):
             # Never send subscription credentials to a foreign destination or over plaintext:
             # a caller-supplied client may be reused for arbitrary requests.
             yield request
@@ -232,7 +297,9 @@ class OAuthCredentialsAuth(httpx2.Auth):
         # whatever context the provider's mode (in-memory single-flight, or application credential
         # source) needs.
         credentials, replay = await provider._prepare_request_credentials()  # pyright: ignore[reportPrivateUsage]
-        request.headers.update(provider._auth_headers(credentials))  # pyright: ignore[reportPrivateUsage]
+        headers = provider._auth_headers(credentials)  # pyright: ignore[reportPrivateUsage]
+        request.headers.update(headers)
+        request.extensions = {**request.extensions, _INJECTED_HEADERS_EXTENSION: tuple(headers)}
         response = yield request
         if response.status_code != 401:
             return
@@ -302,8 +369,8 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
         self._revision = 0
         self._refresh_failures = 0
         self._last_refresh_error: tuple[int, Exception] | None = None
-        # What the credential source still held when saving a refresh failed: the set that refresh
-        # spent, which must not be adopted back over the unsaved replacement in memory.
+        # What the credential source still held when saving a refresh failed or was interrupted:
+        # the set that refresh spent, which must not be adopted back over the unsaved replacement in memory.
         self._unsaved_predecessor: CredentialsT | None = None
         self._auth = OAuthCredentialsAuth(self)
         if http_client is None:
@@ -321,7 +388,7 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
                     'The `http_client` already has auth configured (it may belong to another provider); '
                     'pass a dedicated client so credentials cannot mix between providers.'
                 )
-        http_client.auth = self._auth
+        self._bind_auth(http_client)
         self._http_client = http_client
         self._client = AsyncOpenAI(
             base_url=self.base_url,
@@ -346,12 +413,15 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
     def _create_http_client(self) -> httpx2.AsyncClient:
         """Factory used when a closed provider-owned client is reopened."""
         client = create_async_httpx2_client()
-        client.auth = self._auth
         self._http_client = client
         return client
 
+    def _bind_auth(self, http_client: httpx2.AsyncClient) -> None:
+        http_client.auth = self._auth
+        http_client.event_hooks['request'].append(self._auth.drop_injected_headers_for_other_hosts)
+
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
-        http_client.auth = self._auth  # pyright: ignore[reportAttributeAccessIssue]
+        self._bind_auth(http_client)  # pyright: ignore[reportArgumentType]
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
     async def _prepare_request_credentials(self) -> tuple[CredentialsT, Callable[[], Awaitable[CredentialsT]]]:
@@ -448,10 +518,13 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
         # the auth flow ignores other hosts, so this cannot recurse or leak the bearer.
         self._replace(await self._refresh_grant(rejected, self._http_client))
         if source is not None:
+            # Record the spent set before saving, so whatever interrupts the save (anyio or
+            # native cancellation alike) the next refresh never re-adopts it over the in-memory
+            # rotation. It is cleared only on success, so a failed save keeps it too.
+            self._unsaved_predecessor = stored
             try:
                 await source.save(self.credentials)
             except Exception as e:
-                self._unsaved_predecessor = stored
                 raise CredentialsPersistenceError(
                     'Credentials were refreshed in memory but saving them to the credential source raised.',
                     self.name,

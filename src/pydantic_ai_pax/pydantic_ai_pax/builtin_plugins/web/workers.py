@@ -18,6 +18,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     history_items,
 )
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
+from pydantic_ai_pax.ui.rendering.tool_output import escape_unprintable
 
 
 def task_entry(task: TaskInfo) -> TaskEntry:
@@ -35,7 +36,7 @@ def task_entry(task: TaskInfo) -> TaskEntry:
         background=task.background,
         backgroundable=task.backgroundable,
         resumable=task.resumable,
-        activity=task.activity,
+        activity=escape_unprintable(task.activity),
         usage=Usage(
             input_tokens=task.usage.input_tokens, output_tokens=task.usage.output_tokens, requests=task.usage.requests
         ),
@@ -50,6 +51,10 @@ class _Live:
     log: ItemLog
     scope: str
     steered: int = 0
+
+
+SENT_ROWS = 256
+"""Most task rows remembered as sent, the latest changed; a forgotten one is sent again when next reported."""
 
 
 class Workers:
@@ -74,7 +79,10 @@ class Workers:
         task = event.task
         entry = task_entry(task)
         if self._sent.get(task.id) != entry:
+            self._sent.pop(task.id, None)
             self._sent[task.id] = entry
+            while len(self._sent) > SENT_ROWS:
+                del self._sent[next(iter(self._sent))]
             self._publish(TaskChanged(task=entry))
         if task.status == 'finished':
             self._live.pop(task.id, None)

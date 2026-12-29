@@ -44,7 +44,7 @@ from pydantic_ai.durable_exec import (
     capability_operation_result_type,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args, opts_out_of_durable_unit
+from pydantic_ai.durable_exec._toolset import opts_out_of_durable_unit
 from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ModelMessage, ModelResponse
@@ -83,7 +83,6 @@ __all__ = (
     'WorkspaceCallParams',
     'WorkspaceCallResult',
     'capability_operation_result_type',
-    'dump_json_function_args',
     'dump_json_object',
     'dump_operation_params',
     'function_tool_original_name',

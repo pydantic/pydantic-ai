@@ -14,7 +14,7 @@ from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 
 VERSION = 'version'
 CHECK_WAIT = 1.0
-"""Seconds the menu waits for the update check before it first shows: it cannot redraw once the answer comes."""
+"""Seconds the menu waits for the update check when it opens: it cannot redraw once the answer comes."""
 ABOUT_MAX_AGE = 300.0
 """Seconds before opening the menu checks again."""
 
@@ -28,6 +28,7 @@ class AboutSource:
         """The channel is edited through `context`, as `/set updates.channel` does."""
         self._settings = SettingsSource(context, keys=('updates.channel',))
         self._updates = updates
+        self._waited = False
 
     def version(self) -> str:
         """The running Pax's version, with the commit a `main` install was built from."""
@@ -35,8 +36,9 @@ class AboutSource:
         return current.version if current.commit is None else f'{current.version} ({current.commit[:9]})'
 
     def status(self) -> str:
-        """Whether a newer Pax is out on the update channel, checking for one in the background first."""
-        found = self._updates.check(wait=CHECK_WAIT, max_age=ABOUT_MAX_AGE)
+        """Whether a newer Pax is out on the update channel, checking in the background and waiting only the first time."""
+        found = self._updates.check(wait=0.0 if self._waited else CHECK_WAIT, max_age=ABOUT_MAX_AGE)
+        self._waited = True
         if found is None:
             return 'Checking for a newer Pax…'
         if found.error is not None:

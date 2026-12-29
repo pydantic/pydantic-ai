@@ -34,7 +34,7 @@ To make a capability installable and usable in [agent specs](agent-spec.md):
 
 4. **Registration** — users pass custom capability types via `custom_capability_types`, or say where to find them with a [`CapabilityNamespace`](agent-spec.md#custom-capabilities-in-specs), on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file].
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: my_package is your own package" lint="skip"}
 from pydantic_ai import Agent
 
 from my_package import MyCapability
@@ -46,7 +46,7 @@ See [Custom capabilities in specs](agent-spec.md#custom-capabilities-in-specs) f
 
 ## Pydantic AI Harness
 
-[**Pydantic AI Harness**](https://pydantic.dev/docs/ai/harness/) is the official capability library for Pydantic AI -- standalone capabilities like memory, guardrails, and context management live there rather than in core. See [What goes where?](https://pydantic.dev/docs/ai/harness/#what-goes-where) for the full breakdown, or jump to the [capability matrix](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness#capabilities).
+[**Pydantic AI Harness**](https://pydantic.dev/docs/ai/harness/) is the official capability SDK for Pydantic AI -- standalone capabilities like memory, guardrails, and context management live there rather than in core. See [What goes where?](https://pydantic.dev/docs/ai/harness/#what-goes-where) for the full breakdown, or jump to the [capability matrix](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness#capabilities).
 
 ## Third-party ecosystem
 

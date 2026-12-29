@@ -488,6 +488,7 @@ _OPENAI_12H_MODELS = (
     'gpt-6.1-terra',
     'gpt-6.2-sol',
     'gpt-6.2-astra',
+    'gpt-6.3-astra',
 )
 """Every model OpenAI serves with explicit prompt cache breakpoints, all verified live to accept the 12-hour TTL on Responses."""
 
@@ -701,6 +702,16 @@ class TestCachingNotEnabled:
         model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=bedrock_provider)
         assert model._caching_not_enabled(None)
         assert not model._caching_not_enabled(BedrockModelSettings(bedrock_cache_messages=False))
+
+    @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+    @pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+    def test_bedrock_ergo_is_never_reported_not_enabled(
+        self, bedrock_provider: BedrockProvider, model_name: str
+    ) -> None:
+        """Ergo caches implicitly on Bedrock, so unconfigured isn't uncached and is never reported."""
+        model = BedrockConverseModel(model_name, provider=bedrock_provider)
+        assert model.profile.get('supports_cache')
+        assert not model._caching_not_enabled(None)
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
     def test_openai_is_never_reported(self):

@@ -18,12 +18,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
+from collections.abc import Callable
 from types import TracebackType
 from typing import Generic, TypeVar, cast, overload
 
 import acp
 from acp.client.connection import ClientSideConnection
+from acp.experimental import v2
+from acp.experimental.negotiation import AgentProtocolRouter
+from acp.experimental.v2 import schema as v2_schema
+from acp.experimental.v2.client import ClientSideConnection as V2ClientSideConnection
 
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 
 
@@ -92,6 +98,190 @@ class wire_agent(Generic[ClientT]):
         conn = acp.connect_to_agent(
             self._client, input_stream=client_writer, output_stream=client_reader, use_unstable_protocol=self._unstable
         )
+        return conn, self._client
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        assert self._server is not None and self._writers is not None
+        self._server.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._server
+        for writer in self._writers:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+class V2WireClient:
+    """In-memory ACP v2 client recording `session/update`s and answering permission requests."""
+
+    def __init__(
+        self,
+        decider: Callable[[v2_schema.RequestPermissionRequest], v2_schema.RequestPermissionResponse] | None = None,
+        on_update: Callable[[v2_schema.SessionUpdate], None] | None = None,
+    ) -> None:
+        self.updates: list[v2_schema.SessionUpdate] = []
+        self.permission_requests: list[v2_schema.RequestPermissionRequest] = []
+        self._decider = decider
+        self._on_update = on_update
+        self._idle_event = asyncio.Event()
+        self._idle_count = 0
+
+    async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+        self.updates.append(update)
+        if self._on_update is not None:
+            self._on_update(update)
+        if isinstance(update, v2_schema.IdleSessionStateUpdate):
+            self._idle_count += 1
+            self._idle_event.set()
+
+    async def request_permission(
+        self,
+        session_id: str,
+        title: str,
+        options: list[v2_schema.PermissionOption],
+        description: str | None = None,
+        subject: (
+            v2_schema.ToolCallPermissionSubjectVariant
+            | v2_schema.CommandPermissionSubjectVariant
+            | v2_schema.OtherPermissionSubject
+            | None
+        ) = None,
+        **kwargs: object,
+    ) -> v2_schema.RequestPermissionResponse:
+        req = v2_schema.RequestPermissionRequest(
+            session_id=session_id, title=title, options=options, description=description, subject=subject
+        )
+        self.permission_requests.append(req)
+        if self._decider is not None:
+            return self._decider(req)
+        return v2_schema.RequestPermissionResponse(
+            outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='allow_once')
+        )
+
+    async def wait_for_idle(
+        self, *, count: int = 1, timeout: float = READINESS_WAIT_TIMEOUT
+    ) -> v2_schema.IdleSessionStateUpdate:
+        async with asyncio.timeout(timeout):
+            while self._idle_count < count:
+                self._idle_event.clear()
+                await self._idle_event.wait()
+        idles = [u for u in self.updates if isinstance(u, v2_schema.IdleSessionStateUpdate)]
+        return idles[count - 1]
+
+    def texts(self) -> str:
+        return ''.join(
+            u.content.text
+            for u in self.updates
+            if isinstance(u, v2_schema.AgentMessageChunk) and isinstance(u.content, v2_schema.TextContentBlock)
+        )
+
+    def thoughts(self) -> str:
+        return ''.join(
+            u.content.text
+            for u in self.updates
+            if isinstance(u, v2_schema.AgentThoughtChunk) and isinstance(u.content, v2_schema.TextContentBlock)
+        )
+
+
+class wire_v2_agent:
+    """Serve an ACP v2 agent over an in-memory socket pair through the real v2 SDK router and codec."""
+
+    def __init__(self, adapter: object, client: V2WireClient | None = None) -> None:
+        self._adapter = adapter
+        self._client = client if client is not None else V2WireClient()
+        self._server: asyncio.Task[None] | None = None
+        self._writers: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
+
+    async def __aenter__(self) -> tuple[V2ClientSideConnection, V2WireClient]:
+        agent_sock, client_sock = socket.socketpair()
+        agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
+        client_reader, client_writer = await asyncio.open_connection(sock=client_sock)
+        self._writers = (client_writer, agent_writer)
+        self._server = asyncio.ensure_future(
+            v2.run_agent(self._adapter, input_stream=agent_writer, output_stream=agent_reader)
+        )
+        conn = v2.connect_to_agent(self._client, input_stream=client_writer, output_stream=client_reader)
+        return conn, self._client
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        assert self._server is not None and self._writers is not None
+        self._server.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._server
+        for writer in self._writers:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+class _RouterV1Wire(Generic[ClientT]):
+    """Connect a v1 client to a dual-stack `AgentProtocolRouter` over an in-memory socket pair."""
+
+    def __init__(self, router: AgentProtocolRouter, client: ClientT) -> None:
+        self._router = router
+        self._client = client
+        self._server: asyncio.Task[None] | None = None
+        self._writers: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
+
+    async def __aenter__(self) -> tuple[ClientSideConnection, ClientT]:
+        agent_sock, client_sock = socket.socketpair()
+        agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
+        client_reader, client_writer = await asyncio.open_connection(sock=client_sock)
+        self._writers = (client_writer, agent_writer)
+        self._server = asyncio.ensure_future(self._router.run(input_stream=agent_writer, output_stream=agent_reader))
+        conn = acp.connect_to_agent(self._client, input_stream=client_writer, output_stream=client_reader)
+        return conn, self._client
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        assert self._server is not None and self._writers is not None
+        self._server.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._server
+        for writer in self._writers:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+@overload
+def wire_router_v1(router: AgentProtocolRouter, client: None = None) -> _RouterV1Wire[WireClient]: ...
+
+
+@overload
+def wire_router_v1(router: AgentProtocolRouter, client: ClientT) -> _RouterV1Wire[ClientT]: ...
+
+
+def wire_router_v1(
+    router: AgentProtocolRouter, client: ClientT | None = None
+) -> _RouterV1Wire[WireClient] | _RouterV1Wire[ClientT]:
+    """Connect a v1 client (default `WireClient`) to a dual-stack `AgentProtocolRouter`."""
+    if client is None:
+        return _RouterV1Wire(router, WireClient())
+    return _RouterV1Wire(router, client)
+
+
+class wire_router_v2:
+    """Connect a v2 client to a dual-stack `AgentProtocolRouter` over an in-memory socket pair."""
+
+    def __init__(self, router: AgentProtocolRouter, client: V2WireClient | None = None) -> None:
+        self._router = router
+        self._client = client if client is not None else V2WireClient()
+        self._server: asyncio.Task[None] | None = None
+        self._writers: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
+
+    async def __aenter__(self) -> tuple[V2ClientSideConnection, V2WireClient]:
+        agent_sock, client_sock = socket.socketpair()
+        agent_reader, agent_writer = await asyncio.open_connection(sock=agent_sock)
+        client_reader, client_writer = await asyncio.open_connection(sock=client_sock)
+        self._writers = (client_writer, agent_writer)
+        self._server = asyncio.ensure_future(self._router.run(input_stream=agent_writer, output_stream=agent_reader))
+        conn = v2.connect_to_agent(self._client, input_stream=client_writer, output_stream=client_reader)
         return conn, self._client
 
     async def __aexit__(

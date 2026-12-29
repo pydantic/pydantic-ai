@@ -740,3 +740,57 @@ def test_sources_filter_and_idle_worktrees_fold(tmp_path: Path) -> None:
         (key, widget.identity(str(feature)).root),
         (key, module.OLDER),
     ]
+
+
+def test_an_unbound_key_keeps_the_projects_pane() -> None:
+    widget, _ = browser()
+    widget.mode = 'projects'
+    assert widget.handle_key('x') is None
+    assert widget.mode == 'projects'
+
+
+def test_esc_from_a_preview_keeps_the_search() -> None:
+    widget, _ = browser()
+    widget.mode, widget.query = 'sessions', 'fix'
+    widget.reload()
+    widget.handle_key(Key.RIGHT)
+    assert widget.mode == 'preview'
+    widget.handle_key(Key.ESCAPE)
+    assert (widget.mode, widget.query) == ('sessions', 'fix')
+    widget.handle_key(Key.ESCAPE)
+    assert (widget.mode, widget.query) == ('projects', '')
+
+
+def test_idle_refresh_repaints_only_when_sessions_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    widget, _ = browser(keys=['', '', '', 'ctrl-c'])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=count(step=1.0).__next__))
+    assert widget.loop() == ''
+    assert isinstance(widget.output, StringIO)
+    assert widget.output.getvalue().count('Pax > Resume session') == 1
+
+
+@pytest.mark.parametrize('mode', ['projects', 'sessions'])
+def test_footer_fits_the_width_and_keeps_the_close_hint(mode: str) -> None:
+    widget, _ = browser()
+    widget.mode = mode
+    footer = widget.frame(width=81, height=24)[-1]
+    assert visible_length(footer) <= 80 and footer.endswith('close')
+
+
+@pytest.mark.parametrize('height', [3, 4])
+def test_short_frames_keep_the_footer(height: int) -> None:
+    """Not a VCR test: frame layout is local rendering with no model request."""
+    widget, _ = browser()
+    widget.mode = 'sessions'
+    frame = widget.frame(width=200, height=height)
+    assert frame[-1] == widget.footer(width=199)
+    assert 'SELECT SESSION' in plain('\n'.join(frame[1:-1]))
+
+
+def test_tags_survive_a_long_subtitle_beside_the_location() -> None:
+    """Not a VCR test: card layout is local rendering with no model request."""
+    widget, _ = browser()
+    widget.entries[0] = replace(widget.entries[0], subtitle='race ' * 40)
+    widget.mode = 'sessions'
+    widget.query = 'Fix'
+    assert any('#tests' in line for line in widget.frame(width=80, height=12))

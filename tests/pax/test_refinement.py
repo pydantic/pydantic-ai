@@ -23,6 +23,7 @@ from pydantic_ai_pax.builtin_plugins.refinement import REFLECT_INSTRUCTIONS, Ref
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.pax_docs import CAPABILITY_ID
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, Transcript, load_plugin
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -160,3 +161,9 @@ async def test_reflect_command_end_to_end_with_repo_recall_in_shell(tmp_path: Pa
         assert any('obsidian-flake-note' in content for content in recalled)
     finally:
         await shell.close('exit')
+
+
+def test_reflect_loads_the_deferred_docs_before_reading_them() -> None:
+    """`PaxDocs` is deferred, so `/reflect` names its load before its tool; a constant, so not a VCR test."""
+    load = REFLECT_INSTRUCTIONS.index(f"load_capability('{CAPABILITY_ID}')")
+    assert load < REFLECT_INSTRUCTIONS.index("read_pax_docs('customization')")

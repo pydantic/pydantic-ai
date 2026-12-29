@@ -10,6 +10,22 @@ from pydantic_ai_pax.plugins import FullScreen, bare_screen
 
 _OVERLAY: ContextVar[object | None] = ContextVar('_OVERLAY', default=None)
 """The overlay the current context runs inside, inherited by its menu threads and their actions."""
+_SCREEN: ContextVar['Screen | None'] = ContextVar('_SCREEN', default=None)
+"""The `Screen` owning the active `full()` block, so `ask_user`'s picker can register its own cancel scope."""
+
+
+@contextmanager
+def picker_scope() -> Generator[anyio.CancelScope]:
+    """Register a cancel scope for an open picker with the active `Screen`, if any, so focus switches can stop it."""
+    screen = _SCREEN.get()
+    with anyio.CancelScope() as scope:
+        if screen is not None:
+            screen.set_picker(scope)
+        try:
+            yield scope
+        finally:
+            if screen is not None:
+                screen.set_picker(None)
 
 
 class Screen:
@@ -31,6 +47,14 @@ class Screen:
         self._owner = anyio.Lock(fast_acquire=True)
         self._overlay: object | None = None
         self.editor: FullScreen | None = None
+        self._picker: anyio.CancelScope | None = None
+        self._releasing = 0
+
+    def set_picker(self, scope: anyio.CancelScope | None) -> None:
+        """Record or clear the active picker's cancel scope; cancel at once if a focus switch is pending."""
+        self._picker = scope
+        if scope is not None and self._releasing:
+            scope.cancel()
 
     @contextmanager
     def bound(self, take: FullScreen) -> Generator[None]:
@@ -42,13 +66,36 @@ class Screen:
             self._take = bare_screen
 
     @asynccontextmanager
+    async def releasing(self) -> AsyncGenerator[None]:
+        """Stop an active picker and wait for any active `full()` owner to release the screen before focus moves.
+
+        Non-picker `full()` owners (such as a key dialog) are never cancelled; focus waits until they finish.
+        Inside `overlay()`, the caller already owns the screen, so this passes straight through.
+        """
+        if self._overlay is not None and _OVERLAY.get() is self._overlay:
+            yield
+            return
+        self._releasing += 1
+        try:
+            if self._picker is not None:
+                self._picker.cancel()
+            async with self._owner:
+                yield
+        finally:
+            self._releasing -= 1
+
+    @asynccontextmanager
     async def full(self) -> AsyncGenerator[None]:
         """Own the terminal until the block exits. Give this to `PluginHost` as its `full_screen`."""
         if self._overlay is not None and _OVERLAY.get() is self._overlay:
             yield
             return
         async with self._owner, self._take(), (self.editor or bare_screen)():
-            yield
+            token = _SCREEN.set(self)
+            try:
+                yield
+            finally:
+                _SCREEN.reset(token)
 
     @asynccontextmanager
     async def overlay(self) -> AsyncGenerator[None]:

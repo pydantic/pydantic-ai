@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "False positive: the private `DurabilityEngineSpec(_steps_identified_by_start_order=...)` parameter becomes the public, documented `steps_identified_by_start_order` (Douwe, ruling 1843). An underscore-prefixed field was never public API.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16455"
+}

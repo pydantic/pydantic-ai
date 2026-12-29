@@ -14,8 +14,6 @@ stop a LocalStack Docker container for each run, or one that the runs inside
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/localstack/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: LocalStack: AWS CLI commands against an emulated AWS
@@ -86,13 +84,27 @@ non-zero exit. When it exceeds `max_output_chars` the **tail** is kept (the head
 is dropped), so errors survive truncation. The cap applies to the command's
 result itself, so a durable execution record of it is bounded too.
 
+The config and credentials files sit in a temporary directory that is also the
+command's home directory, so the CLI doesn't load the user's `~/.aws/cli/alias`,
+whose `!` aliases run a shell command, and a `~` in a file argument such as
+`fileb://~/data.bin` names that directory, not the user's home.
+`PYTHONUSERBASE`, `ASDF_DATA_DIR`, `MISE_DATA_DIR` and `MISE_CONFIG_DIR` keep
+pointing into the real home directory unless the agent's environment sets them,
+so an AWS CLI v1 installed with `pip --user` still starts, and an asdf or mise
+shim still finds its installs. A shim does not find a version set only in
+`~/.tool-versions` (what `asdf global` writes) unless the agent's working
+directory is under the home directory. In that case, or for another launcher
+that needs the home directory, set `aws_cli_path` to the real binary.
+
 `aws_cli` takes an optional `timeout_seconds` that overrides `default_timeout`
 for one command. It must be a finite number greater than zero. To bound how long
 the model can make any tool call run, set the agent's `tool_timeout`.
 
 The AWS CLI can read from and write to local files through arguments such as
 `--body`, `file://`, `fileb://`, and `s3 cp`. Treat this capability as both
-AWS-emulator access and AWS CLI access to the process's filesystem.
+AWS-emulator access and AWS CLI access to the process's filesystem. Writing a
+file that a program on the host later runs or reads as configuration, such as a
+shell startup file, can amount to running commands on the host.
 
 ## Service controls
 

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, overload
 from typing_extensions import deprecated
 
 from pydantic_ai import ModelProfile
-from pydantic_ai._http import AsyncHTTPClient, legacy_httpx
+from pydantic_ai._http import AsyncHTTPClient, httpx_module
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import create_async_http_client
@@ -31,6 +31,7 @@ except ImportError as _import_error:  # pragma: no cover
     ) from _import_error
 
 
+# TODO(v3): remove `GitHubProvider`
 @deprecated(
     '`GitHubProvider` is deprecated and will be removed in v3. GitHub Models was retired on 2026-07-30, '
     'so its inference API is no longer available. See https://docs.github.com/en/github-models.',
@@ -146,5 +147,6 @@ class GitHubProvider(Provider[AsyncOpenAI]):
             )
 
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
-        assert legacy_httpx is not None and isinstance(http_client, legacy_httpx.AsyncClient)
+        # Only reached for a client this provider created, which takes `httpx`.
+        assert httpx_module is not None and isinstance(http_client, httpx_module.AsyncClient)
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]

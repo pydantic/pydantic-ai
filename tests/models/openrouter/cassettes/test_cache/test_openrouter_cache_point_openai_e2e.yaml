@@ -1,0 +1,670 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://openrouter.ai/api/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "18438"
+      content-type:
+      - application/json
+      host:
+      - openrouter.ai
+    body:
+      type: json
+      content:
+        model: openai/gpt-5.6-sol
+        stream: false
+        messages:
+        - role: user
+          content:
+          - text: >-
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions.
+            type: text
+            cache_control:
+              type: ephemeral
+          - text: Name one tradeoff in five words.
+            type: text
+        provider:
+          only:
+          - openai
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,X-Audio-Media-Type,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: gen-1797039030-2pp7vF30AoPS4CU6DFKy
+        object: chat.completion
+        created: 1797039030
+        model: openai/gpt-5.6-sol
+        provider: OpenAI
+        system_fingerprint: null
+        service_tier: default
+        choices:
+        - index: 0
+          logprobs: null
+          finish_reason: stop
+          native_finish_reason: completed
+          message:
+            role: assistant
+            content: Strong consistency increases request latency.
+            refusal: null
+            reasoning: null
+            reasoning_details:
+            - type: reasoning.encrypted
+              data: >-
+                gAAAAABrHKO47dm8G5CAtriM3tv1c5GongKHSUofVtn7s18tysvLRQk2kW_B55INHWgOjfW00bjsPrq1mrWHWDPYryo_9BCymfA9Pp3RnY7saYuwLhbWQxcHTg3YjfBkN3EsLhMeLXoMF7b0oS_0rErCm5pMqWMcx007Qw3nk4MBvYQV6KAwAaETPYdmzPHlk0lFB_fy9e1PfHDB-nbcKaGs-A4QQuTELReWuhO1woIdsrGQC6AdPfnl5fIl1WaRlZG4DsIsyTcchIUTxePLTiweltIUb9qZHg_YGpfFaHvSQ8GpEAxQcTWeR1Wzh1q-2KQi-ui8oofdtkdQ5rjlxSymWajh4_PplnyAbZFQUDsKE8P0gMb_y_M8xFrLHQbDuDLJU7sgl7D3sj3iVE6iJnegnVvFgM2BTRnU0IUwxgFpGEALhxk_SZQwjeQEr1n2G4K5Wn_v62i-6a-HptNZUIHYQWy-9HB7VNijkgK9FpxAwKFB-AJobsb8s-9gKAH5HjK5cCxATMUBaLlBhMlN7RVYsOuGPbzB-Y4LZyRTWjhQRBpdUcH7nUlSS0ZYFoekt522cmFa65Wg13JgzEJYq2GwJLjO4W3baNopW40w-VnEjjwdQJPkOWffFF14eVOJpyppwrWQJnf0aYiatt9R6M_-AlRJeAleaMg_oqit7bZNr7z-XjRV5GCeIasJqHzk0viRvOktCxdip3Jj04pq0mHNvigyAuDq3pFbXeLc8QY0OTjzm0LBnKFvEDaB_3SlgEpTTs1Bx6raId13BDGD2fGOYJvBi243FBVOBa0igZ9vVw2NEKTDww9qPvh3pgHnhZ5S9NTnd_nfpHO5pucAVpI9U-Qd_QD-26vuWwpq_0BQbPchr4Swr2SZ_twPQKODd3ysao3SEVkUSDD2dVCnynlkHnUZ1lGo2Pnc0LXbs5W6inVS3OUspjRfQaeDlszjWsrYqAKDc65LTKm5ej1a75xKrqJiVDKb7hGqSRV5C3CKwshfSxh-jHXBn5R73226dciHXXuEyyg6Z9jLOMrKbLWlLjMfVW_pMTkYnVcFvK97jbcrcobHqfxr9Sf-R68AdpCTHqJygga9gFijNjVOMLHRG1vb84RKytFtddnBPGCSqbeMI3EBiHlTV8z_V2thA1FRbLz_-IxS4-QfeW-9zPJ6R9f7U5e5ZzeWwy4LG-c0pZ_MjWg2go6vkhL014C_3RMUqnExxR1EvECnKrJ8WjFwfTmSbJ8hNOgw8IinEqxyQhXtJzgpBY8WFVyqsIUeScibas8EIU2_9Gcp1H1QykjGKBiSXIuI7XmnXNnOQl7BMamwjhkb7hWEOVL3XprlPR8kGIzrzFy3m6uJ1kSZzEY6O4fR2IqivkTMr1dhA12Bm3t8zGNe-sebdBujpgOsENburz55PJUMMLT3TCMcNbAaX_KsR3epIUR6KK5Jm8uvsSPrBjzHH-Q7j2Jrz7losnMMs9anQgItSr4VWsduxfnYS2HOtSZlQPBWfIquMXSqYlFqUKIaJipNX0h1o6Xubx39bMD-1FkRFkSpkxFZr3KXGKvfNMJplNVnz_1EZAokcFM6rySpCbJnsOqTvBJCnQlq6G4dhalr9q7GPg9w_NNU7Szu5f3sEFOWaH589OlPF9Gj2QkD10wAO7qEv3Vgs3ib6q-yKCBFRm52VHZj-5TzShS4BPUxIedG69jhMfTsgtMEPSuhAcyUU86WamQwQ07KRHkfC9yNBw5LyWjmIkQa-BzETeG3rKjkzhMgDJvbqg3qFnxufR28_MCql1--iX4cZt94of3GV-h9dCOfa5n-qVjO3-tz90VGiG7laMH6NXECBGIKBkvzMuqz9pxr1orJCbbJ1ipAAtuLLBSaK8FldXGK7kfXTy3reC5jrdYATFOzAtrLCRvofTj2uQEePJfKvUqRKqPAZ0EOnSn7GsEe3uOevCHU-iimV5aa7Fms5ltU-h2nbC1PZC3qIEs_HQ4bpAw_PCZHu4mNZYc6wdQBx2RlP6zhk4cNW4F8c7Jv29ADXfSGo898CEOsu38vGvyzas6Dvq_obgn5BYN5KivQ3qepInPRBHUQWeAanPeHekbvaf2uschzuoQBGdjQJwyj_xU0Im9GhTKdvWkbcwpBa1EgDBpgdAquGAOzm2Ba9p0awPl_Moz7cVm0_zeXfjFCq4XomloNc7TL_3QKNUBuacBV3LPJ5Zlips6CsIZaqAIAOjK3vAVaKSh1ntwP50CT0qyYFYma-jTMPZ7-BJQ1_NvFgpfb-sj0LZALwT7Jir0GyegkvNsbosqMOeZ_MF4ADYqJ7iSl3R-glORzm7QE6EBuMC5h5DiaaSygTcdX3hcwd8ng5ReWNPSuGFHwCSPobm-d-aoRqHQoAa2jEjI82K-JIiXsyDRoemk_EmTg3VE7RFKXzCvUcqfZcoOP3-nR6XO-6QV6z8xJR1xs4k5SooqO55JdrOrU5PNbFn57TNnbtNnYHS14ud8b2z2ZwmFCFYVGeU-XZTAPyMdZM1nx1FkLwrWw56-jyfGsPCEoiDyq5XYIJIQwICqtHxXJT-aBz7uOSr1Adt30sZFpNBhD6b4yFE_JzBpFCUBiYKp_EB-qzkjxBaaJ3M_BSWbHbfXP2ANxDTGQ2Bss1FqJ2GQ8b1IDBsOnYdxefActXc0CzZLWpptVWWhrsiYka97gwfETqJKEgzGeqEWeltH9BejekROYzH8TqvsAkXP0sNuHNSB9KGt8rs9IvZ8rRQovS4nqYZff1pbMbJCj4OWnfSpU2YQvUQJfSI-RASwyEiNTd_mH9T1xCC3EKpluoujU8D5w6siYVqTLEBIquBJerb5B53BGdKort0pAUYbX31_Dj7iqXylwW6RiMlctPm4ujw-6pOHpp0MCKa0-EgJ1DobqZqgxHCIgdFaWzgcX8qu4q6YwDD7jZgGyNmsc5kLGvIt16Kxnqu5S8byqU3NgIrUZWUeNSNlmIA==.eyJlbmRwb2ludF9zbHVnIjoib3BlbmFpL2dwdC01LjYtc29sLTIwMjYwNzA5fG9wZW5haSJ9
+              format: openai-responses-v1
+              id: rs_0f86a9b57749de5b016b1ca3b76e1087d1a00825addcfbe097
+              index: 0
+        usage:
+          prompt_tokens: 2215
+          completion_tokens: 41
+          total_tokens: 2256
+          cost: 0.01507
+          is_byok: false
+          prompt_tokens_details:
+            cached_tokens: 0
+            cache_write_tokens: 2212
+            audio_tokens: 0
+            video_tokens: 0
+          cost_details:
+            upstream_inference_cost: 0.01507
+            upstream_inference_prompt_cost: 0.01384
+            upstream_inference_completions_cost: 0.00123
+          completion_tokens_details:
+            reasoning_tokens: 29
+            image_tokens: 0
+            audio_tokens: 0
+  recorded_at: 2026-12-12T01:30:32.590759+00:00
+- request:
+    method: POST
+    uri: https://openrouter.ai/api/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "18442"
+      content-type:
+      - application/json
+      host:
+      - openrouter.ai
+    body:
+      type: json
+      content:
+        model: openai/gpt-5.6-sol
+        stream: false
+        messages:
+        - role: user
+          content:
+          - text: >-
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and
+              latency under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions. Distributed databases
+              trade consistency against availability and latency under partitions. Distributed
+              databases trade consistency against availability and latency under partitions.
+              Distributed databases trade consistency against availability and latency under
+              partitions. Distributed databases trade consistency against availability and latency
+              under partitions. Distributed databases trade consistency against availability
+              and latency under partitions. Distributed databases trade consistency against
+              availability and latency under partitions. Distributed databases trade consistency
+              against availability and latency under partitions. Distributed databases trade
+              consistency against availability and latency under partitions.
+            type: text
+            cache_control:
+              type: ephemeral
+          - text: Name another tradeoff in five words.
+            type: text
+        provider:
+          only:
+          - openai
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,X-Audio-Media-Type,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=63072000; includeSubDomains
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: gen-1797039032-5SlBcGhy5ny4ttIQJnnw
+        object: chat.completion
+        created: 1797039032
+        model: openai/gpt-5.6-sol
+        provider: OpenAI
+        system_fingerprint: null
+        service_tier: default
+        choices:
+        - index: 0
+          logprobs: null
+          finish_reason: stop
+          native_finish_reason: completed
+          message:
+            role: assistant
+            content: Replication trades storage for resilience.
+            refusal: null
+            reasoning: |-
+              **Analyzing distributed systems trade-offs**
+
+              I'm considering how we need exactly five words to explain a concept related to distributed systems. There's this idea about the trade-off between storage and resilience, where storage redundancy sacrifices cost to improve resilience. I can see that "replication trades storage for resilience" fits too, but I need to narrow it down to just five words. Therefore, let's focus on these key terms in the context of resilience in systems.
+            reasoning_details:
+            - type: reasoning.summary
+              summary: |-
+                **Analyzing distributed systems trade-offs**
+
+                I'm considering how we need exactly five words to explain a concept related to distributed systems. There's this idea about the trade-off between storage and resilience, where storage redundancy sacrifices cost to improve resilience. I can see that "replication trades storage for resilience" fits too, but I need to narrow it down to just five words. Therefore, let's focus on these key terms in the context of resilience in systems.
+              format: openai-responses-v1
+              index: 0
+            - type: reasoning.encrypted
+              data: >-
+                gAAAAABrHKO6Q_309uUoNEnQEQP6VNZaptwPFOkkQyfvGxOE90kiEqLtpv_6vZYziQiJ0tIbVRddiukRI7phvdOVFaFYvLUm1nxGFMvbE3jHBFzjkc0aPM3WvbOvEAzkr2Du_AItT2qDZRxS_cN_4wm23bA694k_tz2rJVfjYO4ucFrzO_M5qIotLwJH5BIUEon6DH1wJouhJ2uKl5ke2tJiaBI5-1QIM2Gs39j2BzUgAuWvDVpTlX4jaQqLz8oNpjXPHzf6kNT2FQr1XytAxAEDBzcI22djVxOXEgFbWsorF2lSO1ENI1jCh9izP8f3o7wwDea2PPqN3R3y9k_nONCSGfwcU7si26HEUprM_i-Ku6k8tq2qWSFHC-JG3mqFNwYqybdJuk9mnmARC-DLupYPHDSXjDGR_UUvaoMVY2GeQpJgWeCySxEnmonVJ_rtl41rFDw8eH9X3XT1YuX1VA7cTlmVlkQ75rLOTshB4cEFfWMqDWL9fIVOGlz_Xx5-o4rP3iryVfc1DfubvhOOfVPw3RNTAsosAGQ0ASOyE0g-jkTfB5w283tdCLXo7_dU3ae1gLQ6_p11rgAs3xEdKNBnneFhA96AI6neVCv7J6xne_nSDK15uv_p9zALPYNIt2JRhU8Oz5MGaliB0tlXccdQyjvnmMUcjQPDAEjZDeDSX0SAuq48oABV3mlvmHktx-4bHlZEr91CCSU_zzP8NNSi2TeoWxfL0HWf_uF1tDC-QppTTo7zhGir9HVxYkbX00NsZgYefl-l7WkQroG45ASwHaeuET-zWZzImoc-_qVRK-08Ca-URENDf9ZIiHuIU8WrfjM1TYMsxOIDc-55XJAGhvuJNoVGaI8P6cU1jsqCf1Xfm2P8Be9i2Ozxq2dI35UUO5sg6m7rK8-houRf7AA7PYXaOrxxdTUjV5SZH4ws-d2QZAJCZxqWBldrbc66BraVQUMaDPU_3BBz9E7fsuSHrQx8hSFcmwU6BTT6cOdPpFfAKlbf5_888j7bTCmO6PN9VLZy5-3Hx7x1WJwuKuszp6kyQbyVCtefjCbOfwJvtCxwyh2nUNzDivmRvqPyZkj5yYgRm1jPiY6z7TEsSzDhBXhKU6KOONWkVrm-8rsyHFntMX3m4G1_VuH6pJoLwtuqy9WxNM_Y2AAwTWEjy2Uqzjm8wb2ezH-2SNxpgB811IYb7t-Nrt57krVjYuoUzE05Srk1azwTGyrrAqMHdtIy-oX9n5cgQVEGBVh6MFVv1YotzcYchQ2HkVndI4sS8qgH0e8zXkM3Bva6kefDz3-Ied-rUpxeVrijrNdQWuZHUUvxMFofapQhln0VBclSaR9WfTfChRG6-rOpIFMR6KcIRxhgq41phZoekKeTm4_65Gyfi9RMjPUHYjoRROBD7-sKFVaMR31RC5-FyVbqBAE1zjW-NSw8aOzJgHVfyuuNbVOG0eJ_p6zM6oWnVTs7B_33tODmVDTDFaCiIrBP2EtZbCR9ew9jOdRJHLmlxGbI1nEYuxm_LH3ml4baDvw0rgA3eG6VPhluC-f-9WaUTjyH5UpjYjZlve4nFLSnZOw7_u93WFaAyJcdoShJvaoxwoh_A99VuLL__UFIfCpscNxnR2qc8fbsGkw8EfW7mJS9dCW2xzoY7jIx6ngLE9YBvF-TXSh522hwynVHZl2bFMamHkEEB8IWXqKvL_YNlxyz-rCD2Xz7bBfEgDP1Oi14Scf84lOWuKK1hHa1pmtzM091SzBza-mJ_Uh-sNILP1gOJX4fDglb02LsMgayz_fCUv5Ce3F_XQ18vOTPf6XXSUQdqX9a_zqRG0_ya1A0dtMk1o8hYP7AOOKqnv6giDFSzBlVLyXq8_ubiBeq9iQd91oK41l1rq6qCHartAgrXIIAOjkmjsyZydhn-AosGi7YBcQQgfe5ATZu2cSjqJSHWGwRCsBZcTCyVDg7DcC0yqe_ADaTdmO9e6h3d8t-NVVC8-yPqZsBR7kxbHKBcDiYppezMTUGAqq9eZu7X5O77dh3jO9r7BuZFFOBjeI4cCm6-eHz8l75d_zoh2i2VAr5oZyB5E11Iz6VspqS1e2OIcnwOSdwOPUE2ddOEpdArBiBGBDY1cBhodzh7rQlTQpTYpGLlsWMNmzjlo7fWaSY78IUN5xue1im7SNQgrXKTjexboI910I83aZlpLfNN52fg5-0XHkdKG2Yl9ukpts8BEGZgQWpdWpk3AeWkWJd40eg3dqfd5eeDjOFlBSYSo3bDFkDqEVlo4z_423nyCQTtWjH0ShA0m6HVteZ2lL_wVPFHFdVAn_78ggzydQffZ35QajMAuibmmOgwjU_58TTM_qHPrAf3sbagy_JTARC4hsal8REhibQS23puaBp-OGBuvnQ3ZOPtrKCYWTLcyoiXhS-h7A_A-upagWjWBWH1eH5NiWb6O43hvLCYoXQhLoSDbcqmsKrs3eR-zKogHITtsSuRweIPP05inAk7DVAJtJMKkd9IHTxvERHWcmVF8rj2OzR8mIu2VU7uurf6yKjV_vYvr1rnd3LitX0BlSm3_Q5mNAo14--sk04KUwuIiNqprqPtMm7UJGsfsRnwYf_rsmfTtIfcO67TF2ZoMlEtsUBQ8IEYHdWb_5G3QftAPwB52qSWXgSBDXq4uc4fnrt66W06yTSWJU38qXUbf2Do_hwOrJsQaP18O9aYnCb5KYtAPrtlHybYbes7M63OjEW7rrEm-M5UB2xiZZ6k0Ym8i-9vhXNC8OItmUgBlCCKFT1wjwGaYUJ7sou3tqbXymebK3lInDD_pjNLKrtPanRlSqtX0IKqqmkkf6vrx1yB3hDevvz_zPnOhHk3Cy1cRJ9ltpdzws8M3LgrnJXInMQOBV8O1_zt-Xd5c9oBJbU2JyrFF7gH4_IPArWYD7p6I-UGGFL5MdaF7tfnF9K78goOKWHTiseJ7HsBLvMZSUkCtC01BDklTN9HTfcOatP2leXY36R4nqXHpYS5kNDTv9MhriSRo0sDSyqZOYueW_ShFUeL7SXHK0_86-8DRkrVeZ6TQIwk2AlvGq8x8BUPOEbjIEKtS9cVvLIuiFrD6sGoppDcBgtGV-O0raLJMRghFMA9o6Vi21Fxs-4u4vqQ6uVytnAIwQAR87RIjh7lhQu_ZJThkzADw_4TRYoU9CU-oZ1lYfA02PCOAeh0ev0rAkSJQkYoBHRhXDFladxodVZZDZfNQiCEzWp2SApMQfsCMMxe-HGZk179er5OuZvLlkaoQvoFH2Gxi25STXrmCokoLHTh4Xp9ynPPBEHoLTY8MsmRHo1rMYfYNIbOo4X8V9adKVDepxvDkwyN_eiG6UZFp7Q0AjwLKBb6LBPf-qkglU1W7OLu88H2XCPDi7hVemw2HHi6OGshsiDLxhQ.eyJlbmRwb2ludF9zbHVnIjoib3BlbmFpL2dwdC01LjYtc29sLTIwMjYwNzA5fG9wZW5haSJ9
+              format: openai-responses-v1
+              id: rs_063ce4f8b0d89973016b1ca3b954a087d18dccfa688ee0ba3e
+              index: 1
+        usage:
+          prompt_tokens: 2215
+          completion_tokens: 77
+          total_tokens: 2292
+          cost: 0.003477
+          is_byok: false
+          prompt_tokens_details:
+            cached_tokens: 2204
+            cache_write_tokens: 8
+            audio_tokens: 0
+            video_tokens: 0
+          cost_details:
+            upstream_inference_cost: 0.003477
+            upstream_inference_prompt_cost: 0.001167
+            upstream_inference_completions_cost: 0.00231
+          completion_tokens_details:
+            reasoning_tokens: 65
+            image_tokens: 0
+            audio_tokens: 0
+  recorded_at: 2026-12-12T01:30:34.995039+00:00

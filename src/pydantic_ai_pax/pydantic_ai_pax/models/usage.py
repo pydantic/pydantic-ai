@@ -7,6 +7,7 @@ the saved GitHub login. A plugin account reports its own through `PluginLogin.us
 
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, date, datetime, time
+from functools import partial
 from typing import TYPE_CHECKING
 
 from anyio import to_thread
@@ -36,7 +37,7 @@ TIMEOUT = 10
 def usage_fetcher(
     item: Account,
     *,
-    codex: Callable[[str], 'OpenAICodexProvider'],
+    codex: Callable[[str], 'Awaitable[OpenAICodexProvider]'],
     plugins: Mapping[str, PluginLogin],
 ) -> UsageFetch | None:
     """How to fetch `item`'s usage, or `None` when its provider does not report any."""
@@ -48,10 +49,14 @@ def usage_fetcher(
         profile = item.profile
         return lambda: usage(profile)
     if item.provider == 'openai-codex':
-        return lambda: codex_usage(codex(item.login))
+        return partial(_fetch_codex_usage, codex, item.login)
     if item.provider == 'github-copilot':
         return lambda: copilot_usage(item.login)
     return None
+
+
+async def _fetch_codex_usage(codex: Callable[[str], 'Awaitable[OpenAICodexProvider]'], login: str) -> AccountUsage:
+    return await codex_usage(await codex(login))
 
 
 class _CodexWindow(BaseModel):

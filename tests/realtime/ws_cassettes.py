@@ -5,8 +5,8 @@ the HTTP cassettes capture, so those can't record their traffic. These helpers r
 replay the actual JSON frames exchanged with the provider, letting cassette-backed tests exercise
 the *real* protocol offline:
 
-- OpenAI Realtime and Azure OpenAI connect through the OpenAI realtime module's `websockets`
-  reference; xAI uses its own module reference.
+- OpenAI Realtime, Azure OpenAI, xAI, GPT-Live, ElevenLabs Realtime and ElevenLabs Agents dial through
+  `pydantic_ai.realtime._websocket.RealtimeConnect`, which is patched there.
 - Gemini Live connects through the `google-genai` SDK, which itself uses `websockets` under
   `google.genai.live.ws_connect` (patched there). The SDK calls `.send`, `.recv(decode=False)`, and
   `.close` on the returned object, so the same raw-frame engine serves both providers.
@@ -42,6 +42,7 @@ from unittest import mock
 
 from pydantic_ai._utils import is_str_dict
 
+from ..cassette_hooks import scrub_vertex_project_in_text
 from ..conftest import try_import
 
 with try_import() as imports_successful:
@@ -104,7 +105,7 @@ def _is_audio_send(frame: dict[str, Any]) -> bool:
 # Value patterns that must never land in a cassette (API keys / bearer tokens). Belt-and-braces:
 # keys travel in connection headers / the URL, not in frames, but a provider could echo one back.
 _SECRET_RE = re.compile(
-    r'(sk-[A-Za-z0-9_\-]{8,}|(?<![A-Za-z0-9])sk_[A-Za-z0-9]{20,}|ek_[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{8,}|Bearer\s+\S+)'
+    r'(sk-[A-Za-z0-9_\-]{8,}|(?<![A-Za-z0-9])sk_[A-Za-z0-9]{20,}|ek_[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})'
 )
 _SECRET_PLACEHOLDER = '<scrubbed>'
 
@@ -119,6 +120,7 @@ _SECRET_ENV_VARS = (
     'GOOGLE_API_KEY',
     'XAI_API_KEY',
     'ELEVENLABS_API_KEY',
+    'FISH_API_KEY',
 )
 
 
@@ -266,20 +268,27 @@ def realtime_cassette_plan(*, cassette_exists: bool, record_mode: str | None) ->
     return 'replay' if cassette_exists else 'error_missing'
 
 
-def _scrub(value: Any) -> Any:
-    """Recursively redact secret-looking strings and internal provider config from a frame."""
+def scrub_cassette_value(value: Any) -> Any:
+    """Recursively redact secret-looking strings and internal provider config from a cassette value."""
     if isinstance(value, str):
         value = _SECRET_RE.sub(_SECRET_PLACEHOLDER, value)
         for secret in _configured_secret_values():
             value = value.replace(secret, _SECRET_PLACEHOLDER)
-        return value
+        return scrub_vertex_project_in_text(value)
     if isinstance(value, dict):
-        return {
-            key: _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
-            for key, item in cast('dict[str, Any]', value).items()
-        }
+        scrubbed: dict[str, Any] = {}
+        for key, item in cast('dict[str, Any]', value).items():
+            item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else scrub_cassette_value(item)
+            # A Google Cloud project id or number is often recognizable only next to its key.
+            if isinstance(item, str | int):
+                # The key can name a project too, so take both back from the scrubbed pair.
+                ((key, item),) = json.loads(scrub_vertex_project_in_text(json.dumps({key: item}))).items()
+            else:
+                key = scrub_vertex_project_in_text(key)
+            scrubbed[key] = item
+        return scrubbed
     if isinstance(value, list):
-        return [_scrub(item) for item in cast('list[Any]', value)]
+        return [scrub_cassette_value(item) for item in cast('list[Any]', value)]
     return value
 
 
@@ -428,7 +437,7 @@ class ReplayWebSocket:
 
     async def send(self, message: str | bytes) -> None:
         text = message.decode('utf-8') if isinstance(message, bytes) else message
-        actual = _truncate_audio(self._normalizer.normalize(_scrub(json.loads(text))))
+        actual = _truncate_audio(self._normalizer.normalize(scrub_cassette_value(json.loads(text))))
         async with self._condition:
             if actual.get('type') in _SESSION_END_TYPES:
                 self._take_next_send_ahead_of_unread_frames()
@@ -674,7 +683,7 @@ class RecordingWebSocket:
 
     async def send(self, message: str | bytes) -> None:
         text = message.decode('utf-8') if isinstance(message, bytes) else message
-        data = _truncate_audio(self._normalizer.normalize(_scrub(json.loads(text))))
+        data = _truncate_audio(self._normalizer.normalize(scrub_cassette_value(json.loads(text))))
         self._cassette.interactions.append(CassetteMessage(direction='sent', data=data, at=self._cassette.elapsed()))
         await self._ws.send(message)
 
@@ -688,7 +697,7 @@ class RecordingWebSocket:
             self._record_close(e, ok=False)
             raise
         text = raw.decode('utf-8') if isinstance(raw, bytes) else raw
-        data = _truncate_audio(_scrub(json.loads(text)))
+        data = _truncate_audio(scrub_cassette_value(json.loads(text)))
         self._cassette.interactions.append(
             CassetteMessage(direction='received', data=data, at=self._cassette.elapsed())
         )
@@ -714,7 +723,7 @@ class RecordingWebSocket:
         self._cassette.interactions.append(
             CassetteClose(
                 code=close.code if close is not None else 1000,
-                reason=close.reason if close is not None else '',
+                reason=scrub_cassette_value(close.reason) if close is not None else '',
                 ok=ok,
                 at=self._cassette.elapsed(),
             )
@@ -723,32 +732,10 @@ class RecordingWebSocket:
 
 def _connect_target(provider: ProviderName) -> tuple[Any, str]:
     """The module and attribute name of the `connect` callable to patch for `provider`."""
-    if provider == 'openai':
-        from pydantic_ai.realtime import openai as rt_openai
+    if provider != 'gemini':
+        from pydantic_ai.realtime import _websocket
 
-        return rt_openai.websockets, 'connect'
-    if provider == 'openai_live':
-        # GPT-Live is a separate protocol from the Realtime API, but it dials with the same
-        # `websockets` library, so the raw-frame engine serves it too.
-        from pydantic_ai.realtime import openai_live as rt_openai_live
-
-        return rt_openai_live.websockets, 'connect'
-    if provider == 'xai':
-        # xAI clones the OpenAI Realtime protocol and connects with the `websockets` library directly,
-        # so the same raw-frame engine serves it (patched at its own module reference).
-        from pydantic_ai.realtime import xai as rt_xai
-
-        return rt_xai.websockets, 'connect'
-    if provider == 'elevenlabs':
-        # Same raw-frame engine as xAI: an OpenAI-protocol clone dialed with the `websockets` library.
-        from pydantic_ai.realtime import elevenlabs as rt_elevenlabs
-
-        return rt_elevenlabs.websockets, 'connect'
-    if provider == 'elevenlabs_agents':
-        # ElevenLabs speaks its own agent protocol over the `websockets` library directly.
-        from pydantic_ai.realtime import elevenlabs_agents as rt_elevenlabs_agents
-
-        return rt_elevenlabs_agents.websockets, 'connect'
+        return _websocket, 'RealtimeConnect'
     from google.genai import live
 
     return live, 'ws_connect'

@@ -6,7 +6,7 @@ import pytest
 from pytest_mock import MockerFixture
 from typing_extensions import TypeAliasType
 
-from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, JsonSchema
+from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
@@ -33,6 +33,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.openrouter import (
         OpenRouterProvider,
         _OpenRouterGoogleJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+        _OpenRouterInlineDefsJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
 
 
@@ -187,7 +188,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     qwen_profile = provider.model_profile('qwen/qwen-2.5-coder-32b')
     qwen_model_profile_mock.assert_called_with('qwen-2.5-coder-32b')
     assert qwen_profile is not None
-    assert qwen_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
+    assert qwen_profile.get('json_schema_transformer', None) == _OpenRouterInlineDefsJsonSchemaTransformer
 
     grok_profile = provider.model_profile('x-ai/grok-3')
     grok_model_profile_mock.assert_called_with('grok-3')
@@ -202,7 +203,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     amazon_profile = provider.model_profile('amazon/titan-text-express-v1')
     amazon_model_profile_mock.assert_called_with('titan-text-express-v1')
     assert amazon_profile is not None
-    assert amazon_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
+    assert amazon_profile.get('json_schema_transformer', None) == _OpenRouterInlineDefsJsonSchemaTransformer
 
     deepseek_profile = provider.model_profile('deepseek/deepseek-r1')
     deepseek_model_profile_mock.assert_called_with('deepseek-r1')
@@ -212,7 +213,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     meta_profile = provider.model_profile('meta-llama/llama-4-maverick')
     meta_model_profile_mock.assert_called_with('llama-4-maverick')
     assert meta_profile is not None
-    assert meta_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
+    assert meta_profile.get('json_schema_transformer', None) == _OpenRouterInlineDefsJsonSchemaTransformer
 
     moonshotai_profile = provider.model_profile('moonshotai/kimi-k2')
     moonshotai_model_profile_mock.assert_called_with('kimi-k2')
@@ -250,7 +251,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_max_cache_points': None,
             },
         ),
-        # Unsupported downstream provider: no cache support at all.
+        # OpenAI before GPT-5.6: no cache support at all.
         (
             'openai/gpt-5-mini',
             {
@@ -259,6 +260,17 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_supports_tool_cache': False,
                 'openrouter_supports_dynamic_instruction_cache': False,
                 'openrouter_max_cache_points': None,
+            },
+        ),
+        # OpenAI GPT-5.6 and newer: `cache_control` only, which OpenRouter turns into a `prompt_cache_breakpoint`.
+        (
+            'openai/gpt-5.6-sol',
+            {
+                'openrouter_supports_cache_control': True,
+                'openrouter_supports_cache_ttl': False,
+                'openrouter_supports_tool_cache': False,
+                'openrouter_supports_dynamic_instruction_cache': False,
+                'openrouter_max_cache_points': 4,
             },
         ),
         # `~provider` latest-alias models resolve to the same downstream cache capabilities.
@@ -285,7 +297,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     ],
 )
 def test_openrouter_model_profile_cache_capabilities(model_name: str, expected_flags: dict[str, object]) -> None:
-    """Cache capability flags are derived from the downstream provider, not model-name matching."""
+    """Cache capability flags come from the downstream provider and, for OpenAI routes, the upstream model profile's `openai_supports_prompt_cache_breakpoints`."""
     provider = OpenRouterProvider(api_key='api-key')
     profile = provider.model_profile(model_name)
     assert profile is not None
@@ -462,7 +474,9 @@ def test_openrouter_google_resolves_contains_ref():
 @pytest.mark.parametrize(
     'model_name',
     [
+        'anthropic/claude-opus-5.6',
         'anthropic/claude-sonnet-5.5',
+        'anthropic/claude-sonnet-5.6',
         'google/gemini-3.5-flash',
         'google/gemini-3.5-flash-lite',
         'google/gemini-3.6-flash',
@@ -531,8 +545,14 @@ def test_openrouter_mandatory_reasoning_routes_are_always_on(model_name: str):
     profile = OpenRouterProvider.model_profile(model_name)
     assert profile is not None
     assert profile.get('thinking_always_enabled', False) is True
-    # Every route accepted `minimal` live, except Sonar Deep Research, which wasn't probed.
-    expected_floor = 'low' if model_name == 'perplexity/sonar-deep-research' else 'minimal'
+    # Every route accepted `minimal` live, except Sonar Deep Research, which wasn't probed, and the
+    # Claude 5.6 routes, whose lowest effort OpenRouter lists as `low`.
+    expected_floor = (
+        'low'
+        if model_name == 'perplexity/sonar-deep-research'
+        or model_name.endswith(('claude-opus-5.6', 'claude-sonnet-5.6'))
+        else 'minimal'
+    )
     assert profile.get('openrouter_lowest_reasoning_effort') == expected_floor
 
 

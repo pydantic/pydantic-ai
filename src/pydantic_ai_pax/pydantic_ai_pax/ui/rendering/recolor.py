@@ -36,10 +36,11 @@ def recolor(text: Text, *, source: str, target: str) -> Text:
             return colour
         return table.get(colour.triplet.hex, colour)
 
-    def restyle(span: Span) -> Span:
-        style = span.style if isinstance(span.style, Style) else Style.parse(span.style)
-        return Span(span.start, span.end, style + Style.from_color(swap(style.color), swap(style.bgcolor)))
+    def restyle(style: str | Style) -> Style:
+        style = style if isinstance(style, Style) else Style.parse(style)
+        return style + Style.from_color(swap(style.color), swap(style.bgcolor))
 
     themed = text.copy()
-    themed.spans = [restyle(span) for span in themed.spans]
+    themed.style = restyle(themed.style)
+    themed.spans = [Span(span.start, span.end, restyle(span.style)) for span in themed.spans]
     return themed

@@ -161,6 +161,10 @@ class CapabilitySpec(NamedSpec):
     """
 
 
+class ProviderSpec(NamedSpec):
+    """The provider of a model spec: a provider class's class-style name or a provider name, with its arguments."""
+
+
 def build_registry(
     *,
     custom_types: Sequence[type[T]],
@@ -433,7 +437,7 @@ def _spec_annotation_hints(
     """
     parameters = inspect.signature(target).parameters
     if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
-        hints = get_function_type_hints(target)
+        hints = get_function_type_hints(target, include_keys=_non_classvar_names(target))
         return {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)}, False
     try:
         return get_function_type_hints(target, include_keys=set(parameters)), False
@@ -442,6 +446,16 @@ def _spec_annotation_hints(
         if not ((target is cls or target is cls.__init__) and has_generated_dataclass_init(cls)):
             raise
     return _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver]), True
+
+
+def _non_classvar_names(target: Callable[..., object]) -> set[str] | None:
+    """The names of a class `target`'s annotations that aren't a `ClassVar`, or `None` for any other target.
+
+    Evaluating a `ClassVar` annotation raises on pydantic < 2.14, so it has to be left out before evaluating.
+    """
+    if not isinstance(target, type):
+        return None
+    return {name for name, annotation in own_annotations(target).items() if not is_classvar_annotation(annotation)}
 
 
 def _resolve_hints_one_at_a_time(target: Callable[..., object], cls: type[Any], names: list[str]) -> dict[str, Any]:

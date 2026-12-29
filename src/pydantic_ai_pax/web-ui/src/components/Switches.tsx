@@ -2,6 +2,7 @@ import { useContext } from 'react'
 import { SessionContext } from '../api'
 import type { StatusInfo, Switch } from '../protocol'
 import { CodeIcon, BoltIcon } from './icons'
+import { errorMessage } from '../format'
 
 /** Code mode and speculative execution, as `/set` and Ctrl+X Ctrl+S change them in the terminal. */
 export function Switches({
@@ -18,7 +19,7 @@ export function Switches({
   const flip = (key: Switch, on: boolean) =>
     void session
       .setSwitch(key, on)
-      .catch((error: unknown) => onError(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => onError(errorMessage(error)))
   const later = running ? ' The running turn keeps its tools; this applies from the next prompt.' : ''
   const codeOn = status.code_mode || status.speculation
   return (

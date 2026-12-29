@@ -128,26 +128,20 @@ async def test_supervisor_output_bound_preserves_captured_prefix(workspace_harne
 
 
 async def test_remote_deadline_stops_command_when_provider_stop_is_delayed(
-    workspace_harness: WorkspaceHarness, tmp_path: Path
+    workspace_harness: WorkspaceHarness,
 ) -> None:
     backend = workspace_harness.backend()
     await backend.working_dir()
     workspace_harness.drain_before_stop = True
-    # A PID file, not stdout: the host deadline can abandon the stream before the command prints.
-    pid_file = tmp_path / 'pid'
-    try:
-        with pytest.raises(WorkspaceTimeoutError):
-            await backend.run(['sh', '-c', f'echo $$ > {pid_file}; exec sleep 60'], timeout=0.2)
-        # The supervisor's own deadline, counted from spawn, stops the group before the delayed stop arrives.
-        await workspace_harness.wait_supervisors()
-        pid = int(pid_file.read_text())
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
-    finally:
-        workspace_harness.drain_before_stop = False
-        if pid_file.exists():  # pragma: no branch - the file only goes missing after an earlier failure
-            with suppress(ProcessLookupError, ValueError):
-                os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+    with pytest.raises(WorkspaceTimeoutError):
+        await backend.run(['sh', '-c', 'exec sleep 60'], timeout=0.2)
+    # The supervisor's own deadline, counted from spawn, stops the command before the delayed stop arrives.
+    await workspace_harness.wait_supervisors()
+    supervisor = workspace_harness.supervisors[0][2]
+    assert supervisor.stdout is not None
+    # The abandoned stream still holds the supervisor's verdict: its deadline fired and SIGKILL ended the command.
+    # Don't assert through a PID file: a loaded runner can reach the deadline before the command writes one.
+    assert json.loads(await supervisor.stdout.read()) == {'kind': 'timeout', 'code': 137}
 
 
 async def test_supervisor_drains_closed_stdout_and_separate_stderr(workspace_harness: WorkspaceHarness) -> None:

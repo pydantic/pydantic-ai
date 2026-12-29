@@ -25,4 +25,9 @@ TEMPORAL_ENGINE_SPEC = DurabilityEngineSpec(
     # token created in the workflow and fired from a signal handler cancels the run at the same
     # point on replay.
     accepts_cancellation_token=True,
+    # Workflow code replays against the history, on a loop that rejects `call_soon_threadsafe()`.
+    replays_orchestrator_code=True,
+    thread_wakeable_loop=False,
+    # A failed activity is recorded in the workflow history, so a replay raises it again.
+    _records_unit_failures=True,
 )

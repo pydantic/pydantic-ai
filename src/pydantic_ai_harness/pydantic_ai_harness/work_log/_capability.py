@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -124,6 +124,8 @@ class WorkLog(AbstractCapability[AgentDepsT]):
     they differ.
     """
 
+    _toolset: AgentToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         if self.max_scanned_entries < 1:
             raise ValueError(f'max_scanned_entries must be positive, got {self.max_scanned_entries!r}.')
@@ -150,14 +152,20 @@ class WorkLog(AbstractCapability[AgentDepsT]):
             require_workspace(ctx.workspace, 'WorkLog', ctx.messages)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Provide `search_work_log` and `read_work_log`, each running through a durable operation."""
-        return WorkLogToolset[AgentDepsT](
-            search=self._search,
-            read=self._read,
-            toolset_id=self.id,
-            record_text=self.record_text,
-            record_thinking=self.record_thinking,
-        )
+        """Provide `search_work_log` and `read_work_log`, each running through a durable operation.
+
+        Built once, so durable execution sees the toolset it registered, also when a run's copy of the agent's
+        capabilities asks again.
+        """
+        if self._toolset is None:
+            self._toolset = WorkLogToolset[AgentDepsT](
+                search=self._search,
+                read=self._read,
+                toolset_id=self.id,
+                record_text=self.record_text,
+                record_thinking=self.record_thinking,
+            )
+        return self._toolset
 
     # --- recording ---
 
@@ -285,9 +293,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         """
         store = self.store
         if isinstance(store, WorkspaceWorkLogStore):
-            if store.workspace is None and not ctx.workspace.attached:
-                # Outside a run, as in `compact_now`, there is no workspace to read the log from: none is confirmed.
-                return len(calls)
+            # A log kept in the run's workspace has one to read from: `before_run` fails a run without one.
             store = store.bind(ctx.workspace)
         logged = {
             (entry['run_id'], entry['tool_call_id'], entry['tool_name'])

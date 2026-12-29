@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Pax 0.x pre-V1 cleanup (#15749): removes loader-internal `Plugin.has_render` from `Plugin`; the loader uses a private `_has_render` helper.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15759"
+}

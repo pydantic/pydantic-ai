@@ -10,7 +10,7 @@ The skills preserve behavior rather than translating API names one for one. They
 
 - [Pydantic AI](agent.md) for agents, models, tools, outputs, messages, and streaming;
 - [Pydantic Graph](graph.md) for explicit application control flow;
-- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/) for optional capabilities such as skills, memory, subagents, planning, and sandboxed tools;
+- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/) for optional capabilities such as skills, memory, sub-agents, planning, and sandboxed tools;
 - [Pydantic Evals](evals.md) for evaluation datasets and checks;
 - your application for authentication, storage, APIs, UI, deployment, and other product infrastructure.
 

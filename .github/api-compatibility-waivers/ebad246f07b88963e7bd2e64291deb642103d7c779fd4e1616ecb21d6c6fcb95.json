@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`Status.subagent` is renamed `sub_agent`, spelled like harness `SubAgents` (#16764). `Status.subagent` stays as a deprecated read/write property; the `subagent=` constructor keyword, which only Pax itself passes, is renamed outright.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18081"
+}

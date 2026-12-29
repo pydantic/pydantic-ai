@@ -231,7 +231,7 @@ async def test_separate_require_verification_plugin_is_included_while_enabled(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder.model_copy(update={'settings': {**coder.settings, 'skill_folders': []}}),),
     )
 

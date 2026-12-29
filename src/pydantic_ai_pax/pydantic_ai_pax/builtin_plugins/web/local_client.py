@@ -43,12 +43,14 @@ class LocalClient:
     """The live session `live_id` of `service`'s Pax, driven as its page drives it.
 
     It is named by its live ID, which stays the same when the session switches conversation with `/new`
-    or `/resume`; `LookupError` once it closed.
+    or `/resume`; `LookupError` once it closed. With `answering_agent`, it answers the session's questions as
+    that agent, whose answers the session's model reads as the agent's, not its user's, and never an approval.
     """
 
-    def __init__(self, service: 'WebService', live_id: str) -> None:
+    def __init__(self, service: 'WebService', live_id: str, *, answering_agent: str | None = None) -> None:
         self.service = service
         self.live_id = live_id
+        self.answering_agent = answering_agent
 
     def _channel(self) -> SessionChannel:
         return self.service.channel(self.service.live.get(self.live_id))
@@ -58,14 +60,18 @@ class LocalClient:
 
     async def send(self, text: str) -> None:
         """Enter a prompt or `/command`; a bare command that opens a menu in the page raises `ValueError`."""
-        if (menu := self._channel().send(text)) is not None:
+        if (menu := await self._channel().send(text)) is not None:
             raise ValueError(f'/{menu} opens a menu in the page; send it with arguments instead.')
 
     async def interrupt(self) -> bool:
-        return self._channel().session.interrupt()
+        """Cancel the running turn, as the page's stop button does, but leave the session taking peer messages.
+
+        The orchestrator drives the session with `send_message`, which the hold Esc leaves would only queue.
+        """
+        return self._channel().session.interrupt(hold=False)
 
     async def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
-        self._channel().answer(request_id, answers)
+        self._channel().answer(request_id, answers, answering_agent=self.answering_agent)
 
     async def answer_dialog(self, dialog_id: str, value: str | None) -> None:
         raise LookupError(f'No dialog {dialog_id!r}: dialogs belong to the page, not to a session.')
@@ -82,15 +88,26 @@ class LocalClient:
                 service.unwatch(client)
 
     async def _received(self, client: Client) -> AsyncIterator[ServerMessage]:
+        # Watching can publish `LiveChanged` before the snapshot; this stream promises the snapshot first.
+        early: list[LiveChanged] | None = []
         while True:
             text = await client.queue.get()
             if text == RESYNC:
                 return
             message = _MESSAGE.validate_json(text)
-            if isinstance(message, DialogOpened | DialogClosed):
-                continue
-            # Asked by live ID, which `/new` and `/resume` keep: a `LiveChanged` queued before a switch names the
-            # old conversation, which the client no longer watches.
-            if isinstance(message, LiveChanged) and self._closed():
-                return
-            yield replace(message, dialogs=[]) if isinstance(message, Snapshot) else message
+            match message:
+                case DialogOpened() | DialogClosed():
+                    continue
+                # Asked by live ID, which `/new` and `/resume` keep: a `LiveChanged` queued before a switch names
+                # the old conversation, which the client no longer watches.
+                case LiveChanged() if self._closed():
+                    return
+                case LiveChanged() if early is not None:
+                    early.append(message)
+                case Snapshot():
+                    yield replace(message, dialogs=[])
+                    for held in early or ():
+                        yield held
+                    early = None
+                case _:
+                    yield message

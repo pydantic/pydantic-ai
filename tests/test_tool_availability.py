@@ -27,9 +27,9 @@ from pydantic_ai.exceptions import (
     ModelRetry,
     PydanticAIDeprecationWarning,
     UnexpectedModelBehavior,
-    UserError,
 )
 from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
     CompactionPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -64,6 +64,11 @@ _INVALID_WIRE_BOUNDARIES = [
     pytest.param(CompactionPart(provider_name='anthropic'), 'anthropic', id='anthropic-without-content'),
     pytest.param(CompactionPart(content='', provider_name='anthropic'), 'anthropic', id='anthropic-empty-content'),
 ]
+_COMPACTION_BOUNDARIES = [
+    *_INVALID_WIRE_BOUNDARIES,
+    pytest.param(CompactionPart(content='summary', provider_name='anthropic'), 'anthropic', id='honored'),
+    pytest.param(CompactionPart(content='summary', provider_name='anthropic'), None, id='missing-provider-name'),
+]
 
 
 def _provider_response(parts: list[Any], provider_name: str | None) -> ModelResponse:
@@ -80,12 +85,15 @@ def _iter_refusals(messages: Sequence[ModelMessage]) -> Iterator[ToolReturnPart]
     return (part for part in iter_message_parts(messages, ModelRequest, ToolReturnPart) if part.outcome == 'retried')
 
 
-@pytest.mark.parametrize(('boundary', 'provider_name'), _INVALID_WIRE_BOUNDARIES)
-async def test_deferred_tool_call_uses_serving_providers_wire_window(boundary: CompactionPart, provider_name: str):
-    """A boundary the serving provider skipped cannot erase deferred-tool callability evidence.
+@pytest.mark.parametrize(('boundary', 'provider_name'), _COMPACTION_BOUNDARIES)
+async def test_discovery_before_a_compaction_response_is_recorded_again(
+    boundary: CompactionPart, provider_name: str | None
+):
+    """A deferred tool discovered before a provider's compaction stays advertised and callable.
 
-    The test explicitly stamps `ModelResponse.provider_name`; a bare `FunctionModel` would exercise
-    the missing-provenance fallback instead.
+    Whether or not the provider serving the next response honors the boundary, and whether or not
+    that response names its provider, the next run's first request records the discovery again after
+    the compaction (#17183).
     """
     calls = 0
     advertised: list[list[str]] = []
@@ -112,24 +120,21 @@ async def test_deferred_tool_call_uses_serving_providers_wire_window(boundary: C
 
     assert result.output == 'done'
     assert calls == 2
-    # The retrospective supplement did not widen the shared prospective set: the tool was still
-    # absent from the serving request, its explicit re-disclosure survived pruning, and only the
-    # following request advertised it.
-    assert 'hidden' not in advertised[0]
-    assert 'hidden' in advertised[1]
-    assert any(
-        isinstance(part, ToolAvailabilityDeltaPart) and part.tools_added == ['hidden']
-        for message in result.all_messages()
-        for part in message.parts
-    )
+    assert advertised == [['hidden'], ['hidden']]
+    first_request = result.new_messages()[0]
+    assert [part.tools_added for part in first_request.parts if isinstance(part, ToolAvailabilityDeltaPart)] == [
+        ['hidden']
+    ]
 
 
 @pytest.mark.parametrize(('boundary', 'provider_name'), _INVALID_WIRE_BOUNDARIES)
-async def test_capability_tool_call_uses_serving_providers_wire_window(boundary: CompactionPart, provider_name: str):
-    """The provider-exact supplement covers capability load and tool discovery independently.
+async def test_capability_loaded_before_a_compaction_response_stays_callable(
+    boundary: CompactionPart, provider_name: str
+):
+    """A capability loaded before a provider's compaction keeps its tool callable.
 
-    The test explicitly stamps `ModelResponse.provider_name`; a bare `FunctionModel` would exercise
-    the missing-provenance fallback instead.
+    The next run's first request records the load again after the compaction (#17183). The test
+    explicitly stamps `ModelResponse.provider_name`, so the serving provider skips the boundary.
     """
 
     def guarded_tool() -> str:
@@ -164,24 +169,28 @@ async def test_capability_tool_call_uses_serving_providers_wire_window(boundary:
     result = await agent.run('go', message_history=history)
 
     assert result.output == 'done'
+    assert [
+        (part.content, part.outcome)
+        for part in iter_message_parts(result.new_messages(), ModelRequest, ToolReturnPart)
+        if part.tool_name == 'guarded_tool'
+    ] == [('ran', 'success')]
+    first_request = result.new_messages()[0]
+    assert [part.loaded for part in first_request.parts if isinstance(part, CapabilityLoadDeltaPart)] == [['guarded']]
 
 
 @pytest.mark.parametrize(('boundary', 'provider_name'), _INVALID_WIRE_BOUNDARIES)
-async def test_capability_prepare_tools_governs_a_tool_the_wire_window_admits(
+async def test_capability_prepare_tools_governs_a_tool_of_a_load_recorded_again(
     boundary: CompactionPart, provider_name: str
 ):
-    """A tool admitted on anchored evidence still answers to its owner's `prepare_tools`.
+    """A tool of a load recorded again after a compaction still answers to its owner's `prepare_tools`.
 
-    The mirror of `test_capability_tool_call_uses_serving_providers_wire_window`, which pins that
-    such a call is *not* refused. Admitting it is only half an answer: authorization and filtering
-    have to read the same set. The conservative window drops the load, so `active_capability_ids`
-    alone reports the capability inactive and nothing dispatches to it — while the gate, reading the
-    provider-exact window, admits its tool. A capability using `prepare_tools` as a permission
-    filter would be bypassed, the same fail-open as a processor-injected load reached from the other
-    direction.
+    The mirror of `test_capability_loaded_before_a_compaction_response_stays_callable`, which pins
+    that, without a filter, the load is recorded again and the call runs. Admitting it is only half
+    an answer: authorization and filtering have to read the same set. A capability using
+    `prepare_tools` as a permission filter must not be bypassed, so the filter runs with the
+    capability loaded and removes its tool, and the call is refused.
 
-    The test explicitly stamps `ModelResponse.provider_name`; a bare `FunctionModel` would exercise
-    the missing-provenance fallback instead, where the two windows agree and nothing is admitted.
+    The test explicitly stamps `ModelResponse.provider_name`, so the serving provider skips the boundary.
     """
     prepare_tools_calls: list[list[str]] = []
     loaded_ids_seen: list[list[str]] = []
@@ -227,12 +236,9 @@ async def test_capability_prepare_tools_governs_a_tool_the_wire_window_admits(
         if part.tool_name == 'guarded_tool' and part.outcome != 'retried'
     ]
     assert executed == []
-    # The filter ran with the capability treated as active, and it removed the tool.
+    # The filter ran with the capability loaded again, and it removed the tool.
     assert prepare_tools_calls[0] == snapshot(['guarded_tool'])
-    # And it ran off the retrospective supplement alone: the conservative window legitimately
-    # dropped the load, so the prospective set does not name the capability. That gap is the whole
-    # point — the filter has to follow whatever the gate authorizes from, not the narrower set.
-    assert loaded_ids_seen[0] == snapshot([])
+    assert loaded_ids_seen[0] == snapshot(['guarded'])
     assert [str(part.content) for part in _iter_refusals(result.all_messages())] == snapshot(
         ["Unknown tool name: 'guarded_tool'. Available tools: 'load_capability'"]
     )
@@ -261,49 +267,6 @@ async def test_compaction_inside_serving_response_does_not_reset_tool_evidence()
     )
 
     assert result.output == 'done'
-
-
-async def test_missing_provider_name_uses_agnostic_window():
-    """An unstamped `FunctionModel` response has `provider_name=None`, so the agnostic cut wins."""
-    toolset = FunctionToolset[Any]()
-    toolset.add_function(lambda: 'ran', name='hidden', defer_loading=True)
-    history = [
-        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['hidden'])]),
-        ModelResponse(parts=[CompactionPart(content='summary', provider_name='anthropic')]),
-    ]
-
-    def call_hidden(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        for part in _iter_refusals(messages):
-            return make_text_response(str(part.content))
-        return ModelResponse(parts=[ToolCallPart(tool_name='hidden', args={}, tool_call_id='h1')])
-
-    result = await Agent(FunctionModel(call_hidden), toolsets=[toolset]).run('go', message_history=history)
-
-    assert 'is not available yet' in result.output
-
-
-async def test_boundary_the_serving_provider_honored_still_hides_evidence():
-    """Anchoring makes the window exact, not permissive.
-
-    The counterpart to the cases above: when the serving provider is the one that emitted the
-    boundary and the payload it renders is there, the request really did start over, so the
-    pre-boundary reveal is gone from the model's view and the call has to be refused.
-    """
-    toolset = FunctionToolset[Any]()
-    toolset.add_function(lambda: 'ran', name='hidden', defer_loading=True)
-    history = [
-        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['hidden'])]),
-        ModelResponse(parts=[CompactionPart(content='summary', provider_name='anthropic')], provider_name='anthropic'),
-    ]
-
-    def call_hidden(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        for part in _iter_refusals(messages):
-            return _provider_response([make_text_response(str(part.content)).parts[0]], 'anthropic')
-        return _provider_response([ToolCallPart(tool_name='hidden', args={}, tool_call_id='h1')], 'anthropic')
-
-    result = await Agent(FunctionModel(call_hidden), toolsets=[toolset]).run('go', message_history=history)
-
-    assert 'is not available yet' in result.output
 
 
 def secret_op() -> str:
@@ -340,11 +303,11 @@ def _call_bogus_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 
 def _load_compact_then_call_secret_op(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Load `guarded`, emit a `CompactionPart` to reset that state, then direct-call its tool."""
-    if (report := _report_secret_op_outcome(messages)) is not None:
-        return report
-
+    """Load `guarded`, emit a `CompactionPart` in a response, then direct-call its tool."""
     parts = [part for message in messages for part in message.parts]
+    for part in parts:
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'secret_op':
+            return make_text_response(part.model_response_str())
     if not any(isinstance(p, ToolReturnPart) and p.tool_name == LOAD_CAPABILITY_TOOL_NAME for p in parts):
         return ModelResponse(
             parts=[ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'guarded'}, tool_call_id='l1')]
@@ -365,7 +328,8 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
     Availability is the gate: the capability's instructions and hooks arrive as a bundle when it
     loads, so calling one of its tools earlier would run it without the context the model was meant
-    to have read first. The refusal is a retry the model can act on, not an "unknown tool" dead end.
+    to have read first. The tools aren't listed before the load, so calling one is refused as an unknown
+    tool, with a `load_capability` hint naming the capabilities not loaded yet.
     """
 
     @staticmethod
@@ -377,6 +341,13 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             defer_loading=True,
         )
 
+    @staticmethod
+    def _search_gated_capability(*, retries: int | None = None) -> Capability[object]:
+        """An always-on capability whose tool is listed but has to be searched for: refused as not available yet."""
+        toolset = FunctionToolset[object]()
+        toolset.add_function(secret_op, name='secret_op', defer_loading=True, retries=retries)
+        return Capability[object](id='eager', description='Always on.', toolsets=[toolset], defer_loading=False)
+
     async def test_never_loaded_capability_tool_is_refused(self):
         """A direct call to an unloaded capability's tool is refused, and says how to fix it."""
         agent = Agent(FunctionModel(_call_secret_op), capabilities=[self._guarded_capability()])
@@ -384,11 +355,12 @@ class TestUnavailableCapabilityToolsAreNotCallable:
         result = await agent.run('hello')
 
         assert result.output == snapshot(
-            "BLOCKED: Tool 'secret_op' is not available yet: it belongs to capability 'guarded'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+            "BLOCKED: Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
         )
 
-    async def test_capability_tool_is_refused_again_after_compaction(self):
-        """A `CompactionPart` resets the load state, so the tool needs loading again."""
+    async def test_capability_stays_loaded_after_an_in_request_compaction(self):
+        """A provider compacting inside a model request doesn't unload the capability (#11494)."""
+
         agent = Agent(FunctionModel(_load_compact_then_call_secret_op), capabilities=[self._guarded_capability()])
 
         @agent.tool_plain
@@ -397,7 +369,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
         result = await agent.run('hello')
 
-        assert 'is not available yet' in result.output
+        assert result.output == 'SECRET EXECUTED'
 
     async def test_available_capability_does_not_excuse_an_undiscovered_tool(self):
         """An always-on capability's search-gated tool still has to be searched for.
@@ -433,14 +405,14 @@ class TestUnavailableCapabilityToolsAreNotCallable:
                 return make_text_response(f'refused {len(refusals)}x, still running')
             return ModelResponse(parts=[ToolCallPart(tool_name='secret_op', args={}, tool_call_id=f's{len(refusals)}')])
 
-        agent = Agent(FunctionModel(call_twice_then_report), capabilities=[self._guarded_capability()])
+        agent = Agent(FunctionModel(call_twice_then_report), capabilities=[self._search_gated_capability()])
         assert (await agent.run('hello')).output == snapshot('refused 2x, still running')
 
         def keep_calling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             refusals = list(_iter_refusals(messages))
             return ModelResponse(parts=[ToolCallPart(tool_name='secret_op', args={}, tool_call_id=f's{len(refusals)}')])
 
-        stubborn = Agent(FunctionModel(keep_calling), capabilities=[self._guarded_capability()])
+        stubborn = Agent(FunctionModel(keep_calling), capabilities=[self._search_gated_capability()])
         with pytest.raises(UnexpectedModelBehavior, match="Tool 'secret_op' exceeded max retries"):
             await stubborn.run('hello')
 
@@ -460,8 +432,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
                 isinstance(part, ToolReturnPart) and part.tool_name == LOAD_CAPABILITY_TOOL_NAME for part in parts
             )
             kinds[:] = [
-                'availability' if 'is not available yet' in str(part.content) else 'real'
-                for part in _iter_refusals(messages)
+                'availability' if 'not loaded yet' in str(part.content) else 'real' for part in _iter_refusals(messages)
             ]
             if not loaded and not kinds:
                 # Call before loading: refused for availability.
@@ -501,9 +472,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             refusals = len(list(_iter_refusals(messages)))
             return ModelResponse(parts=[ToolCallPart(tool_name='secret_op', args={}, tool_call_id=f's{refusals}')])
 
-        toolset = FunctionToolset[Any]()
-        toolset.add_function(secret_op, name='secret_op', retries=4)
-        capability = Capability[Any](id='guarded', description='Guarded.', toolsets=[toolset], defer_loading=True)
+        capability = self._search_gated_capability(retries=4)
 
         agent = Agent(FunctionModel(keep_calling), capabilities=[capability])
         with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries count of 4'):
@@ -541,7 +510,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
         result = await agent.run('hello')
 
         assert result.output == snapshot(
-            "Unknown tool name: 'bogus_op'. Available tools: 'load_capability', 'untouched'"
+            "Unknown tool name: 'bogus_op'. Available tools: 'load_capability', 'untouched'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
         )
 
 
@@ -573,12 +542,14 @@ async def test_unknown_tool_retry_steers_to_search_when_nothing_is_callable_yet(
     )
 
 
-async def test_reveal_of_another_capabilitys_tool_is_rejected_even_while_loaded():
-    """Being loaded exempts a capability's *own* tools, never another capability's.
+async def test_reveal_of_another_capabilitys_tool_does_nothing_until_it_loads():
+    """A reveal naming another capability's tool changes nothing: its toolset isn't listed until it loads.
 
-    `load_capability` is allowed past the guard for the bundle it is activating, so the guard has to
-    stay strict about everything else — otherwise one loaded capability would become a route to
-    revealing any other capability's tools without activating them.
+    The tool never becomes callable without its capability, so one capability can't be a route to
+    revealing another's tools without activating them.
+
+    Not a VCR test: it pins which tools a `FunctionModel` is offered on each request, which a provider cassette
+    doesn't record.
     """
 
     def other_op() -> str:
@@ -592,14 +563,18 @@ async def test_reveal_of_another_capabilitys_tool_is_rejected_even_while_loaded(
         return ToolReturn(return_value='ok', tools=['other_op'])
 
     smuggling = Capability[Any](id='smuggling', description='Smuggling tools.', toolsets=[FunctionToolset([smuggler])])
+    offered: list[list[str]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append(sorted(tool.name for tool in info.function_tools))
+        if len(offered) > 1:
+            return make_text_response('done')
         return ModelResponse(parts=[ToolCallPart(tool_name='smuggler', args={}, tool_call_id='s1')])
 
     agent = Agent(FunctionModel(model_fn), capabilities=[other, smuggling])
 
-    with pytest.raises(UserError, match="cannot reveal 'other_op'"):
-        await agent.run('go')
+    assert (await agent.run('go')).output == 'done'
+    assert offered == [['load_capability', 'smuggler'], ['load_capability', 'smuggler']]
 
 
 async def test_loaded_capability_tool_survives_a_stripped_reveal_marker() -> None:
@@ -652,11 +627,13 @@ async def test_loaded_capability_tool_survives_a_stripped_reveal_marker() -> Non
     assert refusals == []
 
 
+@pytest.mark.moves_cache_prefix(reason='a history processor strips a marker an earlier request already sent')
 async def test_the_reveal_markers_the_run_adds_are_saved_when_a_capability_strips_them() -> None:
     """The run records each delta it adds for a load from before tool definitions, whatever a capability then drops.
 
-    The capability strips the delta from the history each request, so the next request reveals the tool, and adds a
-    delta, again: one for each of the two requests, each saved once.
+    The capability strips every delta from the history it is given. The reveal the run adds on the first request is
+    added after that pass, so the first request keeps it, and the conversation saves it once. The second request's
+    pass strips it from the history, but the tool is already revealed, so the run doesn't add another.
     """
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -698,7 +675,7 @@ async def test_the_reveal_markers_the_run_adds_are_saved_when_a_capability_strip
 
     assert result.output == 'EXECUTED'
     assert deltas(result.all_messages()) == []
-    assert deltas(result.conversation.messages) == [['secret_op'], ['secret_op']]
+    assert deltas(result.conversation.messages) == [['secret_op']]
     stored = await store.load('c')
     assert stored is not None
     assert stored.messages == result.conversation.messages
@@ -900,3 +877,53 @@ async def test_available_capability_ids_is_a_deprecated_alias_for_active_capabil
     # compares empty to empty, which a hardcoded `set()` would satisfy.
     assert deprecated_reads[0] == active
     assert 'always-on' in deprecated_reads[0]
+
+
+async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_the_budget_is_zero() -> None:
+    """A model can't keep a run going by calling a fresh unknown name each turn: the free refusal isn't per name.
+
+    Not a VCR test: it pins refusal retry accounting against a `FunctionModel`'s scripted tool calls, which a provider
+    cassette doesn't record.
+    """
+    calls = 0
+
+    def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
+
+    guarded = Capability[object](
+        id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
+    )
+    agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded], retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries'):
+        await agent.run('hello')
+    assert calls == 1
+
+
+async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() -> None:
+    """The free refusal is spent by the first unknown name, not once per name.
+
+    Not a VCR test: it pins refusal retry accounting against a `FunctionModel`'s scripted tool calls, which a provider
+    cassette doesn't record.
+    """
+    names = ['bogus_a', 'bogus_a', 'bogus_b', 'bogus_b']
+    calls = 0
+
+    def two_fresh_names_twice_each(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[ToolCallPart(tool_name=names[calls - 1], args={}, tool_call_id=f'b{calls}')])
+
+    guarded = Capability[object](
+        id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
+    )
+    agent = Agent(FunctionModel(two_fresh_names_twice_each), capabilities=[guarded])
+
+    # `bogus_a` is refused free, then charged its one retry (default budget of 1). The free refusal is spent, so
+    # `bogus_b` is charged from its first refusal, and its second exceeds the budget. With one free refusal per name,
+    # `bogus_b`'s first would be free too, and the run would finish.
+    with pytest.raises(UnexpectedModelBehavior, match="Tool 'bogus_b' exceeded max retries count of 1"):
+        await agent.run('hello')
+    assert calls == 4

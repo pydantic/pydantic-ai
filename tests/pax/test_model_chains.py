@@ -4,14 +4,18 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
+from rich.text import Text
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.menus import chain_menu
-from pydantic_ai_pax.ui.menus.chain_menu import chain_details
+from pydantic_ai_pax.ui.menus.chain_menu import chain_details, edit_chain
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
+from pydantic_ai_pax.ui.menus.model_menu import configurable_models
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     EditChain,
@@ -153,9 +157,14 @@ async def test_model_chains_opens_the_picker_on_its_chains(tmp_path: Path) -> No
 
     runners = Runners(run_list=run_list, run_choice=TERMINAL.run_choice, run_text=TERMINAL.run_text)
     assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
+    # A chain the settings set alone is listed, and configured, like a saved one.
+    context.settings = Settings.model_validate({'chains': {'team': ['openai:gpt-5', 'openai@work:gpt-5']}})
+    assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
+    assert 'chain:team' in configurable_models(context)
+    context.settings = Settings()
     context.store.save_chain(name='best', models=['openai:gpt-5', 'openai@work:gpt-5'])
     assert await model_command(context, ['chains'], console=QUIET, runners=runners) == 'No changes.'
-    assert highlighted == [ModelPickerAction.NEW_CHAIN, 'chain:best']
+    assert highlighted == [ModelPickerAction.NEW_CHAIN, 'chain:team', 'chain:best']
     with pytest.raises(ValueError, match=r'^Usage: /model chains\. Create, edit, rename, and delete'):
         await model_command(context, ['chains', 'best'], console=QUIET)
 
@@ -171,7 +180,7 @@ def test_picker_lists_chains_after_models_with_their_keys(
     assert [shown.index(row) for row in rows] == sorted(shown.index(row) for row in rows)
     for key, action in [('ctrl-e', EditChain), ('ctrl-r', RenameChain)]:
         # The key does nothing on a model that is not a chain, then acts on the chain.
-        keys(monkeypatch, 'model_picker', [key, *'best', key])
+        keys(monkeypatch, 'model_picker', [key, '/', *'best', key])
         result = build_model_picker(context).run()
         assert result.item is not None and result.item.value == action(name='best')
     shown = capsys.readouterr().out
@@ -269,6 +278,97 @@ def test_store_renames_a_chain_unless_it_is_the_saved_default(tmp_path: Path) ->
     assert 'top' not in store.chains()
 
 
+@pytest.mark.parametrize(
+    ('key', 'model'),
+    [
+        ('sessions.naming_model', 'openai:gpt-5'),
+        ('sessions.naming_model', 'chain:pool'),
+        ('run.decision_model', 'system-one:nimble'),
+    ],
+)
+def test_store_keeps_the_naming_and_decision_models(tmp_path: Path, key: str, model: str) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pool', models=['openai:gpt-5', 'openai@work:gpt-5'])
+    store.add_model(name=model)
+    store.save_model_settings(model, {'base_url': 'https://models.example'})
+    store.set(key, model)
+    assert not store.remove_model(name=model)
+    assert model in store.models() and store.model_settings(model) == {'base_url': 'https://models.example'}
+    is_chain = model == 'chain:pool'
+    assert store.rename_chain(old='pool', new='top') is not is_chain
+    assert list(store.chains()) == ['pool' if is_chain else 'top']
+    store.reset(key)
+    assert store.remove_model(name=model)
+
+
 def test_chain_details() -> None:
     assert chain_details(['a:1', 'b:2']) == ['Tries in order:', '1. a:1', '2. b:2']
     assert chain_details(None) == ['Its models could not be read.']
+
+
+def test_configured_chains_are_validated() -> None:
+    for chains, message in [
+        ({'Team': ['a:1', 'b:2']}, 'Chain name'),
+        ({'team': ['a:1']}, 'at least two models'),
+        ({'team': ['a:1', 'chain:other']}, 'not a chain'),
+        ({'team': ['a:1', 'gpt-5']}, 'not a chain'),
+        ({'team': ['a:1', 'b:\x1b[2J']}, 'not a chain'),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            Settings.model_validate({'chains': chains})
+
+
+async def test_configured_chains_are_listed_but_changed_only_in_settings(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='team', models=['a:1', 'b:2'])
+    context.store.save_chain(name='mine', models=['a:1', 'c:3'])
+    context.settings = Settings.model_validate({'chains': {'team': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}})
+    assert context.chains() == {'mine': ['a:1', 'c:3'], 'team': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}
+    assert context.models().count('chain:team') == 1
+    context.settings = Settings.model_validate({'chains': {'other': ['openai:gpt-5', 'anthropic:claude-sonnet-4-5']}})
+    assert context.models()[-1] == 'chain:other'
+    refused = 'chain:other is set in the models.chains setting; change it there.'
+    for action in (EditChain(name='other'), RenameChain(name='other'), DeleteModel(name='chain:other')):
+        shown: list[list[str]] = []
+        script = Script(lists=[pick(action), CLOSE], choices=[], texts=[])
+
+        def run_list(menu: Menu, script: Script = script, shown: list[list[str]] = shown) -> MenuResult:
+            shown.append([item.label for item in menu._items])  # pyright: ignore[reportPrivateUsage]
+            return script.run_list(menu)
+
+        runners = Runners(run_list=run_list, run_choice=script.run_choice, run_text=script.run_text)
+        assert await model_command(context, [], console=QUIET, runners=runners) == 'No changes.'
+        assert 'chain:other (settings)' in shown[0] and refused in shown[1]
+    assert 'other' not in context.store.chains()
+
+
+@pytest.mark.parametrize('columns', [80, 90])
+def test_picker_footer_fits_the_terminal_and_keeps_esc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], columns: int
+) -> None:
+    """The footer leaves room for the `/ search - ` prefix in front of it.
+
+    Not a VCR test: rendering the picker makes no model request.
+    """
+    monkeypatch.setenv('COLUMNS', str(columns))
+    keys(monkeypatch, 'model_picker', ['escape'])
+    assert build_model_picker(chain_context(tmp_path)).run().cancelled
+    footer = next(
+        line
+        for line in Text.from_ansi(capsys.readouterr().out.replace('\r\n', '\n')).plain.splitlines()
+        if 'Enter select -' in line
+    )
+    assert footer.startswith('/ search - ') and len(footer.rstrip()) <= columns - 1
+    assert footer.rstrip().endswith('Esc close')
+
+
+def test_chain_member_search_after_slash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In the chain editor's "Add a model" list, plain letters do not filter and `/` starts the search.
+
+    Not a VCR test: the chain menus are driven with scripted keys and make no model request.
+    """
+    context = chain_context(tmp_path)
+    context.store.add_model(name='openai:gpt-4.1')
+    keys(monkeypatch, 'chain_menu', ['a', *'zz', '/', *'gpt-4', 'enter', 'end', 'enter'])
+    assert edit_chain(context, 'best', TERMINAL) is not None
+    assert context.store.chains()['best'] == ['openai:gpt-5', 'anthropic:claude-sonnet-4-5', 'openai:gpt-4.1']

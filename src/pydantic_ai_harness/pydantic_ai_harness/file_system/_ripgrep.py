@@ -80,12 +80,15 @@ async def run_ripgrep(
     listing: bool = False,
     accept: Callable[[Record], _T | None],
     prepare: Callable[[list[Record]], Awaitable[None]] | None = None,
+    output_filter: str | None = None,
 ) -> tuple[list[_T], bool, list[Unreadable]]:
     """Run `rg --null` in `cwd` inside the workspace.
 
     Returns up to `limit` accepted records, whether more were cut, and the paths `rg` could not
     read. `accept` maps a record to what the caller keeps, or `None` to drop it; only kept records
     count towards `limit`. `listing` reads `--files` output, where each record is a bare path.
+    `output_filter` is shell that `rg`'s output is piped through before it is cut, on POSIX only;
+    it must write nothing to stderr, whose last line carries `rg`'s exit status.
     Raises `RipgrepNotFoundError` when `rg` is not on the workspace's PATH, and `ModelRetry` when it
     reports any other error (an invalid pattern, say), so the model can correct the call.
     """
@@ -95,15 +98,7 @@ async def run_ripgrep(
     if windows:
         output, output_cut, status, detail = await _run_windows(workspace, argv, cwd)
     else:
-        script = (
-            f'cd {shlex.quote(cwd)} || exit\n'
-            f'command -v rg > /dev/null 2>&1 || exit {_MISSING}\n'
-            f'{{ {shlex.join(argv)}; echo "{_STATUS_PREFIX}$?" >&2; }} | head -c {MAX_OUTPUT_BYTES}'
-        )
-        result = await workspace.run(script, shell=True, timeout=SEARCH_TIMEOUT)
-        status, detail = _exit_status(result)
-        output = result.stdout
-        output_cut = len(output.encode('utf-8', errors='surrogateescape')) >= MAX_OUTPUT_BYTES
+        output, output_cut, status, detail = await _run_posix(workspace, argv, cwd, output_filter)
     results: list[_T] = []
     records, truncated = _split_records(output, listing=listing, output_cut=output_cut)
     # Prepared a batch at a time, so a capped search stops preparing once it has enough.
@@ -123,6 +118,47 @@ async def run_ripgrep(
     if not truncated and not output_cut and status not in ('0', '1') and not partial:
         raise ModelRetry(f'ripgrep failed: {detail or f"exit code {status}"}')
     return results, truncated, unreadable
+
+
+async def ripgrep_files_over(
+    workspace: Workspace, filters: Sequence[str], targets: Sequence[str], *, cwd: str, max_bytes: int, limit: int
+) -> tuple[list[Record], bool]:
+    """The files `rg --files` lists with `filters` under `targets` that are over `max_bytes`, and if there may be more.
+
+    POSIX only: `find` checks the size of each listed file in the same command, so only the paths over the limit
+    come back. The list may be incomplete when the output was cut, when more than `limit` files are over the
+    limit, or when the size check failed, which it marks with an empty record.
+    """
+    # With `./` in front, which `rg` keeps in the paths it prints, no path can read as an option to `find`.
+    relative = [target if target.startswith(('.', '/')) else f'./{target}' for target in targets]
+    size_check = f'[ $# -gt 0 ] || exit 0; exec find "$@" -prune -size +{max_bytes}c -print0'
+    records, truncated, _ = await run_ripgrep(
+        workspace,
+        ['--files', '--sort', 'path', *filters, '--', *relative],
+        cwd=cwd,
+        limit=limit,
+        listing=True,
+        accept=lambda record: record,
+        output_filter=f"xargs -0 sh -c {shlex.quote(size_check)} sh 2> /dev/null || printf '\\0'",
+    )
+    over = [record for record in records if record.path]
+    return over, truncated or len(over) < len(records)
+
+
+async def _run_posix(
+    workspace: Workspace, argv: list[str], cwd: str, output_filter: str | None
+) -> tuple[str, bool, str, str]:
+    """Run `rg` in a shell: its output, cut at `MAX_OUTPUT_BYTES`, whether it was cut, its status, and its stderr."""
+    stage = f' | {{ {output_filter}; }}' if output_filter else ''
+    script = (
+        f'cd {shlex.quote(cwd)} || exit\n'
+        f'command -v rg > /dev/null 2>&1 || exit {_MISSING}\n'
+        f'{{ {shlex.join(argv)}; echo "{_STATUS_PREFIX}$?" >&2; }}{stage} | head -c {MAX_OUTPUT_BYTES}'
+    )
+    result = await workspace.run(script, shell=True, timeout=SEARCH_TIMEOUT)
+    status, detail = _exit_status(result)
+    output = result.stdout
+    return output, len(output.encode('utf-8', errors='surrogateescape')) >= MAX_OUTPUT_BYTES, status, detail
 
 
 async def _run_windows(workspace: Workspace, argv: list[str], cwd: str) -> tuple[str, bool, str, str]:

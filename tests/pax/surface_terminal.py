@@ -91,7 +91,7 @@ class SurfaceTerminal(io.StringIO):
             self.cells, (self.row, self.column) = self.main
             self.main = None
         elif code == 'H':
-            row, col = (int(part) for part in params.split(';'))
+            row, col = (int(part) for part in (params or '1;1').split(';'))
             self.row = min(max(0, row - 1), self.height - 1)
             self.column = min(max(0, col - 1), self.width - 1)
         elif code == 'A':

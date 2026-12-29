@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "A failing tier no longer needs a per-capability `skip_on`: core's compaction failure rule applies to every handler (only a `'manual'` compaction raises; every other reason skips with a `compaction.skipped` record) (#16582).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}

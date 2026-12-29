@@ -1,12 +1,13 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 import httpx2
+from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client, warn_if_legacy_httpx_client
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.mistral import MistralModelProfile, MistralReasoningEffort, mistral_model_profile
@@ -99,6 +100,8 @@ _HTTPX_DEFAULT_TIMEOUT = httpx2.Timeout(5.0)
 class MistralProvider(Provider[Mistral]):
     """Provider for Mistral API."""
 
+    credential_env_vars = ('MISTRAL_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'mistral'
@@ -152,13 +155,17 @@ class MistralProvider(Provider[Mistral]):
 
     @overload
     def __init__(
-        self, *, api_key: str | None = None, base_url: str | None = None, http_client: AsyncHTTPClient | None = None
+        self,
+        *,
+        api_key: str | SecretStr | None = None,
+        base_url: str | None = None,
+        http_client: AsyncHTTPClient | None = None,
     ) -> None: ...
 
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         mistral_client: Mistral | None = None,
         base_url: str | None = None,
         http_client: AsyncHTTPClient | None = None,
@@ -172,13 +179,14 @@ class MistralProvider(Provider[Mistral]):
             base_url: The base url for the Mistral requests.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         if mistral_client is not None:
             assert http_client is None, 'Cannot provide both `mistral_client` and `http_client`'
             assert api_key is None, 'Cannot provide both `mistral_client` and `api_key`'
             assert base_url is None, 'Cannot provide both `mistral_client` and `base_url`'
             self._client = mistral_client
         else:
-            api_key = api_key or os.getenv('MISTRAL_API_KEY')
+            api_key = api_key or self.credential_from_env()
 
             if not api_key:
                 raise UserError(

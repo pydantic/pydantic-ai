@@ -17,6 +17,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .conftest import LIVE_AUTO_STOP_INTERVAL
 from .fake_daytona import FakeDaytona
 
@@ -37,7 +38,7 @@ async def _delete_if_live(sandbox_id: str) -> None:  # pragma: no cover - live t
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeDaytonaSandboxBackend(WorkspaceBackendSuite):
+class TestFakeDaytonaSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def backend(self, fake_daytona: FakeDaytona, tmp_path: Path) -> DaytonaSandboxBackend:
         # Resolved so the working directory `pwd -P` reports matches it on hosts whose temp

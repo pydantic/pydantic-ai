@@ -30,10 +30,10 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai._framing import lookalike_frame_note
-from pydantic_ai.capabilities import FileUnderstanding, ModelFallback
+from pydantic_ai.capabilities import FileUnderstanding, Instrumentation, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import sanitize_messages
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, download_item
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -52,6 +52,9 @@ with try_import() as imports_successful:
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.google import GoogleProvider
+
+with try_import() as logfire_imports_successful:
+    from logfire.testing import CaptureLogfire
 
 
 class Describer:
@@ -724,6 +727,72 @@ async def test_text_documents_by_url_are_refused_past_the_download_limits(
     assert str(exc_info.value) == error
 
 
+async def _download_and_describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Describe a file by downloading it, as a fallback model that downloads URLs itself (such as `GoogleModel`) does."""
+    part = messages[-1].parts[-1]
+    assert isinstance(part, UserPromptPart)
+    [item] = part.content
+    assert isinstance(item, ImageUrl)
+    await download_item(item, data_format='bytes')
+    return ModelResponse(parts=[TextPart('A description.')])
+
+
+def _downloading_fallback_agent() -> Agent[None, str]:
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_image_input=False, supports_document_input=False),
+    )
+    return Agent(
+        text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(_download_and_describe))]
+    )
+
+
+async def test_files_a_fallback_model_downloads_share_the_request_total(monkeypatch: pytest.MonkeyPatch):
+    """The fallback model's own downloads charge the total `FileUnderstanding` opened, with its text documents.
+
+    A text document and two images of 1000 bytes each fit in a total of 2560 bytes, but not together.
+
+    Not a VCR test: the files are served locally, and the fallback model downloads them as such a model would.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    serve_text_files(monkeypatch, {'doc': 1000, 'img0': 1000, 'img1': 1000})
+    scale_download_limits(monkeypatch)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+    prompt = [
+        DocumentUrl('https://93.184.215.14/doc.txt'),
+        *(ImageUrl(f'https://93.184.215.14/img{i}.txt', media_type='image/png') for i in range(2)),
+    ]
+
+    with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
+        await _downloading_fallback_agent().run(prompt)
+
+
+async def test_files_a_fallback_model_downloads_are_downloaded_one_at_a_time(monkeypatch: pytest.MonkeyPatch):
+    """The describing requests and the text documents download one file at a time, so small files all fit in the total.
+
+    Eleven downloads in flight at once would each reserve the 1 KiB per-file limit of the 10 KiB total, and the last
+    would get nothing.
+
+    Not a VCR test: the files are served locally to count the downloads in flight.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    sizes = {f'small{i}': 5 for i in range(11)}
+    in_flight = serve_text_files(monkeypatch, sizes)
+    scale_download_limits(monkeypatch)
+    prompt = [
+        DocumentUrl(f'https://93.184.215.14/{name}.txt')
+        if i % 2
+        else ImageUrl(f'https://93.184.215.14/{name}.txt', media_type='image/png')
+        for i, name in enumerate(sizes)
+    ]
+
+    await _downloading_fallback_agent().run(prompt)
+
+    assert in_flight == [1] * 11
+
+
 @pytest.mark.skipif(not imports_successful(), reason='anthropic or google not installed')
 @pytest.mark.vcr()
 @pytest.mark.parametrize('api_family', ['generate-content', 'interactions'], ids=['google', 'google-interactions'])
@@ -862,3 +931,26 @@ async def test_a_streamed_run_records_its_descriptions_for_the_next_turn():
     first_sent, again_sent = seen[0][0], seen[-1][0]
     assert isinstance(first_sent, ModelRequest) and isinstance(again_sent, ModelRequest)
     assert again_sent.parts == first_sent.parts
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_file_understanding_describing_run_is_traced_under_the_agent_run(capfire: CaptureLogfire) -> None:
+    """Not a VCR test: it asserts the spans the local tracer exports and how they nest, which no provider exchange shows."""
+    text_only = TestModel(profile=ModelProfile(supports_image_input=False))
+    describer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('a chart')]))
+    agent = Agent(
+        text_only, name='parent', capabilities=[FileUnderstanding(fallback_subagent_model=describer), Instrumentation()]
+    )
+
+    await agent.run(['Look:', BinaryContent(b'\x89PNG', media_type='image/png')])
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    describing = next(
+        span for span in spans if span['name'].startswith('invoke_agent') and span['name'] != 'invoke_agent parent'
+    )
+    parent = next(span for span in spans if span['name'] == 'invoke_agent parent')
+    # The file is described while the parent prepares its model request, so the describing run nests in that request's
+    # `chat` span, which is a child of the parent run's span.
+    request = next(span for span in spans if span['context']['span_id'] == describing['parent']['span_id'])
+    assert request['name'].startswith('chat ')
+    assert request['parent']['span_id'] == parent['context']['span_id']

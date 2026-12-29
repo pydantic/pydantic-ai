@@ -3,7 +3,6 @@
 import io
 import json
 import re
-import webbrowser
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,6 +62,7 @@ class FakeLogfire:
     )
     projects: Answer = field(default_factory=lambda: httpx.Response(200, json=PROJECTS))
     write_token: Answer = field(default_factory=lambda: httpx.Response(200, json={'token': 'pylf_v1_us_write'}))
+    write_path: str = '/v1/organizations/pydantic/projects/clai2/write-tokens/'
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -77,7 +77,7 @@ class FakeLogfire:
         elif path == '/v1/writable-projects/':
             answer = self.projects
         else:
-            assert path == '/v1/organizations/pydantic/projects/clai2/write-tokens/'
+            assert request.url.raw_path.decode() == self.write_path
             answer = self.write_token
         return answer if isinstance(answer, httpx.Response) else answer(request)
 
@@ -93,8 +93,8 @@ def refuse(request: httpx.Request) -> httpx.Response:
 class Harness:
     server: FakeLogfire = field(default_factory=FakeLogfire)
     opened: list[str] = field(default_factory=list[str])
-    browser: bool | None = True
-    """What opening the browser does: `True` opens, `False` finds none, `None` raises."""
+    browser: bool = True
+    """Whether opening the browser works."""
 
     def setup(self) -> Setup:
         async def no_wait(seconds: float) -> None:
@@ -102,8 +102,6 @@ class Harness:
 
         def open_browser(url: str) -> bool:
             self.opened.append(url)
-            if self.browser is None:
-                raise webbrowser.Error('no runnable browser')
             return self.browser
 
         return Setup(http=self.server.client, open_browser=open_browser, sleep=no_wait)
@@ -218,7 +216,7 @@ async def test_the_terminal_menu_runs_setup_from_the_project_row(
     host = make_host(terminal=True)
     plugin = load_plugin(logfire_plugin.LogfirePlugin, host)
     try:
-        assert plugin.plugin.has_configure
+        assert plugin.plugin.settings_menu() is not None
         message = await plugin.plugin.configure()
     finally:
         await plugin.dispatch(SessionEnd(reason='exit'))
@@ -309,9 +307,9 @@ async def test_the_current_destination_is_preselected(set_up: SetUp) -> None:
 
 @pytest.mark.parametrize(
     ('browser', 'note'),
-    [(False, True), (None, True), (True, False)],
+    [(False, True), (True, False)],
 )
-async def test_a_missing_browser_says_to_open_the_link(browser: bool | None, note: bool, set_up: SetUp) -> None:
+async def test_a_missing_browser_says_to_open_the_link(browser: bool, note: bool, set_up: SetUp) -> None:
     ran = await set_up(make_host(), Harness(browser=browser), [Pick(value='Logfire US'), Finish(), Back()])
     missing = f'{SIGN_IN_LINK}\n\nNo browser opened; open the link yourself, on any device.'
     assert (missing in ran.shown()) == note
@@ -499,3 +497,13 @@ def test_credentials_in_an_address_are_rejected_without_echoing_them() -> None:
     with pytest.raises(ValueError, match='Leave credentials out of the address') as error:
         parse_destination('https://mike:hunter2@logfire.example.com')
     assert 'hunter2' not in str(error.value)
+
+
+async def test_the_write_token_path_escapes_project_names(set_up: SetUp) -> None:
+    """Not a VCR test: the Logfire API is scripted and no model request is made."""
+    server = FakeLogfire(
+        projects=httpx.Response(200, json=[{'organization_name': 'a b', 'project_name': 'x/y?z'}]),
+        write_path='/v1/organizations/a%20b/projects/x%2Fy%3Fz/write-tokens/',
+    )
+    ran = await set_up(make_host(), Harness(server=server), SET_UP)
+    assert ran.messages[0].startswith('Logfire traces now go to a b/x/y?z.')

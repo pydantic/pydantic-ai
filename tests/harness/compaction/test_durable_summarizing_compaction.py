@@ -10,14 +10,17 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, ModelSettings
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.compaction import SummarizingCompaction
+from tests.harness._nested_settings import nested
 
 try:
     from logfire.testing import CaptureLogfire
@@ -35,8 +38,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         'name': 'durable_summarizing_compaction',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:
@@ -69,13 +71,13 @@ async def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
 
 
 _compaction: SummarizingCompaction[None] = SummarizingCompaction(
-    max_messages=1, keep_messages=1, preserve_first_user_message=False
+    keep_messages=1,
 )
 _agent: Agent[None, str] = Agent(
     FunctionModel(_respond),
     name='durable_summary',
     deps_type=type(None),
-    capabilities=[_compaction, DBOSDurability[None]()],
+    capabilities=[CompactionThreshold(tokens=1), _compaction, DBOSDurability[None]()],
 )
 
 
@@ -90,13 +92,14 @@ async def _workflow() -> tuple[str, int]:
 
 
 _custom_compaction: SummarizingCompaction[None] = SummarizingCompaction(
-    id='custom_summary', max_messages=1, keep_messages=1, preserve_first_user_message=False
+    id='custom_summary',
+    keep_messages=1,
 )
 _custom_agent: Agent[None, str] = Agent(
     FunctionModel(_respond),
     name='durable_custom_summary',
     deps_type=type(None),
-    capabilities=[_custom_compaction, DBOSDurability[None]()],
+    capabilities=[CompactionThreshold(tokens=1), _custom_compaction, DBOSDurability[None]()],
 )
 
 
@@ -138,7 +141,7 @@ async def test_dbos_uses_custom_id_for_durable_summary(dbos: DBOS) -> None:
 
 
 def _long_history() -> list[ModelMessage]:
-    """Twelve turns, too many for one request to `_chunking_agent`'s 2,000-token summarizer window."""
+    """Twelve turns, too many for one request to `_chunking_agent`'s 2,300-token summarizer window."""
     history: list[ModelMessage] = []
     for index in range(12):
         history += [
@@ -149,11 +152,12 @@ def _long_history() -> list[ModelMessage]:
 
 
 _chunking_agent: Agent[None, str] = Agent(
-    FunctionModel(_respond, profile=ModelProfile(context_window=2_000)),
+    FunctionModel(_respond, profile=ModelProfile(context_window=2_300)),
     name='durable_chunked_summary',
     deps_type=type(None),
     capabilities=[
-        SummarizingCompaction(max_messages=1, keep_messages=1, preserve_first_user_message=False),
+        CompactionThreshold(tokens=1),
+        SummarizingCompaction(keep_messages=1),
         DBOSDurability[None](),
     ],
 )
@@ -183,7 +187,8 @@ _settings_agent: Agent[None, str] = Agent(
     name='durable_summary_settings',
     deps_type=type(None),
     capabilities=[
-        SummarizingCompaction(max_messages=1, keep_messages=1, preserve_first_user_message=False),
+        CompactionThreshold(tokens=1),
+        SummarizingCompaction(keep_messages=1),
         DBOSDurability[None](),
     ],
 )
@@ -210,7 +215,7 @@ async def test_dbos_summary_inherits_allowlisted_run_settings(dbos: DBOS) -> Non
         assert await _settings_workflow() == 'done'
 
     assert _settings_observed == [
-        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
+        nested(ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none')),
         ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
     ]
 
@@ -231,6 +236,6 @@ async def test_dbos_records_the_summary_calls_on_the_span_on_replay(dbos: DBOS, 
     fork = await dbos.fork_workflow_async(workflow_id, summarize + 1)
     assert await fork.get_result() == 'done'
 
-    assert _summary_calls == 4
+    assert _summary_calls == 6
     spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-    assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [4, 4]
+    assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [6, 6]

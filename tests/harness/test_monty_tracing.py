@@ -65,11 +65,11 @@ def _assert_call_parent(span: ReadableSpan, spans: tuple[ReadableSpan, ...], nam
     assert parent.attributes.get('function_name') == (name if supports_context else None)
 
 
-@pytest.mark.parametrize('mode', ['parallel', 'inline', 'global', 'barrier'])
+@pytest.mark.parametrize('mode', ['parallel', 'sequential', 'global', 'barrier'])
 @pytest.mark.parametrize('outcome', ['success', 'error', 'budget'])
 async def test_code_mode_call_contexts(
     telemetry: tuple[TracerProvider, InMemorySpanExporter],
-    mode: Literal['parallel', 'inline', 'global', 'barrier'],
+    mode: Literal['parallel', 'sequential', 'global', 'barrier'],
     outcome: Literal['success', 'error', 'budget'],
 ) -> None:
     provider, exporter = telemetry
@@ -89,13 +89,13 @@ async def test_code_mode_call_contexts(
         return 'second'
 
     wrapped = FunctionToolset[object](
-        tools=[Tool(first, sequential=mode == 'inline'), Tool(second, sequential=mode in ('inline', 'barrier'))]
+        tools=[Tool(first, sequential=mode == 'sequential'), Tool(second, sequential=mode in ('sequential', 'barrier'))]
     )
     code = {
         'parallel': 'import asyncio\nawait asyncio.gather(first(), second())',
-        'inline': '[first(), second()]',
+        'sequential': '[await first(), await second()]',
         'global': 'import asyncio\nawait asyncio.gather(first(), second())',
-        'barrier': 'pending = first()\nsecond()\nawait pending',
+        'barrier': 'pending = first()\nawait second()\nawait pending',
     }[mode]
     async with CodeModeToolset(wrapped=wrapped, max_tool_calls=1 if outcome == 'budget' else 10) as toolset:
         ctx.tool_manager = await ToolManager(
@@ -133,9 +133,9 @@ async def test_code_mode_call_contexts(
         assert tool_names == {'first', 'second'}
 
 
-@pytest.mark.parametrize('mode', ['parallel', 'inline', 'global'])
+@pytest.mark.parametrize('mode', ['parallel', 'sequential', 'global'])
 async def test_cancelled_call_restores_context(
-    telemetry: tuple[TracerProvider, InMemorySpanExporter], mode: Literal['parallel', 'inline', 'global']
+    telemetry: tuple[TracerProvider, InMemorySpanExporter], mode: Literal['parallel', 'sequential', 'global']
 ) -> None:
     provider, exporter = telemetry
     ctx = _ctx(provider)
@@ -152,7 +152,7 @@ async def test_cancelled_call_restores_context(
             assert context.get_current() is before
             cleaned_up.set()
 
-    wrapped = FunctionToolset[object](tools=[Tool(wait, sequential=mode == 'inline')])
+    wrapped = FunctionToolset[object](tools=[Tool(wait, sequential=mode == 'sequential')])
     async with CodeModeToolset(wrapped=wrapped) as toolset:
         ctx.tool_manager = await ToolManager(
             toolset=toolset,
@@ -167,8 +167,7 @@ async def test_cancelled_call_restores_context(
             ):
                 before = context.get_current()
                 with scope:
-                    code = 'wait()' if mode == 'inline' else 'await wait()'
-                    await toolset.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
+                    await toolset.call_tool('run_code', {'code': 'await wait()'}, ctx, tools['run_code'])
                 assert scope.cancelled_caught
                 assert context.get_current() is before
                 assert cleaned_up.is_set()

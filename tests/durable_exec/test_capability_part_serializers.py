@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     CapabilitySource,
     DataCapabilityPart,
     EnqueuedMessagesEvent,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionDeltaPart,
@@ -48,6 +49,8 @@ from pydantic_ai.messages import (
     ModelSource,
     OperatorSource,
     RunInstructionSource,
+    StatePart,
+    StructuredContent,
     TextPart,
     ToolResultSource,
     ToolsetInstructionSource,
@@ -96,6 +99,7 @@ async def _history(directory: Path) -> list[ModelMessage]:
         content_part(content='the page says hello', source=ToolResultSource(tool_name='fetch')),
         content_part(content='the judge says fine', source=ModelSource('trajectory judge')),
         content_part(content='from the notes', source=workspace_source),
+        content_part(content='the imported session says hi', source=ImportedSource('Claude Code')),
         instruction_part(content='Be brief.', source=OperatorSource()),
         instruction_part(content='Prefer metric.', source=UserSource()),
         instruction_part(content='Check twice.', source=CapabilitySource('plugin', authority='none')),
@@ -103,6 +107,16 @@ async def _history(directory: Path) -> list[ModelMessage]:
         ThirdPartyReportPart(content='Fetched.', source=ToolResultSource(tool_name='fetch'), label='page'),
         ThirdPartyReminderPart(content='Stay on task.', source=OperatorSource()),
         ThirdPartyReminderPart(content='Lowered.', source=CapabilitySource('plugin', authority='user')),
+        # A state key's statements: the full value, a change stored with its base, and a withdrawal.
+        StatePart(key='cart', content=StructuredContent(value={'items': [1]}), source=UserSource()),
+        StatePart(
+            key='cart',
+            content=StructuredContent(value={'items': [1, 2]}),
+            source=UserSource(),
+            base_hash='0' * 64,
+            change='[{"op":"add","path":"/items/1","value":2}]',
+        ),
+        StatePart(key='cart', content='', withdrawn=True, source=CapabilitySource('plugin', authority='none')),
     ]
     return [
         ModelRequest(

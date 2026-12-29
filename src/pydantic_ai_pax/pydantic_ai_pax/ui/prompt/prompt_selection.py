@@ -9,13 +9,15 @@ opening links, so a click opens the hyperlink painted under it, or a URL read fr
 
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypeAlias
 
 from termflow.ansi.utils import visible_length
 from termflow.live import Region, ScreenBuffer
 from termflow.live.buffer import REVERSE, WIDE_TAIL
+
+from pydantic_ai_pax.ui.prompt.code_pan import CodeRow
 
 Cell: TypeAlias = tuple[int, int]
 """A zero-based `(row, column)` on screen."""
@@ -25,7 +27,10 @@ MOTION = 32
 """Added to the button while it moves held down."""
 WHEEL_UP = 64
 WHEEL_DOWN = 65
-_MODIFIERS = 4 | 8 | 16
+WHEEL_LEFT = 66
+WHEEL_RIGHT = 67
+_SHIFT = 4
+_MODIFIERS = _SHIFT | 8 | 16
 """Shift, Alt, and Ctrl add these to the button."""
 _REPORT = re.compile(r'\x1b\[<(\d{1,5});(\d{1,5});(\d{1,5})([mM])')
 """Bounded fields: a malformed report too long for `int` is not a report, rather than an error."""
@@ -49,6 +54,7 @@ class MouseReport:
     """The button, motion, and wheel code, without modifiers."""
     cell: Cell
     released: bool
+    shift: bool = False
 
 
 def mouse_report(data: str) -> MouseReport | None:
@@ -57,7 +63,12 @@ def mouse_report(data: str) -> MouseReport | None:
     if report is None:
         return None
     button, column, row, final = report.groups()
-    return MouseReport(button=int(button) & ~_MODIFIERS, cell=(int(row) - 1, int(column) - 1), released=final == 'm')
+    return MouseReport(
+        button=int(button) & ~_MODIFIERS,
+        cell=(int(row) - 1, int(column) - 1),
+        released=final == 'm',
+        shift=bool(int(button) & _SHIFT),
+    )
 
 
 @dataclass(kw_only=True)
@@ -109,10 +120,16 @@ class Selection:
         The surface supplies the selectable rows: normally just the transcript, or the question
         widget too while it owns the panel. Ordinary editor and status rows remain excluded.
         After a double- or triple-click, both ends widen to the word or line under them; `joins`
-        says which rows wrap on from the row above, as `url_at` reads it. One on an excluded row
-        selects nothing.
+        says which rows wrap on from the row above, as `url_at` reads it. A drag wholly on excluded
+        rows, or a multi-click on one, selects nothing.
         """
-        if self.anchor is None or self.head is None or (self.clicks > 1 and self.anchor[0] >= rows):
+        if (
+            self.anchor is None
+            or self.head is None
+            or rows <= 0
+            or min(self.anchor[0], self.head[0]) >= rows
+            or (self.clicks > 1 and self.anchor[0] >= rows)
+        ):
             return range(0)
         width = frame.width
 
@@ -123,21 +140,25 @@ class Selection:
             return max(row, 0) * width + min(max(column, 0), width - 1)
 
         start, end = (index(cell) for cell in sorted((self.anchor, self.head)))
-        if start % width and frame.chars[start] == WIDE_TAIL:
-            start -= 1  # The right half of a double-width character holds no text; its left half does.
+        span = range(_text_cell(frame, start), end + 1)
         if self.clicks > 1:
-            within = _in_word if self.clicks == 2 else _any_cell
-            start = _reach(frame, start, -1, rows=rows, joins=joins, within=within)
-            end = _reach(frame, end, 1, rows=rows, joins=joins, within=within)
-        return range(start, end + 1)
+            return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else _anything)
+        return span
 
     def highlight(
-        self, frame: ScreenBuffer, *, rows: int, joins: Sequence[bool], previous: ScreenBuffer | None
+        self,
+        frame: ScreenBuffer,
+        *,
+        rows: int,
+        joins: Sequence[bool],
+        previous: ScreenBuffer | None,
+        code: Mapping[int, CodeRow] | None = None,
     ) -> None:
         """Show the selected cells in reverse video, or drop the selection if output moved them.
 
         The selection holds screen cells, not transcript rows, so new output that scrolls the
         view, or a widget that redraws, must not leave it over text the user never selected.
+        `code` holds the frame's panned code rows; a scrollbar among them is no text, so it stays plain.
         """
         span = self.span(frame, rows=rows, joins=joins)
         if previous is not None and (
@@ -145,27 +166,74 @@ class Selection:
         ):
             self.clear()
             return
+        bars = {row for row, painted in (code or {}).items() if painted.line is None}
         for index in span:
+            if index // frame.width in bars:
+                continue
             # Set, not toggled: a cell that is already reverse video, such as the cursor, still looks selected.
             frame.attrs[index] |= REVERSE
 
-    def text(self, frame: ScreenBuffer, *, rows: int, joins: Sequence[bool]) -> str:
+    def text(
+        self, frame: ScreenBuffer, *, rows: int, joins: Sequence[bool], code: Mapping[int, CodeRow] | None = None
+    ) -> str:
         """The selected characters, without trailing blanks or blank rows after them.
 
-        Each row ends its line unless the next one wraps on from it, as `joins` says.
+        Each row ends its line unless the next one wraps on from it, as `joins` says. `code` holds the
+        frame's panned code rows; see `cells_text`.
         """
         span = self.span(frame, rows=rows, joins=joins)
-        width = frame.width
-        last = (span.stop - 1) // width
-        text = line = ''
-        for row in range(span.start // width, last + 1):
-            cells = ''.join(frame.chars[max(span.start, row * width) : min(span.stop, (row + 1) * width)])
-            if row < last and _joined(joins, row + 1):
-                line += cells[:-1] if _padding(frame, (row + 1) * width - 1, joins) else cells
-            else:
-                text += (line + cells).rstrip() + '\n'
-                line = ''
-        return text.rstrip('\n')
+        return cells_text(frame, span, joins=joins, code=code, whole=self.whole(span))
+
+    def whole(self, span: range) -> range:
+        """The cells of `span` that select all the text hidden past them: none after a double-click, which selects a word."""
+        return range(0) if self.clicks == 2 else span
+
+
+def widen(
+    frame: ScreenBuffer, span: range, *, rows: int, joins: Sequence[bool], within: Callable[[str], bool]
+) -> range:
+    """`span` with each end moved out over the cells `within` accepts, staying in its line."""
+    start = _reach(frame, span.start, -1, rows=rows, joins=joins, within=within)
+    return range(start, _reach(frame, span.stop - 1, 1, rows=rows, joins=joins, within=within) + 1)
+
+
+def cells_text(
+    frame: ScreenBuffer,
+    span: range,
+    *,
+    joins: Sequence[bool],
+    code: Mapping[int, CodeRow] | None = None,
+    whole: range = range(0),
+) -> str:
+    """The characters at `span`, one line per row unless the next row wraps on from it, as `joins` says.
+
+    `code` holds the frame's panned code rows. Their scrollbars are left out, and an edge cell of theirs also
+    stands for the code hidden past it: all of it for a cell in `whole`, else the rest of the word it cuts.
+    """
+    width = frame.width
+    last = (span.stop - 1) // width
+    text = line = ''
+    for row in range(span.start // width, last + 1):
+        first, end = max(span.start, row * width), min(span.stop, (row + 1) * width)
+        if (painted := (code or {}).get(row)) is not None:
+            text += _code_text(painted, range(first, end), width=width, whole=whole)
+            continue
+        cells = ''.join(frame.chars[first:end])
+        if row < last and _joined(joins, row + 1):
+            line += cells[:-1] if _padding(frame, (row + 1) * width - 1, joins) else cells
+        else:
+            text += (line + cells).rstrip() + '\n'
+            line = ''
+    return text.rstrip('\n')
+
+
+def _code_text(row: CodeRow, cells: range, *, width: int, whole: range) -> str:
+    """The line of code that `cells`, all on one panned `row`, stand for; nothing for a scrollbar."""
+    if row.line is None:
+        return ''
+    before, after = (_anything if edge in whole else in_word for edge in (cells.start, cells.stop - 1))
+    left = cells.start - cells.start % width
+    return row.text(range(cells.start - left, cells.stop - left), before=before, after=after).rstrip() + '\n'
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -235,14 +303,13 @@ def url_at(frame: ScreenBuffer, cell: Cell, *, rows: int, joins: Sequence[bool])
     width = frame.width
     if not (0 <= row < rows and 0 <= column < width):
         return None
-    first, last = row, row
-    while first > 0 and _joined(joins, first):
-        first -= 1
-    while last + 1 < rows and _joined(joins, last + 1):
-        last += 1
-    cells = frame.chars[first * width : (last + 1) * width]
-    text = ''.join(cells)
-    offset = len(''.join(cells[: (row - first) * width + column]))
+    clicked = _text_cell(frame, row * width + column)
+    if _padding(frame, clicked, joins):
+        return None
+    first, last = _line_rows(row, rows=rows, joins=joins)
+    before = _text(frame, range(first * width, clicked), joins)
+    text = before + _text(frame, range(clicked, (last + 1) * width), joins)
+    offset = len(before)
     for match in URL.finditer(text):
         url = trim_url(match[0])
         if match.start() <= offset < match.start() + len(url):
@@ -252,18 +319,49 @@ def url_at(frame: ScreenBuffer, cell: Cell, *, rows: int, joins: Sequence[bool])
     return None
 
 
+def _text_cell(frame: ScreenBuffer, index: int) -> int:
+    """The cell holding the text at `index`: a double-width character's left half for its right half."""
+    return index - 1 if index % frame.width and frame.chars[index] == WIDE_TAIL else index
+
+
+def _line_rows(row: int, *, rows: int, joins: Sequence[bool]) -> tuple[int, int]:
+    """The first and last of the top `rows` that `row`'s line wraps over."""
+    first, last = row, row
+    while first > 0 and _joined(joins, first):
+        first -= 1
+    while last + 1 < rows and _joined(joins, last + 1):
+        last += 1
+    return first, last
+
+
+def _text(frame: ScreenBuffer, cells: range, joins: Sequence[bool]) -> str:
+    """The characters at `cells`, without the blanks wraps before double-width characters leave."""
+    return ''.join(frame.chars[index] for index in cells if not _padding(frame, index, joins))
+
+
 def _joined(joins: Sequence[bool], index: int) -> bool:
     """Whether row `index` wraps on from the row above, which a row beyond `joins` never does."""
     return index < len(joins) and joins[index]
 
 
-def _in_word(char: str) -> bool:
+def in_word(char: str) -> bool:
     """Whether a cell belongs to a double-click's word; a double-width character's tail cell does."""
     return not char.isspace() and char not in WORD_BOUNDARIES
 
 
-def _any_cell(char: str) -> bool:
+def _anything(char: str) -> bool:
     return True
+
+
+def flow_rows(rows: Sequence[str], continued: Sequence[bool]) -> str:
+    """The rendering's rows as text: a row that wraps on mid-word joins the row above without a break."""
+    text = ''
+    for row, wraps in zip(rows, continued):
+        if text and wraps and not text[-1:].isspace() and not row[:1].isspace():
+            text += row
+        else:
+            text += ('\n' if text else '') + row
+    return text
 
 
 def _reach(

@@ -19,7 +19,8 @@ execution.
 
 The sandbox gets Monty's `OSAccess` (isolated environment, host clock, in-memory scratch files)
 and, when the run's `FileSystem` allows it (`_mount_mode`) and the run's workspace is this machine,
-a mount of the workspace's working directory at its real path (`_workspace_mount`). A sandbox
+a mount of the workspace's working directory (`_workspace_mount`): at its real path, or at
+`/workspace` for a Windows workspace, whose paths Monty does not take as sandbox paths. A sandbox
 plugin's workspace is not mounted: the host directory is not the filesystem its tools act on.
 There is no network in the sandbox; anything remote goes through a wrapped tool such as `shell`.
 
@@ -28,7 +29,7 @@ the guidance says so only to runs whose state is kept.
 """
 
 from collections import deque
-from collections.abc import AsyncIterable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypeGuard
 
@@ -41,9 +42,10 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     Hooks,
     ValidatedToolArgs,
+    WrapperCapability,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import AgentStreamEvent, InstructionPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import (
     AbstractToolset,
@@ -53,6 +55,8 @@ from pydantic_ai.toolsets import (
     WrapperToolset,
 )
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._mount_guard import requires_read_only_mounts
+from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeMode,
@@ -63,7 +67,7 @@ from pydantic_ai_harness.code_mode import (
 )
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import ToolGuardrail
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_pax.clai_docs import ClaiDocs
@@ -144,7 +148,7 @@ determines how fast it runs:
    when its call has all-literal keyword arguments:
 
        hits = await grep(pattern="SpeculationCounters")
-       src = await read_file(path="src/pydantic_ai_pax/speculation.py")
+       src = await read_file(path="src/pydantic_ai_pax/pydantic_ai_pax/runtime/speculation.py")
 
    Each such line runs while you are still writing the lines below it.
    Computing arguments forfeits that speculative head start. Literal
@@ -223,10 +227,10 @@ _RunPermissions: TypeAlias = Permissions[AgentDepsT] | Sequence[Permissions[Agen
 
 _WORKSPACE_GUIDANCE: Mapping[str | None, str] = {
     'read-write': """\
-- The workspace is mounted read-write at its real absolute path: use
+- The workspace is mounted read-write at {path}: use
   `pathlib.Path` to read, write, glob, and stat project files directly.""",
     'read-only': """\
-- The workspace is mounted read-only at its real absolute path: use
+- The workspace is mounted read-only at {path}: use
   `pathlib.Path` to read, glob, and stat project files directly; `pathlib`
   writes to it fail.""",
     None: """\
@@ -240,25 +244,48 @@ _WORKSPACE_GUIDANCE: Mapping[str | None, str] = {
 """The `GUIDANCE` line for each `_MountMode`, `None` when the file system allows no mount, and
 `'remote'` when it would but the workspace is a sandbox rather than this machine."""
 
+_WINDOWS_MOUNT_PATH = '/workspace'
+"""Where the sandbox mounts a Windows workspace: Monty takes only POSIX sandbox paths, which `C:\\...` is not."""
 
-def guidance(mount: _MountMode | Literal['remote'] | None, *, speculate: bool = True, keeps_state: bool = False) -> str:
-    """Code Puppy's guidance, describing the workspace the sandbox has, whether it speculates, and whether the REPL is saved."""
+_WINDOWS_PATHS_GUIDANCE = f"""
+  `{_WINDOWS_MOUNT_PATH}` is the working directory, and only `pathlib` knows that name: give
+  other functions Windows paths, or paths relative to the working directory."""
+"""Follows the mount line of a Windows workspace, whose file and shell tools take its native paths."""
+
+
+def guidance(
+    mount: _MountMode | Literal['remote'] | None,
+    *,
+    speculate: bool = True,
+    keeps_state: bool = False,
+    windows: bool = False,
+) -> str:
+    """Code Puppy's guidance, describing the workspace the sandbox has, whether it speculates, and whether the REPL is saved.
+
+    `windows` says the mounted workspace is a Windows one, which the sandbox sees at `_WINDOWS_MOUNT_PATH`.
+    """
     mode, how = ('Speculative execution', _SPECULATIVE_HOW) if speculate else ('Code mode', _EAGER_HOW)
     how = how.format(state=_SESSION_STATE if keeps_state else _RUN_STATE)
-    return GUIDANCE.format(mode=mode, how=how, workspace=_WORKSPACE_GUIDANCE[mount])
+    path = f'`{_WINDOWS_MOUNT_PATH}`' if windows else 'its real absolute path'
+    workspace = _WORKSPACE_GUIDANCE[mount].format(path=path)
+    if windows:
+        workspace += _WINDOWS_PATHS_GUIDANCE
+    return GUIDANCE.format(mode=mode, how=how, workspace=workspace)
 
 
-def _is_local(workspace: Workspace) -> bool:
+def is_local(workspace: Workspace) -> bool:
     """Whether the run's workspace is a directory on this machine, which a host mount can reach."""
     ref = workspace.ref
-    return ref is not None and ref.provider == 'local'
+    return ref is not None and ref.provider in ('local', 'windows')
 
 
 def _is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
     return isinstance(capability, AbstractCapability)
 
 
-def _leaves(granted: Sequence[AgentCapability[AgentDepsT]] | None) -> list[AbstractCapability[AgentDepsT]] | None:
+def capability_leaves(
+    granted: Sequence[AgentCapability[AgentDepsT]] | None,
+) -> list[AbstractCapability[AgentDepsT]] | None:
     """Every capability `granted` binds, groups such as an agent's root capability flattened.
 
     `None` when `granted` is unknown or holds a capability function, which only resolves at run time.
@@ -271,6 +298,18 @@ def _leaves(granted: Sequence[AgentCapability[AgentDepsT]] | None) -> list[Abstr
             return None
         capability.apply(leaves.append)
     return leaves
+
+
+def permissions_in(leaves: Iterable[AbstractCapability[AgentDepsT]]) -> tuple[Permissions[AgentDepsT], ...]:
+    """The `Permissions` among `leaves`, also one a chain of `WrapperCapability`s holds."""
+    return tuple(leaf for leaf in map(_unwrapped, leaves) if isinstance(leaf, Permissions))
+
+
+def _unwrapped(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    """The capability a chain of `WrapperCapability`s holds, which still enforces its policy."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability
 
 
 def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _MountMode | None:
@@ -303,13 +342,13 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
     tools = set(file_system.tools)
     if file_system.allowed_patterns or file_system.denied_patterns or 'read_file' not in tools:
         return None
-    if _guarded(leaves, _READ_TOOLS):
+    if guarded_tools(leaves, _READ_TOOLS):
         return None
     writable = (
         'write_file' in tools
         and not file_system.read_only
         and not file_system.read_only_patterns
-        and not _guarded(leaves, _WRITING_TOOLS)
+        and not guarded_tools(leaves, _WRITING_TOOLS)
     )
     return 'read-write' if writable else 'read-only'
 
@@ -317,11 +356,16 @@ def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _Mou
 _READ_TOOLS = frozenset({'read_file'})
 """File read tool whose guard or approval wrapper leaves nothing mounted."""
 
+_RUN_CODE = frozenset({'run_code'})
+
 _WRITING_TOOLS = frozenset({'write_file', 'edit_file', 'create_directory', 'shell', 'run_code'})
 """Tools whose guard a writable mount would bypass; eager `pathlib` writes run before `run_code`'s."""
 
+HOST_GUARDED_TOOLS = _READ_TOOLS | _WRITING_TOOLS
+"""File, shell, and `run_code` tools whose guards host-level Python execution could bypass."""
 
-def _guarded(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[str]) -> bool:
+
+def guarded_tools(leaves: Sequence[AbstractCapability[AgentDepsT]], names: frozenset[str]) -> bool:
     """Whether a `ToolGuardrail`, `ToolCallJudge` or `Hooks` may check or hide any tool in `names`."""
     return any(_checks(leaf, names) for leaf in leaves)
 
@@ -350,13 +394,16 @@ def _checks(leaf: AbstractCapability[AgentDepsT], names: frozenset[str]) -> bool
 
 
 def _rule_matches(permission: Permissions[AgentDepsT], names: frozenset[str]) -> bool:
-    """Whether any non-command ask/deny rule on `permission` may match a tool in `names`.
+    """Whether any non-command ask/deny rule on `permission`, managed or not, may match a tool in `names`.
 
     Rules with a `command` filter only match shell commands, not file tools.
     """
+    return _holds((*permission.managed_rules, *permission.rules), names)
+
+
+def _holds(rules: Sequence[PermissionRule[AgentDepsT]], names: frozenset[str]) -> bool:
     return any(
-        rule.verdict != 'allow' and rule.command is None and _selector_matches(rule.tools, names)
-        for rule in permission.rules
+        rule.verdict != 'allow' and rule.command is None and _selector_matches(rule.tools, names) for rule in rules
     )
 
 
@@ -398,16 +445,24 @@ def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT])
     return mode
 
 
+def _workspace_mode(mode: _MountMode, workspace: Workspace) -> _MountMode:
+    """`mode`, narrowed to read-only for a read-only workspace."""
+    return 'read-only' if workspace.read_only else mode
+
+
 async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> MountDir | None:
-    """The run's working directory at its real path, when `mode` allows a mount and the workspace is local.
+    """The run's working directory, when `mode` allows a mount and the workspace is local.
+
+    It is mounted at its real path, or at `_WINDOWS_MOUNT_PATH` for a Windows workspace.
 
     A sandbox plugin's workspace lives elsewhere, so a host mount would hand `pathlib` a different
-    filesystem than the one the file tools act on. A read-only workspace is mounted read-only.
+    filesystem than the one the file tools act on.
     """
-    if mode is None or not _is_local(workspace):
+    if mode is None or not is_local(workspace):
         return None
     directory = await workspace.working_dir()
-    return MountDir(virtual_path=directory, host_path=directory, mode='read-only' if workspace.read_only else mode)
+    virtual_path = _WINDOWS_MOUNT_PATH if workspace.platform == 'windows' else directory
+    return MountDir(virtual_path=virtual_path, host_path=directory, mode=_workspace_mode(mode, workspace))
 
 
 def _permitted(
@@ -415,14 +470,22 @@ def _permitted(
     permissions: _RunPermissions[AgentDepsT],
     ctx: RunContext[AgentDepsT],
 ) -> _MountMode | None:
-    """`mode`, narrowed when any of `permissions` is in `read-only` mode or has ask/deny rules on file tools."""
+    """`mode`, narrowed when any of `permissions` asks before file writes or has ask/deny rules on file tools.
+
+    Writes ask in `read-only` mode, and outside `full` with `protected_paths`, which `pathlib` could change unasked; a
+    `max_mode` function may make them ask before the turn ends, while the mount stays as the turn set it.
+    """
     if mode is None:
         return None
     bound = (permissions,) if isinstance(permissions, Permissions) else permissions or ()
     if any(_rule_matches(permission, _READ_TOOLS) for permission in bound):
         return None
     if mode == 'read-write' and any(
-        permission.mode_for(ctx) == 'read-only' or _rule_matches(permission, _WRITING_TOOLS) for permission in bound
+        (held := permission.mode_for(ctx)) == 'read-only'
+        or (held != 'full' and bool(permission.protected_paths))
+        or callable(permission.max_mode)
+        or _rule_matches(permission, _WRITING_TOOLS)
+        for permission in bound
     ):
         return 'read-only'
     return mode
@@ -473,7 +536,7 @@ class WorkspaceCodeMode(CodeMode[AgentDepsT]):
         return _MountWorkspace(code_mode, mode=self.mount_mode, permissions=self.permissions)
 
 
-def _sandboxed(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+def sandboxed_tool(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
     """Every tool except `NATIVE_TOOLS` and, in a run that prompts a task, the delegate tool its script calls."""
     if tool_def.name in NATIVE_TOOLS:
         return False
@@ -512,16 +575,26 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
     """Where `WorkspaceCodeMode` keeps the session's REPL, so the guidance says whether state outlives the run."""
     permissions: _RunPermissions[AgentDepsT] = None
     """The run's `Permissions`, one or several; `read-only` mode and ask/deny rules restrict the mount for that run, as the guidance then says."""
+    id: str | None = field(default='speculative_execution', kw_only=True)
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
-        """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime."""
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], InstructionPart]:
+        """Code Puppy's guidance, with Pax's tool and argument names, the run's actual mount, and its REPL's lifetime.
 
-        def describe(ctx: RunContext[AgentDepsT]) -> str:
+        A change, such as `/permissions` narrowing the mount, is appended rather than rewriting the prompt.
+        """
+
+        def describe(ctx: RunContext[AgentDepsT]) -> InstructionPart:
             code_mode = next((cap for cap in ctx.capabilities.values() if isinstance(cap, WorkspaceCodeMode)), None)
             effective = _permitted(self.mount if code_mode is None else code_mode.mount_mode, self.permissions, ctx)
+            if effective is not None:
+                # `_workspace_mount` and `CodeModeToolset` each narrow the mount further.
+                read_only = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
+                effective = 'read-only' if read_only else _workspace_mode(effective, ctx.workspace)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
-            mount = effective if effective is None or _is_local(ctx.workspace) else 'remote'
-            return guidance(mount, speculate=self.speculate, keeps_state=keeps_state)
+            mount = effective if effective is None or is_local(ctx.workspace) else 'remote'
+            windows = mount in ('read-write', 'read-only') and ctx.workspace.platform == 'windows'
+            text = guidance(mount, speculate=self.speculate, keeps_state=keeps_state, windows=windows)
+            return InstructionPart(text, dynamic=True, name='guidance', on_change='append')
 
         return describe
 
@@ -603,14 +676,22 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
             )
             await ctx.emit(event_type(tool_call_id=call.tool_call_id, call=call))
         try:
-            value = await handler(args)
+            value: object = await handler(args)
         except Exception as exc:
             failure = ToolReturnPart(
                 tool_name=call.tool_name, content=str(exc), tool_call_id=call.tool_call_id, outcome='retried'
             )
             await self._finish(ctx, call, failure, speculative=speculative)
             raise
-        returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
+        if is_tool_return(value):
+            returned = ToolReturnPart(
+                tool_name=call.tool_name,
+                content=value.return_value,
+                tool_call_id=call.tool_call_id,
+                metadata=value.metadata,
+            )
+        else:
+            returned = ToolReturnPart(tool_name=call.tool_name, content=value, tool_call_id=call.tool_call_id)
         await self._finish(ctx, call, returned, speculative=speculative)
         return value
 
@@ -702,19 +783,22 @@ def speculative_capabilities(
 
     `granted` is every other capability the run binds, or `None` when they are not all known; the
     sandbox mount follows their `FileSystem` and guardrails. `repl_states` keeps each session's REPL
-    between prompts; without it the REPL ends with the run.
+    between prompts; without it the REPL ends with the run. A managed `Permissions` rule that may ask about or
+    deny `run_code` turns eager execution and speculation off, as they would run its nested calls before it is checked.
     """
-    leaves = _leaves(granted)
+    leaves = capability_leaves(granted)
     mode = _mount_mode(leaves)
-    permissions = tuple(leaf for leaf in leaves or () if isinstance(leaf, Permissions)) or None
+    permissions = permissions_in(leaves or ()) or None
+    eager = not any(_holds(permission.managed_rules, _RUN_CODE) for permission in permissions or ())
+    speculate = speculate and eager
     return [
         WorkspaceCodeMode(
-            tools=_sandboxed,
+            tools=sandboxed_tool,
             # `SpeculativeExecution.prepare_tools` writes the declarations from `SPECULATIVE_TOOLS`.
             speculate='declared' if speculate else None,
             # Eager runs each streamed statement as it closes; speculation launches the
             # read-only calls beyond that frontier, and the eager feed claims them.
-            eager=True,
+            eager=eager,
             mount_mode=mode,
             permissions=permissions,
             os_access=OSAccess(),

@@ -324,6 +324,39 @@ async def test_hooks_see_and_shape_loaded_instructions():
     assert sent == snapshot([['capability:deferred_capabilities']])
 
 
+async def test_loaded_changes_in_one_step_are_stated_in_the_order_the_capabilities_were_loaded():
+    """Two capabilities loaded in the reverse of their configured order state a shared change in the load order.
+
+    A cassette can't show the order the statements are appended to one request in, so this run pins it directly.
+    """
+    received = Received()
+
+    def capability(id: str) -> Capability[Counter]:
+        capability = Capability[Counter](id=id, defer_loading=True, description=f'{id}.')
+
+        @capability.instructions
+        def count(ctx: RunContext[Counter]) -> str:
+            return f'The {id} count is {ctx.deps.value}.'
+
+        return capability
+
+    def load(id: str) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': id}, tool_call_id=f'load_{id}')])
+
+    agent = scripted_agent(
+        load('beta'), load('alpha'), BUMP, received=received, capabilities=[capability('alpha'), capability('beta')]
+    )
+    result = await agent.run('Count.', deps=Counter())
+    alpha = InstructionId(CapabilityInstructionSource('alpha'))
+    beta = InstructionId(CapabilityInstructionSource('beta'))
+    assert [(delta.id, delta.content) for delta in deltas(result.all_messages())] == [
+        (beta, 'The beta count is 0.'),
+        (alpha, 'The alpha count is 0.'),
+        (beta, 'The beta count is 1.'),
+        (alpha, 'The alpha count is 1.'),
+    ]
+
+
 async def test_loaded_instructions_are_withdrawn():
     """A loaded capability whose instructions are now empty, or that is no longer configured, is withdrawn."""
     received = Received()
@@ -433,10 +466,14 @@ async def test_code_loaded_capability_survives_changed_static_instructions():
 
 
 async def test_compaction_ends_the_load():
-    """After a compaction the capability is no longer loaded: its changes stop applying, and it loads again."""
+    """After a compaction that records no load after it, the capability is no longer loaded: its changes stop applying, and it loads again.
+
+    The summary is in a request, where a `compact_history` hook puts it. After a provider's compaction, which comes
+    back in a response, the next request records the load again instead.
+    """
     received = Received()
     first = await scripted_agent(LOAD, BUMP, received=received).run('Count.', deps=Counter())
-    compacted = [*first.all_messages(), ModelResponse(parts=[CompactionPart(content='Summary.', provider_name='test')])]
+    compacted = [*first.all_messages(), ModelRequest(parts=[CompactionPart(content='Summary.')])]
 
     second = await scripted_agent(BUMP, LOAD, received=received).run(
         'Again.', deps=Counter(1), message_history=compacted
@@ -453,7 +490,7 @@ async def test_compaction_ends_the_load():
 def client_history(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` as a UI client sends them back: without system-voice parts, and marked as untrusted."""
     with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
-        return sanitize_messages(messages, strip_system_prompts=True)
+        return sanitize_messages(messages)
 
 
 async def test_client_round_trip_states_the_instructions_again():
@@ -641,7 +678,7 @@ async def test_client_cannot_unmark_a_load():
         pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'),
         pytest.warns(UserWarning, match='Framework-reserved `__pydantic_ai__` metadata was dropped'),
     ):
-        sanitized = sanitize_messages(forged, strip_system_prompts=True)
+        sanitized = sanitize_messages(forged)
     assert load_request(sanitized).metadata == {'__pydantic_ai__': {'unstated_loads': True}}
 
     second = await scripted_agent(received=received).run('Again.', deps=Counter(), message_history=sanitized)

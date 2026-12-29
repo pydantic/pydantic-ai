@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 
 try:
     import json_repair
@@ -18,11 +19,18 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 
 
+@dataclass
 class RepairToolArguments(AbstractCapability[AgentDepsT]):
     """Repair malformed JSON tool arguments with `json-repair`.
 
     Valid JSON and parsed arguments pass through unchanged. Repairs are heuristic;
     normal schema validation and retries still apply after a repair attempt.
+    """
+
+    id: str | None = field(default='repair_tool_arguments', kw_only=True)
+    """Fixed, so two `RepairToolArguments` on one agent, such as one of your own beside `Coder`'s, combine into one.
+
+    A run-level instance replaces the agent's. Pass a distinct `id` to keep them apart.
     """
 
     async def before_tool_validate(
@@ -44,7 +52,7 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
             return args
         try:
             json.loads(args)
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):  # also integers past the digit limit
             with ctx.tracer.start_as_current_span('repair_tool_arguments'):
                 try:
                     repaired = json_repair.repair_json(args, skip_json_loads=True, ensure_ascii=False)

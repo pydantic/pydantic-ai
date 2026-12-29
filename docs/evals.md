@@ -45,6 +45,7 @@ description: "Pydantic Evals is a code-first Python framework for evaluating LLM
 - [Retry Strategies](evals/how-to/retry-strategies.md) - Handle transient failures
 - [Metrics & Attributes](evals/how-to/metrics-attributes.md) - Track custom data
 - [Case Lifecycle Hooks](evals/how-to/lifecycle.md) - Per-case setup, teardown, and context enrichment
+- [Pytest Integration](evals/how-to/pytest.md) - Run eval datasets from pytest
 
 **Examples:**
 
@@ -75,6 +76,13 @@ use OpenTelemetry traces in your evals, or send evaluation results to [logfire](
 
 ```bash
 pip/uv-add 'pydantic-evals[logfire]'
+```
+
+The opt-in [pytest plugin](evals/how-to/pytest.md#use-the-eval-marker), which runs a dataset from a `pytest.mark.eval`
+test, has its own extra:
+
+```bash
+pip/uv-add 'pydantic-evals[pytest]'
 ```
 
 ## Pydantic Evals Data Model

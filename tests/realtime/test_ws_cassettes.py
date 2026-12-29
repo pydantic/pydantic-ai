@@ -72,8 +72,9 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
             'xai-key': 'xai-fake_api_key_123456',
             'xi-api-key': 'sk_0123456789abcdef0123456789abcdef',
         },
-        # A WebRTC ephemeral client secret a provider echoes back inside a frame body.
+        # A WebRTC ephemeral client secret or LiveKit join JWT a provider echoes back inside a frame body.
         'client_secret': 'ek_fake_secret_123456',
+        'jwt_token': 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0X3VzZXIifQ.c2lnbmF0dXJlMTIzNDU2',
         # An opaque configured credential (e.g. an Azure key) with no recognizable prefix: caught by
         # exact-value redaction of the configured environment credentials, not by pattern.
         'note': 'the key is 0paque-azure-key-value-42 here',
@@ -105,6 +106,7 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
         'xai-fake_api_key_123456',
         'sk_0123456789abcdef0123456789abcdef',
         'ek_fake_secret_123456',
+        'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0X3VzZXIifQ.c2lnbmF0dXJlMTIzNDU2',
         '0paque-azure-key-value-42',
         'internal.service:443',
         'internal-model',
@@ -123,6 +125,7 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
                     'xi-api-key': '<scrubbed>',
                 },
                 'client_secret': '<scrubbed>',
+                'jwt_token': '<scrubbed>',
                 'note': 'the key is <scrubbed> here',
             },
         ),
@@ -427,6 +430,37 @@ async def test_recording_records_clean_close_while_iterating() -> None:
     assert cassette.interactions == [
         CassetteMessage(direction='received', data={'type': 'server.event'}),
         CassetteClose(code=1000, reason='bye', ok=True),
+    ]
+
+
+async def test_recording_scrubs_google_cloud_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit test: replay never records, so only this reaches the project scrub on frames and close reasons."""
+    monkeypatch.delenv('GOOGLE_PROJECT', raising=False)
+    monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'my-env-project')
+    frame = {
+        'projectId': 'my-env-project',
+        'projectNumber': 111122223333,
+        'projects/my-project-123/locations/us': {'state': 'ready'},
+    }
+    close = Close(1008, 'denied on projects/my-project-123/locations/global')
+    fake_ws = _FakeWebSocket([json.dumps(frame), ConnectionClosedError(close, None)])
+    cassette = RealtimeCassette()
+    recording = RecordingWebSocket(fake_ws, cassette)
+
+    await recording.recv()
+    with pytest.raises(ConnectionClosedError):
+        await recording.recv()
+
+    assert cassette.interactions == [
+        CassetteMessage(
+            direction='received',
+            data={
+                'projectId': 'pydantic-ai',
+                'projectNumber': 123456789012,
+                'projects/pydantic-ai/locations/us': {'state': 'ready'},
+            },
+        ),
+        CassetteClose(code=1008, reason='denied on projects/pydantic-ai/locations/global', ok=False),
     ]
 
 

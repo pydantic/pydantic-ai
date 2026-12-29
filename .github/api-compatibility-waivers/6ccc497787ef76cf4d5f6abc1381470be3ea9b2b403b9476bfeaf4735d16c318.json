@@ -1,0 +1,5 @@
+{
+  "against": "v2.85.0",
+  "reason": "`KnownOpenRouterProviders` no longer includes 10 names missing from OpenRouter's public provider list. `OpenRouterProviderName` accepts any string.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/20756"
+}

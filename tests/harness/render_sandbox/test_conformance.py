@@ -1,8 +1,9 @@
 """Pydantic AI's workspace backend conformance suite, run against `RenderSandboxBackend`.
 
-`TestFakeRenderSandboxBackend` runs on POSIX hosts: the fake Render SDK in `workspace_helpers.py` runs every
-command under the shipped supervisor in a child interpreter, in a temporary host directory per sandbox,
-and the shipped file helper in-process.
+`TestFakeRenderSandboxBackend` runs on POSIX hosts: the fake Render SDK in `workspace_helpers.py` runs
+process-lifecycle conformance rules under the shipped supervisor in a child interpreter, runs the remaining
+rules directly via `subprocess`, uses a temporary host directory per sandbox, and runs the shipped file
+helper in-process.
 `TestLiveRenderSandboxBackend` runs the same rules against a real sandbox, gated in `conftest.py`.
 """
 
@@ -15,6 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 import pytest
 
 from ...conftest import try_import
+from .._startup_spans import StartupSpanCases
 
 with try_import() as imports_successful:
     from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -27,8 +29,10 @@ pytestmark = pytest.mark.skipif(not imports_successful(), reason='render not ins
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-@pytest.mark.subprocess(reason='Commands run under the shipped supervisor in a child interpreter, as on Render')
-class TestFakeRenderSandboxBackend(WorkspaceBackendSuite):
+@pytest.mark.subprocess(
+    reason='Process-lifecycle conformance rules run commands under the shipped supervisor in a child interpreter'
+)
+class TestFakeRenderSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     # Isolated roots give each fake sandbox its own directory, which termination deletes.
     @pytest.fixture
     def backend(self, isolated_workspace_harness: WorkspaceHarness) -> RenderSandboxBackend:

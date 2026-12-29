@@ -8,7 +8,7 @@ from types import FrameType
 
 
 @contextmanager
-def resize_notifications(notify: Callable[[], None]) -> Generator[None]:
+def resize_notifications(notify: Callable[[], object]) -> Generator[None]:
     """Chain and restore SIGWINCH; unsupported hosts retain size polling."""
     if sys.platform == 'win32':  # pragma: no cover -- POSIX signal is unavailable on Windows.
         yield
