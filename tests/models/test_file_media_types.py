@@ -557,6 +557,7 @@ async def test_xai_uploads_capitalized_type_document(allow_model_requests: None)
     ],
 )
 def test_document_properties_match_case(media_type: str, is_document: bool, file_format: str | None):
+    """Not a VCR test: it reads `BinaryContent` properties and sends no request."""
     file = BinaryContent(b'hello', media_type=media_type)
 
     assert file.is_document is is_document
