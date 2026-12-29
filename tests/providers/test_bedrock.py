@@ -99,6 +99,29 @@ def test_bedrock_provider_timeout(env: TestEnv):
     assert config.connect_timeout == 1  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
+def test_bedrock_provider_zero_timeout_argument_falls_back(env: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    """botocore rejects a timeout of 0 at client creation, so `0` keeps falling back.
+
+    Not a VCR test: provider construction sends no request, so this pins the botocore client config.
+    """
+    env.set('AWS_DEFAULT_REGION', 'us-east-1')
+    monkeypatch.delenv('AWS_READ_TIMEOUT', raising=False)
+    monkeypatch.delenv('AWS_CONNECT_TIMEOUT', raising=False)
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = provider.client.meta.config
+        assert config.read_timeout == 300  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 60  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+    monkeypatch.setenv('AWS_READ_TIMEOUT', '120')
+    monkeypatch.setenv('AWS_CONNECT_TIMEOUT', '30')
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = provider.client.meta.config
+        assert config.read_timeout == 120  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 30  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+
 def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
     env.set('AWS_DEFAULT_REGION', 'us-east-1')
     provider = BedrockProvider()

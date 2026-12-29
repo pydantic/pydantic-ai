@@ -386,6 +386,20 @@ def test_custom_removal_from_repository_layout(
     assert Path.cwd() == expected_repo
 
 
+def test_exit_removes_an_unchanged_worktree_of_a_bare_repository(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    common = repo.parent / 'bare.git'
+    git(repo, 'clone', '--bare', str(repo), str(common))
+    path = repo.parent / 'linked'
+    git(common, 'worktree', 'add', '-b', 'task', str(path))
+    monkeypatch.chdir(path)
+    launched = current_worktree()
+    assert launched is not None
+
+    offer_worktree_cleanup(worktree=replace(launched, remove_if_unchanged=True))
+
+    assert not path.exists()
+
+
 def test_custom_removal_command_decline_keeps_checkout(
     launched: Worktree, repo: Path, monkeypatch: pytest.MonkeyPatch, removal_command: RemovalCommand
 ) -> None:

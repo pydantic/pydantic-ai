@@ -238,6 +238,33 @@ The `strict` flag is a `bool | None`:
 
 To turn strict mode on for many tools at once, use [agent-wide dynamic tools](#prepare-tools) to set `strict=True` on each [`ToolDefinition`][pydantic_ai.tools.ToolDefinition].
 
+### A strict Pydantic model argument
+
+A tool's `strict` flag asks the provider to follow the schema. It is unrelated to Pydantic's own [strict mode](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/), which you enable on a model with `ConfigDict(strict=True)`.
+
+When a tool declares a strict Pydantic model as the only parameter the LLM can fill in, its arguments are validated as Python values rather than as JSON. It then refuses values that JSON can only write as strings, such as a `date` given as `"2026-11-03"`. Unless an [`on_tool_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_validate_error] hook repairs the arguments, the LLM is asked to retry if the tool has retries left. A tool that declares another such parameter, of any type, accepts these values when its arguments arrive as a JSON string. This is a [known limitation](https://github.com/pydantic/pydantic-ai/issues/19575).
+
+```python
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict
+
+
+class Launch(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    when: date
+
+
+def record_launch(launch: Launch) -> str:
+    return f'Launching on {launch.when}.'
+```
+
+Any of these accepts such values:
+
+- Turn strict mode off for the field that needs it, such as `when: date = Field(strict=False)` with `Field` imported from `pydantic`, keeping it on the rest of the model.
+- Use a model without strict mode.
+
 ## Dynamic Tools {#tool-prepare}
 
 Tools can optionally be defined with another function: `prepare`, which is called at each step of a run to

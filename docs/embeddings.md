@@ -311,7 +311,7 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 See the [Google Embeddings documentation](https://ai.google.dev/gemini-api/docs/embeddings) for available models.
 
-When the Gemini API omits token usage, [`result.usage.unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] is `1`, so instrumentation omits an automatic `operation.cost` estimate. Explicit [`result.cost()`][pydantic_ai.embeddings.EmbeddingResult.cost] uses the zero token counts and can return a zero estimate when pricing data is available.
+The Gemini API omits token usage for some models, such as `gemini-embedding-001`, and `google-genai` before 3.1 doesn't pass the Gemini API's count on. When usage is missing from a Gemini API or Google Cloud response, [`result.usage.unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] is `1`, so instrumentation omits an automatic `operation.cost` estimate. Explicit [`result.cost()`][pydantic_ai.embeddings.EmbeddingResult.cost] uses the zero token counts and can return a zero estimate when pricing data is available.
 
 ##### Google Cloud
 
@@ -551,7 +551,7 @@ Bedrock supports three families of embedding models. See the [AWS Bedrock docume
 **Amazon Titan:**
 
 - `amazon.titan-embed-text-v1` — 1536 dimensions (fixed), 8K tokens
-- `amazon.titan-embed-text-v2:0` — 256/384/1024 dimensions (configurable, default: 1024), 8K tokens
+- `amazon.titan-embed-text-v2:0` — 256/512/1024 dimensions (configurable, default: 1024), 8K tokens
 
 **Cohere Embed:**
 

@@ -977,8 +977,8 @@ class BedrockProvider(Provider[BaseClient]):
             base_url: The base URL for the Bedrock client.
             region_name: The AWS region name. If not set, the `AWS_DEFAULT_REGION` environment variable will be used if available.
             profile_name: The AWS profile name.
-            aws_read_timeout: The read timeout for Bedrock client.
-            aws_connect_timeout: The connect timeout for Bedrock client.
+            aws_read_timeout: The read timeout for Bedrock client. `0` is treated as unset: `AWS_READ_TIMEOUT` is used, or 300 seconds.
+            aws_connect_timeout: The connect timeout for Bedrock client. `0` is treated as unset: `AWS_CONNECT_TIMEOUT` is used, or 60 seconds.
         """
         aws_secret_access_key = secret_value(aws_secret_access_key)
         aws_session_token = secret_value(aws_session_token)

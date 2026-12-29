@@ -5,6 +5,7 @@ import io
 import signal
 import threading
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -31,6 +32,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings, api_keys
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import key_menu
@@ -160,6 +162,41 @@ def stock_shell(tmp_path: Path, output: io.StringIO, model: FunctionModel | None
         builtin_plugins=(),
         project=ProjectSettings(),
     )
+
+
+@pytest.mark.parametrize(
+    ('fails', 'shown'),
+    [(False, 'first\\x1bc\\x9b\nsecond\xa0third\n'), (True, 'RuntimeError: first\\x1bc\\x9b\nsecond\xa0third\n')],
+)
+async def test_turn_prints_escape_control_characters(tmp_path: Path, fails: bool, shown: str) -> None:
+    text = 'first\x1bc\x9b\r\nsecond\xa0third'
+
+    @dataclass
+    class Answer:
+        def __str__(self) -> str:
+            return text
+
+    def finish() -> Answer:
+        if fails:
+            raise RuntimeError(text)
+        return Answer()
+
+    output = io.StringIO()
+    shell = create_shell(
+        Agent(TestModel(), output_type=finish),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=Settings(model=None, code_mode=False, session_namer=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    ended = await shell.run_turn(TurnStart(text='hello'))
+    assert ended.outcome == ('failed' if fails else 'completed')
+    assert shown in output.getvalue()
 
 
 async def test_plugin_commands_wait_for_a_running_delegated_task(
