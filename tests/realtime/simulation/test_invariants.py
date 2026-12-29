@@ -142,7 +142,7 @@ def test_findings_need_what_they_are_about() -> None:
 
 
 def test_a_held_turn_behind_a_client_cancel_is_not_the_barge_in_finding() -> None:
-    """SIM-32 is about speech cutting a reply off: a turn held behind a reply the client cancelled is still owed."""
+    """SIM-32 is about speech cutting a reply off: a turn held behind a reply the client cancelled doesn't match it."""
     options = OpenAIOptions(vad_responds=False, transcription=False)
     with OpenAISimulation(openai=options, strict=True) as sim:
         sim.send_text()

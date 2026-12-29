@@ -581,10 +581,7 @@ HELD_REQUEST_DROPPED_WHERE_VAD_DOES_NOT_ANSWER = Finding(
         'the reply it cut off, though nothing else answers it (on xAI this rests on the fake server only: real xAI '
         'answers speech even with `create_response: False`, per `XaiRealtimeModelSettings`)'
     ),
-    tracked_by=(
-        'sending the held request once the cut-off response ends, or keeping it owed: '
-        'https://github.com/pydantic/pydantic-ai/issues/17392'
-    ),
+    tracked_by='#17392: a held request sent once the cut-off response ends, or kept owed',
     evidence='simulated',
     codes=frozenset({'turn_complete.while_owed'}),
     providers=OPENAI_PROTOCOL,

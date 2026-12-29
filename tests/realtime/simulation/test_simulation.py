@@ -839,7 +839,7 @@ def test_known_xai_clear_before_a_deferred_request_failing_loses_it() -> None:
 
 
 def test_barge_in_on_a_held_create_response_raises_no_violation() -> None:
-    """A `create_response()` held behind a barge-in, which the checker doesn't judge as owed a reply (see SIM-32)."""
+    """A `create_response()` held behind a barge-in: the checker can't see it dropped, a gap #17392 names."""
 
     def scenario(sim: OpenAISimulation) -> None:
         sim.create_response()
