@@ -307,6 +307,13 @@ class InstrumentationSettings:
         for role, group in self._request_part_groups(message):
             message_parts: list[_otel_messages.MessagePart] = []
             for part in group:
+                if isinstance(part, CapabilityLoadDeltaPart):
+                    # Its ids are in its text, so they're masked before it's rendered.
+                    part = replace(
+                        part,
+                        loaded=['[REDACTED]' if i in mcp_url_ids else i for i in part.loaded],
+                        unloaded=['[REDACTED]' if i in mcp_url_ids else i for i in part.unloaded],
+                    )
                 if hasattr(part, 'otel_message_parts'):
                     message_parts.extend(part.otel_message_parts(self))
             for otel_part in message_parts:

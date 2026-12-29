@@ -25,6 +25,7 @@ from pydantic_ai._instrumentation import (
     ToolsetRecord,
     add_toolset_records,
     capability_records,
+    content_capability_ids,
     get_agent_run_baggage_attributes,
     get_instruction_parts,
     get_instructions,
@@ -462,9 +463,7 @@ class Instrumentation(AbstractCapability[Any]):
             message_history,
             ctx.capabilities,
             include_content=settings.include_content,
-            content_ids=[
-                capability_id for capability_id, capability in ctx.capabilities.items() if capability._id_is_content()
-            ],
+            content_ids=content_capability_ids(ctx.capabilities),
         )
 
         if new_messages is None:

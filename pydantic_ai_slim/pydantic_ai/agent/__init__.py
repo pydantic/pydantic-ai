@@ -41,6 +41,7 @@ from typing_extensions import TypeForm, TypeIs, TypeVar
 
 from pydantic_ai._instrumentation import (
     DEFAULT_INSTRUMENTATION_VERSION,
+    content_capability_ids,
     mcp_telemetry_url_ids,
     mcp_telemetry_url_tool_names,
     mcp_telemetry_url_toolset_ids,
@@ -5324,6 +5325,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 _telemetry_mcp_url_ids=mcp_telemetry_url_ids(run_context.capabilities.values(), tool_manager.toolset),
                 _telemetry_mcp_url_tool_names=mcp_telemetry_url_tool_names(tool_manager.tools),
                 _telemetry_mcp_url_toolset_ids=mcp_telemetry_url_toolset_ids(tool_manager.toolset),
+                _telemetry_content_capability_ids=content_capability_ids(run_context.capabilities),
                 deferred_capability_ids=deferred_capability_ids,
                 # What the history revealed, as the graph resolves it before each request, so those tools go out
                 # now, on every model. KEEP IN SYNC with `_prepare_request_parameters`.

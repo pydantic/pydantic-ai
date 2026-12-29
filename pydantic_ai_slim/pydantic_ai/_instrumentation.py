@@ -706,7 +706,10 @@ def model_request_parameters_attributes(
 ) -> dict[str, AttributeValue]:
     serialized = _serialize_model_request_parameters(model_request_parameters)
     if not include_content:
-        serialized = _redact_model_request_parameters(serialized)
+        serialized = _redact_model_request_parameters(
+            serialized,
+            model_request_parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
+        )
         if serialized is None:
             return {}
     return {'model_request_parameters': safe_to_json(serialized).decode()}
@@ -1203,6 +1206,41 @@ def model_request_telemetry_url_ids(
     return (known_ids or set()) | marked_ids
 
 
+def content_capability_ids(capabilities: Mapping[str, AbstractCapability[AgentDepsT]]) -> set[str]:
+    """The ids of a run's capabilities that come from run content, which a trace records only with content."""
+    return {
+        capability_id
+        for capability_id, capability in capabilities.items()
+        if capability._id_is_content()  # pyright: ignore[reportPrivateUsage]
+    }
+
+
+def restore_telemetry_ids(parameters: ModelRequestParameters, built: ModelRequestParameters) -> ModelRequestParameters:
+    """`parameters` with the trace-only ids of `built`, the parameters the run built for this step.
+
+    A request hook that returns a `ModelRequestParameters` of its own leaves them out, and with them what says which
+    of the ids it was given a trace withholds.
+    """
+    # The run always sets the URL ids, so parameters without them aren't derived from the ones it built.
+    if parameters._telemetry_mcp_url_ids is not None:  # pyright: ignore[reportPrivateUsage]
+        return parameters
+    built_names = built._telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+    return replace(
+        parameters,
+        _telemetry_mcp_url_ids=model_request_telemetry_url_ids(
+            parameters,
+            known_ids=built._telemetry_mcp_url_ids,  # pyright: ignore[reportPrivateUsage]
+        ),
+        _telemetry_mcp_url_toolset_ids=(
+            parameters._telemetry_mcp_url_toolset_ids | built._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+        ),
+        _telemetry_mcp_url_tool_names=built_names,
+        _telemetry_content_capability_ids=(
+            parameters._telemetry_content_capability_ids | built._telemetry_content_capability_ids  # pyright: ignore[reportPrivateUsage]
+        ),
+    )
+
+
 def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: frozenset[str]) -> frozenset[str]:
     """Withhold MCP names in trace history when their original ID provenance is unavailable."""
     from pydantic_ai.messages import ModelResponse, NativeToolCallPart, NativeToolReturnPart
@@ -1227,7 +1265,10 @@ def unowned_part_capability_ids(
     include_content: bool,
     content_ids: Iterable[str] = (),
 ) -> frozenset[str]:
-    """The `capability_id`s of `StatePart`s and `DataCapabilityPart`s in `messages` a trace withholds.
+    """The capability ids of state, data and load records in `messages` a trace withholds.
+
+    `StatePart`s and `DataCapabilityPart`s have a `capability_id`, and `CapabilityLoadDeltaPart`s name capabilities in
+    their text. A load record's ids are only withheld without `include_content`.
 
     A statement or data part stays in history after the capability that made it is gone, and so does its id, which
     may be URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says
@@ -1236,7 +1277,7 @@ def unowned_part_capability_ids(
     include a class name or a state key. As with `recorded_capability_ids`, the trace keeps them only with
     `include_content`. The same goes for an owned id in `content_ids`, which a capability derived from content.
     """
-    from pydantic_ai.messages import DataCapabilityPart, ModelRequest, StatePart
+    from pydantic_ai.messages import CapabilityLoadDeltaPart, DataCapabilityPart, ModelRequest, StatePart
 
     owned, content = set(owned_ids), set(content_ids)
 
@@ -1245,24 +1286,26 @@ def unowned_part_capability_ids(
             return not include_content
         return capability_id not in owned
 
-    return frozenset(
-        part.capability_id
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, StatePart | DataCapabilityPart)
-        and part.capability_id is not None
-        and withheld(part.capability_id)
-    )
+    ids: set[str] = set()
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, StatePart | DataCapabilityPart) and part.capability_id is not None:
+                ids.add(part.capability_id)
+            elif isinstance(part, CapabilityLoadDeltaPart) and not include_content:
+                ids.update(part.loaded, part.unloaded)
+    return frozenset(filter(withheld, ids))
 
 
-def _redact_model_request_parameters(serialized_parameters: Any) -> dict[str, Any] | None:
-    """Drop the prompt text the user wrote, or `None` when the shape cannot be redacted.
+def _redact_model_request_parameters(serialized_parameters: Any, content_ids: Set[str]) -> dict[str, Any] | None:
+    """Drop the prompt text the user wrote and mask `content_ids`, or `None` when the shape cannot be redacted.
 
     Three fields here are that text: the instructions, whose dynamic parts can be built from deps, the
     prompted-output template, and the descriptions in the deferred capability catalog, which the catalog
     in the instructions repeats. Instruction parts keep their origin and ids, and catalog entries their
-    ids and whether they're active, so what the parts are and how they cache stays visible. Tool and
+    ids and whether they're active, so what the parts are and how they cache stays visible. An id that
+    comes from run content, such as a skill's name, is masked in that catalog and in `deferred_capability_ids`. Tool and
     output *schemas* stay too -- they are the request's structure rather than message content, and
     `include_model_request_parameters=False` drops the whole attribute for anyone who wants them gone
     as well.
@@ -1285,6 +1328,13 @@ def _redact_model_request_parameters(serialized_parameters: Any) -> dict[str, An
     for entry in cast('list[dict[str, Any]]', parameters.get('deferred_capabilities', [])):
         # The deferred capability catalog's descriptions, the same text as the catalog instruction part.
         entry.pop('description', None)
+        if entry['id'] in content_ids:
+            entry['id'] = '[REDACTED]'
+    if 'deferred_capability_ids' in parameters:
+        parameters['deferred_capability_ids'] = [
+            '[REDACTED]' if identity in content_ids else identity
+            for identity in cast('list[str]', parameters['deferred_capability_ids'])
+        ]
     return parameters
 
 
@@ -1819,11 +1869,7 @@ def open_model_request_span(
                         input_messages,
                         owned,
                         include_content=settings.include_content,
-                        content_ids=[
-                            capability_id
-                            for capability_id, capability in owned.items()
-                            if capability._id_is_content()  # pyright: ignore[reportPrivateUsage]
-                        ],
+                        content_ids=content_capability_ids(owned),
                     )
                 )
                 settings.handle_messages(

@@ -48,6 +48,7 @@ from pydantic_ai._instrumentation import (
     capture_current_context,
     capture_model_request_span_context,
     capture_model_response_span_context,
+    content_capability_ids,
     get_instructions as _get_history_instructions,
     get_instructions_source as _get_history_instructions_source,
     mcp_telemetry_url_ids,
@@ -55,6 +56,7 @@ from pydantic_ai._instrumentation import (
     mcp_telemetry_url_toolset_ids,
     open_request_policy,
     record_exception,
+    restore_telemetry_ids,
     set_error_status,
     set_provider_request_id,
     withhold_unowned_toolset_ids,
@@ -3154,6 +3156,7 @@ async def _prepare_request_parameters(
         _telemetry_mcp_url_ids=mcp_telemetry_url_ids(run_context.capabilities.values(), ctx.deps.tool_manager.toolset),
         _telemetry_mcp_url_tool_names=mcp_telemetry_url_tool_names(ctx.deps.tool_manager.tools),
         _telemetry_mcp_url_toolset_ids=mcp_telemetry_url_toolset_ids(ctx.deps.tool_manager.toolset),
+        _telemetry_content_capability_ids=content_capability_ids(run_context.capabilities),
         deferred_capability_ids=deferred_capability_ids,
         deferred_capabilities=await _deferred_capability_catalog(run_context),
         may_add_deferred_tools=_run_may_add_deferred_tools(ctx.deps, run_context, deferred_capability_ids),
@@ -4262,6 +4265,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     _step_model_settings: StepModelSettings = field(
         repr=False, init=False, default=StepModelSettings(merged=None, layered=None)
     )
+    _step_built_parameters: models.ModelRequestParameters = field(init=False, repr=False)
+    """The request parameters as the run built them for this step, before any hook."""
     _native_tool_factories: list[_NativeToolFactoryResult[DepsT]] = field(
         repr=False, init=False, default_factory=list[_NativeToolFactoryResult[DepsT]]
     )
@@ -5595,6 +5600,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         model_request_parameters = await _prepare_request_parameters(
             ctx, instruction_parts, self._step_loaded_parts, native_tool_factories=self._native_tool_factories
         )
+        self._step_built_parameters = model_request_parameters
         # A copy of the list and its parts, so a hook editing them in place, like redacting a part, counts as a change.
         self._step_request_instruction_parts = (
             [replace(part) for part in model_request_parameters.instruction_parts]
@@ -5716,6 +5722,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         model_request_parameters = await _prepare_request_parameters(
             ctx, instruction_parts, native_tool_factories=self._native_tool_factories
         )
+        self._step_built_parameters = model_request_parameters
         model_settings = self._resolve_step_model_settings(ctx, run_context)
 
         # Show the hooks the exact history that will be echoed back (ending in the suspended
@@ -5827,7 +5834,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             list(processed_context.messages), ctx.state.message_history
         )
         original_request_context.model_settings = processed_context.model_settings
-        original_request_context.model_request_parameters = processed_context.model_request_parameters
+        original_request_context.model_request_parameters = restore_telemetry_ids(
+            processed_context.model_request_parameters, self._step_built_parameters
+        )
         original_request_context.model_id = processed_context.model_id
         request_context = original_request_context
 
@@ -6405,7 +6414,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context.messages = list(processed_context.messages)
         request_context._hooked_messages = list(request_context.messages)  # pyright: ignore[reportPrivateUsage]
         request_context.model_settings = processed_context.model_settings or None
-        request_context.model_request_parameters = processed_context.model_request_parameters
+        request_context.model_request_parameters = restore_telemetry_ids(
+            processed_context.model_request_parameters, self._step_built_parameters
+        )
         request_context.model_id = processed_context.model_id
         prepared = _PreparedAttempt.capture(request_context)
 

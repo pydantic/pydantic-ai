@@ -82,6 +82,7 @@ from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
     DataCapabilityPart,
     ImportedSource,
     InstructionCapabilityPart,
@@ -1294,6 +1295,148 @@ async def test_no_content_reaches_telemetry_from_a_content_id_a_factory_returns(
     await agent.run('go')
 
     check(exporter, include_content, {'content_id'})
+
+
+class DeferredContentIdCapability(ContentIdCapability):
+    """A deferred capability whose `id` comes from run content, as a Harness skill is."""
+
+    def __init__(self) -> None:
+        self.id = SECRETS['content_id']
+        self.description = 'A skill.'
+        self.defer_loading = True
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_loaded_content_id(include_content: bool) -> None:
+    """A content-derived id in the request parameters and in the text of the record of its load."""
+    settings, exporter = redacted_setup(include_content)
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), capabilities=[DeferredContentIdCapability(), Instrumentation(settings=settings)]
+    )
+
+    @agent.tool
+    def load(ctx: RunContext[object]) -> str:
+        ctx.load_capability(SECRETS['content_id'])
+        return 'ok'
+
+    await agent.run('go')
+
+    check(exporter, include_content, {'content_id'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_load_record_of_a_capability_that_is_gone(
+    include_content: bool,
+) -> None:
+    """Nothing says where the id of a capability the run no longer has came from."""
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=settings)])
+    history = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=[SECRETS['content_id']])]),
+        ModelResponse(parts=[TextPart('earlier reply')]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=[SECRETS['content_id']])]),
+        ModelResponse(parts=[TextPart('earlier reply')]),
+    ]
+    await agent.run('go', message_history=history)
+
+    check(exporter, include_content, {'content_id'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_content_id_in_a_realtime_session(include_content: bool) -> None:
+    """A deferred capability's content-derived id in a session's request parameters."""
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(
+        deps_type=type(None), capabilities=[DeferredContentIdCapability(), Instrumentation(settings=settings)]
+    )
+    connection = FakeRealtimeConnection([ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(connection)).session() as session:
+        async for _ in session:
+            pass
+
+    check(exporter, include_content, {'content_id'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_url_derived_mcp_id_in_a_load_record_is_never_recorded(include_content: bool) -> None:
+    """A load record from supplied history can name the URL-derived id of a capability the run has."""
+
+    class SupportsMCP(FunctionModel):
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[MCPServerTool]]:
+            return frozenset({MCPServerTool})
+
+    def respond(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup(include_content)
+    capability = MCP('https://sentinel-host.example/mcp', native=True, local=False)
+    assert capability.id is not None
+    history = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=[capability.id, 'kept'])]),
+        ModelResponse(parts=[TextPart('earlier reply')]),
+    ]
+    agent = Agent(SupportsMCP(respond), capabilities=[capability, Instrumentation(settings=settings)])
+    await agent.run('go', message_history=history)
+
+    attributes = str([span.attributes for span in exporter.get_finished_spans()])
+    assert 'sentinel-host.example' not in attributes
+    # `kept` belongs to no capability of the run, so it's withheld without content.
+    kept = 'kept' if include_content else '[REDACTED]'
+    assert f'Loaded capabilities changed: +[REDACTED], +{kept}' in attributes
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('hook', ['before_model_request', 'prepare_model_request'])
+async def test_url_derived_mcp_ids_are_masked_when_a_hook_rebuilds_the_parameters(
+    hook: str, include_content: bool
+) -> None:
+    """Parameters a hook builds itself don't say which ids are URL-derived; the run still does."""
+    server = FastMCP('test', instructions='server guidance')
+
+    async def rebuild(_: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        parameters = request_context.model_request_parameters
+        request_context.model_request_parameters = ModelRequestParameters(
+            function_tools=parameters.function_tools, instruction_parts=parameters.instruction_parts
+        )
+        return request_context
+
+    def respond(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup(include_content)
+    capability = MCP('https://sentinel-host.example/mcp', native=False, local=Client(server))
+    assert capability.id is not None
+    history = [
+        ModelRequest(parts=[StatePart(key='note', content='ok', capability_id=capability.id)]),
+        ModelResponse(parts=[TextPart('earlier reply')]),
+    ]
+    hooks = (
+        Hooks[object](before_model_request=rebuild)
+        if hook == 'before_model_request'
+        else Hooks[object](prepare_model_request=rebuild)
+    )
+    agent = Agent(FunctionModel(respond), capabilities=[capability, hooks, Instrumentation(settings=settings)])
+    await agent.run('go', message_history=history)
+
+    recorded = [dict(span.attributes or {}) for span in exporter.get_finished_spans()]
+    if include_content:
+        # The instruction text the model is sent names the toolset, and is content; the ids are what's withheld.
+        for attributes in recorded:
+            attributes.pop('gen_ai.system_instructions', None)
+            if isinstance(serialized := attributes.get('model_request_parameters'), str):
+                parameters = json.loads(serialized)
+                for part in parameters['instruction_parts']:
+                    del part['content']
+                attributes['model_request_parameters'] = json.dumps(parameters)
+    assert 'sentinel-host.example' not in str(recorded)
 
 
 @pytest.mark.parametrize('include_content', [True, False])

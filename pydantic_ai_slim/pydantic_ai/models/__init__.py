@@ -470,6 +470,10 @@ class ModelRequestParameters:
         default=None, repr=False, compare=False
     )
     """Resolved local MCP tool names; `None` means old payloads lack ownership provenance."""
+    _telemetry_content_capability_ids: Annotated[set[str], Field(exclude=True)] = field(
+        default_factory=set[str], repr=False, compare=False
+    )
+    """IDs of capabilities whose ID comes from run content, which telemetry records only with content."""
     _framing_announcement: Annotated[FramingAnnouncement | None, Field(exclude=True)] = field(
         default=None, repr=False, compare=False
     )
@@ -2293,6 +2297,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 | model_request_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
             ),
             _telemetry_mcp_url_tool_names=tool_names,
+            _telemetry_content_capability_ids=(
+                customized_params._telemetry_content_capability_ids  # pyright: ignore[reportPrivateUsage]
+                | model_request_parameters._telemetry_content_capability_ids  # pyright: ignore[reportPrivateUsage]
+            ),
         )
         params = prepare_return_schemas(
             params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
