@@ -460,6 +460,19 @@ async def test_a_failed_pod_the_controller_recreates_is_not_gone(cluster: FakeCl
     await backend.aclose()
 
 
+async def test_a_failed_pod_of_a_deleted_sandbox_is_unavailable(cluster: FakeCluster) -> None:
+    probe = KubernetesSandboxBackend(warm_pool='pool')
+    await probe.run(['true'])
+    sandbox_id = _sandboxd(cluster, probe.ref).sandbox_id
+    # The claim still reports the failed pod of a Sandbox that no longer exists to recreate it.
+    cluster.ready[sandbox_id] = 'PodFailed'
+    cluster.failed_pod_policies[sandbox_id] = 'Recreate'
+    cluster.deleted_sandboxes.add(sandbox_id)
+    with pytest.raises(WorkspaceUnavailableError, match='terminal reason PodFailed'):
+        await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
+    await probe.aclose()
+
+
 async def test_a_healthy_pod_runs_commands(cluster: FakeCluster) -> None:
     backend = KubernetesSandboxBackend(warm_pool='pool')
     await backend.run(['true'])
