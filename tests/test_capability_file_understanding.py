@@ -1,7 +1,8 @@
 """Tests for `FileUnderstanding`.
 
-All but the last test are unit tests on `FunctionModel` and `TestModel` rather than VCR recordings: they count
-describer calls, set model profiles by hand and control concurrency, none of which a recording can do.
+All but `test_a_real_adapter_that_cannot_read_a_video_gets_a_real_description` are unit tests on `FunctionModel`
+and `TestModel` rather than VCR recordings: they count describer calls, set model profiles by hand and control
+concurrency, none of which a recording can do.
 """
 
 from __future__ import annotations
