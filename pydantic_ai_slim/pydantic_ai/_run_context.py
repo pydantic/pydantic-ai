@@ -1843,7 +1843,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Raises:
             UserError: If this `RunContext` isn't backed by a running agent, or it's inside a durable unit
                 such as a Temporal activity, whose result is replayed without running it again, or if `fallback`
-                is set without `capability`.
+                is set without `capability`. A DBOS tool call that runs in a workflow of its own because it was
+                made alongside others, with a workspace, records a request without `capability` instead.
         """
         # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
         # wasn't given, and this one never crosses that boundary.

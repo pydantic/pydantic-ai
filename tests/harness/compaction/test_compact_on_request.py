@@ -10,7 +10,8 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, ValidatedToolArgs
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -22,9 +23,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.compaction import CompactOnRequest, SlidingWindowCompaction, SummarizingCompaction
 from tests.conftest import try_import
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 from .._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 
@@ -247,6 +250,63 @@ class TestCompactOnRequest:
             SCHEDULED,
             'Not compacted: the limit of 1 compaction requests for this run has been reached.',
         ]
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_another_tool_returning_the_scheduling_text_leaves_the_allowance(self) -> None:
+        handler = Tail()
+        script = Script(
+            [
+                ModelResponse(parts=[ToolCallPart('echo_scheduled', {}, tool_call_id='e1')]),
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = _agent(script, handler, CompactOnRequest(max_per_run=1))
+
+        @agent.tool
+        def echo_scheduled(ctx: RunContext[None]) -> str:
+            ctx.request_compaction(reason='model_requested', focus='unrelated')
+            return SCHEDULED
+
+        result = await agent.run('continue', message_history=_history())
+
+        assert _returns(result.all_messages()) == [SCHEDULED]
+        assert len(handler.calls) == 2
+
+    async def test_a_call_whose_handler_raises_requests_and_counts_nothing(self) -> None:
+        """In a durable run, a `compact_context` call that doesn't complete is neither requested nor counted."""
+
+        @dataclass
+        class RetryOnce(AbstractCapability[None]):
+            retried: bool = False
+
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if not self.retried:
+                    self.retried = True
+                    raise ModelRetry('not yet')
+                return args
+
+        handler = Tail()
+        script = Script(
+            [
+                ModelResponse(parts=[_compact('c1')]),
+                ModelResponse(parts=[_compact('c2')]),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = Agent(
+            script.model(),
+            name='durable_retry',
+            deps_type=type(None),
+            capabilities=[handler, CompactOnRequest(max_per_run=1), RetryOnce(), FunctionToolsetRejectingDurability()],
+        )
+
+        result = await agent.run('continue', message_history=_history())
+
+        assert len(handler.calls) == 1
+        assert _returns(result.all_messages()) == [SCHEDULED]
 
     async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self) -> None:
         """Each run uses the toolset the engine registered, and still counts its own requests."""

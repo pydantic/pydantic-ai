@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -19,7 +20,8 @@ import pytest
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext, Tool
-from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
+from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
+from pydantic_ai._enqueue import EnqueueGuard, UnitSideEffects, recorded_unit_side_effects, recording_unit_side_effects
 from pydantic_ai.capabilities import AbstractCapability, Hooks, durable_operation
 from pydantic_ai.capabilities.abstract import RawToolArgs, ValidatedToolArgs, WrapToolValidateHandler
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
@@ -35,6 +37,7 @@ from pydantic_ai.durable_exec._toolset import (
     FAILED_UNIT_SIDE_EFFECTS_KEY,
     CallToolResult,
     ToolConfig,
+    apply_unit_side_effects,
     carrying_unit_side_effects,
     record_child_workflow_usage,
     record_tool_call_result,
@@ -1399,3 +1402,50 @@ def test_a_unit_context_that_names_no_caller_refuses_to_attribute_an_enqueue():
     """
     with pytest.raises(UserError, match="what it enqueues can't be attributed"):
         _recorded_statements(_unit_context())
+
+
+@pytest.mark.parametrize('codec', ['pickle', 'json'])
+def test_side_effects_recorded_without_compaction_requests_load_with_none(codec: str) -> None:
+    effects = UnitSideEffects()
+    if codec == 'pickle':
+        # What a result recorded before the field existed unpickles from: an instance state without it.
+        del effects.__dict__['compaction_requests']
+        loaded = pickle.loads(pickle.dumps(effects))
+    else:
+        payload = JSON_CODEC.dump(UnitSideEffects, effects)
+        assert 'compaction_requests' not in payload
+        loaded = JSON_CODEC.load(UnitSideEffects, payload)
+    assert loaded.compaction_requests == ()
+    assert not loaded
+
+
+async def test_applying_a_compaction_request_from_outside_the_response_tool_calls() -> None:
+    """A unit for a call the history doesn't hold, such as a nested one, has no call order to merge by."""
+    requests = CompactionRequests()
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _compaction_requests=requests)
+    effects = UnitSideEffects(compaction_requests=(('manual', 'keep'),))
+    await apply_unit_side_effects(
+        ctx, JSON_CODEC.load(UnitSideEffects, JSON_CODEC.dump(UnitSideEffects, effects)), run_here=set()
+    )
+    assert requests.requested == RequestedCompaction(reason='manual', focus='keep')
+
+
+def test_a_unit_that_raises_carries_its_compaction_requests_on_the_error() -> None:
+    error = ValueError('after requesting')
+    with pytest.raises(ValueError):
+        with carrying_unit_side_effects() as effects:
+            effects.compaction_requests = (('manual', 'keep'),)
+            raise error
+    assert error.__dict__[FAILED_UNIT_SIDE_EFFECTS_KEY]['compaction_requests'] == [['manual', 'keep']]
+
+
+async def test_a_call_that_only_requests_compaction_records_it_with_its_result() -> None:
+    async def call() -> str:
+        effects = recorded_unit_side_effects()
+        assert effects is not None
+        effects.compaction_requests = (('manual', None),)
+        return 'ok'
+
+    effects = tool_call_side_effects(await record_tool_call_result(call()))
+    assert effects is not None
+    assert effects.compaction_requests == (('manual', None),)

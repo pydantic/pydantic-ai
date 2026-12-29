@@ -96,6 +96,18 @@ class CompactionRequests:
 
     A flag of its own, so that warning doesn't silence the one above, about a run where nothing can compact.
     """
+    _in_call_order: list[tuple[tuple[int, int], RequestedCompaction]] = dataclasses.field(
+        default_factory=list[tuple[tuple[int, int], RequestedCompaction]], init=False, repr=False, compare=False
+    )
+    """The requests `request_in_call_order` merged into the pending one, with each tool call's run step and position."""
+    _before_call_order: RequestedCompaction | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """The request that was pending when the first of `_in_call_order` was made."""
+    _merged_in_call_order: RequestedCompaction | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """The pending request `request_in_call_order` left, to tell whether anything has changed it since."""
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source: type[Any], handler: GetCoreSchemaHandler) -> CoreSchema:
@@ -163,6 +175,21 @@ class CompactionRequests:
         )
         fallback = pending.fallback or requested.fallback
         self.requested = RequestedCompaction(reason=reason, focus=focus, capabilities=capabilities, fallback=fallback)
+
+    def request_in_call_order(self, requested: RequestedCompaction, call_order: tuple[int, int]) -> None:
+        """Make `requested` pending, merged in the order of the tool calls that made the requests.
+
+        For requests from durable units, which parallel tool calls can finish in any order, and in a different one
+        when the run is replayed.
+        """
+        if self.requested is None or self.requested is not self._merged_in_call_order:
+            self._before_call_order = self.requested
+            self._in_call_order = []
+        self._in_call_order.append((call_order, requested))
+        self.requested = self._before_call_order
+        for _, ordered in sorted(self._in_call_order, key=lambda item: item[0]):
+            self.request(ordered)
+        self._merged_in_call_order = self.requested
 
     def settle(self, requested: RequestedCompaction) -> None:
         """Drop `requested` once it's been acted on, unless a later request was merged into it in the meantime."""

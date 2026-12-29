@@ -186,6 +186,8 @@ from pydantic_ai.durable_exec.dbos._operation_backend import (
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from tests.dbos_utils import launch_dbos
 
+from ..workspace_fakes import InMemoryProvider
+
 try:
     import logfire
     from logfire.testing import CaptureLogfire
@@ -6147,27 +6149,36 @@ async def test_dbos_step_wrapped_tool_rejects_cancel_in_workflow(dbos: DBOS) -> 
         await agent.run('run')
 
 
-async def test_dbos_step_wrapped_tool_rejects_request_compaction_in_workflow(dbos: DBOS) -> None:
+@pytest.mark.parametrize('parallel', [False, True], ids=['one call', 'parallel calls with a workspace'])
+async def test_dbos_step_wrapped_tool_rejects_request_compaction_in_workflow(dbos: DBOS, parallel: bool) -> None:
     """`ctx.request_compaction()` inside a step-wrapped tool raises: a replayed step wouldn't request it again."""
 
     async def compact(ctx: RunContext[object]) -> str:
         ctx.request_compaction()
         return 'requested'  # pragma: no cover
 
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('compact', {}, tool_call_id=str(i)) for i in range(1 + parallel)])
+
     agent = Agent(
-        TestModel(),
+        FunctionModel(model),
         deps_type=object,
-        name='dbos_request_compaction_dynamic',
-        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([compact]), id='compact_dynamic')],
-        capabilities=[DBOSDurability()],
+        name=f'dbos_request_compaction_dynamic_{parallel}',
+        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([compact]), id=f'compact_dynamic_{parallel}')],
+        capabilities=[*([InMemoryProvider().capability()] if parallel else []), DBOSDurability()],
     )
 
-    @DBOS.workflow()
+    @DBOS.workflow(name=f'dbos_request_compaction_workflow_{parallel}')
     async def run_workflow() -> None:
         await agent.run('run')
 
-    with pytest.raises(UserError, match='`request_compaction` is not supported inside a durable step'):
-        await run_workflow()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        unit_noun = 'tool call workflow' if parallel else 'step'
+        with pytest.raises(UserError, match=f'`request_compaction` is not supported inside a durable {unit_noun}'):
+            await run_workflow()
+    units = [w for w in await DBOS.list_workflows_async() if w.workflow_id.startswith(f'{workflow_id}-unit-')]
+    assert len(units) == (2 if parallel else 0)
 
 
 async def test_dbos_step_wrapped_sub_agent_self_cancel_is_a_failed_tool_return(dbos: DBOS) -> None:

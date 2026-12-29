@@ -12,7 +12,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
@@ -23,16 +23,20 @@ from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CompactionRequest,
+    CompactionResult,
     Hooks,
     SetToolMetadata,
     Toolset,
     ValidatedToolArgs,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilitySource,
+    CompactionPart,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     SystemPromptPart,
     TextPart,
@@ -40,13 +44,16 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import BackgroundTools
+from pydantic_ai_harness.compaction import CompactOnRequest
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
 from ..gated_calls import gated_call
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
@@ -1008,3 +1015,554 @@ async def test_dbos_workflow_recorded_before_the_token_patch_replays_without_the
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     assert await handle.get_result() == output
     assert named_provider.log == ['create:env-1']
+
+
+compactions: list[tuple[str, str | None]] = []
+
+
+@dataclass
+class _Compactor(AbstractCapability[None]):
+    """Records each compaction request it serves, and drops the history before the latest response."""
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult:
+        compactions.append((request.reason, request.focus))
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]],
+            part=part,
+            handler='drop',
+            kept_from=1,
+        )
+
+
+@dataclass
+class _HeldBack(AbstractCapability[None]):
+    """Holds the call `held` back until another call has got here, so their requests are made in that order."""
+
+    held: str
+    other_done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if call.tool_call_id == self.held:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await self.other_done.wait()
+        else:
+            self.other_done.set()
+        return result
+
+
+@dataclass
+class _Requester(AbstractCapability[None]):
+    """Requests a compaction after each call, on top of one the response itself already asked for."""
+
+    scoped: bool = False
+    fallback: bool = False
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.tool_calls:
+            ctx.request_compaction(reason='model_requested', focus='response')
+        return response
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        ctx.request_compaction(
+            reason='model_requested',
+            focus=call.tool_call_id,
+            capability=self if self.scoped else None,
+            fallback=self.fallback,
+        )
+        return result
+
+
+@dataclass
+class _Recover(AbstractCapability[None]):
+    """Recovers from a tool's error."""
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> Any:
+        return 'recovered'
+
+
+def echo(label: str) -> str:
+    return label
+
+
+def _echo_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('echo', {'label': label}, tool_call_id=label) for label in ('x', 'y')])
+
+
+def echo_then_raise(ctx: RunContext[None], label: str) -> str:
+    ctx.request_compaction(reason='model_requested', focus=label)
+    raise ValueError('after requesting')
+
+
+def _requester_agent(
+    name: str, requester: AbstractCapability[None], tool: Callable[..., str] = echo
+) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(_echo_model),
+        name=name,
+        deps_type=type(None),
+        tools=[Tool(tool, name='echo')],
+        capabilities=[provider.capability(), _Compactor(), requester, DBOSDurability[None]()],
+    )
+
+
+failing_requester_agent = _requester_agent('dbos_failing_requester', _Recover(), echo_then_raise)
+ordered_requester_agent = Agent(
+    FunctionModel(_echo_model),
+    name='dbos_ordered_requester',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[provider.capability(), _Compactor(), _Requester(), _HeldBack('x'), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def ordered_requester_workflow() -> str:
+    return (await ordered_requester_agent.run('go')).output
+
+
+scoped_requester_agent = _requester_agent('dbos_scoped_requester', _Requester(scoped=True))
+fallback_requester_agent = _requester_agent('dbos_fallback_requester', _Requester(fallback=True))
+
+
+@DBOS.workflow()
+async def fallback_requester_workflow() -> str:
+    return (await fallback_requester_agent.run('go')).output
+
+
+@DBOS.workflow()
+async def failing_requester_workflow() -> str:
+    return (await failing_requester_agent.run('go')).output
+
+
+@DBOS.workflow()
+async def scoped_requester_workflow() -> str:
+    return (await scoped_requester_agent.run('go')).output
+
+
+async def test_dbos_concurrent_tool_units_keep_their_compaction_requests(dbos: DBOS) -> None:
+    """A request made inside a call's unit compacts the history, live and replayed, merged in call order."""
+    compactions.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await ordered_requester_workflow() == 'done'
+    assert compactions == [('model_requested', 'response\n\nx\n\ny')]
+
+    # Fork from the model request the compaction runs before: the units' steps replay without running their bodies.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_ordered_requester__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    assert compactions == [('model_requested', 'response\n\nx\n\ny')] * 2
+
+
+async def test_dbos_unit_keeps_the_compaction_request_of_a_tool_that_raises(dbos: DBOS) -> None:
+    """As outside a unit, a request a tool made before an error the run recovers from still compacts."""
+    compactions.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await failing_requester_workflow() == 'done'
+    assert compactions == [('model_requested', 'x\n\ny')]
+
+
+@pytest.mark.parametrize(
+    'workflow,message',
+    [
+        pytest.param(scoped_requester_workflow, 'is not supported inside a durable unit', id='capability'),
+        pytest.param(fallback_requester_workflow, '`fallback=True` only applies', id='fallback without capability'),
+    ],
+)
+async def test_dbos_concurrent_tool_unit_refuses_a_compaction_request_at_the_call(
+    dbos: DBOS, workflow: Callable[[], Coroutine[Any, Any, str]], message: str
+) -> None:
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(UserError, match=message):
+            await workflow()
+
+
+@DBOS.step()
+async def request_in_step(ctx: RunContext[None]) -> str:
+    try:
+        ctx.request_compaction()
+    except UserError as e:
+        return str(e)
+    return 'requested'  # pragma: no cover
+
+
+step_refusals: list[str] = []
+
+
+async def stepper(ctx: RunContext[None], label: str) -> str:
+    step_refusals.append(await request_in_step(ctx))
+    return label
+
+
+def _stepper_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('stepper', {'label': label}, tool_call_id=label) for label in ('x', 'y')])
+
+
+stepper_agent = Agent(
+    FunctionModel(_stepper_model),
+    name='dbos_compaction_stepper',
+    deps_type=type(None),
+    tools=[stepper],
+    capabilities=[provider.capability(), _Compactor(), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def stepper_workflow() -> str:
+    return (await stepper_agent.run('go')).output
+
+
+async def test_dbos_step_inside_a_concurrent_tool_unit_refuses_a_compaction_request(dbos: DBOS) -> None:
+    step_refusals.clear()
+    compactions.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await stepper_workflow() == 'done'
+    assert len(step_refusals) == 2
+    assert all('`request_compaction` is not supported inside a durable' in refusal for refusal in step_refusals)
+    assert compactions == []
+
+
+SCHEDULED = 'Compaction scheduled: older history will be compacted before your next turn.'
+LIMIT_REACHED = 'Not compacted: the limit of 1 compaction requests for this run has been reached.'
+
+
+def _returns(messages: list[ModelMessage]) -> dict[str, str]:
+    return {
+        part.tool_call_id: str(part.content)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'compact_context'
+    }
+
+
+compact_returns: list[dict[str, str]] = []
+"""The `compact_context` returns each run's last model request held."""
+
+
+def _beside_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        compact_returns.append(_returns(messages))
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('compact_context', {'focus': 'the plan'}, tool_call_id='first'),
+            ToolCallPart('echo', {'label': 'x'}, tool_call_id='x'),
+        ]
+    )
+
+
+beside_agent = Agent(
+    FunctionModel(_beside_model),
+    name='dbos_compaction_beside',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[provider.capability(), _Compactor(), CompactOnRequest[None](), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def beside_workflow() -> str:
+    return (await beside_agent.run('go')).output
+
+
+async def test_dbos_compact_context_beside_another_tool_compacts(dbos: DBOS) -> None:
+    """`compact_context` called alongside another tool with a workspace compacts, live and on a fork."""
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await beside_workflow() == 'done'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_compaction_beside__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    assert compactions == [('model_requested', 'the plan')] * 2
+    assert compact_returns == [{'first': SCHEDULED}] * 2
+
+
+def _pair_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _returns(messages)
+    if 'third' in returns:
+        compact_returns.append(returns)
+        return ModelResponse(parts=[TextPart('done')])
+    # After the compaction the history holds only the response the calls came from and their returns.
+    if returns:
+        compact_returns.append(returns)
+        return ModelResponse(parts=[ToolCallPart('compact_context', {}, tool_call_id='third')])
+    return ModelResponse(
+        parts=[ToolCallPart('compact_context', {}, tool_call_id=call_id) for call_id in ('first', 'second')]
+    )
+
+
+second_held_back = _HeldBack('second')
+
+pair_agent = Agent(
+    FunctionModel(_pair_model),
+    name='dbos_compaction_pair',
+    deps_type=type(None),
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        CompactOnRequest[None](max_per_run=1),
+        second_held_back,
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def pair_workflow() -> str:
+    return (await pair_agent.run('go')).output
+
+
+@pytest.mark.parametrize(
+    'function_name,occurrence',
+    [
+        pytest.param('dbos_compaction_pair__concurrent_unit', 1, id='second unit first'),
+        pytest.param('dbos_compaction_pair__model.request', 1, id='both units recorded'),
+    ],
+)
+async def test_dbos_parallel_compact_context_calls_are_decided_once_each(
+    dbos: DBOS, function_name: str, occurrence: int
+) -> None:
+    """One of two parallel calls is accepted and the next call is refused, live and on a fork."""
+    second_held_back.other_done.clear()
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await pair_workflow() == 'done'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    fork_from = [step for step in steps if step['function_name'] == function_name][occurrence]
+    handle = await DBOS.fork_workflow_async(workflow_id, fork_from['function_id'])
+    assert await handle.get_result() == 'done'
+    assert len(compactions) == 2
+    pairs = [returns for returns in compact_returns if 'third' not in returns]
+    assert [sorted(returns.values()) for returns in pairs] == [sorted([SCHEDULED, LIMIT_REACHED])] * 2
+    assert [returns['third'] for returns in compact_returns if 'third' in returns] == [LIMIT_REACHED] * 2
+
+
+refused_agent = Agent(
+    FunctionModel(_beside_model),
+    name='dbos_compaction_refused',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        CompactOnRequest[None](min_tokens=10_000),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def refused_workflow() -> str:
+    return (await refused_agent.run('go')).output
+
+
+async def test_dbos_concurrent_compact_context_refuses_a_small_history(dbos: DBOS) -> None:
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await refused_workflow() == 'done'
+    assert compactions == []
+    [returns] = compact_returns
+    assert returns['first'].startswith('Not compacted: the history is about ')
+    assert returns['first'].endswith(' tokens, below the minimum of 10000, so compacting would save little.')
+
+
+def _lone_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _returns(messages)
+    # Compacting keeps only the latest response and its returns, so the next call's ID tells how far the run is.
+    for call_id, next_id in (('third', None), ('second', 'third'), ('first', 'second'), (None, 'first')):
+        if call_id is None or call_id in returns:
+            break
+    compact_returns.append(returns)
+    if next_id is None:
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('compact_context', {}, tool_call_id=next_id)])
+
+
+lone_agent = Agent(
+    FunctionModel(_lone_model),
+    name='dbos_compaction_lone',
+    deps_type=type(None),
+    capabilities=[provider.capability(), _Compactor(), CompactOnRequest[None](max_per_run=2), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def lone_workflow() -> str:
+    return (await lone_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_lone_compact_context_call_is_counted_once(dbos: DBOS) -> None:
+    """A call that runs outside a unit is decided once, by `after_tool_execute`."""
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await lone_workflow() == 'done'
+    assert len(compactions) == 2
+    # A return stays in the history until a compaction drops it, so it's read by call ID.
+    by_call = {call_id: content for returns in compact_returns for call_id, content in returns.items()}
+    assert list(by_call.values()) == [
+        SCHEDULED,
+        SCHEDULED,
+        'Not compacted: the limit of 2 compaction requests for this run has been reached.',
+    ]
+
+
+@dataclass
+class _SkipsFirstCall(AbstractCapability[None]):
+    """Answers the call `first` itself, without running it."""
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        if call.tool_call_id == 'first':
+            return 'cached'
+        return await handler(args)
+
+
+def _skipped_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _returns(messages)
+    if returns:
+        compact_returns.append(returns)
+    if 'second' in returns:
+        return ModelResponse(parts=[TextPart('done')])
+    call_id = 'second' if returns else 'first'
+    return ModelResponse(parts=[ToolCallPart('compact_context', {'focus': call_id}, tool_call_id=call_id)])
+
+
+skipped_agent = Agent(
+    FunctionModel(_skipped_model),
+    name='dbos_compaction_skipped',
+    deps_type=type(None),
+    capabilities=[_Compactor(), CompactOnRequest[None](max_per_run=1), _SkipsFirstCall(), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def skipped_workflow() -> str:
+    return (await skipped_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_compact_context_call_a_wrapper_answers_is_not_requested(dbos: DBOS) -> None:
+    """Without a workspace, a call another capability answers without running it asks for nothing."""
+    compactions.clear()
+    compact_returns.clear()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await skipped_workflow() == 'done'
+    assert compactions == [('model_requested', 'second')]
+    assert compact_returns[-1]['second'] == SCHEDULED
+
+
+@DBOS.step()
+async def compact_step(ctx: RunContext[None], label: str) -> str:
+    ctx.request_compaction()
+    return 'requested'  # pragma: no cover
+
+
+def _compacting_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(
+        parts=[ToolCallPart('compact_step', {'label': label}, tool_call_id=label) for label in ('x', 'y')]
+    )
+
+
+step_tool_agent = Agent(
+    FunctionModel(_compacting_model),
+    name='dbos_compaction_step_tool',
+    deps_type=type(None),
+    tools=[compact_step],
+    capabilities=[provider.capability(), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def step_tool_workflow() -> None:
+    await step_tool_agent.run('go')
+
+
+async def test_dbos_step_tool_in_a_concurrent_unit_refuses_a_compaction_request(dbos: DBOS) -> None:
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(UserError, match='`request_compaction` is not supported inside a durable'):
+            await step_tool_workflow()
+
+
+@dataclass
+class _RequestsBeforeTool(AbstractCapability[None]):
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        ctx.request_compaction(reason='model_requested', focus=call.tool_call_id)
+        return args
+
+
+def retry(label: str) -> str:
+    raise ModelRetry('again')
+
+
+retrying_requester_agent = _requester_agent('dbos_retrying_requester', _RequestsBeforeTool(), retry)
+
+
+@DBOS.workflow()
+async def retrying_requester_workflow() -> str:
+    return (await retrying_requester_agent.run('go')).output
+
+
+async def test_dbos_unit_keeps_the_compaction_request_of_a_call_that_asks_for_a_retry(dbos: DBOS) -> None:
+    compactions.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await retrying_requester_workflow() == 'done'
+    assert compactions == [('model_requested', 'x\n\ny')]

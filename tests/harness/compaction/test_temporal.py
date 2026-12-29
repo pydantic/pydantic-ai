@@ -11,6 +11,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -22,6 +23,8 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    ValidatedToolArgs,
+    WrapToolExecuteHandler,
     on_event,
 )
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
@@ -42,6 +45,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.tools import ToolDefinition
 
 pytest.importorskip('temporalio')
 
@@ -192,6 +196,89 @@ async def test_temporal_compacts_when_the_model_asks_with_a_summarizer_that_read
                 execution_timeout=timedelta(seconds=30),
             )
     assert handlers == ['summarizing']
+
+
+@dataclass
+class _SkipsFirstCall(AbstractCapability[None]):
+    """Answers the call `first` itself, without running it."""
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        if call.tool_call_id == 'first':
+            return 'cached'
+        return await handler(args)
+
+
+@dataclass
+class _FocusCompactor(AbstractCapability[None]):
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content=f'compacted for {request.focus}')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='focus', kept_from=1
+        )
+
+
+def _skipped_request(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returned = [part.tool_call_id for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if 'second' in returned:
+        return ModelResponse(parts=[TextPart('done')])
+    call_id = 'second' if returned else 'first'
+    return ModelResponse(parts=[ToolCallPart('compact_context', {'focus': call_id}, tool_call_id=call_id)])
+
+
+skipped_agent = Agent(
+    FunctionModel(_skipped_request),
+    name='skipped_compaction',
+    deps_type=type(None),
+    capabilities=[
+        _FocusCompactor(),
+        CompactOnRequest(max_per_run=1),
+        _SkipsFirstCall(),
+        TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+    ],
+)
+
+
+@workflow.defn
+class SkippedCompactionWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [skipped_agent]
+
+    @workflow.run
+    async def run(self) -> list[str]:
+        result = await skipped_agent.run('continue')
+        return [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, CompactionPart)
+        ]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_temporal_compact_context_call_a_wrapper_answers_is_not_requested() -> None:
+    """A call another capability answers without running it asks for nothing, and leaves the allowance."""
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client, task_queue='skipped-compaction', workflows=[SkippedCompactionWorkflow], workflow_runner=runner
+        ):
+            compacted = await client.execute_workflow(
+                SkippedCompactionWorkflow.run,
+                id=uuid4().hex,
+                task_queue='skipped-compaction',
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert compacted == ['compacted for second']
 
 
 _events: list[str] = []

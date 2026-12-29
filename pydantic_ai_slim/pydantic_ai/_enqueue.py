@@ -33,6 +33,7 @@ from .messages import (
     CapabilityPart,
     CapabilitySource,
     CompactionPart,
+    CompactionReason,
     CustomEvent,
     DataCapabilityPart,
     EnqueuedMessagesEvent,
@@ -815,7 +816,7 @@ def set_pending_priority(messages: list[PendingMessage], enqueue_id: str, priori
 
 @dataclass
 class UnitSideEffects:
-    """What code inside a durable unit enqueued and emitted, carried in the unit's recorded result.
+    """What code inside a durable unit enqueued, emitted and requested, carried in the unit's recorded result.
 
     A durable unit's recorded result is replayed on recovery (DBOS), cache hit (Prefect), or across the
     activity boundary (Temporal) without re-running its code. So messages can't reach the run while the unit
@@ -838,6 +839,11 @@ class UnitSideEffects:
     """What the unit changed of `tool_access='copy'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
     state key. The container writes each change back unless the run's value changed since the unit started."""
 
+    compaction_requests: Annotated[
+        tuple[tuple[CompactionReason, str | None], ...], Field(exclude_if=lambda requests: not requests)
+    ] = ()
+    """The reason and focus of each `ctx.request_compaction()`, in a unit that records them."""
+
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
     """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
 
@@ -853,7 +859,7 @@ class UnitSideEffects:
     """
 
     def __bool__(self) -> bool:
-        return bool(self.enqueued or self.emitted or self.capability_state)
+        return bool(self.enqueued or self.emitted or self.capability_state or self.compaction_requests)
 
 
 RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]

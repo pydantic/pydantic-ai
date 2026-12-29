@@ -16,7 +16,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 
 if TYPE_CHECKING:
-    from pydantic_ai.capabilities import ValidatedToolArgs
+    from pydantic_ai.capabilities import ValidatedToolArgs, WrapToolExecuteHandler
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.toolsets import AgentToolset
 
@@ -62,6 +62,8 @@ class _Requests:
     """How many of the run's requests a compaction served, kept or billed."""
     pending: _PendingRequest | None = None
     """The request made last, until the run's next model request shows whether it compacted the history."""
+    decided: set[tuple[int, str]] = field(default_factory=set[tuple[int, str]])
+    """The run step and ID of each call `after_tool_execute` decided, so `wrap_tool_execute` doesn't again."""
 
 
 def _compaction_parts(messages: list[ModelMessage]) -> tuple[CompactionPart, ...]:
@@ -112,9 +114,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     merges into it, keeping the model's reason and focus.
 
     Under durable execution the tool runs as the engine's tool call unit, and the request is made by this
-    capability's `after_tool_execute` hook in workflow code, so the compaction is the run's own durable
-    compaction step: a handler's model calls, like `SummarizingCompaction`'s `summarize`, run as its
-    durable operations.
+    capability's hooks in workflow code, so the compaction is the run's own durable compaction step: a handler's
+    model calls, like `SummarizingCompaction`'s `summarize`, run as its durable operations. The hook is
+    `after_tool_execute`, or `wrap_tool_execute` once the unit returns, where the call's other hooks run inside the
+    unit, as for concurrent calls under DBOS with a workspace.
 
     Example:
         ```python
@@ -183,6 +186,32 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             self._toolset = FunctionToolset([tool], id=self.id or 'compact_on_request')
         return self._toolset
 
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Decide a `compact_context` call that `after_tool_execute` left to run code."""
+        if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
+            return await handler(args)
+        key = (ctx.run_step, call.tool_call_id)
+        self._requests(ctx).decided.discard(key)
+        result = await handler(args)
+        durability = ctx._run_durability  # pyright: ignore[reportPrivateUsage]
+        # Where calls don't run in units of their own, a call the hook didn't decide never reached it.
+        if (
+            durability is None
+            or not ctx.in_durable_context
+            or not durability.isolates_tool_calls(ctx)
+            or key in self._requests(ctx).decided
+        ):
+            return result
+        return self._decide(ctx, args, result)
+
     async def after_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -200,6 +229,14 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         """
         if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
             return result
+        # Inside a durable unit, leave the decision to `wrap_tool_execute`, which runs in the run's own code.
+        if ctx._in_unit() is not ctx:  # pyright: ignore[reportPrivateUsage]
+            return result
+        self._requests(ctx).decided.add((ctx.run_step, call.tool_call_id))
+        return self._decide(ctx, args, result)
+
+    def _decide(self, ctx: RunContext[AgentDepsT], args: ValidatedToolArgs, result: Any) -> Any:
+        """Request compaction and return `result`, or return why not. Run code only."""
         requests = self._requests(ctx)
         _settle(ctx, requests)
         if self.max_per_run is not None and requests.accepted + (requests.pending is not None) >= self.max_per_run:

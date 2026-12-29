@@ -36,6 +36,7 @@ from pydantic_ai._enqueue import (
     EnqueueGuard,
     RecordedSideEffects,
     UnitSideEffects,
+    recorded_unit_side_effects,
     recording_unit_side_effects,
     unit_state_copies,
 )
@@ -742,7 +743,9 @@ def carrying_unit_side_effects() -> Generator[UnitSideEffects]:
             # put on it by hand, which could hold an event attributed to another capability.
             while failed_unit_side_effects(error) is not None:
                 pass
-            if (effects.enqueued or effects.emitted) and (payload := _failed_unit_payload(effects)) is not None:
+            if (effects.enqueued or effects.emitted or effects.compaction_requests) and (
+                payload := _failed_unit_payload(effects)
+            ) is not None:
                 setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, payload)
             raise
 
@@ -852,6 +855,14 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
     for pending in effects.enqueued:
         ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
+    for reason, focus in effects.compaction_requests:
+        requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
+        assert requests is not None, 'a durable unit carries compaction requests only from a run'
+        requested = RequestedCompaction(reason=reason, focus=focus)
+        if call_order is None:
+            requests.request(requested)
+        else:
+            requests.request_in_call_order(requested, call_order)
     if effects.execution_id in run_here:
         return
     for event in effects.emitted:
@@ -941,18 +952,28 @@ class DispatchSnapshots:
 
 
 class CompactionRequestGuard(CompactionRequests):
-    """Replaces the run's compaction requests inside a durable unit, where `ctx.request_compaction()` can't be supported.
+    """Replaces the run's compaction requests inside a durable unit, where the run's can't be reached.
 
     Like an enqueue, a request made inside a unit whose recorded result is replayed without re-running its code
-    would be silently dropped on recovery, so it raises an explanatory `UserError` instead.
+    would be silently dropped on recovery. While `record` answers `True`, a request any capability may serve is recorded in the
+    unit's [`UnitSideEffects`][pydantic_ai._enqueue.UnitSideEffects], so the container makes it on every replay.
+    Otherwise it raises an explanatory `UserError`.
     """
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, record: Callable[[], bool] | None = None):
         super().__init__()
         self._message = message
+        self._record = record
 
     def request(self, requested: RequestedCompaction) -> None:
-        raise UserError(self._message)
+        if self._record is None or not self._record() or (effects := recorded_unit_side_effects()) is None:
+            raise UserError(self._message)
+        if requested.capabilities is not None:
+            raise UserError(
+                "`request_compaction(capability=...)` is not supported inside a durable unit: the unit's recorded "
+                "result can't hold a capability object. Request compaction without `capability`."
+            )
+        effects.compaction_requests = (*effects.compaction_requests, (requested.reason, requested.focus))
 
 
 def compaction_request_not_supported_message(unit_noun: str, container_noun: str) -> str:
@@ -1056,12 +1077,21 @@ class UnitCapabilityState(CapabilityStateValues):
         return copies
 
 
-def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
+def guard_run_context(
+    ctx: RunContext[AgentDepsT],
+    *,
+    unit_noun: str,
+    container_noun: str,
+    record_compaction_requests: Callable[[], bool] | None = None,
+) -> RunContext[AgentDepsT]:
     """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
 
     Reading [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raises too, unless it's declared with
     `tool_access='copy'` and the unit carries its side effects: then the unit works on a copy (see
     `UnitCapabilityState`).
+
+    While `record_compaction_requests` answers `True`, a `request_compaction()` without `capability` is recorded in the
+    unit's result instead (see `CompactionRequestGuard`).
 
     Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see
     `record_tool_call_result`), and raises otherwise.
@@ -1081,7 +1111,7 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
         ctx,
         pending_messages=EnqueueGuard(unit_noun, container_noun),
         _compaction_requests=CompactionRequestGuard(
-            compaction_request_not_supported_message(unit_noun, container_noun)
+            compaction_request_not_supported_message(unit_noun, container_noun), record=record_compaction_requests
         ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
         _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun),
@@ -1111,9 +1141,21 @@ def is_tool_return(result: CallToolResult) -> bool:
 
 
 @contextmanager
-def guarding_run_context(ctx: RunContext[Any], *, unit_noun: str, container_noun: str) -> Generator[None]:
+def guarding_run_context(
+    ctx: RunContext[Any],
+    *,
+    unit_noun: str,
+    container_noun: str,
+    record_compaction_requests: Callable[[], bool] | None = None,
+) -> Generator[None]:
     """Guard `ctx`'s tool call as `guard_run_context` guards a copy, for a call run in a unit of its own."""
-    with guarding_tool_call(guard_run_context(ctx, unit_noun=unit_noun, container_noun=container_noun)):
+    guarded = guard_run_context(
+        ctx,
+        unit_noun=unit_noun,
+        container_noun=container_noun,
+        record_compaction_requests=record_compaction_requests,
+    )
+    with guarding_tool_call(guarded):
         yield
 
 
