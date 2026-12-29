@@ -1355,6 +1355,28 @@ class TestMCPToolsetIntegration:
         assert not toolset.is_running
         assert not toolset.client.is_connected()
 
+    async def test_reconnect_refreshes_the_cached_lists(self):
+        server = _RestartableServer()
+        toolset = MCPToolset('http://testserver/mcp', http_client=server.http_client)
+
+        async def listed() -> tuple[list[str], list[str], list[str]]:
+            return (
+                [tool.name for tool in await toolset.list_tools()],
+                [prompt.name for prompt in await toolset.list_prompts()],
+                [str(resource.uri) for resource in await toolset.list_resources()],
+            )
+
+        async with server, toolset:
+            assert await listed() == (['ping'], [], [])
+            server.upgraded = True
+            await server.restart()
+            server.down = True
+            with pytest.raises(ModelRetry):
+                await toolset.direct_call_tool('ping', {})
+            server.down = False
+            assert await toolset.direct_call_tool('ping', {}) == 'pong'
+            assert await listed() == (['ping', 'pong'], ['greet'], ['memory://greeting'])
+
     async def test_leaving_a_toolset_whose_server_stayed_down_raises(self):
         server = _RestartableServer()
         toolset = MCPToolset('http://testserver/mcp', http_client=server.http_client)
@@ -1481,7 +1503,7 @@ class TestMCPToolsetIntegration:
             assert len(pings) == 1
 
     async def test_unanswered_ping_keeps_the_session(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr('pydantic_ai.mcp._LIVENESS_PING_TIMEOUT', 0)
+        monkeypatch.setattr(MCPToolset, '_liveness_ping_timeout', 0)
         server: FastMCP[None] = FastMCP('slow')
 
         @server.tool
@@ -4441,6 +4463,7 @@ class _RestartableServer:
         self.stall: anyio.Event | None = None
         self.drop_reply = False
         self.refuse_sessions = False
+        self.upgraded = False
         self.tool_calls = 0
         self.connect_error: type[Exception] = httpx2.ConnectError if MCP_SDK_V2 else httpx.ConnectError
         self.http_client = _asgi_http_client(self._app)
@@ -4460,6 +4483,20 @@ class _RestartableServer:
         def ping() -> str:
             self.tool_calls += 1
             return 'pong'
+
+        if self.upgraded:
+
+            @server.tool
+            def pong() -> str:  # pragma: no cover
+                return 'ping'
+
+            @server.prompt
+            def greet() -> str:  # pragma: no cover
+                return 'hello'
+
+            @server.resource('memory://greeting')
+            def greeting() -> str:  # pragma: no cover
+                return 'hello'
 
         app = server.http_app(stateless_http=self.stateless, json_response=True)
         await self._stop()

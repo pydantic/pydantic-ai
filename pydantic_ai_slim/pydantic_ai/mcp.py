@@ -114,9 +114,6 @@ from ._usage_reservations import RequestReservation
 from .messages import _lower_authority  # pyright: ignore[reportPrivateUsage]
 from .settings import ModelSettings
 
-# The longest a ping of a session a request failed on may hold up the requests waiting behind it: the 5s that
-# v1's MCP servers allowed for establishing a connection.
-_LIVENESS_PING_TIMEOUT = 5.0
 # fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
 _HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusError]] = (
     httpx2.HTTPStatusError,
@@ -1155,6 +1152,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # What closing a lost session raised, which leaving the toolset raises unless it was replaced.
     _close_error: Exception | None = None
     _opened_in_run: bool = False
+    # The longest a ping of a session a request failed on may hold up the requests waiting behind it: the default
+    # `timeout` that v1's `MCPServer` classes allowed for establishing a connection.
+    _liveness_ping_timeout: float = 5.0
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -1740,7 +1740,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     async def _ping_error(self) -> Exception | None:
         """What a ping of the server raises if the session is dead, or `None` if it may be alive."""
         try:
-            with anyio.fail_after(_LIVENESS_PING_TIMEOUT):
+            with anyio.fail_after(self._liveness_ping_timeout):
                 await self.client.ping()
         except TimeoutError:
             return None
