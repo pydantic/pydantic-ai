@@ -343,6 +343,8 @@ In a durable run, a `mode` or `max_mode` function runs in workflow code and is r
 
 A held call also shows up in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in the history as a `ToolReturnPart` with `outcome='denied'`.
 
+With `review` set, its callback can edit a call's arguments, so the `execute_tool` span [carries no arguments](../logfire.md#tool-call-arguments-on-spans) while the call runs and gets them when the call ends.
+
 ## Related
 
 - [Approval Reviewer](approval-reviewer.md): let a second model approve the low-risk calls that need approval.
