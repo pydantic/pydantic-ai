@@ -22,11 +22,7 @@ changed, below):
 * sandboxd runs commands in its `--root-dir` (`/workspace` by default), and when a background child
   keeps stdout open, ends the stream about 5 seconds after the command exits;
 * deleting a claim deletes its Sandbox, then its pod: sandboxd passes the pod's SIGTERM on to the
-  commands it runs and reports them as exiting 143. A deleted pod whose claim remains is recreated;
-* a pod that ended without being deleted, as an evicted one does, is not recreated by default: the `Ready`
-  condition of its Sandbox gives the reason `PodFailed` or `PodSucceeded`, and `resolve_sandbox_name`
-  raises `SandboxClaimFailedError` (verified 2026-12-29 against SDK 1.0.15 and the v1.0.11 and v1.0.15
-  controllers).
+  commands it runs and reports them as exiting 143. A deleted pod whose claim remains is recreated.
 
 Re-check these before changing the integration.
 """
@@ -493,9 +489,8 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
         except SandboxNotFoundError as error:
             # Workaround: `get_sandbox` raises `SandboxNotFoundError` for any failed lookup, an
             # unreachable API server too (https://github.com/kubernetes-sigs/agent-sandbox/issues/1785).
-            # Gone means the API server's 404 for the claim or for the Sandbox it binds, or a claim the
-            # controller will not recover, as in `_raise_if_gone`; any other failure propagates for the
-            # caller to retry.
+            # Only the API server's 404 for the claim or the Sandbox it binds, or a failed claim, means gone for good,
+            # as in `_raise_if_gone`; any other failure propagates for the caller to retry.
             if await client.k8s_helper.get_sandbox_claim(claim_name, namespace) is None:
                 raise WorkspaceUnavailableError(f'Kubernetes sandbox {ref.id!r} no longer exists') from error
             try:
@@ -556,9 +551,8 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
     async def _raise_if_gone(self, session: _Session, error: Exception | None) -> None:
         """Raise `WorkspaceUnavailableError` if the sandbox is gone; otherwise return, leaving the outcome as it is."""
         # A lost connection looks the same whether the pod was deleted or the network blinked, so
-        # ask the API server. Only a deleted Sandbox, or one whose pod ended and is not replaced, is gone for
-        # good: one whose pod the controller is recreating still exists and comes back, so its failure is one
-        # durable engines may retry.
+        # ask the API server. Only a deleted Sandbox or an ended pod is gone for good: one whose pod the controller is
+        # recreating still exists and comes back, so its failure is one durable engines may retry.
         # The helper's `None` for a 404 is the same check `status()` makes, without its status strings.
         sandbox = session.sandbox
         gone: str | None = None
@@ -587,8 +581,7 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
 
 def _pod_ended(sandbox: Mapping[str, Any]) -> bool:
     """Whether the Sandbox's pod ended and the controller is not replacing it, as after an eviction."""
-    # Not the `Finished` condition: before agent-sandbox v1.0.13 it is also true while a deleted pod is being
-    # replaced. `Ready` says `PodTerminating` then, from v1.0.11 on. An evicted pod can end as succeeded.
+    # Not `Finished`: before agent-sandbox v1.0.13 it is also true while a deleted pod is being replaced.
     conditions = sandbox.get('status', {}).get('conditions', [])
     return any(
         condition['type'] == 'Ready' and condition['reason'] in ('PodFailed', 'PodSucceeded')
