@@ -1547,8 +1547,8 @@ async def test_output_tool_return_content_agent_run_str_output():
 async def test_output_tool_return_content_agent_run_wrap_run_short_circuit():
     """Not a VCR test: `wrap_run` returns a result without running the graph, so no model is called."""
 
-    class ShortCircuit(AbstractCapability[Any]):
-        async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    class ShortCircuit(AbstractCapability[object]):
+        async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
             return AgentRunResult('short-circuited')
 
     agent = Agent(TestModel(), output_type=int, capabilities=[ShortCircuit()])
@@ -1564,7 +1564,7 @@ async def test_output_tool_return_content_agent_run_after_run_replaced_result(ke
 
     other = AgentRunResult('replaced')
 
-    async def replace_result(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def replace_result(ctx: RunContext[object], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
         return replace(result, output=99) if keep_state else other
 
     agent = Agent(TestModel(), output_type=int, capabilities=[Hooks(after_run=replace_result)])
@@ -1585,7 +1585,7 @@ async def test_output_tool_return_content_agent_run_after_run_replaced_result(ke
 async def test_output_tool_return_content_agent_run_return_not_in_history():
     """Not a VCR test: an `after_run` hook removes the output tool's return from the history."""
 
-    async def drop_last_message(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def drop_last_message(ctx: RunContext[object], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
         result.all_messages().pop()
         return result
 
