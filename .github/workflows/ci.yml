@@ -298,7 +298,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&branch=main&head_sha=$GITHUB_SHA&status=completed&per_page=100" \
-            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | last // empty | [.conclusion, .html_url] | @tsv"); then
+            --jq "[.workflow_runs[] | select(.id < $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | last // empty | [.conclusion, .html_url] | @tsv"); then
             echo '::warning::Could not list the earlier hourly runs; running full CI.'
             exit 0
           fi

@@ -154,6 +154,8 @@ def test_only_the_hourly_run_skips_a_tested_commit():
         pytest.param([(2, 'success'), (1, 'cancelled')], True, True, id='cancelled-then-passed'),
         # A re-run of this run must not read its own earlier attempt.
         pytest.param([(99, 'failure')], False, True, id='itself'),
+        # A re-run of the oldest run tests again: the newer runs only repeated its result.
+        pytest.param([(101, 'failure'), (100, 'failure')], False, True, id='rerun-of-the-oldest'),
         pytest.param(None, False, True, id='lookup-fails'),
     ],
 )
