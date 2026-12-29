@@ -13,7 +13,7 @@ from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
-from pydantic_ai._instrumentation import model_request_parameters_attributes, restore_telemetry_ids
+from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.exceptions import UserError
@@ -37,6 +37,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import RenderWorkflows
+from tests.durable_exec._telemetry_params import run_params
 
 from .conftest import RecordingTaskContext, run_agent_in_task
 
@@ -1020,17 +1021,6 @@ async def test_capability_operation_payload_from_2_82_decodes_without_the_histor
     assert not params.history_processed
 
 
-def _run_params(content_ids: bool, rebuilt: bool) -> ModelRequestParameters:
-    """The parameters a run builds, or what a request hook that returns fresh ones leaves of them."""
-    built = ModelRequestParameters(
-        deferred_capability_ids={'docs'},
-        _telemetry_mcp_url_ids=set(),
-        _telemetry_mcp_url_tool_names=set(),
-        _telemetry_content_capability_ids={'docs'} if content_ids else set[str](),
-    )
-    return restore_telemetry_ids(ModelRequestParameters(), built) if rebuilt else built
-
-
 @pytest.mark.parametrize('compact', [False, True])
 @pytest.mark.parametrize('rebuilt', [False, True])
 @pytest.mark.parametrize('content_ids', [False, True])
@@ -1041,7 +1031,7 @@ def test_render_model_request_payload_matches_the_one_main_records(content_ids: 
     """
     model = TestModel()
     ctx = RunContext(deps=None, model=model, usage=RunUsage(), run_id='run', run_step=1)
-    parameters = _run_params(content_ids, rebuilt)
+    parameters = run_params(content_ids, rebuilt)
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
     agent = Agent(model, name='wire', capabilities=[RenderWorkflows(Workflows())])
     runtime = RenderWorkflows.from_agent(agent)

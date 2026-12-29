@@ -43,7 +43,6 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai._instrumentation import restore_telemetry_ids
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai.capabilities import (
     Capability,
@@ -102,6 +101,7 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from ._telemetry_params import run_params
 
 with try_import() as imports_successful:
     import grpc
@@ -1800,17 +1800,6 @@ class _UnboundRuntime:
         return None
 
 
-def _run_params(content_ids: bool, rebuilt: bool) -> ModelRequestParameters:
-    """The parameters a run builds, or what a request hook that returns fresh ones leaves of them."""
-    built = ModelRequestParameters(
-        deferred_capability_ids={'docs'},
-        _telemetry_mcp_url_ids=set(),
-        _telemetry_mcp_url_tool_names=set(),
-        _telemetry_content_capability_ids={'docs'} if content_ids else set[str](),
-    )
-    return restore_telemetry_ids(ModelRequestParameters(), built) if rebuilt else built
-
-
 @pytest.mark.parametrize('compact', [False, True])
 @pytest.mark.parametrize('rebuilt', [False, True])
 @pytest.mark.parametrize('content_ids', [False, True])
@@ -1822,7 +1811,7 @@ def test_model_request_input_is_the_one_main_records(content_ids: bool, rebuilt:
     model = TestModel()
     ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
     transports = HatchetParameterTransports(_UnboundRuntime(ctx))
-    parameters = _run_params(content_ids, rebuilt)
+    parameters = run_params(content_ids, rebuilt)
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
     if compact:
         request = ModelRequestContext(

@@ -57,7 +57,7 @@ from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai._framing import lookalike_note_announcement
-from pydantic_ai._instrumentation import model_request_parameters_attributes, restore_telemetry_ids
+from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai._run_context import get_current_run_context, with_tool_name_layer
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
@@ -138,6 +138,7 @@ from pydantic_ai.tools import SpanReference, ToolDefinition
 
 from ..._inline_snapshot import snapshot
 from ...model_lifecycle_utils import LifecycleTrackingModel
+from .._telemetry_params import run_params
 
 try:
     import temporalio.api.common.v1
@@ -5158,17 +5159,6 @@ async def test_response_duration_is_measured_in_the_activity_and_replayed(client
     assert replayed == (recorded_sent, recorded_duration)
 
 
-def _run_params(content_ids: bool, rebuilt: bool) -> ModelRequestParameters:
-    """The parameters a run builds, or what a request hook that returns fresh ones leaves of them."""
-    built = ModelRequestParameters(
-        deferred_capability_ids={'docs'},
-        _telemetry_mcp_url_ids=set(),
-        _telemetry_mcp_url_tool_names=set(),
-        _telemetry_content_capability_ids={'docs'} if content_ids else set[str](),
-    )
-    return restore_telemetry_ids(ModelRequestParameters(), built) if rebuilt else built
-
-
 @pytest.mark.parametrize('compact', [False, True])
 @pytest.mark.parametrize('rebuilt', [False, True])
 @pytest.mark.parametrize('content_ids', [False, True])
@@ -5181,7 +5171,7 @@ def test_temporal_model_request_payload_matches_the_one_main_records(content_ids
     ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
     durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(Agent(model, name='wire'))
     assert isinstance(durability, TemporalDurability)
-    parameters = _run_params(content_ids, rebuilt)
+    parameters = run_params(content_ids, rebuilt)
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
     if compact:
         request = ModelRequestContext(

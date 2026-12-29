@@ -79,7 +79,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai._capability_state import CapabilityStateValues
-from pydantic_ai._instrumentation import include_content_ctx, restore_telemetry_ids
+from pydantic_ai._instrumentation import include_content_ctx
 from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context, set_permission_layers
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
@@ -205,6 +205,8 @@ from pydantic_ai.workspaces import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
+
+from ._telemetry_params import run_params
 
 try:
     from prefect import flow, task
@@ -8712,17 +8714,6 @@ def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowe
     assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)
 
 
-def _run_params(content_ids: bool, rebuilt: bool) -> ModelRequestParameters:
-    """The parameters a run builds, or what a request hook that returns fresh ones leaves of them."""
-    built = ModelRequestParameters(
-        deferred_capability_ids={'docs'},
-        _telemetry_mcp_url_ids=set(),
-        _telemetry_mcp_url_tool_names=set(),
-        _telemetry_content_capability_ids={'docs'} if content_ids else set[str](),
-    )
-    return restore_telemetry_ids(ModelRequestParameters(), built) if rebuilt else built
-
-
 @pytest.mark.parametrize('rebuilt', [False, True])
 @pytest.mark.parametrize('content_ids', [False, True])
 def test_model_request_parameters_hash_to_the_key_main_records(content_ids: bool, rebuilt: bool):
@@ -8730,7 +8721,7 @@ def test_model_request_parameters_hash_to_the_key_main_records(content_ids: bool
 
     Not a VCR test: it pins the cache key, which no run shows.
     """
-    inputs = {'model_request_parameters': _run_params(content_ids, rebuilt)}
+    inputs = {'model_request_parameters': run_params(content_ids, rebuilt)}
     key = PrefectAgentInputs().compute_key(task_ctx=MagicMock(), inputs=inputs, flow_parameters={})
     # Recorded on `main`.
     assert key == ('cc37c9cf17d041c29b04f749af9ac707' if rebuilt else '141870d317ada1dbd7b01932a8e54345')
