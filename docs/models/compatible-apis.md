@@ -655,6 +655,60 @@ agent = Agent(model)
 
 Sarvam's model IDs have no `<vendor>/` prefix, so `sarvam-105b` gets the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. `sarvam-105b` [reasons by default](https://docs.sarvam.ai/api/token-factory/models/sarvam-105b). To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level Sarvam [lists for the model](https://docs.sarvam.ai/api/token-factory/chat-completions). Reasoning counts toward `max_tokens`, so leave room for it. `GET https://api.sarvam.ai/v2/models` [lists the current model IDs](https://docs.sarvam.ai/api-reference/chat/models-v2). Use `/v2`: Sarvam's legacy `/v1` endpoint serves only the Sarvam-105B models.
 
+### Scaleway Generative APIs {#scaleway}
+
+[Scaleway Generative APIs](https://www.scaleway.com/en/docs/generative-apis/) serve open-weight models through an [OpenAI-compatible API](https://www.scaleway.com/en/docs/generative-apis/api-cli/openai-compatibility/) at `https://api.scaleway.ai/v1`. Pass the secret key of a [Scaleway API key](https://www.scaleway.com/en/docs/iam/credentials/create-api-keys/) (`SCW_SECRET_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles import ModelProfile, merge_profile
+from pydantic_ai.profiles.deepseek import deepseek_model_profile
+from pydantic_ai.profiles.google import google_model_profile
+from pydantic_ai.profiles.harmony import harmony_model_profile
+from pydantic_ai.profiles.meta import meta_model_profile
+from pydantic_ai.profiles.mistral import mistral_model_profile
+from pydantic_ai.profiles.qwen import qwen_model_profile
+from pydantic_ai.profiles.zai import zai_model_profile
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+family_profiles = {
+    'deepseek': deepseek_model_profile,
+    'devstral': mistral_model_profile,
+    'gemma': google_model_profile,
+    'glm': zai_model_profile,
+    'gpt-oss': harmony_model_profile,
+    'llama': meta_model_profile,
+    'mistral': mistral_model_profile,
+    'pixtral': mistral_model_profile,
+    'qwen': qwen_model_profile,
+    'voxtral': mistral_model_profile,
+}
+
+
+def scaleway_model_profile(model_name: str) -> ModelProfile | None:
+    profile = OpenAICompatibleProvider.model_profile(model_name)
+    for prefix, family_profile in family_profiles.items():
+        if model_name.startswith(prefix):
+            return merge_profile(profile, family_profile(model_name))
+    return profile
+
+
+provider = OpenAICompatibleProvider(
+    'scaleway',
+    base_url='https://api.scaleway.ai/v1',
+    api_key='your-scaleway-secret-key',
+    profile=scaleway_model_profile,
+)
+model = OpenAIChatModel('qwen3.5-397b-a17b', provider=provider)
+agent = Agent(model)
+...
+```
+
+Scaleway [names models](https://www.scaleway.com/en/docs/generative-apis/model-capabilities/supported-models/) without a `<vendor>/` prefix, such as `qwen3.5-397b-a17b` or `llama-3.3-70b-instruct`, so without the `profile` function every model gets the profile OpenAI-compatible APIs share. The function reads the family from the start of the name and merges its profile over the shared one, as [Gateways that serve several model families](#custom-openai-compatible-provider) explains. A model from another family keeps the shared profile.
+
+`GET https://api.scaleway.ai/v1/models` [lists the current model IDs](https://www.scaleway.com/en/docs/generative-apis/api-cli/using-models-api/) for your key. To [scope requests to a Project](https://www.scaleway.com/en/docs/generative-apis/api-cli/using-generative-apis/#projects), put its ID in the URL: `https://api.scaleway.ai/<project-id>/v1`. Scaleway's [Responses API](https://www.scaleway.com/en/docs/generative-apis/api-cli/openai-compatibility/#chat-completions-api-or-responses-api), which [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] uses, is stateless and runs no tools other than function tools.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
