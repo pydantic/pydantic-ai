@@ -35,39 +35,23 @@ def _is_settings_dict(value: object) -> TypeGuard[ModelSettings]:
     return is_str_dict(value)
 
 
-def restore_tool_choice(model_settings: Mapping[str, object] | None, *, strict: bool = False) -> ModelSettings | None:
+def restore_tool_choice(model_settings: Mapping[str, object] | None) -> ModelSettings | None:
     """`model_settings` with a `tool_choice` mapping read back as the `ToolOrOutput` it stands for.
 
     `ToolOrOutput` is the only dataclass among the settings, so JSON, such as a durable engine's payload or a spec,
-    holds it as a mapping. The settings are copied rather than changed, and returned as given when there's nothing to
-    read back.
-
-    Args:
-        model_settings: The settings to read.
-        strict: Whether to raise a `ValueError` for a mapping that isn't a `ToolOrOutput`, rather than leave it.
+    holds it as a mapping. Only the exact form `{'function_tools': [<tool name>, ...]}` is read back: any other
+    mapping is left as it is. The settings are copied rather than changed, and returned as given when there's nothing
+    to read back.
     """
     if model_settings is None:
         return None
     settings: object = model_settings
     tool_choice = model_settings.get('tool_choice')
-    if is_str_dict(tool_choice):
-        unknown = ', '.join(f'`{key}`' for key in tool_choice if key != 'function_tools')
-        names = tool_choice.get('function_tools')
-        problem = None
-        if unknown:
-            problem = f'unknown key {unknown}'
-        elif 'function_tools' not in tool_choice:
-            problem = 'missing key `function_tools`'
-        elif is_list(names) and all(isinstance(name, str) for name in names):
+    if is_str_dict(tool_choice) and list(tool_choice) == ['function_tools']:
+        names = tool_choice['function_tools']
+        if is_list(names) and all(isinstance(name, str) for name in names):
             read = ToolOrOutput(function_tools=[str(name) for name in names])
             settings = {**model_settings, 'tool_choice': read}
-        else:
-            problem = '`function_tools` is not a list of tool names'
-        if strict and problem:
-            raise ValueError(
-                f'Invalid `tool_choice` mapping in `model_settings`: {problem}. '
-                "A mapping stands for `ToolOrOutput` and takes the form `{'function_tools': ['tool_name']}`."
-            )
     assert _is_settings_dict(settings)
     return settings
 

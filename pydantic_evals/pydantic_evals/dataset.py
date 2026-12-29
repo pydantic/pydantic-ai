@@ -1540,7 +1540,7 @@ def _load_evaluator_from_registry(
         evaluator = cls(*args, **kwargs)
         # A judge's settings are written in the file, which holds a `ToolOrOutput` as a mapping.
         if isinstance(evaluator, LLMJudge | StructuredJudge | GEval):
-            evaluator.model_settings = restore_tool_choice(evaluator.model_settings, strict=True)
+            evaluator.model_settings = restore_tool_choice(evaluator.model_settings)
         return evaluator
 
     return load_from_registry(

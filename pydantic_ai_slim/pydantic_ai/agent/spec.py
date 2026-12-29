@@ -107,7 +107,7 @@ class AgentSpec(BaseModel):
     @field_validator('model_settings')
     @classmethod
     def _read_tool_choice(cls, value: Mapping[str, object] | None) -> Mapping[str, object] | None:
-        return restore_tool_choice(value, strict=True)
+        return restore_tool_choice(value)
 
     @classmethod
     def from_file(

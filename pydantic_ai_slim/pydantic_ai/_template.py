@@ -116,8 +116,9 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     """`value` checked against the parameter `name`'s `hint`, and validated where `_passes_validated` allows."""
     if hint is None:
         return value
-    if is_str_dict(value) and any(_is_model_settings(member) for member in _members(hint)):
-        value = restore_tool_choice(value, strict=True)
+    # Beside another type, such as a plain `dict`, a mapping may be meant for that one.
+    if is_str_dict(value) and all(member is type(None) or _is_model_settings(member) for member in _members(hint)):
+        value = restore_tool_choice(value)
     try:
         adapter = _adapter(_strict_scalars(hint))
     except Exception:

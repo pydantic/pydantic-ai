@@ -13,11 +13,6 @@ last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 - When changing graph/tool/output/streaming/MCP behavior, check whether durable wrappers need matching updates and add workflow-level tests where external runtime behavior matters.
 - Sync stream (`run_stream_sync`) inherits via `self.run_stream`; missing wrapper override is intentional — workflows are async and SyncStreamBridge rejects a running event loop.
 
-A JSON boundary turns a `ToolOrOutput` in `ModelSettings['tool_choice']` into a mapping. Record it as it
-arrives, and read it back with `restore_tool_choice` (`pydantic_ai._request_settings`) where a durable unit uses
-the settings, as the model operations in `_base.py` and `ModelRequestContextProjection` do. A new read of
-recorded settings needs the same call.
-
 ## Building a new durable execution engine
 
 Build new integrations on the public `pydantic_ai.durable_exec` surface. Subclass

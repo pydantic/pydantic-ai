@@ -9,10 +9,9 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.models.anthropic import AnthropicModelSettings
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 
@@ -88,16 +87,19 @@ class _Judge(AbstractCapability[None]):
     model_settings: ModelSettings | None = None
 
 
+class _ExtendedSettings(ModelSettings, total=False):
+    extended_flag: bool
+
+
 @dataclass
 class _ProviderJudge(AbstractCapability[None]):
-    settings: AnthropicModelSettings | None = None
+    settings: _ExtendedSettings | None = None
 
 
 @dataclass
 class _FromSpecJudge(_Judge):
     @classmethod
-    def from_spec(cls, model_settings: ModelSettings | Callable[[RunContext[None]], ModelSettings]) -> _FromSpecJudge:
-        assert not callable(model_settings)
+    def from_spec(cls, model_settings: ModelSettings) -> _FromSpecJudge:
         return cls(model_settings)
 
 
@@ -143,35 +145,47 @@ def test_capability_argument_of_another_type_is_passed_as_given():
     assert loaded.model_settings == {'tool_choice': _MAPPING}
 
 
-_BAD_MAPPINGS = [
-    pytest.param({'function_tool': []}, 'unknown key `function_tool`', id='misspelled'),
-    pytest.param({'function_tools': [], 'extra': 1}, 'unknown key `extra`', id='extra'),
-    pytest.param({}, 'missing key `function_tools`', id='empty'),
-    pytest.param({'function_tools': 'lookup'}, '`function_tools` is not a list of tool names', id='not-a-list'),
-    pytest.param({'function_tools': [1]}, '`function_tools` is not a list of tool names', id='not-names'),
-]
-
-
-@pytest.mark.parametrize(('mapping', 'problem'), _BAD_MAPPINGS)
-def test_bad_mapping_fails_when_the_spec_loads(mapping: dict[str, Any], problem: str):
+def test_spec_value_a_keyword_overrides_is_never_judged():
     """Not a VCR test: what is under test is how a spec is loaded, which no provider sees."""
-    with pytest.raises(ValueError) as error:
-        AgentSpec.model_validate({'model_settings': {'tool_choice': mapping}})
+    _seen.clear()
+    agent = Agent.from_spec(
+        {'model_settings': {'tool_choice': {}}}, model=FunctionModel(_reply), model_settings={'tool_choice': 'auto'}
+    )
 
-    message = str(error.value)
-    assert 'AgentSpec' in message and 'model_settings' in message
-    assert problem in message
-    assert "{'function_tools': ['tool_name']}" in message
+    agent.run_sync('go')
+
+    assert _seen == ['auto']
 
 
-def test_bad_capability_mapping_names_the_capability():
+@dataclass
+class _EitherShape(AbstractCapability[None]):
+    model_settings: ModelSettings | dict[str, dict[str, list[str]]] | None = None
+
+
+@pytest.mark.parametrize('tool_choice', [{'allowed': ['lookup']}, _MAPPING], ids=['other-shape', 'exact-form'])
+def test_capability_argument_that_may_be_a_plain_dict_is_passed_as_given(tool_choice: dict[str, list[str]]):
     """Not a VCR test: what is under test is how a spec is loaded, which no provider sees."""
-    with pytest.raises(ValueError, match=r"capability '_Judge'.*unknown key `function_tool`"):
-        _load_capability(_Judge, {'model_settings': {'tool_choice': {'function_tool': []}}})
+    loaded = _load_capability(_EitherShape, {'model_settings': {'tool_choice': tool_choice}})
+
+    assert isinstance(loaded, _EitherShape)
+    assert loaded.model_settings == {'tool_choice': tool_choice}
 
 
-@pytest.mark.parametrize('tool_choice', ['bogus', 3, ['lookup'], None])
-def test_tool_choice_that_is_not_a_mapping_is_left_as_given(tool_choice: object):
+@pytest.mark.parametrize(
+    'tool_choice',
+    [
+        {'function_tool': []},
+        {'function_tools': [], 'extra': 1},
+        {},
+        {'function_tools': 'lookup'},
+        {'function_tools': [1]},
+        'bogus',
+        3,
+        ['lookup'],
+        None,
+    ],
+)
+def test_tool_choice_that_is_not_the_exact_form_is_left_as_given(tool_choice: object):
     """Not a VCR test: what is under test is how a spec is loaded, which no provider sees."""
     spec = AgentSpec.model_validate({'model_settings': {'tool_choice': tool_choice}})
 

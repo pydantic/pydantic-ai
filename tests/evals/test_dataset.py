@@ -3454,8 +3454,22 @@ def test_judge_tool_choice_is_read_from_a_dataset(name: str, arguments: dict[str
     assert isinstance(judge, LLMJudge | StructuredJudge | GEval)
     assert judge.model_settings == {'tool_choice': ToolOrOutput(function_tools=[])}
 
-    with pytest.raises(ExceptionGroup) as error:
-        load({'function_tool': []})
-    (cause,) = error.value.exceptions
-    assert f'evaluator {name!r}' in str(cause)
-    assert 'unknown key `function_tool`' in str(cause)
+
+def test_judge_dataset_with_a_tool_or_output_subclass_still_reloads(tmp_path: Path):
+    """A subclass is written with its extra field, which is no `ToolOrOutput` to read back.
+
+    Not a VCR test: what's under test is how a dataset is loaded, before any request is made.
+    """
+
+    @dataclass
+    class SourcedToolOrOutput(ToolOrOutput):
+        source: str = 'config'
+
+    judge = LLMJudge(rubric='r', model_settings={'tool_choice': SourcedToolOrOutput(function_tools=[])})
+    path = tmp_path / 'dataset.json'
+    Dataset[str, str, None](name='judged', cases=[Case(inputs='x')], evaluators=[judge]).to_file(path, schema_path=None)
+
+    (loaded,) = Dataset[str, str, None].from_file(path).evaluators
+
+    assert isinstance(loaded, LLMJudge)
+    assert loaded.model_settings == {'tool_choice': {'function_tools': [], 'source': 'config'}}
