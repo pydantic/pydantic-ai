@@ -97,7 +97,7 @@ Hatchet keeps task inputs and outputs, including prompts, model responses, tool 
 
 ### Secrets in Tool Arguments
 
-A function tool's arguments reach its durable task as JSON. A `SecretStr`, `SecretBytes` or `Secret[T]` argument is sent with its value, so the tool gets the secret and Hatchet keeps it in the task's input; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
+A function tool's arguments reach its durable task as JSON. A `SecretStr`, `SecretBytes` or `Secret[T]` argument whose place in the JSON form can be matched is sent with its value, so the tool gets the secret and Hatchet keeps it in the task's input; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments) for the secrets that stay masked.
 
 ### Model Selection at Runtime
 
@@ -147,6 +147,8 @@ A run's `timeout=` counts from the time the durable task first started the run, 
 With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which spawns another model request task. A durable task in flight across the upgrade that streams with such a `ModelFallback` can then fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
 A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. A durable task started before that change, whose provider URL carried user info or a query string, can fail its replay with `NonDeterminismError`, as the model request task's input now holds the redacted URL while Hatchet compares it with the raw one it recorded: let it finish on the previous version before upgrading.
+
+A tool call's child task gets the [secret](overview.md#secrets-in-tool-arguments) bytes of a parameter that reads them as `base64` or `hex`, and holds a `Secret` over a `Tag`-labelled or `Discriminator` union of scalar types that doesn't mix `bytes` with another type, in that encoding, where it got them unencoded before. A durable task started before that change, which had already called such a tool, can fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
 ### Streaming
 

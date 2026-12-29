@@ -35,6 +35,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 - The content policy fails closed: a policy for another span, a missing one or a stale one means no content (`span_include_content`, `open_request_policy`, #8428). Restores use a plain `set`, not `reset(token)`, because a span can end in another `Context` (#6572).
 - `include_binary_content=False` holds at every serialization sink through `redact_binary_content`, keeping media type and metadata; it doesn't reach inside user-defined types (#7131, #15306, #14043; `InstrumentationSettings` docstring).
 - Withheld tools never appear in `gen_ai.tool.definitions` (`build_tool_definitions`); URL-derived MCP server ids are masked, explicit ids are kept (`mcp_telemetry_url_ids`).
+- Each OTel text part records its part's provenance as flat keys (`_ProvenanceTextPart` in `messages.py`, kept out of `_otel_messages.py`): state, data capability part, system prompt and compaction keys, recorded whatever `include_content` says, except `state_key`, which can be a path, `source_author`, which can be a model-chosen sub-agent name, and `compaction_metadata_keys`, which a client can set (#19928). The `capability_id` of a statement or data part from a capability the run lacks is withheld on the run span and on a `chat` span that records the stored history, such as `FallbackModel`'s (`unowned_part_capability_ids`).
 - Incoming baggage can't set `pydantic_ai.root_conversation_id` (#14664). A span attribute labels telemetry; it doesn't prove who produced it ([THREAT_MODEL.md](../THREAT_MODEL.md), "Telemetry and secrets").
 
 ### Names, values and versions
@@ -89,7 +90,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - Control flow and validation: `tests/test_logfire.py::test_deferral_call_deferred_v5`, `::test_deferral_model_retry_still_errors_v5`, `::test_tool_argument_validation_failure_emits_span`, `::test_recovered_tool_validation_emits_no_error_span`; `tests/test_telemetry.py::test_a_deferral_skip_or_retry_is_not_an_error`, `::test_a_cancellation_is_not_an_error`.
 - Usage: `tests/test_logfire.py::test_run_span_reports_the_runs_own_usage_not_the_conversations`, `::test_run_span_excludes_an_uninstrumented_delegates_usage`, `::test_root_conversation_id_ignores_incoming_baggage`; `tests/test_usage_attribution.py`.
 - Capability spans: `tests/test_telemetry.py` (`::test_application_code_gets_a_user_error`, `::test_a_key_outside_the_namespace_raises`, `::test_content_is_left_out_without_include_content`).
-- Durable: `tests/durable_exec/temporal/test_durability.py::test_a_tool_activity_records_content_only_if_the_worker_allows_it`, `tests/durable_exec/test_replay_telemetry.py`.
+- Durable: `tests/durable_exec/temporal/test_durability_tools.py::test_a_tool_activity_records_content_only_if_the_worker_allows_it`, `tests/durable_exec/test_replay_telemetry.py`.
 - Cost and lifecycle: `tests/test_logfire.py::test_model_request_attributes_are_not_serialized_when_span_is_not_recording`, `::test_history_mutation_in_errored_run_does_not_displace_the_run_error`.
 - Span schema: the `tests/span_schema.py` plugin, and `tests/test_span_schema.py::test_a_declared_property_the_span_leaves_out_fails_its_test`.
 - A refactor of the area leaves spans unchanged, checked with `tests/refactor_capture.py` ([tests/AGENTS.md](../tests/AGENTS.md)).

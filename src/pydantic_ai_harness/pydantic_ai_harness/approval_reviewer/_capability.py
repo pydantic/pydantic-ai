@@ -344,7 +344,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         retrying the operation.
         """
         with second_model_prompt():
-            inherited = inherited_run_settings(ctx.model_settings) if self.model is None else None
+            inherited = inherited_run_settings(ctx) if self.model is None else None
             settings = merge_model_settings(inherited, self.model_settings)
             return await run_within(
                 self.timeout,

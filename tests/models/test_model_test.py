@@ -19,7 +19,19 @@ from annotated_types import Ge, Gt, Le, Lt, MaxLen, MinLen
 from anyio import Event
 from jsonschema import FormatChecker
 from jsonschema.validators import validator_for
-from pydantic import AnyUrl, BaseModel, Discriminator, EmailStr, Field, SecretStr, Tag, TypeAdapter, ValidationError
+from pydantic import (
+    AnyUrl,
+    BaseModel,
+    Discriminator,
+    EmailStr,
+    Field,
+    SecretStr,
+    StringConstraints,
+    Tag,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+)
 from typing_extensions import TypeForm
 
 from pydantic_ai import (
@@ -45,10 +57,12 @@ from pydantic_ai import (
 )
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai._json_schema_keywords import Subschema, iter_subschemas
+from pydantic_ai.capabilities import NativeTool, WebSearch
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.test import TestModel, _chars, _JsonSchemaTestData  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -125,6 +139,44 @@ def test_call_unknown_tool_has_clear_error() -> None:
 
     with pytest.raises(UserError, match=r"TestModel was configured to call unknown tool 'missing'"):
         agent.run_sync('call missing')
+
+
+def test_native_tool_gated_on_profile_runs() -> None:
+    """A native tool gated on `TestModel`'s profile reaches the request, which runs and only records it.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    model = TestModel()
+
+    def native(ctx: RunContext) -> WebSearchTool | None:
+        supported = model.profile.get('supported_native_tools', frozenset())
+        return WebSearchTool() if WebSearchTool in supported else None
+
+    agent = Agent(model, capabilities=[WebSearch(native=native, local=False)])
+
+    result = agent.run_sync('search')
+
+    assert result.output == snapshot('success (no tool calls)')
+    assert [part.part_kind for message in result.all_messages() for part in message.parts] == snapshot(
+        ['user-prompt', 'text']
+    )
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
+
+
+async def test_native_tool_run_stream() -> None:
+    """A streamed request carrying a native tool runs and only records it.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    model = TestModel()
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent.run_stream('search') as result:
+        assert await result.get_output() == snapshot('success (no tool calls)')
+
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
 
 
 def _native_addition_agent(call_tools: list[str] | Literal['all']) -> Agent:
@@ -692,11 +744,11 @@ def test_json_schema_test_data_property_names_single_add_uses_declared_keys():
 
 
 def test_json_schema_test_data_property_names_const_and_legacy_fallback():
-    """A `const` key schema generates its key; schemas outside enum/const/format keep the legacy key.
+    """A `const` key schema generates its key; the cases below still keep the legacy key.
 
-    Generator-level: pins the exact keys for the `const` kind and the scope boundary (unresolvable or
-    non-dict `$ref`, non-str `$ref`, and a `pattern` schema), which a VCR test would not assert; these
-    hand-written schemas cannot come from a Pydantic dict type.
+    Generator-level: pins the exact keys for the `const` kind and for a `pattern` schema, an unresolvable or
+    non-str `$ref`, and a `$ref` to `true`, which a VCR test would not assert; these hand-written schemas
+    cannot come from a Pydantic dict type.
     """
     const_schema: JsonSchema = {
         'type': 'object',
@@ -731,6 +783,202 @@ def test_json_schema_test_data_property_names_const_and_legacy_fallback():
     ]
     for schema in legacy_cases:
         assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': 0}
+
+
+_ENUM_KEY: JsonSchema = {'type': 'string', 'enum': ['a', 'b']}
+
+
+def _mapping_schema(property_names: object, min_properties: int = 0, **defs: object) -> dict[str, Any]:
+    mapping = {'type': 'object', 'propertyNames': property_names, 'additionalProperties': {'type': 'integer'}}
+    if min_properties:
+        mapping['minProperties'] = min_properties
+    return {'type': 'object', 'properties': {'v': mapping}, 'required': ['v'], '$defs': defs}
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(_mapping_schema({'maxLength': 5}), ['a'], id='maxLength'),
+        pytest.param(_mapping_schema({'minLength': 30}), ['a' * 30], id='minLength'),
+        pytest.param(_mapping_schema({'maxLength': 5}, 2), ['a', 'b'], id='maxLength-minProperties'),
+        pytest.param(_mapping_schema({'maxLength': 19}, 2), ['additionalProperty', 'a'], id='first-legacy-key-fits'),
+        pytest.param(_mapping_schema({'maxLength': 0}), [''], id='maxLength-zero'),
+        pytest.param(
+            _mapping_schema({'$ref': '#/$defs/A'}, A={'$ref': '#/$defs/B'}, B=_ENUM_KEY), ['a'], id='ref-chain'
+        ),
+        pytest.param(_mapping_schema({'$ref': '#/$defs/S'}, S={'maxLength': 5}), ['a'], id='ref-to-maxLength'),
+        pytest.param(_mapping_schema({'allOf': [_ENUM_KEY]}), ['a'], id='allOf-enum'),
+        pytest.param(_mapping_schema({'allOf': [{'maxLength': 5}]}), ['a'], id='allOf-maxLength'),
+        pytest.param(_mapping_schema({'anyOf': [_ENUM_KEY, {'const': 'c'}]}), ['a'], id='anyOf'),
+        pytest.param(
+            _mapping_schema({'anyOf': [_ENUM_KEY, {'const': 'a'}]}, 2), ['a', 'b'], id='anyOf-repeated-candidate'
+        ),
+        pytest.param(_mapping_schema({'anyOf': [{'maxLength': 3}, {'maxLength': 5}]}), ['a'], id='anyOf-maxLength'),
+        pytest.param(
+            _mapping_schema({'anyOf': [{'minLength': 0, 'maxLength': 3}, {'const': 'x'}]}, 2),
+            ['a', 'b'],
+            id='anyOf-minLength-zero',
+        ),
+        pytest.param(_mapping_schema({'oneOf': [{'const': 'a'}, {'const': 'b'}]}), ['a'], id='oneOf'),
+        pytest.param(
+            _mapping_schema({'type': 'string', 'oneOf': [{'const': 'a'}, {'const': 'b'}]}), ['a'], id='oneOf-type'
+        ),
+        pytest.param(_mapping_schema({'anyOf': [False, {'maxLength': 5}]}), ['a'], id='anyOf-false-member'),
+        pytest.param(_mapping_schema(False), [], id='false'),
+        pytest.param(_mapping_schema({'oneOf': [{'const': 'a'}, {'enum': ['a', 'b']}]}), ['b'], id='oneOf-overlap'),
+    ],
+)
+def test_json_schema_test_data_property_names_keys_are_valid(schema: dict[str, Any], expected: list[str]):
+    """Generator-level: checks the arguments against the raw schema, which holds shapes no dict type produces.
+
+    A VCR test would not assert which key `TestModel` generates. The length bounds a dict type can produce are
+    also covered through the public API by `test_testmodel_output_dict_constrained_str_keys`.
+    """
+    args = _JsonSchemaTestData(schema).generate()
+
+    assert list(args['v']) == expected
+    validator_for(schema)(schema).validate(args)
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            _mapping_schema({'anyOf': [{'const': 'c'}, {'type': 'string'}]}), ['additionalProperty'], id='anyOf'
+        ),
+        pytest.param(
+            _mapping_schema({'maxLength': 20}, 2),
+            ['additionalProperty', 'additionalProperty_1'],
+            id='maxLength-minProperties',
+        ),
+        pytest.param(_mapping_schema(True), ['additionalProperty'], id='true'),
+        pytest.param(_mapping_schema({'pattern': '^a', 'maxLength': 5}), ['additionalProperty'], id='pattern'),
+        pytest.param(_mapping_schema({'minLength': 5, 'maxLength': 3}), ['additionalProperty'], id='empty-range'),
+        pytest.param(_mapping_schema({'minLength': 10**30}), ['additionalProperty'], id='huge-minLength'),
+        pytest.param(
+            _mapping_schema({'oneOf': [{'maxLength': 10}, {'maxLength': 12}]}),
+            ['additionalProperty'],
+            id='oneOf-overlap-not-found',
+        ),
+        pytest.param(
+            _mapping_schema({'allOf': [{'enum': list[str]()}]}), ['additionalProperty'], id='nested-empty-enum'
+        ),
+        pytest.param(
+            _mapping_schema({'$ref': '#/$defs/A'}, A={'$ref': '#/$defs/A'}), ['additionalProperty'], id='cyclic-ref'
+        ),
+        pytest.param(
+            _mapping_schema({'allOf': [{'$ref': '#/nowhere'}]}), ['additionalProperty'], id='unresolvable-ref'
+        ),
+        pytest.param(_mapping_schema({'allOf': [{'enum': 1}]}), ['additionalProperty'], id='malformed-enum'),
+        pytest.param(_mapping_schema({'anyOf': 1, 'allOf': 1}), ['additionalProperty'], id='malformed-composition'),
+        pytest.param(
+            _mapping_schema({'$ref': '#/$defs/A'}, A={'anyOf': [{'$ref': '#/$defs/A'}, {'$ref': '#/$defs/A'}]}),
+            ['additionalProperty'],
+            id='cyclic-ref-branches',
+        ),
+        pytest.param(
+            _mapping_schema({'allOf': [{'const': 'a'}]}, 3),
+            ['a', 'additionalProperty_1', 'additionalProperty_2'],
+            id='keys-exhausted',
+        ),
+        # No object satisfies this one; no key is generated.
+        pytest.param(_mapping_schema(False, 1), [], id='false-minProperties'),
+        pytest.param(_mapping_schema({'allOf': [{'enum': [1, 'b']}]}), ['b'], id='non-str-enum-value'),
+        pytest.param(_mapping_schema({'maxLength': 0}, 2), ['', 'additionalProperty_1'], id='strings-exhausted'),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'v': {
+                        'type': 'object',
+                        'required': ['declared'],
+                        'properties': {'declared': {'type': 'integer'}},
+                        'propertyNames': {'maxLength': 5},
+                        'additionalProperties': {'type': 'integer'},
+                    }
+                },
+                'required': ['v'],
+            },
+            ['declared', 'a'],
+            id='declared-property-kept',
+        ),
+    ],
+)
+def test_json_schema_test_data_property_names_pins_key_choice(schema: dict[str, Any], expected: list[str]):
+    """Generator-level: pins which key is kept, which one replaces a rejected key, and when a key is dropped.
+
+    A VCR test would not assert which key `TestModel` generates, and most of these hand-written schemas
+    cannot come from a Pydantic dict type.
+    """
+    assert list(_JsonSchemaTestData(schema).generate()['v']) == expected
+
+
+@pytest.mark.parametrize(
+    'schema,limit',
+    [
+        pytest.param(
+            _mapping_schema({'allOf': [{'anyOf': [{'const': c} for c in ('w', 'x', 'y', 'z')]}] * 2}),
+            11,
+            id='too-many-combinations',
+        ),
+        pytest.param(
+            _mapping_schema(
+                {'$ref': '#/$defs/A0'},
+                min_properties=0,
+                **{f'A{i}': {'allOf': [{'$ref': f'#/$defs/A{i + 1}'}] * 2} for i in range(8)},
+                A8={'maxLength': 5},
+            ),
+            5,
+            id='too-many-subschemas',
+        ),
+    ],
+)
+def test_json_schema_test_data_property_names_over_budget(
+    schema: dict[str, Any], limit: int, monkeypatch: pytest.MonkeyPatch
+):
+    """Generator-level: a `propertyNames` too large to expand in full keeps the key, which only the limit shows."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_KEY_SUBSCHEMAS', limit)
+
+    assert list(_JsonSchemaTestData(schema).generate()['v']) == ['additionalProperty']
+
+
+@pytest.mark.parametrize(
+    'property_names',
+    [
+        pytest.param({'maxLength': 5}, id='maxLength'),
+        pytest.param({'maxLength': 1, 'minLength': 1}, id='single-characters'),
+        pytest.param({'anyOf': [{'maxLength': 3}, {'maxLength': 5}]}, id='anyOf'),
+    ],
+)
+def test_json_schema_test_data_property_names_many_keys(property_names: JsonSchema, monkeypatch: pytest.MonkeyPatch):
+    """Generator-level: key generation work grows with the number of keys, which only a call count shows."""
+    calls = 0
+    str_gen = _JsonSchemaTestData._str_gen  # pyright: ignore[reportPrivateUsage]
+
+    def counting_str_gen(self: _JsonSchemaTestData, schema: dict[str, Any]) -> str:
+        nonlocal calls
+        calls += 1
+        return str_gen(self, schema)
+
+    monkeypatch.setattr(_JsonSchemaTestData, '_str_gen', counting_str_gen)
+    for count in (10, 60):
+        calls = 0
+        keys = _JsonSchemaTestData(_mapping_schema(property_names, count)).generate()['v']
+        assert len(keys) == count
+        assert count <= calls <= 2 * count
+
+
+@pytest.mark.parametrize(
+    'constraints,expected',
+    [
+        pytest.param(StringConstraints(max_length=5), 'a', id='max_length'),
+        pytest.param(StringConstraints(min_length=30), 'a' * 30, id='min_length'),
+    ],
+)
+def test_testmodel_output_dict_constrained_str_keys(constraints: StringConstraints, expected: str):
+    agent = Agent(TestModel(), output_type=dict[Annotated[str, constraints], int])
+
+    assert agent.run_sync('x').output == {expected: 0}
 
 
 def test_json_schema_test_data_equal_inclusive_bounds():
@@ -818,6 +1066,132 @@ def test_json_schema_number_generation():
     assert _JsonSchemaTestData({'type': 'number'}).generate() == 0.0
 
 
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'expected'),
+    [
+        pytest.param(3, 3, snapshot(['aaa', '~~~', 'aba', 'bcb', '~}~']), id='fixed'),
+        pytest.param(None, 1, snapshot(['a', '~', 'a', 'b', '~']), id='max-only'),
+        pytest.param(2, 3, snapshot(['aa', '~~', 'ab', 'bc', '~}']), id='range'),
+    ],
+)
+def test_string_length_bounds_at_high_seeds(min_length: int | None, max_length: int, expected: list[str]):
+    """Regression test for #18209: from seed `len(_chars)` the character a string is built from is itself two characters."""
+
+    class Currency(BaseModel):
+        code: str = Field(min_length=min_length, max_length=max_length)
+
+    base = len(_chars)
+    outputs = [
+        Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency').output.code
+        for seed in (0, base - 1, base, base + 1, base * base - 1)
+    ]
+    assert outputs == expected
+
+
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'length'),
+    [
+        pytest.param(2, 2, 2, id='fixed'),
+        pytest.param(None, 1, 1, id='max-only'),
+        pytest.param(2, 3, 2, id='range'),
+    ],
+)
+def test_string_length_bounds_keep_seeds_distinct(min_length: int | None, max_length: int, length: int):
+    """Every seed keeps to the bounds, and gets its own string as far as the length allows.
+
+    A unit test, as this many seeds are too slow to run through an agent.
+    """
+    code: dict[str, object] = {'type': 'string', 'maxLength': max_length}
+    if min_length is not None:
+        code['minLength'] = min_length
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code}}
+    codes: list[str] = [_JsonSchemaTestData(schema, seed=seed).generate()['code'] for seed in range(len(_chars) ** 2)]
+    assert {len(value) for value in codes} == {length}
+    assert len(set(codes[: len(_chars) ** length])) == len(_chars) ** length
+
+
+def test_string_length_bounds_that_contradict_each_other():
+    """No string satisfies `minLength` above `maxLength`, so `minLength` wins."""
+    calls: list[str] = []
+
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {
+        'type': 'object',
+        'required': ['code'],
+        'properties': {'code': {'type': 'string', 'minLength': 3, 'maxLength': 2}},
+    }
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(seed=94), tools=[tool]).run_sync('currency')
+
+    assert calls == snapshot(['aaaaaa'])
+
+
+@pytest.mark.parametrize(
+    ('min_length', 'max_length', 'seed', 'expected'),
+    [
+        pytest.param(None, 1, len(_chars), 'a', id='max-length-high-seed'),
+        pytest.param(None, 0, 0, '', id='max-length-zero'),
+        pytest.param(3, None, 0, 'aaa', id='min-length'),
+        pytest.param(0, None, 0, 'a', id='min-length-zero'),
+    ],
+)
+def test_untyped_argument_keeps_to_length_bounds(
+    min_length: int | None, max_length: int | None, seed: int, expected: str
+):
+    """A schema without a `type`, as an `Any` field produces, is filled with a string that fits."""
+
+    class Currency(BaseModel):
+        code: Any = Field(min_length=min_length, max_length=max_length)
+
+    result = Agent(TestModel(seed=seed), output_type=Currency).run_sync('currency')
+    assert result.output.code == expected
+
+
+@pytest.mark.parametrize(
+    'code_schema',
+    [
+        pytest.param({'minLength': 2.5}, id='untyped'),
+        pytest.param({'type': 'string', 'minLength': 2.5}, id='string'),
+    ],
+)
+def test_fractional_min_length_is_rounded_up(code_schema: dict[str, object]):
+    calls: list[str] = []
+
+    def set_code(code: str) -> str:
+        calls.append(code)
+        return 'ok'
+
+    schema: dict[str, object] = {'type': 'object', 'required': ['code'], 'properties': {'code': code_schema}}
+    tool = Tool.from_schema(set_code, name='set_code', description=None, json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('currency')
+
+    assert calls == ['aaa']
+
+
+@pytest.mark.parametrize(
+    ('annotation', 'seed', 'expected'),
+    [
+        pytest.param(Annotated[str | int, Field(max_length=1)], len(_chars), snapshot('a'), id='union-max-length'),
+        pytest.param(Annotated[str | int, Field(min_length=3)], 0, snapshot('aaa'), id='union-min-length'),
+        pytest.param(Annotated[str, Field(max_length=0)], 0, snapshot(''), id='max-length-zero'),
+        pytest.param(
+            Annotated[str, Field(max_length=1, json_schema_extra={'format': 'email'})],
+            len(_chars),
+            snapshot('a'),
+            id='format-longer-than-max-length',
+        ),
+    ],
+)
+def test_string_length_bounds_reach_every_string(annotation: TypeForm[object], seed: int, expected: str):
+    currency = create_model('Currency', code=(annotation, ...))
+
+    output = Agent(TestModel(seed=seed), output_type=currency).run_sync('currency').output
+    assert output.model_dump() == {'code': expected}
+
+
 def test_chars_wrap():
     class TestModel(BaseModel):
         a: Annotated[set[str], MinLen(4)]
@@ -871,6 +1245,40 @@ def test_falsy_const_tool_args() -> None:
 
     agent.run_sync('hello', model=TestModel())
     assert calls == snapshot([{'empty': '', 'flag': False, 'zero': 0}])
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': True, 'to': {'$ref': '#/properties/from'}},
+                'required': ['to'],
+            },
+            id='ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from': False, 'to': {'oneOf': [{'$ref': '#/properties/from'}], 'required': ['kind']}},
+                'required': ['to'],
+            },
+            id='one-of-with-required',
+        ),
+    ],
+)
+def test_json_pointer_ref_to_boolean_schema(schema: dict[str, Any]) -> None:
+    """A local JSON-pointer `$ref` to a boolean schema generates the same placeholder as the boolean itself."""
+    calls: list[dict[str, Any]] = []
+
+    def my_tool(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return 'ok'
+
+    tool = Tool.from_schema(my_tool, name='my_tool', description='d', json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('hello')
+    assert calls == [{'to': 'a'}]
 
 
 @pytest.mark.parametrize(

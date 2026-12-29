@@ -428,14 +428,23 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   step for agent events), don't carry it: a resumed execution serves the recorded step output and
   would drop the enqueued messages, so `ctx.enqueue()` raises there. Enqueue from handler-level
   code instead.
+- **A failed step delivers what its tool enqueued and emitted.** A tool or durable operation that
+  called `ctx.enqueue()` or `ctx.emit()` before it raised leaves them, as outside durable execution,
+  when the run recovers from the error, such as with an `on_tool_execute_error` hook: the step
+  checkpoints them in its error's data like a step result, and fails with a `StepError` that keeps
+  the original error's type, on the first invocation and on resume alike. An error the run decides
+  on by its type, such as a model error or one a retry can't fix, fails its step without them, and
+  so do side effects that encode to more than 32 KiB of JSON, those of a step with its own `serdes`,
+  which the SDK doesn't apply to an error's data, or any on SDK versions before 2.0.
 - **`ctx.in_flight` raises throughout a durable execution**, in handler-level code and in steps alike.
   Lambda runs tool calls sequentially and records steps in the order they run, so work can't run
   alongside the run. See
   [Work that outlives a step](../capabilities/custom.md#in-flight-work).
-- **Checkpoints hold run data.** Model responses, tool results, and the error messages of failed
-  steps (which can include a provider's error response body) are stored in the execution's durable
-  state for the `RetentionPeriodInDays` of the durable configuration. Anyone who can read the
-  execution history can read them, so keep the retention period short for sensitive workloads.
+- **Checkpoints hold run data.** Model responses, tool results, the error messages of failed
+  steps (which can include a provider's error response body), and what a failed step enqueued and
+  emitted are stored in the execution's durable state for the `RetentionPeriodInDays` of the durable
+  configuration. Anyone who can read the execution history can read them, so keep the retention
+  period short for sensitive workloads.
 - **Budgets.** A durable execution allows 30,000 operations and 100 MB of cumulative checkpointed
   state. A turn costs one model step plus one step per tool call, so the operation budget is
   generous, but large tool results consume the state budget: return a reference (an S3 key, say)

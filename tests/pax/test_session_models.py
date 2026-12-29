@@ -237,7 +237,7 @@ async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
 
 
 async def test_a_fallback_answer_keeps_the_exhausted_models_cooldown() -> None:
-    """A turn the selection's fallback answers after the selected model hit its quota leaves that model in cooldown."""
+    """A turn the selection's fallback answers leaves the exhausted model in cooldown, and ends the answering one's."""
 
     def exhausted() -> ModelQuotaExceededError:
         return ModelQuotaExceededError('a:x', 'usage limit reached', body={'resets_in_seconds': 3600})
@@ -254,13 +254,14 @@ async def test_a_fallback_answer_keeps_the_exhausted_models_cooldown() -> None:
 
     cooldowns = ModelCooldowns(clock=lambda: 1_000.0)
     cooldowns.record_error('a:x', exhausted())
+    cooldowns.record_error('b:y', exhausted())
     session = Session(create_stock_agent(TestModel()), deps=None)
     session.resolve_model, session.expand_model, session.model = build, lambda _: ['a:x', 'b:y'], 'a:x'
     session.model_cooldowns = cooldowns
     result = await session.prompt('go')
     await session.close_models()
     assert result.output == 'done'
-    assert cooldowns.remaining('a:x') == 3600.0
+    assert cooldowns.active() == {'a:x': 3600.0}
 
 
 async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:

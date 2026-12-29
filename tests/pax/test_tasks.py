@@ -931,7 +931,10 @@ async def test_cancelling_a_turn_leaves_its_background_child_running(
             assert not record.delivered and not continued.is_set()
             pipe.send_text('\r')
             await continued.wait()
-            assert record.delivered and not record.user_stopped
+            # Delivery is confirmed once the model's response to the request carrying the report is accepted.
+            while not record.delivered:
+                await anyio.lowlevel.checkpoint()
+            assert not record.user_stopped
             shell.editor.submit('/exit')
 
 

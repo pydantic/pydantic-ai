@@ -206,8 +206,8 @@ def test_bedrock_converse_rejects_proprietary_openai() -> None:
     # Proprietary GPT models Converse doesn't serve (GPT-5.4, GPT-5.5, GPT-5.6 Cyber — and future GPT
     # generations until verified on Converse) are flagged by the profile (`bedrock_supported_on_converse=False`)
     # and `BedrockConverseModel` raises at construction with a pointer to `BedrockMantleProvider`.
-    # Exact names, not a prefix: GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2
-    # Sol/Astra are served on Converse; `gpt-5.6-cyber` is not.
+    # Exact names, not a prefix: GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra,
+    # and GPT-6.3 Astra are served on Converse; `gpt-5.6-cyber` is not.
     for model_name in (
         'openai.gpt-5.6-cyber',
         'openai.gpt-5.4',
@@ -224,12 +224,13 @@ def test_bedrock_converse_rejects_proprietary_openai() -> None:
 
 
 def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
-    # AWS serves GPT-5.6 Sol/Luna/Terra (#7793), GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra on
-    # the Converse API (see `test_bedrock_openai_converse` and `test_gateway_bedrock_openai_converse`) — unlike every
-    # other proprietary GPT model, they construct on `BedrockConverseModel`. Converse rejects their sampling settings
-    # and takes their reasoning effort in the Responses API shape; GPT-6 Astra, GPT-6.1 Sol, and GPT-6.2 Sol/Astra
-    # can't turn reasoning off. Bedrock documents a 30-minute prompt-cache TTL for all of them. Forcing tool use
-    # regressed GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna in live runs, so only the other seven force it.
+    # AWS serves GPT-5.6 Sol/Luna/Terra (#7793), GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and
+    # GPT-6.3 Astra on the Converse API (see `test_bedrock_openai_converse` and
+    # `test_gateway_bedrock_openai_converse`): unlike every other proprietary GPT model, they construct on
+    # `BedrockConverseModel`. Converse rejects their sampling settings and takes their reasoning effort in the
+    # Responses API shape; GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Sol/Astra, and GPT-6.3 Astra can't turn reasoning off.
+    # Bedrock documents a 30-minute prompt-cache TTL for all of them. Forcing tool use regressed GPT-5.6 Terra,
+    # GPT-5.6 Luna and GPT-6 Luna in live runs, so only the other eight force it.
     for base_name in (
         'gpt-5.6-sol',
         'gpt-5.6-luna',
@@ -241,6 +242,7 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
         'gpt-6.1-terra',
         'gpt-6.2-sol',
         'gpt-6.2-astra',
+        'gpt-6.3-astra',
     ):
         assert BedrockProvider.model_profile(f'openai.{base_name}') == {
             'bedrock_supports_tool_choice': base_name not in ('gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna'),
@@ -248,7 +250,8 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
             'bedrock_supports_stop_sequences': False,
             'bedrock_thinking_variant': 'openai_responses',
             'supports_thinking': True,
-            'thinking_always_enabled': base_name in ('gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'),
+            'thinking_always_enabled': base_name
+            in ('gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'),
             # Converse rejects their `document` blocks and an `image` inside a `toolResult`.
             'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
             'supports_document_input': False,
@@ -281,11 +284,20 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
     BedrockConverseModel('global.openai.gpt-6.2-sol', provider=BedrockProvider(region_name='us-west-2'))
     assert isinstance(infer_model('bedrock:global.openai.gpt-6.2-astra'), BedrockConverseModel)
     BedrockConverseModel('global.openai.gpt-6.2-astra', provider=BedrockProvider(region_name='us-west-2'))
+    # GPT-6.3 Astra too.
+    assert isinstance(infer_model('bedrock:global.openai.gpt-6.3-astra'), BedrockConverseModel)
+    BedrockConverseModel('global.openai.gpt-6.3-astra', provider=BedrockProvider(region_name='us-west-2'))
 
 
 @pytest.mark.parametrize(
     'model_name',
-    ['us.openai.gpt-6.1-sol', 'us.openai.gpt-6.1-terra', 'us.openai.gpt-6.2-sol', 'us.openai.gpt-6.2-astra'],
+    [
+        'us.openai.gpt-6.1-sol',
+        'us.openai.gpt-6.1-terra',
+        'us.openai.gpt-6.2-sol',
+        'us.openai.gpt-6.2-astra',
+        'us.openai.gpt-6.3-astra',
+    ],
 )
 async def test_bedrock_converse_gpt_6_1_and_6_2_drop_sampling_settings(
     allow_model_requests: None, mocker: MockerFixture, model_name: str

@@ -79,7 +79,7 @@ class HookCommand(BaseModel):
     pin: bool = False
     """In a project's table, run an argv's program or interpreter script from a copy of the bytes approved,
     so a write to the project file landing just before the start does not run; the script's `$0` or `__file__` is
-    then the copy's path. A pinned command with nothing to copy does not run."""
+    then the copy's path. A pinned command with nothing to copy, or naming another project file, does not run."""
 
     @model_validator(mode='after')
     def _pin_only_an_argv(self) -> 'HookCommand':

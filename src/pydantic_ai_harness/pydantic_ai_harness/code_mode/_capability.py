@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -13,6 +13,7 @@ from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    CapabilityState,
     DurableTraits,
     ToolSearch as _ToolSearch,
     durable_operation,
@@ -334,7 +335,12 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     _speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
-    _in_flight_announcements: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    # Only hooks read and change it (`after_tool_execute`, `after_model_request` and `before_model_request`), in the
+    # run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
+    # durable unit's payload.
+    _in_flight_announcements: ClassVar[CapabilityState[set[str]]] = CapabilityState(set[str])
+    """The tools announced since the last model request, held by the run, so a second search in the same step doesn't
+    announce them again before the first announcement reaches history."""
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -398,21 +404,23 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='outermost', wraps=[_ToolSearch, ToolBridge])
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CodeMode[AgentDepsT]:
-        """Return a fresh instance so concurrent runs don't share announcement or speculation state."""
-        if not self.dynamic_catalog and self.speculate is None:
+        """Return a fresh instance with its own speculation coordinator, so concurrent runs don't share one.
+
+        The coordinator holds the run's live speculative calls, and the toolset `get_wrapper_toolset` builds takes it,
+        so it stays on the per-run copy. The in-flight announcements are per-run capability state.
+        """
+        if self.speculate is None:
             return self
         clone = replace(self)
-        # `replace` re-runs `__init__`, resetting `init=False` fields: in-flight announcements start
-        # fresh (intended), and the stats object is rebound so callers holding this instance
-        # observe counters accumulated by its per-run clones.
+        # `replace` re-runs `__init__`, resetting `init=False` fields, so the stats object is rebound for callers
+        # holding this instance to observe counters accumulated by its per-run clones.
         clone.speculation_stats = self.speculation_stats
-        if self.speculate is not None:
-            allowlist = 'declared' if isinstance(self.speculate, str) else frozenset(self.speculate)
-            clone._speculation = SpeculationCoordinator(
-                allowlist=allowlist,
-                stats=self.speculation_stats,
-                launch_cap=min(MAX_SPECULATIONS_PER_PART, self.max_tool_calls),
-            )
+        allowlist = 'declared' if isinstance(self.speculate, str) else frozenset(self.speculate)
+        clone._speculation = SpeculationCoordinator(
+            allowlist=allowlist,
+            stats=self.speculation_stats,
+            launch_cap=min(MAX_SPECULATIONS_PER_PART, self.max_tool_calls),
+        )
         return clone
 
     async def before_model_request(
@@ -421,7 +429,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         """Clear announcements that the next model step has incorporated or discarded."""
-        self._in_flight_announcements.clear()
+        if self.dynamic_catalog:
+            self._in_flight_announcements(ctx).clear()
         return request_context
 
     @property
@@ -584,12 +593,13 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         if toolset is None:
             # Only a hook called outside a run, with no tools installed, gets here.
             return
-        announced = _visible_announced_tools(ctx.messages) | self._in_flight_announcements
+        in_flight = self._in_flight_announcements(ctx)
+        announced = _visible_announced_tools(ctx.messages) | in_flight
         fresh = [name for name in names if name not in announced]
         functions = await toolset._functions_revealed_by(ctx, fresh)  # pyright: ignore[reportPrivateUsage]
         if not functions:
             return
-        self._in_flight_announcements.update(functions)
+        in_flight.update(functions)
         # A name can come from a remote MCP server, so the text names each function only by the Python
         # identifier `run_code` calls it by, which can't carry markup or prose. The tool names as found are
         # kept in the metadata, which the model never sees.

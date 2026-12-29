@@ -367,27 +367,31 @@ def _map_usage(
 ) -> RequestUsage:
     """Map Google embedding response to RequestUsage.
 
-    Note: The Gemini API doesn't return token usage information.
-    Google Cloud (formerly known as Vertex AI) returns token_count in embedding statistics, or for several texts in
-    the response's usage metadata.
+    Usage is measured when the response carries a token count, whichever provider name is configured: either
+    client can be passed to either provider. Google Cloud (formerly known as Vertex AI) returns `token_count` in
+    embedding statistics. It and the Gemini API also return `prompt_token_count` in the response's usage metadata
+    (https://ai.google.dev/api/embeddings), except that some models send none, as `gemini-embedding-001` on the
+    Gemini API did when probed
+    (https://github.com/pydantic/pydantic-ai/issues/6781#issuecomment-5282261998).
     """
     total_tokens = 0
-    usage_reported = provider != 'google'
+    usage_reported = False
     if response.embeddings:  # pragma: no branch
         for emb in response.embeddings:
             if emb.statistics and emb.statistics.token_count is not None:
-                # Requires Vertex AI.
+                # Only Google Cloud sends statistics.
                 total_tokens += int(emb.statistics.token_count)  # pragma: lax no cover
                 usage_reported = True
-    # google-genai 3 sends several texts on Google Cloud to `:batchEmbedContents`, which reports their tokens once, in
-    # `usage_metadata`, not per embedding. google-genai 2.x has no `usage_metadata` field.
+    # `:batchEmbedContents` reports the tokens once, in `usage_metadata`, not per embedding. google-genai has that field
+    # since 3.1.0 (https://github.com/googleapis/python-genai/releases/tag/v3.1.0), and sends several texts on Google
+    # Cloud ("Gemini Enterprise" in its changelog) since 3.4.0
+    # (https://github.com/googleapis/python-genai/releases/tag/v3.4.0). Before 3.1.0, for one text on Google Cloud, its
+    # `_EmbedContentResponse_from_vertex` copies only a non-zero count into the statistics, so a reported zero can't be
+    # told from a missing count there (https://github.com/googleapis/python-genai/blob/v3.0.0/google/genai/models.py).
     usage_metadata = getattr(response, 'usage_metadata', None)
-    if (
-        provider != 'google'
-        and not total_tokens
-        and usage_metadata is not None
-        and usage_metadata.prompt_token_count is not None
-    ):
-        total_tokens = usage_metadata.prompt_token_count  # pragma: lax no cover
+    if usage_metadata is not None and usage_metadata.prompt_token_count is not None:
+        # The same tokens as the statistics, when both are present.
+        total_tokens = total_tokens or usage_metadata.prompt_token_count  # pragma: lax no cover
+        usage_reported = True
 
     return RequestUsage(input_tokens=total_tokens, unmeasured_requests=int(not usage_reported))

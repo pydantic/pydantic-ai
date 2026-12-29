@@ -11,7 +11,7 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -46,6 +46,7 @@ from ._context_size import context_input_tokens
 from ._enqueue import held_part
 from ._genai_prices import fill_response_cost
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
+from ._json_schema_keywords import Subschema, iter_subschemas
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets._capability_owned import CapabilityOwnedToolset, resolve_capability_id
@@ -1067,7 +1068,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     include_return_schema: bool | None
-    """Whether to include each tool's `outputSchema` in the schema sent to the model.
+    """Whether to include each tool's [`return_schema`][pydantic_ai.tools.ToolDefinition.return_schema] in the tool definition sent to the model.
+
+    It's the tool's `outputSchema`, without the `{"result": ...}` wrapper that a call's result also loses.
 
     When `None` (the default), defaults to `False` unless the
     [`IncludeToolReturnSchemas`][pydantic_ai.capabilities.IncludeToolReturnSchemas] capability is
@@ -1511,7 +1514,12 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             init_timeout=options['init_timeout'],
             timeout=options['read_timeout'],
             roots=options['roots'],
+            **({'extensions': extensions} if (extensions := self._client_extensions()) else {}),
         )
+
+    def _client_extensions(self) -> list[Any]:
+        """The FastMCP client extensions the client built here declares when it connects; a subclass adds its own."""
+        return []
 
     @property
     def _resolves_per_run(self) -> bool:
@@ -1779,14 +1787,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         `__aexit__`.
         """
         if self.cache_tools and self._cached_tools is not None:
-            return self._cached_tools
+            return list(self._cached_tools)
         async with self._connected():
             generation = self._tools_cache_generation
             tools = await self.client.list_tools()
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_tools and generation == self._tools_cache_generation:
                 self._cached_tools = tools
-            return tools
+            return list(tools)
+
+    def _lists_without_user_functions(self) -> bool:
+        # A subclass may override `get_tools`, or a method it calls. Client callbacks, such as `log_handler`,
+        # can run during a listing and are deliberately not counted.
+        return type(self) is MCPToolset
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         # A kept tool list is built from as it is, without connecting.
@@ -1817,7 +1830,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         and (task_support == 'required' or (task_support == 'optional' and self.prefer_tasks)),
                     },
                     annotations=_map_tool_annotations(mcp_tool.annotations),
-                    return_schema=output_schema or None,
+                    return_schema=_call_return_schema(output_schema) if output_schema else None,
                     include_return_schema=self.include_return_schema,
                 ),
                 ctx=ctx,
@@ -2128,7 +2141,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             MCPError: If the server returns an error.
         """
         if self.cache_prompts and self._cached_prompts is not None:
-            return self._cached_prompts
+            return list(self._cached_prompts)
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
@@ -2141,7 +2154,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
-            return prompts
+            return list(prompts)
 
     async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> PromptResult:
         """Retrieve a specific prompt from the server, optionally parameterized.
@@ -2185,7 +2198,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             MCPError: If the server returns an error.
         """
         if self.cache_resources and self._cached_resources is not None:
-            return self._cached_resources
+            return list(self._cached_resources)
         async with self._connected():
             if not self.capabilities.resources:
                 return []
@@ -2198,7 +2211,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_resources and generation == self._resources_cache_generation:
                 self._cached_resources = resources
-            return resources
+            return list(resources)
 
     async def list_resource_templates(self) -> list[ResourceTemplate]:
         """Retrieve the resource templates currently exposed by the server.
@@ -2910,6 +2923,42 @@ def _partition_mcp_content(
     return assistant_parts, user_parts
 
 
+def _is_result_wrapper(keys: Collection[object]) -> bool:
+    """Whether an object with these keys wraps a return value, which a call result and its schema then both drop."""
+    return len(keys) == 1 and 'result' in keys
+
+
+def _call_return_schema(output_schema: dict[str, Any]) -> dict[str, Any]:
+    """The schema of what a call returns, given the tool's `outputSchema`.
+
+    The wrapper stays when the result may carry other keys, which the call side doesn't unwrap, and when dropping
+    it would leave a `$ref` pointing into it. A schema without `additionalProperties` counts as allowing no other
+    keys, as FastMCP and the MCP SDK publish their wrappers that way.
+    """
+    properties = output_schema.get('properties')
+    if not (
+        output_schema.get('type') == 'object'
+        and _utils.is_str_dict(properties)
+        and _is_result_wrapper(properties)
+        and output_schema.get('additionalProperties', False) is False
+    ):
+        return output_schema
+    result = properties['result']
+    if not _utils.is_str_dict(result):
+        return output_schema
+
+    pending: list[Subschema] = [output_schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if isinstance(ref := node.get('$ref'), str) and not ref.startswith(('#/$defs/', '#/definitions/')):
+                return output_schema
+            pending.extend(iter_subschemas(node))
+
+    definitions = {key: output_schema[key] for key in ('$defs', 'definitions') if key in output_schema}
+    return {**result, **definitions}
+
+
 def _select_mcp_return_value(
     result: CallToolResult,
     assistant_parts: Sequence[mcp_types.ContentBlock],
@@ -2928,7 +2977,7 @@ def _select_mcp_return_value(
     ):
         # The MCP SDK wraps primitives and generic types like list in a `result` key, but we want
         # the raw value returned by the tool function.
-        if isinstance(structured, dict) and len(structured) == 1 and 'result' in structured:
+        if isinstance(structured, dict) and _is_result_wrapper(structured):
             return structured['result']
         return structured
 

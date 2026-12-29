@@ -26,6 +26,7 @@ from pydantic_ai.workspaces import (
     FileEntry,
     LocalWorkspaceBackend,
     SupportsCommands,
+    SupportsRealpath,
     UnavailableWorkspace,
     Workspace,
     WorkspaceBackend,
@@ -318,6 +319,25 @@ def is_inside_dir(paths: WorkspacePaths, path: str, directory: str) -> bool:
     norm_path = paths.normcase(paths.normpath(path))
     norm_dir = paths.normcase(paths.normpath(directory))
     return norm_path != norm_dir and is_within(norm_path, norm_dir, sep=paths.sep)
+
+
+def resolves_symlinks(workspace: Workspace) -> bool:
+    """Whether `workspace.realpath` follows symlinks, rather than only normalizing the path as text."""
+    return isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands))
+
+
+async def resolve_contained(workspace: Workspace, directory: str, path: str) -> str | None:
+    """Where `path`, relative to `directory`, leads with every symlink followed, or `None` when that is outside it.
+
+    Only a check on a workspace that `resolves_symlinks`.
+    """
+    root = await workspace.realpath(directory)
+    # Joined, not normalized: `link/..` climbs from the link's target, as it would in a shell.
+    target = await workspace.realpath(workspace.paths.join(directory, path))
+    # A resolution that stopped at its symlink limit still holds a link, so resolving it again moves it.
+    if not is_inside_dir(workspace.paths, target, root) or await workspace.realpath(target) != target:
+        return None
+    return target
 
 
 METADATA_DIR = '.pydantic-ai-harness'

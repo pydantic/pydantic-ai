@@ -499,6 +499,90 @@ async def test_unacknowledged_wakeup_preserved_when_run_fails() -> None:
         assert not registry.waiting(conversation_id='c1')
 
 
+@pytest.mark.parametrize('streaming', [False, True], ids=['run', 'run_stream'])
+async def test_wakeup_delivered_into_a_request_whose_model_fails_is_queued_again(streaming: bool) -> None:
+    """A wake-up counts as delivered only once the model answers the request that carried it (#19678).
+
+    The model fails after the wake-up entered its request, and the host retries from the history it had before that
+    run, which doesn't hold the wake-up: the retry still gets it, under `run_stream()` too.
+    """
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+    seen: list[list[str]] = []
+
+    async def failing_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_rendered_wakeup_texts(messages))
+        raise RuntimeError('model crashed')
+
+    async def recover(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(_rendered_wakeup_texts(messages))
+        return ModelResponse(parts=[TextPart('Recovered.')])
+
+    async with registry.opened():
+        registry.schedule(prompt='Morning check', delay_seconds=10, conversation_id='c1')
+        await clock.advance(10)
+        assert woken == ['c1']
+
+        agent = Agent(_streaming_model(failing_run), capabilities=[Timers(registry=registry, conversation_id='c1')])
+        with pytest.raises(RuntimeError, match='model crashed'):
+            if streaming:
+                async with agent.run_stream(None) as failing:
+                    await failing.get_output()  # pragma: no cover
+            else:
+                await agent.run(None)
+        assert registry.waiting(conversation_id='c1')
+        assert woken == ['c1', 'c1']
+
+        agent2 = Agent(_streaming_model(recover), capabilities=[Timers(registry=registry, conversation_id='c1')])
+        if streaming:
+            async with agent2.run_stream(None) as stream:
+                output = await stream.get_output()
+            messages = stream.all_messages()
+        else:
+            res = await agent2.run(None)
+            output, messages = res.output, res.all_messages()
+        assert output == 'Recovered.'
+        assert [[('Morning check' in text) for text in texts] for texts in seen] == [[True], [True]]
+        assert [part.content for part in _timer_wakeups(messages)] == ['Morning check']
+        assert not registry.waiting(conversation_id='c1')
+        assert woken == ['c1', 'c1']
+
+
+@pytest.mark.parametrize('streaming', [False, True], ids=['run', 'run_stream'])
+async def test_wakeup_the_model_answered_is_delivered_even_if_a_later_step_fails(streaming: bool) -> None:
+    """Once the model answers the request carrying a wake-up, it's delivered, though a tool it then calls fails.
+
+    Under `run_stream()` too, where the run fails before it ends, so only the answer confirms the wake-up.
+    """
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+
+    async def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('fail', {})])
+
+    async with registry.opened():
+        registry.schedule(prompt='Morning check', delay_seconds=10, conversation_id='c1')
+        await clock.advance(10)
+        agent = Agent(
+            _streaming_model(call_failing_tool), capabilities=[Timers(registry=registry, conversation_id='c1')]
+        )
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise RuntimeError('tool failed')
+
+        with pytest.raises(RuntimeError, match='tool failed'):
+            if streaming:
+                async with agent.run_stream(None) as stream:
+                    await stream.get_output()  # pragma: no cover
+            else:
+                await agent.run(None)
+        assert not registry.waiting(conversation_id='c1')
+        assert woken == ['c1']
+
+
 async def test_wakeup_a_failed_run_saved_in_its_request_is_not_queued_again() -> None:
     """A run that fails before acknowledging its wake-up keeps it in its request; retries don't add copies (#18843).
 

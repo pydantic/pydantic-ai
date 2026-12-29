@@ -90,6 +90,7 @@ contributes nothing:
 | `render(event)` | a drawing for a main-run stream event, or `None` for the default |
 | `render_task(event)` | a drawing for a delegated task's stream event (`TaskProgress`), or `None` to leave it out |
 | `get_status_segments()` | text or links in the main footer's configurable `plugins` group |
+| `background_work()` | work Pax lists after Esc, and stops on Ctrl+X |
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_logins()` | sign-ins added to `/login` |
@@ -113,7 +114,7 @@ Thirteen `async` methods fire outside the agent run, in the shell:
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
 | `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)); it fires on every load | `agent`, `conversation_chosen`, `reason`: `startup`, `enabled`, `reloaded`, or `requested` | no |
-| `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
+| `on_session_end` | Pax is quitting, also on `SIGTERM` or `SIGHUP`, with `reason='exit'`, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
@@ -149,9 +150,9 @@ startup or preventing other handlers from running.
 
 `on_conversation_changed` receives a `ConversationChanged` event after `/new`, `/clear`,
 and `/resume`, when the first prompt of a new conversation gives it a title, and when
-background naming, a rename in the `/resume` browser, or `host.sessions.rename` retitles the current
-conversation.
-`title` is `None` until the first prompt is saved. A startup `--resume SESSION-ID`, a `--continue`
+background naming, `/rename`, a rename in the `/resume` browser, or `host.sessions.rename` retitles the
+current conversation.
+`title` is `None` until the first prompt or a `/rename` is saved. A startup `--resume SESSION-ID`, a `--continue`
 that finds a session, `--session-id`, or `--fork-session` is applied before plugins load, so `on_session_start` already sees that
 conversation in `host.conversation`, and `SessionStart.conversation_chosen` says so; a session
 picked from the `--resume` browser arrives as this event. The event fires once per change,
@@ -480,9 +481,12 @@ prompt the keyboard does:
   through the session's model providers, without changing its selected model. Use this for an
   independent agent that needs the same credentials and chain rules. A standalone host without
   `resolve_model=` returns the name unchanged for core to resolve.
+- `await self.host.expand_model(NAME)` lists the models a chain or account pool runs on, in order,
+  each on one account; any other name is returned alone. It raises `UserError` for an unknown chain,
+  as `resolve_model` does. A standalone host without `expand_model=` returns the name alone.
 - `self.host.model_settings(NAME)` returns defaults and saved settings for that model or chain,
   excluding the parent's run overrides. A standalone host without `model_settings=` returns `None`.
-  A process-scoped host resolves both services in the session being handled.
+  A process-scoped host resolves these three services in the session being handled.
 - `self.host.interrupt()` cancels the running turn or command as Esc does, and returns
   `False` when nothing was running. A menu open over the cancelled turn or command closes with
   it, as it does for Ctrl+C; a headless `-p` run is not cancelled. As after Esc, automated
@@ -758,6 +762,7 @@ screen. Only changed cells paint. PageUp/PageDown and mouse-wheel input scroll
 output without changing the draft. New output does not move a scrolled view.
 A mouse drag selects painted cells, a double-click a word, and a triple-click a line, and
 releasing the button copies them to the clipboard, with no line break where the panel wrapped a line.
+An answer's code block wider than the panel pans sideways under a scrollbar; copies and selections leave the scrollbar out.
 On exit, the retained transcript prints into native terminal scrollback.
 Resize, theme changes, and returning from a menu repaint from the transcript.
 Assistant Markdown renders again at the new width and theme once its part
@@ -1263,7 +1268,7 @@ status row still name the selected one, and `/compact` and session naming (witho
 `sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,
 so its client closes after them, unless `model` is `None`: the agent's own model may be in use by a
 run or task, so never enter that one. `conversation_id` is the ID `--resume` restores it by, and
-`title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` says
+`title` its saved title (`None` until the first prompt or a `/rename` is saved); `on_conversation_changed` says
 when either changes. `await resume(conversation_id)` switches to a saved conversation and
 shows its history, as `/resume ID` does, returning the notice to show: it only restores
 history, never runs the model or replays a tool. Call it between turns, for example from
@@ -1280,7 +1285,8 @@ receives `on_conversation_changed`; when the ID changed, the status row starts a
 Resuming the conversation already held only shows its history again. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
-A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
+A captured `!command` runs locally or in the conversation's `/workspace` sandbox, and is refused, running
+nothing, when the workspace the conversation last worked in isn't available. A command that runs appends a
 `ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
 stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
@@ -1418,6 +1424,31 @@ from pydantic_ai_pax.plugins import Plugin, StatusLink, StatusSegment
 class Docs(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: StatusLink(text='docs', url='https://pydantic.dev/docs/ai/'),)
+```
+
+### Let the user stop background work: `background_work()`
+
+Return a `BackgroundWork` for each thing the plugin has running or scheduled for the current conversation. After Esc,
+Pax lists them with its own background tasks and shell jobs, and [Ctrl+X](reference.md#interrupting-a-turn) awaits
+each one's `stop`. Pax calls the method for the list and for each Ctrl+X, so read live state and don't block. The same
+work must keep its `id` between calls. The built-in `timers` plugin lists its pending timers this way.
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai_pax.plugins import BackgroundWork, Plugin
+
+
+class Watch(Plugin):
+    watching = False
+
+    def background_work(self) -> Sequence[BackgroundWork]:
+        if not self.watching:
+            return ()
+        return (BackgroundWork(id='watch', kind='file watch', plural='file watches', name='src/', stop=self.stop),)
+
+    async def stop(self) -> None:
+        self.watching = False
 ```
 
 ### Show a page beside the conversation: `get_side_panels()`
@@ -1840,7 +1871,7 @@ What changes for a process-scoped plugin:
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `directory`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`,
-  `idle`, `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` act on
+  `idle`, `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, `expand_model`, and `model_settings` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin; a status
@@ -1897,7 +1928,7 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
-| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, or on one whose running turn's run reads no more input (it starts the next turn), else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
+| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, or on one whose running turn is being cancelled or whose run reads no more input (it starts the next turn), else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
 | `interrupt(hold=True)` | cancel its running turn or command; `False` when nothing was running. As after Esc, automated wake-ups and peer messages then wait for the next prompt, so follow it with `send_input`, not `send_message`, to redirect the session. With `hold=False`, as for an agent that drives the session with `send_message`, they don't: its next message starts a turn |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 

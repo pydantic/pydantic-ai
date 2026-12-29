@@ -16,6 +16,9 @@ export interface SubCall {
   id: string
   name: string
   args: string
+  /** `name` and `args` as a card shows them until the call has a result; absent when they do not differ. */
+  shown_name?: string
+  shown_args?: string
   state: ToolState
   text: string
   output: string
@@ -27,6 +30,9 @@ export interface Item {
   text: string
   name: string
   args: string
+  /** `name` and `args` as a card shows them until the call has a result; absent when they do not differ. */
+  shown_name?: string
+  shown_args?: string
   state: ToolState
   output: string
   exit_code: number | null
@@ -247,8 +253,8 @@ export type ItemMessage =
   | { type: 'item'; item: Item }
   | { type: 'text_delta'; id: string; text: string }
   | { type: 'tool_output'; id: string; text: string }
-  | { type: 'args_delta'; id: string; text: string }
-  | { type: 'tool_args'; id: string; args: string }
+  | { type: 'args_delta'; id: string; text: string; shown_text?: string }
+  | { type: 'tool_args'; id: string; args: string; shown_args?: string }
   | { type: 'sub_call'; id: string; call: SubCall }
   | { type: 'sub_call_output'; id: string; call_id: string; text: string }
   | { type: 'sub_call_done'; id: string; call_id: string; text: string; state: ToolState }

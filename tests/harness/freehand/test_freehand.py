@@ -8,7 +8,7 @@ import shutil
 import stat
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -31,6 +31,8 @@ from pydantic_ai import (
     ModelRetry,
     RunContext,
     RunUsage,
+    ToolOutput,
+    capture_run_messages,
 )
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai.capabilities import (
@@ -85,10 +87,15 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, 
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    CommandResult,
     LocalWorkspaceBackend,
+    SupportsCommands,
     WindowsWorkspaceBackend,
     Workspace,
+    WorkspaceBackend,
+    WorkspaceCommand,
     WorkspaceError,
+    WorkspaceRef,
     WrapperWorkspace,
 )
 from pydantic_ai_harness import (
@@ -576,6 +583,47 @@ class TestFreehandMeter:
         assert _meter_texts(result.all_messages()) == []
         assert seen_instructions[0] is not None
         assert 'status meter' not in seen_instructions[0]
+
+
+class _CommandsOnlySandbox(WorkspaceBackend, SupportsCommands):
+    """A remote sandbox reached only through commands, which counts what crosses the connection."""
+
+    def __init__(
+        self, root: Path, *, missing: str | None = None, drops_env: bool = False, before_append: str | None = None
+    ) -> None:
+        self._local = LocalWorkspaceBackend(root)
+        self._root = root
+        self._missing = missing
+        self._drops_env = drops_env
+        self._before_append = before_append
+        self.transferred = 0
+        self.commands: list[str] = []
+
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        return None
+
+    async def working_dir(self) -> str:
+        return await self._local.working_dir()
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        self.commands.append(str(command))
+        if self._before_append is not None and 'FREEHAND_ADDED' in str(command):
+            await anyio.Path(self._root / 'transcript.json').write_text(self._before_append, encoding='utf-8')
+            self._before_append = None
+        self.transferred += len(str(command)) + len(str(env))
+        if self._missing is not None and self._missing in str(command):
+            raise WorkspaceError(f'{self._missing} failed')
+        result = await self._local.run(command, shell=shell, env=None if self._drops_env else env, timeout=timeout)
+        self.transferred += len(result.stdout)
+        return result
 
 
 class _UnwakeableLoopDurability(RecordingDurability):
@@ -1137,6 +1185,61 @@ class TestFreehandEditableTranscript:
         assert second.output == 'done'
         edited = [p for m in second.all_messages() for p in m.parts if isinstance(p, FreehandEditedTranscriptPart)]
         assert [p.content for p in edited] == ['EDITED']
+
+    @pytest.mark.parametrize(
+        'meter',
+        [
+            pytest.param(True, marks=pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)),
+            False,
+        ],
+    )
+    @pytest.mark.parametrize('ending', ['output-tool', 'deferred'])
+    async def test_unedited_transcript_is_not_read_back_after_a_final_tool_turn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, meter: bool
+    ) -> None:
+        # Smaller than the final turn, so a limit based on the history before it would reject the file as an edit.
+        monkeypatch.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_TRANSCRIPT_BYTES', 16)
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo hi'})])
+            if step == 2 and ending == 'deferred':
+                return ModelResponse(parts=[ToolCallPart('needs_approval', {}, tool_call_id='deferred')])
+            [output_tool] = info.output_tools
+            return ModelResponse(parts=[ToolCallPart(output_tool.name, {'response': 'x' * 20_000})])
+
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_final_tool_turn',
+            output_type=[ToolOutput(str), DeferredToolRequests],
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=meter),
+                durability,
+            ],
+        )
+
+        @agent.tool_plain
+        def needs_approval() -> str:
+            raise CallDeferred()
+
+        first = await agent.run('first')
+        assert isinstance(first.output, DeferredToolRequests) is (ending == 'deferred')
+        durability.results.clear()
+        if ending == 'deferred':
+            second = await agent.run(
+                message_history=first.all_messages(),
+                deferred_tool_results=DeferredToolResults(calls={'deferred': 'ok'}),
+            )
+        else:
+            second = await agent.run('next', message_history=first.all_messages())
+        assert _note_texts(second.all_messages()) == []
+        reads = [result for name, result in durability.results if name.endswith('read_transcript')]
+        assert reads and [read for read in reads if '"unchanged"' not in to_json(read).decode()] == []
 
     async def test_empty_conversation_id_uses_the_shared_default_path(self, tmp_path: Path) -> None:
         agent = Agent(
@@ -2141,6 +2244,28 @@ class TestFreehandEditableTranscript:
         assert len(notes5) == 1
         assert 'maximum depth' in notes5[0]
 
+        # An otherwise unchanged file with an orphaned tool return is rejected, not repaired.
+        orphaned = json.loads(ModelMessagesTypeAdapter.dump_json(history[:1]))
+        orphaned[0]['parts'].append(json.loads(ModelMessagesTypeAdapter.dump_json(history))[2]['parts'][0])
+        (tmp_path / 'orphaned_resume.json').write_text(json.dumps(orphaned), encoding='utf-8')
+        agent_orphaned = Agent(
+            TestModel(call_tools=[], custom_output_text='ok'),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='orphaned_resume.json', meter=False)],
+        )
+        [orphaned_note] = _note_texts((await agent_orphaned.run(message_history=history)).all_messages())
+        assert 'tool return(s) without preceding tool call' in orphaned_note
+
+        # So is one with an added empty message, which merging would drop.
+        emptied = json.loads(ModelMessagesTypeAdapter.dump_json(history[:1]))
+        emptied.append({'kind': 'request', 'parts': []})
+        (tmp_path / 'empty_message_resume.json').write_text(json.dumps(emptied), encoding='utf-8')
+        agent_empty = Agent(
+            TestModel(call_tools=[], custom_output_text='ok'),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='empty_message_resume.json', meter=False)],
+        )
+        [empty_note] = _note_texts((await agent_empty.run(message_history=history)).all_messages())
+        assert 'each message must contain at least one part' in empty_note
+
         # 6. File exceeds maximum size on resume -> rejected via stat/capped read without decoding.
         (tmp_path / 'oversized_resume.json').write_text('[' + ' ' * 2048 + ']', encoding='utf-8')
         with monkeypatch.context() as mp:
@@ -3085,6 +3210,212 @@ class TestFreehandEditableTranscript:
         assert isinstance(persisted[-1], ModelResponse)
         assert isinstance(persisted[-1].parts[0], TextPart)
         assert persisted[-1].parts[0].content == 'all done'
+
+    @pytest.mark.parametrize(
+        'meter',
+        [
+            pytest.param(True, marks=pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)),
+            False,
+        ],
+    )
+    @pytest.mark.parametrize('output_type', [str, int])
+    async def test_first_request_of_a_later_run_appends(
+        self, tmp_path: Path, meter: bool, output_type: type[str] | type[int]
+    ) -> None:
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step % 2:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo hi'})])
+            if info.output_tools:
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 1})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_multi_run',
+            output_type=output_type,
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=meter),
+                durability,
+            ],
+        )
+        marker = 'FIRST_RUN_MARKER_' + 'x' * 8192
+        history = (await agent.run(marker)).all_messages()
+        for prompt in ('second', 'third'):
+            durability.calls.clear()
+            history = (await agent.run(prompt, message_history=history)).all_messages()
+            writes = [args for name, args in durability.calls if name.endswith('write_transcript')]
+            assert len(writes) == 3
+            assert marker not in to_json([args[1] for args in writes]).decode()
+
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        prompts = [p.content for m in persisted for p in m.parts if isinstance(p, UserPromptPart)]
+        assert prompts == [marker, 'second', 'third']
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    @pytest.mark.parametrize(
+        ('missing', 'output', 'wrapped', 'stays'),
+        [
+            pytest.param(None, "it's noted: é" * 1_000, False, True, id='small-append'),
+            pytest.param(None, 'y' * 60_000, False, False, id='append-too-large-for-a-command'),
+            pytest.param('sha256sum', 'noted', False, False, id='failing-command'),
+            pytest.param(None, 'noted', True, False, id='wrapped'),
+        ],
+    )
+    async def test_unchanged_transcript_stays_in_a_remote_sandbox(
+        self, tmp_path: Path, missing: str | None, output: str, wrapped: bool, stays: bool
+    ) -> None:
+        sandbox = _CommandsOnlySandbox(tmp_path, missing=missing)
+        transferred: list[int] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            transferred.append(sandbox.transferred)
+            if len(transferred) < 5:
+                return ModelResponse(parts=[ToolCallPart('note', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[Freehand(transcript_path='transcript.json', meter=False, max_output_chars=100_000)],
+        )
+
+        @agent.tool_plain
+        def note() -> str:
+            return output
+
+        prompt = 'x' * 200_000
+        workspace = WrapperWorkspace(Workspace(sandbox)) if wrapped else sandbox
+        result = await agent.run(prompt, workspace=workspace)
+        per_request = [after - before for before, after in zip(transferred, transferred[1:])]
+        assert (max(per_request) < len(prompt)) is stays
+        # Conversation content is never part of a command, which traces record.
+        assert all(len(command) < 2_000 for command in sandbox.commands if 'sha256sum' in command)
+
+        transcript_file = tmp_path / 'transcript.json'
+        persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
+        assert [path.name for path in tmp_path.iterdir()] == ['transcript.json']
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    @pytest.mark.moves_cache_prefix(reason='The model edits an earlier entry in the sandbox.')
+    async def test_edit_inside_a_remote_sandbox_is_adopted_and_appended_to(self, tmp_path: Path) -> None:
+        transcript_file = tmp_path / 'transcript.json'
+        sandbox = _CommandsOnlySandbox(tmp_path)
+        requests: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(list(messages))
+            if len(requests) < 4:
+                return ModelResponse(parts=[ToolCallPart('note', {'edit': len(requests) == 2})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[Freehand(transcript_path='transcript.json', meter=False)])
+
+        @agent.tool_plain
+        def note(edit: bool) -> str:
+            if edit:
+                data = json.loads(transcript_file.read_text(encoding='utf-8'))
+                data[2]['parts'][0]['content'] = 'SHORTENED'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                sandbox.commands.clear()
+            return 'NOISY'
+
+        result = await agent.run('hi', workspace=sandbox)
+        assert _note_texts(result.all_messages()) == [
+            'Loaded edited transcript (3 -> 3 messages; kept 2 current-turn message(s) after it).'
+        ]
+        returns = [p.content for m in requests[2] for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == ['SHORTENED', 'NOISY']
+        assert any('FREEHAND_ADDED' in command for command in sandbox.commands)
+        persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
+        returns = [p.content for m in persisted for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == ['SHORTENED', 'NOISY', 'NOISY']
+        assert persisted[-1].parts == result.all_messages()[-1].parts
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    async def test_sandbox_append_refuses_a_file_that_changed_since_the_check(self, tmp_path: Path) -> None:
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='done'),
+            capabilities=[Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        sandbox = _CommandsOnlySandbox(tmp_path, before_append='[' + ' ' * 5_000 + ']')
+        result = await agent.run('hi', workspace=sandbox)
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='The sandbox runs POSIX commands.')
+    async def test_append_survives_a_sandbox_that_drops_the_environment(self, tmp_path: Path) -> None:
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='done'),
+            capabilities=[Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        sandbox = _CommandsOnlySandbox(tmp_path, drops_env=True)
+        result = await agent.run('hi', workspace=sandbox)
+        assert any('FREEHAND_ADDED' in command for command in sandbox.commands)
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
+
+    async def test_retrying_a_failed_request_keeps_a_file_that_already_holds_it(self, tmp_path: Path) -> None:
+        failing = False
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if failing:
+                raise ModelHTTPError(status_code=503, model_name='flaky')
+            return ModelResponse(parts=[TextPart('done')])
+
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_retry',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=False),
+                durability,
+            ],
+        )
+        history = (await agent.run('FIRST_PROMPT')).all_messages()
+        failing = True
+        with capture_run_messages() as captured, pytest.raises(ModelHTTPError):
+            await agent.run('second', message_history=history)
+        failing = False
+        durability.calls.clear()
+
+        result = await agent.run(message_history=captured)
+        writes = [args[1] for name, args in durability.calls if name.endswith('write_transcript')]
+        assert 'FIRST_PROMPT' not in to_json(writes).decode()
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
+
+    @pytest.mark.parametrize('change', ['edited', 'emptied', 'truncated', 'missing'])
+    async def test_first_request_of_a_later_run_rewrites_a_file_that_does_not_match(
+        self, tmp_path: Path, change: str
+    ) -> None:
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='done'),
+            name='freehand_mismatch',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=False),
+                RecordingDurability(),
+            ],
+        )
+        history = (await agent.run('original')).all_messages()
+        transcript_file = tmp_path / 'transcript.json'
+        if change == 'missing':
+            transcript_file.unlink()
+        else:
+            raw = transcript_file.read_text(encoding='utf-8')
+            changed = {'edited': raw.replace('original', 'changed'), 'emptied': '[]', 'truncated': raw[:-9]}[change]
+            transcript_file.write_text(changed, encoding='utf-8')
+
+        result = await agent.run('next', message_history=history)
+        persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
 
     @pytest.mark.moves_cache_prefix(
         reason='Freehand adopts transcript edits, rejections, and 400/422 reverts identically on restart.'

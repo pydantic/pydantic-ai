@@ -155,6 +155,9 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         nondeterminism_error_types=(ReplayDivergenceError,),
     )
     # Absurd has no non-retryable error type, so a serialization failure retries under the task's `RetryStrategy`.
+    # A failed step raises the body's error in the task handler, and a retried task runs it again, or raises the
+    # journaled failure, which keeps what the body enqueued and emitted: the run gets them back from the error.
+    _delivers_failed_unit_side_effects = True
 
     def __init__(
         self,

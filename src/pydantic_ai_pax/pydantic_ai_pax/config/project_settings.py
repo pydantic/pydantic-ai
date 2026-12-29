@@ -73,6 +73,8 @@ class ProjectSettings:
     """
     unknown: tuple[str, ...] = ()
     """Keys the `Settings` model does not know; reported once at startup and ignored."""
+    locked: tuple[str, ...] = ()
+    """The `/set` keys the file sets that the managed settings file locks; reported at startup and ignored."""
 
     @property
     def root(self) -> Path | None:
@@ -93,6 +95,17 @@ class ProjectSettings:
         names = ', '.join(SETTING_FIELDS[key] for key in self.pending)
         return f'Project settings not applied until you approve them with /project approve in a Pax session: {names}'
 
+    @property
+    def notices(self) -> list[str]:
+        """The startup notices naming the settings left out: the `locked` keys, then the `pending` ones."""
+        notices: list[str] = []
+        if self.locked:
+            names = ', '.join(SETTING_FIELDS[key] for key in self.locked)
+            notices.append(f"Ignoring project settings locked by your organization's managed settings: {names}")
+        if self.pending_notice is not None:
+            notices.append(self.pending_notice)
+        return notices
+
 
 def _present(path: Path) -> bool:
     """Like `exists()`, except a permission failure counts as present: it is a boundary, not an absence."""
@@ -106,28 +119,26 @@ def _present(path: Path) -> bool:
 
 
 def find_project_file(workspace: Path, name: Path | Sequence[Path] = PROJECT_FILES) -> Path | None:
-    """The nearest `name` at or above `workspace`. The search stops at the first `.git`.
+    """The nearest `name` at or above `workspace` up to the git root, or in `workspace` alone outside a repository.
 
-    When `name` is a sequence of paths, they are checked in precedence order in each directory.
-    An unreadable project file is still returned, so loading it fails loudly rather than silently
+    Outside a repository no parent folder belongs to the project, so a file in one, such as the home directory, is not
+    this project's (#14979). When `name` is a sequence of paths, they are checked in precedence order in each
+    directory. An unreadable project file is still returned, so loading it fails loudly rather than silently
     dropping the repository's settings; an unreadable `.git` still ends the walk.
     """
     names = (name,) if isinstance(name, Path) else name
-    start = workspace.resolve()
-    for directory in (start, *start.parents):
+    for directory in repository_directories(workspace):
         for candidate_name in names:
             candidate = directory / candidate_name
             if _present(candidate):
                 return candidate
-        if _present(directory / '.git'):
-            return None
     return None
 
 
 def repository_directories(workspace: Path) -> list[Path]:
     """`workspace` and its parents up to the nearest git root, nearest first; only `workspace` outside a repository.
 
-    Like `find_project_file`, the walk stops at the first `.git`, and an unreadable one still ends it.
+    The walk stops at the first `.git`, and an unreadable one still ends it.
     """
     start = workspace.resolve()
     walked: list[Path] = []
@@ -206,8 +217,8 @@ def opened_project(
 def load_project_settings(workspace: Path, *, store: SettingsStore | None = None) -> ProjectSettings:
     """Read and validate the project file for `workspace`.
 
-    An unreadable file or a bad value fails startup with the path in the message; an unknown key does not.
-    So does a key the managed settings file locks.
+    An unreadable file or a bad value fails startup with the path in the message. An unknown key, or one the
+    managed settings file locks, is left out and reported instead.
     A key outside `SAFE_PROJECT_KEYS` applies only with the value `store` approved for the project's
     root, or as a `run.permissions` no wider than `store` holds; without a `store`, none does.
     """
@@ -228,18 +239,15 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
                 raise ValueError(f'`{name}` is user-only and cannot be set in a project file')
         overrides = {SETTING_KEYS[name]: value for name, value in raw.items() if name in SETTING_KEYS}
         resolve_settings(overrides, stored=True)
-        if managed is not None and (locked := sorted(managed.locked & overrides.keys())):
-            raise ValueError(
-                f"`{SETTING_FIELDS[locked[0]]}` is locked by your organization's managed settings ({managed.path}) "
-                'and cannot be set in a project file'
-            )
     except (OSError, ValueError) as exc:
         raise ValueError(f'{path}: {exc}') from exc
+    locked = () if managed is None else tuple(sorted(managed.locked & overrides.keys()))
     root = path.parent.parent
     project = ProjectSettings(
         path=path,
-        pending=overrides,
+        pending={key: value for key, value in overrides.items() if key not in locked},
         plugins=(*(_unapproved(plugin, root=root) for plugin in plugins), *_hooks(hooks, root=root)),
         unknown=tuple(sorted(raw.keys() - SETTING_KEYS.keys())),
+        locked=locked,
     )
     return with_current_approvals(project, store=store)

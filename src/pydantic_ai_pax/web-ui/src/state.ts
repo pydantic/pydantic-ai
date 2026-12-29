@@ -193,9 +193,16 @@ function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
     case 'tool_done':
       return change((item) => ({ ...item, text: message.text, state: message.state }))
     case 'args_delta':
-      return change((item) => ({ ...item, args: item.args + message.text }))
+      return change((item) => ({
+        ...item,
+        args: item.args + message.text,
+        shown_args:
+          message.shown_text === undefined && item.shown_args === undefined
+            ? undefined
+            : (item.shown_args ?? item.args) + (message.shown_text ?? message.text),
+      }))
     case 'tool_args':
-      return change((item) => ({ ...item, args: message.args }))
+      return change((item) => ({ ...item, args: message.args, shown_args: message.shown_args }))
     case 'sub_call':
       return change((item) => ({ ...item, calls: [...item.calls, message.call] }))
     case 'sub_call_output':

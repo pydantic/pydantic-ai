@@ -205,9 +205,14 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Only `Coder`'s `ClearToolResults` serves its 70% threshold. It waits until clearing
-  frees at least a quarter of the history or the history passes 90% of the window. To give your
-  `TieredCompaction` or `SummarizingCompaction` the first turn at a threshold both can serve, list it
-  before `Coder`. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  frees at least a quarter of the history or the history passes 90% of the window.
+  - By default, with `Coder` alone, its `ClearToolResults` also serves your threshold, `/compact` and
+    model-requested compaction.
+  - With your own `TieredCompaction` or `SummarizingCompaction` bound, that strategy takes those over.
+    `Coder` still clears at its own threshold and on a context overflow.
+  - Order decides what happens when your strategy declines: listed after `Coder`, `Coder` doesn't clear
+    in its place; listed before, `Coder` clears there.
+- `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
   marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
@@ -416,10 +421,11 @@ watcher = ShellJobWatcher(
 | `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (carries in-process `job`). |
 | `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one. |
 | `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `is_alive()`). |
-| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
+| `StoppableShellJob` | A `BackgroundShellJob` with `kill()`, as every job `Shell` starts is. |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`; `running(conversation_id)` lists watched jobs and `stop(job_id)` kills a `StoppableShellJob`. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
-| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them once the model answers the request that carries them or the run ends without failing, settles jobs on `CommandCollectedEvent`. |
 
 ## AnnounceWorkingDirectory
 
@@ -828,21 +834,24 @@ it (`position='after'`, not repeated by nested traversal); `AgentContextInventor
 display labels.
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
-whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
-conversation, and again on a run's first traversal after the file a note inlined changed
-(`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
-prefix stays stable. Notes are workspace-sourced capability parts from `pydantic_ai_harness.repo_context`:
-`ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`) for a pointer, and for contents a
-kind that follows the file's own authority (`Workspace.authority_of`), as the walk-up's does:
-`ContextFileInstructionPart` (a mid-conversation system message holding the walk-up's `<context-file path="...">`
-block) for a file at `'operator'`, else `ContextFilePart` (`<pyai:data kind="repo_context.context_file" path="...">`),
-which a file whose text looks like a framework frame also falls back to; find them by type, and their `directory`
-field. With it on, the
+whatever `FileSystem` reads, lists, writes or edits in, shallowest first, in message history so the cached prefix
+stays stable. With `nested_inject='contents'` (the default) each file is keyed state from `get_state()`: a
+`ContextFileState` (from `pydantic_ai_harness.repo_context`) keyed `repo_context/<directory>`, such as
+`repo_context/src`, with the file as written and its `WorkspaceSource`, so its voice follows the file's own
+authority (`Workspace.authority_of`): a `<pyai:context>` element in the application's voice at `'operator'`, else
+`<pyai:data kind="repo_context.context_file_state">` data naming its author (a file whose text looks like a framework
+frame is data too, and a file in a nested clone is stated at `'none'`). A run's first traversal of a stated file's
+directory reads it again, so a change is sent as a change and a deleted file is withdrawn; each run's start withdraws
+one whose directory is now excluded or walk-up loaded and lowers one whose file lost authority; Pydantic AI states
+every file again after a compaction. Read the latest with `ContextFileState.current(messages, key)`. A directory whose path no key can
+hold (`docs/Design Notes`) is keyed `repo_context:sha256:<digest>`, with a description naming it, at `'operator'`.
+`'pointer'`, and such a directory below `'operator'`, enqueue a `ContextFilePathPart`
+(`<pyai:data kind="repo_context.context_file_path">`) event instead, once while it is in the conversation. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.
-`nested_max_chars` (32,000 by default) caps the `'contents'` inlined per conversation, counting the
-inlined notes still in history, so a compaction frees room: a file that would go past it becomes a pointer;
-`None` removes the cap. It doesn't apply with
+`nested_max_chars` (32,000 by default) caps the characters of the nested files a conversation states, whatever their
+authority; a compaction frees no room, as they're stated again after it. A file that would go past it becomes a
+pointer, and a stated file that grew past it is withdrawn for one; `None` removes the cap. It doesn't apply with
 `nested_inject='pointer'`.
 `nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')` by default) lists
 `fnmatch` patterns for directory names below the working directory whose instruction files nested traversal never
@@ -861,9 +870,11 @@ Two on one agent, such as one of your own beside `Coder`'s, share the default `i
 Tells the model when a file a `FileSystem` tool read or wrote has since changed or been deleted in the
 workspace, by someone else (a user, another agent, a build step). It records each file's content hash from
 `FileReadEvent` / `FileWrittenEvent` and, before each model request, reads the recorded files through
-`ctx.workspace`; a mismatch is named in a request-scoped `StaleFilesPart` (`.report_stale_files`, with the
-workspace's authority), on every request until the model reads the file again (a deleted file once). The model's
-own writes and edits refresh the record. Records are per conversation and workspace, in memory on the instance, so
+`ctx.workspace`; the mismatches are stated as a `StaleFilesState` (a `StatePart` under the key `stale_files`, with
+the workspace's authority, its kind's `description` telling the model what the files are), listed under
+`Changed:` and `Deleted:`, sent when the set of stale files changes and withdrawn once none is, and stated again
+after a compaction. A file stays stale until the model reads or writes it again. The model's own writes and edits
+refresh the record. Records are per conversation and workspace, in memory on the instance, so
 a continued run hears about changes made between runs.
 
 ```python

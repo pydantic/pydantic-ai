@@ -233,7 +233,8 @@ message is dropped: an oversized message has its tool output cut instead. The sp
 and header settings from the request being compacted (such as `openai_store`,
 `openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
 `extra_headers`, plus explicit tools-off `tool_choice` normalized to `'none'`; output, timeout,
-retry, reasoning, enabled tool, and conversation-state settings are not inherited); a non-text model
+retry, reasoning, enabled tool, and conversation-state settings are not inherited, and the
+model's own provider-side continuation and provider-native tools are turned off); a non-text model
 (for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than
@@ -310,7 +311,9 @@ step. Failures, `not_smaller` and the `request_limit` decline work as on `Summar
 `ClampOversizedMessages(*, max_part_tokens=None, max_part_chars=None, keep_head_chars=2_000, keep_tail_chars=2_000, clamp_tool_call_args=True, tokenizer=None)`:
 head/tail-truncates one oversized `TextPart` or `ToolCallPart` args in a `ModelResponse`. Needs
 one of the two `max_part_*`. Keep head + tail well below the threshold. Never touches tool
-returns or user prompts.
+returns or user prompts. It edits in `process_history`, so what it returns is sent and kept, and it runs
+before every `before_model_request`: a request-only injector such as `SystemReminders` is never clamped
+into the history, whatever order the two are in.
 
 ### `FallbackCompaction`
 
@@ -502,10 +505,11 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
   user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
   these. `is_pinned` also recognizes any capability part whose kind declares `compaction_survival`
-  (such as `Memory`'s `MemorySnapshotPart`): the harness strategies keep the latest part of each key,
-  chosen by core's rule, and core adds it back after any other compaction, provider-native included. A
-  `MemorySnapshotPart` stored by an earlier release, without that policy, is still kept by the harness
-  strategies (the latest one of its scope); core doesn't add it back.
+  (such as the deprecated `MemorySnapshotPart` earlier releases of `Memory` recorded): the harness strategies
+  keep the latest part of each key, chosen by core's rule, and core adds it back after any other compaction,
+  provider-native included. A `MemorySnapshotPart` stored without that policy is still kept by the harness
+  strategies (the latest one of its scope); core doesn't add it back. `Memory` now states a `MemoryState`, which
+  core states again after any compaction, like all keyed state.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.

@@ -1637,6 +1637,39 @@ class TestIPythonCodeModeKernelLifecycle:
         _assert_process_gone(first[0])
         _assert_process_gone(second[0])
 
+    async def test_a_run_owned_kernel_runs_in_the_local_workspace_with_its_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Model code sees what `Shell`'s commands see: the workspace's directory and environment, not the process's."""
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / 'README.md').write_text('workspace readme')
+        code = (
+            'import os\n'
+            '(os.getcwd(), open("README.md").read(), os.environ.get("IPYTHON_PARENT_ONLY"), '
+            'os.environ.get("IPYTHON_WORKSPACE_ONLY"), os.environ.get("PATH"))'
+        )
+        # `IPYTHONDIR` is passed on so the kernel keeps the `ipython_profile` fixture's profile, not `~/.ipython`.
+        workspace_env = {'IPYTHON_WORKSPACE_ONLY': 'from-workspace', 'IPYTHONDIR': os.environ['IPYTHONDIR']}
+        agent = Agent(
+            _scripted(code, {'code': code, 'restart': True}),
+            capabilities=[LocalWorkspace(repo, env=workspace_env), IPythonCodeMode()],
+        )
+        expected = [str(repo.resolve()), 'workspace readme', None, 'from-workspace', os.environ.get('PATH')]
+        # The restarted kernel starts the same way.
+        assert _returns((await agent.run('Run the code')).all_messages()) == [expected, expected]
+
+    async def test_a_kernel_passed_in_keeps_its_own_directory_and_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        code = 'import os\n(os.getcwd(), os.environ.get("IPYTHON_PARENT_ONLY"))'
+        async with IPythonKernel() as kernel:
+            agent = Agent(_scripted(code), capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(kernel=kernel)])
+            result = await agent.run('Run the code')
+        assert _returns(result.all_messages()) == [[os.getcwd(), 'secret-value']]
+
     @pytest.mark.skipif(os.name == 'nt', reason='Windows uses TCP')
     @pytest.mark.parametrize('fail_start', [True, False])
     async def test_private_ipc_directory(self, monkeypatch: pytest.MonkeyPatch, fail_start: bool) -> None:
@@ -1779,6 +1812,43 @@ class TestIPythonCodeModeKernelLifecycle:
         monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', slow_shutdown_kernel)
         await kernel.shutdown()
         _assert_process_gone(pid)
+
+    async def test_shutdown_waits_for_a_killed_process_jupyter_client_gave_up_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """jupyter-client waits 5 seconds for the process it killed, then returns whether or not it has exited."""
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._KILLED_EXIT_POLL_SECONDS', 0)
+        managers: list[AsyncKernelManager] = []
+
+        async def give_up(manager: AsyncKernelManager, now: bool = False) -> None:
+            # Kept, as collecting the manager would reap the process.
+            managers.append(manager)
+            assert manager.provisioner is not None
+            await manager.provisioner.kill()
+
+        kernel = IPythonKernel()
+        [pid] = await _run(IPythonCodeMode(kernel=kernel), 'import os\nos.getpid()')
+        monkeypatch.setattr(AsyncKernelManager, 'shutdown_kernel', give_up)
+        await kernel.shutdown()
+        _assert_process_gone(pid)
+        assert len(managers) == 1
+
+    async def test_shutdown_returns_when_the_killed_process_never_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A process blocked in the operating system can outlive `SIGKILL`; `shutdown()` is shielded, so it must give up."""
+        monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._KILLED_EXIT_WAIT_SECONDS', 0)
+        polls = 0
+
+        async def never_exits(manager: AsyncKernelManager) -> bool:
+            nonlocal polls
+            polls += 1
+            assert polls == 1, '`shutdown()` kept waiting past its bound'
+            return True
+
+        kernel = IPythonKernel()
+        await kernel.start()
+        monkeypatch.setattr(AsyncKernelManager, 'is_alive', never_exits)
+        await kernel.shutdown()
+        assert polls == 1
 
     async def test_shutdown_returns_while_another_run_waits_on_a_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.ipython_code_mode._kernel._SHUTDOWN_WAIT_SECONDS', 0.2)

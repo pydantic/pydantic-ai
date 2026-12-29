@@ -45,12 +45,12 @@ lint: ## Lint the code
 PYRIGHT_THREADS ?=
 
 # Runs that check the root project one after the other, each over a consecutive slice of pyright's file
-# list, so that no single process holds the whole project's types. Unset is one run. CI's merge groups
-# and `main` pushes use 2; see `check_in_parts` in scripts/typecheck_changed.py and docs/contributing.md.
+# list, so that no single process holds the whole project's types. Unset is one run. CI uses 2 when
+# pyright checks a merge group or a push; see `check_in_parts` in scripts/typecheck_changed.py and docs/contributing.md.
 PYRIGHT_PARTS ?=
 
-# The command that runs pyright. CI's `pull_request` runs set it to pyright-rs, a port of pyright's
-# command-line check; see the `Type-check with pyright-rs` step in .github/workflows/ci.yml.
+# The command that runs pyright. CI's `pull_request` and `merge_group` runs set it to pyright-rs, a
+# port of pyright's command-line check; see the `Type-check with pyright-rs` step in .github/workflows/ci.yml.
 PYRIGHT ?= uv run pyright
 
 .PHONY: typecheck-pyright
