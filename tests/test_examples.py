@@ -103,7 +103,7 @@ from .realtime_connections import InferredConnection
 with try_import() as imports_successful:
     # We check whether pydantic_ai_examples is importable as a proxy for whether all extras are installed, as some docs examples require them
     import pydantic_ai_examples  # pyright: ignore[reportUnusedImport] # noqa: F401
-    from mcp.types import ElicitRequestURLParams
+    from mcp.types import ElicitRequestFormParams, ElicitRequestURLParams
 
     from pydantic_evals.online import OnlineEvalConfig
     from pydantic_evals.reporting import EvaluationReport
@@ -792,6 +792,14 @@ def test_lint_examples_shares_worker_result(
     lint.assert_called_once_with([example], mocker.ANY)
 
 
+def _mcp_client_example_elicitation_handler(tmp_path: Path, env: TestEnv) -> Callable[..., Any]:
+    """The `handle_elicitation` of the client example in `docs/mcp/client.md`."""
+    env.set('OPENAI_API_KEY', 'testing')
+    file = tmp_path / 'client_example.py'
+    file.write_text(resolve_model_aliases(code_examples['client_example.py'].source), encoding='utf-8')
+    return runpy.run_path(str(file))['handle_elicitation']
+
+
 @pytest.mark.parametrize(('answer', 'action'), [('y', 'accept'), ('n', 'decline'), ('', 'decline')])
 async def test_mcp_client_example_url_elicitation(
     answer: str,
@@ -805,10 +813,7 @@ async def test_mcp_client_example_url_elicitation(
 
     The example calls `input()`, so `test_docs_examples` doesn't run it: this calls its handler with `input()` replaced.
     """
-    env.set('OPENAI_API_KEY', 'testing')
-    file = tmp_path / 'client_example.py'
-    file.write_text(resolve_model_aliases(code_examples['client_example.py'].source), encoding='utf-8')
-    handle_elicitation = runpy.run_path(str(file))['handle_elicitation']
+    handle_elicitation = _mcp_client_example_elicitation_handler(tmp_path, env)
 
     url = 'https://example.com/authorize?state=42'
     shown_before_asking: list[str] = []
@@ -824,6 +829,22 @@ async def test_mcp_client_example_url_elicitation(
     assert result.action == action
     assert result.content is None
     assert shown_before_asking == [f'\nAuthorize the booking\n{url}\n']
+
+
+async def test_mcp_client_example_form_without_fields(tmp_path: Path, env: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    """A form request with an empty schema gets the typed text back."""
+    handle_elicitation = _mcp_client_example_elicitation_handler(tmp_path, env)
+
+    def answer_prompt(prompt: str) -> str:
+        return 'window seat'
+
+    monkeypatch.setattr('builtins.input', answer_prompt)
+    params = ElicitRequestFormParams(message='Anything else?', requested_schema={})
+
+    result = await handle_elicitation(params.message, None, params, None)
+
+    assert result.action == 'accept'
+    assert result.content == {'response': 'window seat'}
 
 
 @pytest.mark.parametrize('example', list(find_filter_examples()))
