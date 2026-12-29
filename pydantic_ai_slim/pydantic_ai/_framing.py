@@ -1310,13 +1310,11 @@ def _comparable(text: str) -> str:
     full-width `&`.
 
     Every history item is checked on every request, so ASCII text is only decoded, text that can't hold a `<` once
-    folded is returned as it is, and every pass that runs is a C-level one. A pass over a long text for a class of
-    characters costs far more than finding the text's distinct characters, so those are checked first, and text
-    without a character a pass would change, as most accented and non-Latin text is, skips that pass.
-
-    NFKC reorders each run of combining marks, which takes time quadratic in the run's length, so a run longer than
-    `_MAX_COMBINING_RUN` is cut to that length first: no tag needs more marks than that on a letter, and the cut
-    leaves the folding linear in the length of the text.
+    folded is returned as it is, and every pass that runs is a C-level one. NFKC reorders each run of combining marks,
+    which takes time quadratic in the run's length, so a run longer than `_MAX_COMBINING_RUN` is cut to that length
+    first: no tag needs more marks than that on a letter, and the cut leaves the folding linear in the length of the
+    text. Text NFKC would leave as it is, as most accented and non-Latin text is, skips both the cut and NFKC, and text
+    without a mark skips the cut, as matching a long class of marks at every character costs far more than either check.
     """
     if text.isascii():
         return _decode_entities(text)
@@ -1327,9 +1325,7 @@ def _comparable(text: str) -> str:
         if not _combining_marks().isdisjoint(set(text)):
             text = _long_combining_runs().sub(lambda run: run[0][:_MAX_COMBINING_RUN], text)
         text = unicodedata.normalize('NFKC', text)
-    characters = ''.join(set(text))
-    if _fold_characters(characters) != characters:
-        text = _fold_characters(text)
+    text = _FORMAT_CHARACTERS.sub('', text).translate(_CONFUSABLES)
     return _decode_entities(text)
 
 
@@ -1338,14 +1334,6 @@ def _decode_entities(text: str) -> str:
     if '&' not in text:
         return text
     return _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
-
-
-def _fold_characters(text: str) -> str:
-    """`text` without its invisible format characters, and with each look-alike of a Latin letter as that letter.
-
-    Each character is folded alone, whatever is around it.
-    """
-    return _FORMAT_CHARACTERS.sub('', text).translate(_CONFUSABLES)
 
 
 def _tag_lookalike_pattern(tags: Iterable[str]) -> re.Pattern[str]:
