@@ -569,7 +569,11 @@ def _stream_direct_text() -> str:
 
 @pytest.mark.parametrize('call', [_stream_agent_text, _stream_direct_text])
 def test_sync_stream_on_undrivable_event_loop(call: Callable[[], str]):
-    """Sync streaming methods report a loop they can't drive the same way `run_sync()` does."""
+    """Sync streaming methods report a loop they can't drive the same way `run_sync()` does.
+
+    This uses `TestModel` rather than VCR because the loop is rejected before the stream is
+    scheduled, so no model request is made.
+    """
     with undrivable_event_loop():
         with pytest.raises(UserError) as exc_info:
             call()
@@ -581,7 +585,11 @@ def test_sync_stream_on_undrivable_event_loop(call: Callable[[], str]):
 
 @pytest.mark.parametrize('call', [_stream_agent_text, _stream_direct_text])
 def test_sync_methods_replace_closed_undrivable_event_loop(call: Callable[[], str]):
-    """A closed loop is replaced even when it couldn't be driven, for methods that replace closed loops."""
+    """A closed loop is replaced even when it couldn't be driven, for methods that replace closed loops.
+
+    This uses `TestModel` rather than VCR because the loop is replaced while scheduling the stream,
+    before any model request, which a provider cassette cannot exercise.
+    """
     with undrivable_event_loop(ClosedUndrivableEventLoop):
         try:
             assert call() == snapshot('success (no tool calls)')

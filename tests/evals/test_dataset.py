@@ -154,7 +154,11 @@ def test_evaluate_sync_creates_missing_event_loop(missing_event_loop: asyncio.Ab
 
 
 def test_evaluate_sync_on_undrivable_event_loop():
-    """`evaluate_sync` must report a loop it can't drive instead of a bare `NotImplementedError`."""
+    """`evaluate_sync` must report a loop it can't drive instead of a bare `NotImplementedError`.
+
+    This uses a local task rather than VCR because the loop is rejected before the evaluation is
+    scheduled, so no model request is made.
+    """
     dataset = Dataset(name='test', cases=[Case(name='case', inputs='input')])
 
     with undrivable_event_loop():
@@ -167,7 +171,11 @@ def test_evaluate_sync_on_undrivable_event_loop():
 
 
 def test_evaluate_sync_replaces_closed_undrivable_event_loop():
-    """A closed loop is replaced even when it couldn't be driven."""
+    """A closed loop is replaced even when it couldn't be driven.
+
+    This uses a local task rather than VCR because the loop is replaced while scheduling the
+    evaluation, before any model request could be made.
+    """
     dataset = Dataset(name='test', cases=[Case(name='case', inputs='input')])
 
     with undrivable_event_loop(ClosedUndrivableEventLoop):
