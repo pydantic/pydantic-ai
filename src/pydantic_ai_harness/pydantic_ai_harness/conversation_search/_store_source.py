@@ -258,13 +258,19 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         result = await backend.query(q_terms, scope=scope, conversation_id=conversation_id, run_id=run_id)
         if result.total_live is None or result.indexed_live < result.total_live:
             total_desc = 'all' if result.total_live is None else str(result.total_live)
-            warning_msg = (
-                f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
-                'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries '
-                '(ensure every writer to this database sets `search_index=True`).'
+            _logger.warning(
+                'Search index covers %d of %s in-scope messages; falling back to the scan path until '
+                '`await store.reindex_search()` backfills unindexed entries '
+                '(ensure every writer to this database sets `search_index=True`).',
+                result.indexed_live,
+                total_desc,
             )
-            _logger.warning('%s', warning_msg)
-            warnings.warn(warning_msg, UserWarning, stacklevel=2)
+            warnings.warn(
+                'Search index is incomplete or stale; falling back to the scan path until '
+                '`await store.reindex_search()` runs (ensure every writer to this database sets `search_index=True`).',
+                UserWarning,
+                stacklevel=2,
+            )
             loaded, stopped_early = await self._load(scope, conversation_id, run_id)
             return await anyio.to_thread.run_sync(self._rank, query, loaded, stopped_early, limit, context_lines)
         if limit == 0 or not result.candidates:

@@ -1,17 +1,21 @@
 """An in-memory SQLite stand-in for an asyncpg pool, for the Postgres store unit tests.
 
 There is no in-process Postgres, so the unit suites run `PostgresMediaStore`,
-`PostgresStepStore` and `PostgresSpendStore` against SQLite after rewriting the few
-Postgres-only spellings the stores use: `$n` parameters, identity columns,
-`= ANY($n::bigint[])` or `::text[]`, a column cast `::timestamptz`, `now()`, `clock_timestamp()`
-and `+ $n::interval`, and the
-locking and isolation clauses a single-writer database has no use for. Both clocks read `SqlitePool.now`,
-which a test moves by hand, as ISO 8601 text in UTC, which orders the way the instants do.
-SQLite shares the semantics the stores rely on (`ON CONFLICT ... DO NOTHING`,
-`RETURNING`, partial unique indexes, `EXCLUDED`), so reads, writes, idempotency
-and retention run for real. What only a Postgres server shows (identifier
-folding, NUL bytes in `TEXT`, racing `CREATE TABLE IF NOT EXISTS` across
-sessions) stays in `src/pydantic_ai_harness/integration_tests/postgres`.
+`PostgresStepStore`, `PostgresSpendStore`, and `PostgresConversationStore` against SQLite
+after rewriting the Postgres-only spellings the stores use: `$n` parameters, identity
+columns, `= ANY($n::bigint[])` or `::text[]`, a column cast `::timestamptz`,
+`::double precision`, `USING GIN`, `array_to_tsvector($n::text[])`, `now()`,
+`clock_timestamp()` and `+ $n::interval`, and the locking and isolation clauses
+(`FOR UPDATE`, `FOR KEY SHARE SKIP LOCKED`, `READ COMMITTED`, `REPEATABLE READ READ ONLY`)
+a single-writer database has no use for. Both clocks read `SqlitePool.now`, which a test
+moves by hand, as ISO 8601 text in UTC, which orders the way the instants do. SQLite shares
+the relational semantics the stores rely on (`ON CONFLICT ... DO NOTHING`, `RETURNING`,
+partial unique indexes, `EXCLUDED`), so reads, writes, idempotency, and retention run for
+real. Full-text matching (`tsv @@ $n::tsquery`) is emulated as an OR-of-quoted-lexemes word
+check (`pg_tsvector_match`); real PostgreSQL `tsvector`/`tsquery` semantics, along with
+identifier folding, NUL bytes in `TEXT`, and racing `CREATE TABLE IF NOT EXISTS` across
+sessions, are verified against live PostgreSQL in
+`src/pydantic_ai_harness/integration_tests/postgres`.
 """
 
 from __future__ import annotations

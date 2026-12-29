@@ -8,7 +8,9 @@ caller-owned one; what only a real server shows is covered by
 
 from __future__ import annotations
 
+import gc
 import sqlite3
+import weakref
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, closing
 from dataclasses import dataclass
@@ -1091,4 +1093,21 @@ async def test_postgres_caller_connection_search_index(monkeypatch: pytest.Monke
         assert (
             await source.search('caller_conn_ferret', conversation_id=None, run_id=None, limit=5, context_lines=0) == []
         )
+    pool.close()
+
+
+def test_indexed_stores_are_garbage_collected(tmp_path: Path) -> None:
+    """Registering a search-index backend must not retain a strong reference cycle to the store."""
+    sqlite_store = SqliteConversationStore(database=tmp_path / 'gc.db', search_index=True)
+    sqlite_ref = weakref.ref(sqlite_store)
+    del sqlite_store
+
+    pool = SqlitePool()
+    pg_store = PostgresConversationStore(pool, table='gc', search_index=True)
+    pg_ref = weakref.ref(pg_store)
+    del pg_store
+
+    gc.collect()
+    assert sqlite_ref() is None
+    assert pg_ref() is None
     pool.close()

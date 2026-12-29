@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
@@ -143,8 +144,8 @@ class PostgresConversationStore(ConversationStore):
             register_search_backend(
                 self,
                 _PostgresSearchBackend(
-                    ensure_schema=self._ensure_schema,
-                    read_snapshot=self._read_snapshot,
+                    ensure_schema=weakref.WeakMethod(self._ensure_schema),
+                    read_snapshot=weakref.WeakMethod(self._read_snapshot),
                     pool=self._pool,
                     records=self._records,
                     entries=self._entries,
@@ -785,21 +786,31 @@ class _PostgresSearchBackend:
     def __init__(
         self,
         *,
-        ensure_schema: Callable[[], Awaitable[None]],
-        read_snapshot: Callable[[], AbstractAsyncContextManager[PostgresConnection]],
+        ensure_schema: weakref.WeakMethod[Callable[[], Awaitable[None]]],
+        read_snapshot: weakref.WeakMethod[Callable[[], AbstractAsyncContextManager[PostgresConnection]]],
         pool: PostgresPool,
         records: str,
         entries: str,
         search_entries: str,
         search_state: str,
     ) -> None:
-        self._ensure_schema = ensure_schema
-        self._read_snapshot = read_snapshot
+        self._ensure_schema_ref = ensure_schema
+        self._read_snapshot_ref = read_snapshot
         self._pool = pool
         self._records = records
         self._entries = entries
         self._search_entries = search_entries
         self._search_state = search_state
+
+    async def _ensure_schema(self) -> None:
+        fn = self._ensure_schema_ref()
+        assert fn is not None
+        await fn()
+
+    def _read_snapshot(self) -> AbstractAsyncContextManager[PostgresConnection]:
+        fn = self._read_snapshot_ref()
+        assert fn is not None
+        return fn()
 
     def _record_filters(self, scope: str | None, conversation_id: str | None) -> tuple[str, list[object]]:
         conditions = ['head_id IS NOT NULL']

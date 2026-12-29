@@ -6,6 +6,7 @@ import json
 import logging
 import sqlite3
 import threading
+import weakref
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -249,7 +250,10 @@ class SqliteConversationStore(ConversationStore):
         self._lock = threading.Lock()
         if search_index:
             register_search_backend(
-                self, _SqliteSearchBackend(connected=self._connected, store_owned=self._connection is None)
+                self,
+                _SqliteSearchBackend(
+                    connected=weakref.WeakMethod(self._connected), store_owned=self._connection is None
+                ),
             )
         if media_store == 'auto':
             media_store = (
@@ -610,11 +614,16 @@ class _SqliteSearchBackend:
     def __init__(
         self,
         *,
-        connected: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        connected: weakref.WeakMethod[Callable[[], AbstractContextManager[sqlite3.Connection]]],
         store_owned: bool,
     ) -> None:
-        self._connected = connected
+        self._connected_ref = connected
         self._store_owned = store_owned
+
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        connected = self._connected_ref()
+        assert connected is not None
+        return connected()
 
     async def query(
         self,
@@ -634,7 +643,7 @@ class _SqliteSearchBackend:
         run_id: str | None,
     ) -> IndexedSearchResult:
         multi_terms = list(query_terms) if len(query_terms) > 1 else []
-        with self._connected() as conn, _atomically(conn, store_owned=self._store_owned):
+        with self._connect() as conn, _atomically(conn, store_owned=self._store_owned):
             _sqlite_materialize_live(conn, scope, conversation_id)
             try:
                 indexed_live, total_live, searchable_live, sum_doc_len = _sqlite_index_stats(conn, run_id)
@@ -703,7 +712,7 @@ class _SqliteSearchBackend:
         args: list[object] = [json.dumps(list(entry_ids))]
         if scope is not None:
             args.append(scope)
-        with self._connected() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 'WITH RECURSIVE down (target_id, id) AS ('
                 'SELECT value, value FROM json_each(?) '
