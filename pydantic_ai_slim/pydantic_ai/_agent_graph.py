@@ -2212,7 +2212,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         run_context = build_run_context(ctx)
 
         next_message = await _rerun_dynamic_prompts(
-            messages, next_message, self.system_prompt_dynamic_functions, run_context
+            messages, next_message, self.system_prompt_dynamic_functions, run_context, ctx.state.appended_messages
         )
         return ModelRequestNode[DepsT, NodeRunEndT](request=next_message, is_resuming_without_prompt=True)
 
@@ -2446,6 +2446,7 @@ async def _rerun_dynamic_prompts(
     request: _messages.ModelRequest,
     runners: dict[str, _system_prompt.SystemPromptRunner[DepsT]],
     run_context: RunContext[DepsT],
+    appended_messages: AppendedMessages,
 ) -> _messages.ModelRequest:
     """Re-run the dynamic system prompts of a history and the request about to follow it, and return that request.
 
@@ -2453,6 +2454,10 @@ async def _rerun_dynamic_prompts(
     """
     reevaluated: list[_messages.ModelMessage] = [*messages, request]
     statements = await _system_prompt.reevaluate_dynamic_system_prompts(reevaluated, runners, run_context)
+    # The run may have recorded its history already, as when it recorded an unload, so it records the new requests too.
+    for message, replacement in zip(messages, reevaluated):
+        if replacement is not message:
+            appended_messages.replace(message, replacement)
     messages[:] = reevaluated[:-1]
     request = cast(_messages.ModelRequest, reevaluated[-1])
     if statements:
@@ -7857,7 +7862,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         # next request carries the capability's instructions.
         _refresh_discovered_tool_names(ctx)
 
-        run_context = build_run_context(ctx)
+        step_context = build_run_context(ctx)
         evidence_window = _messages._post_compaction_window_for_response(  # pyright: ignore[reportPrivateUsage]
             ctx.state.message_history,
             self.model_response,
@@ -7872,7 +7877,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             - ctx.deps.loaded_capability_ids,
         )
         run_context = replace(
-            run_context,
+            step_context,
             retry=ctx.state.output_retries_used,
             max_retries=ctx.deps.tool_manager.default_max_retries,
             _anchored_evidence=anchored_evidence,
@@ -7955,8 +7960,13 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 next_request = _messages.ModelRequest(parts=[*output_parts, *user_parts])
                 if self._prompts_to_rerun:
                     # Inside the `try`: should a prompt function raise, the results of the calls that ran are kept.
+                    # The context from before the tools, so the `validation_context` factory isn't called again.
                     next_request = await _rerun_dynamic_prompts(
-                        ctx.state.message_history, next_request, self._prompts_to_rerun, build_run_context(ctx)
+                        ctx.state.message_history,
+                        next_request,
+                        self._prompts_to_rerun,
+                        step_context,
+                        ctx.state.appended_messages,
                     )
         except BaseException:
             # Capture the partial tool returns collected so far. State is 'interrupted'

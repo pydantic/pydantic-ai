@@ -214,6 +214,36 @@ async def test_resumed_run_recording_an_unload_has_the_same_messages(path: Liter
         ['CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart']
     )
     assert system_prompts(rerun.all_messages()) == ['QUOTE=25']
+    # Recording the unload copied the history into the run's conversation, which gets the new prompt too.
+    assert system_prompts(rerun.conversation.messages) == ['QUOTE=25']
+
+
+@pytest.mark.moves_cache_prefix(reason='a rewrite-mode dynamic system prompt changes the start of the history')
+async def test_prompt_rerun_reads_deps_the_resumed_tool_changed():
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert system_prompts(messages) == ['QUOTE=25']
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), deps_type=list[int])
+
+    @agent.system_prompt(dynamic=True)
+    def current_quote(ctx: RunContext[list[int]]) -> str:
+        return f'QUOTE={ctx.deps[-1]}'
+
+    @agent.tool
+    def reprice(ctx: RunContext[list[int]]) -> str:
+        ctx.deps.append(25)
+        return 'repriced'
+
+    result = await agent.run(
+        message_history=[
+            ModelRequest(parts=[SystemPromptPart('QUOTE=40', dynamic_ref=current_quote.__qualname__)]),
+            ModelResponse(parts=[ToolCallPart('reprice', {}, tool_call_id='reprice')]),
+        ],
+        deps=[40],
+    )
+
+    assert result.output == 'done'
 
 
 @pytest.mark.moves_cache_prefix(reason='a rewrite-mode dynamic system prompt changes the start of the history')
@@ -306,11 +336,8 @@ async def test_failing_prompt_keeps_results_of_calls_that_ran():
 
 
 @pytest.mark.parametrize('history_has_prompt', [True, False])
-async def test_resume_calls_validation_context_factory_no_earlier(history_has_prompt: bool):
-    """Registering a dynamic system prompt doesn't call the factory again ahead of the resumed tool.
-
-    With no part of that prompt in the history, it doesn't call it again at all.
-    """
+async def test_resume_calls_validation_context_factory_no_more(history_has_prompt: bool):
+    """Registering a dynamic system prompt doesn't call the factory again, whether or not it is re-run."""
 
     async def factory_calls(dynamic_prompt: bool) -> tuple[int, int]:
         calls: list[None] = []
@@ -347,4 +374,4 @@ async def test_resume_calls_validation_context_factory_no_earlier(history_has_pr
         return calls_at_tool[0], len(calls)
 
     at_tool, total = await factory_calls(dynamic_prompt=False)
-    assert await factory_calls(dynamic_prompt=True) == (at_tool, total + history_has_prompt)
+    assert await factory_calls(dynamic_prompt=True) == (at_tool, total)
