@@ -54,10 +54,10 @@ CapabilityStateToolAccess: TypeAlias = Literal['refuse', 'copy']
 
 Capability hooks run in the run's own code, which under durable execution is the durable container (a Temporal
 workflow, a DBOS workflow, a Prefect flow), and read and change the run's value. Every engine rebuilds that value on
-recovery by running the container's code again, so state that only hooks touch works the same in either mode. The
-hooks of a tool call that a tool makes itself, through `ctx.tool_manager`, are the exception: see
-[`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. The mode decides what code inside a durable unit, such
-as a tool, gets:
+recovery by running the container's code again, so state that only hooks touch works the same in either mode. Hooks
+that run inside a durable unit instead, around a concurrent tool call or a tool call that a tool makes itself through
+`ctx.tool_manager`, are the exception: see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. The mode
+decides what code inside a durable unit, such as a tool, gets:
 
 - `'refuse'`: reading the state inside a durable unit raises a [`UserError`][pydantic_ai.exceptions.UserError],
   because a change made there would be lost when the engine replays the unit's recorded result. Outside durable
@@ -69,6 +69,9 @@ as a tool, gets:
   a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
   execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
   replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
+  Under DBOS, a change a tool makes to `tool_access='copy'` state isn't restored after a recovery yet if the tool is
+  itself a `@DBOS.step`, or if it ran in parallel with another tool call in a run that has a workspace: see
+  [#20818](https://github.com/pydantic/pydantic-ai/issues/20818).
   Code the call starts that outlives it, such as a task the tool doesn't await, raises a
   [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
   The value must be serializable by Pydantic. Two capabilities of the same class that both hold such state need
@@ -114,13 +117,17 @@ class CapabilityState(Generic[StateT]):
     `for_run` starts, such as a background worker, counts as `for_run` for as long as it runs, because it copies the
     context it was started in: start one that uses state from a hook instead.
 
-    State that only capability hooks read and change works under every durable execution engine as it is, because
-    the hooks run in the durable container, which the engine replays. For state a tool reads or changes, pass
-    `tool_access='copy'`: each tool call then works on its own copy, which under durable execution crosses into the
-    durable unit and comes back in its recorded result. With the default, `tool_access='refuse'`, reading the state
-    inside a durable unit raises instead. Either way, a durable unit that isn't a tool call or a capability durable
-    operation, such as a model request's, where an `event_stream_handler` runs, can't read the state: its result
-    doesn't carry changes back.
+    State that only capability hooks read and change works under durable execution as it is when the hooks run in the
+    durable container, which the engine replays. Hooks around a concurrent tool call can instead run in a durable unit
+    in the run's own process, such as a DBOS unit workflow: a change one makes there isn't carried back when the engine
+    replays the unit's recorded result. For state a tool reads or changes, pass `tool_access='copy'`: each tool call
+    then works on its own copy, which under durable execution crosses into the durable unit and comes back in its
+    recorded result. Under DBOS, a change a tool makes to `tool_access='copy'` state isn't restored after a recovery yet
+    if the tool is itself a `@DBOS.step`, or if it ran in parallel with another tool call in a run that has a workspace:
+    see [#20818](https://github.com/pydantic/pydantic-ai/issues/20818). With the default, `tool_access='refuse'`,
+    reading the state inside a durable unit raises instead. Either way, a durable unit that isn't a tool call or a
+    capability durable operation, such as a model request's, where an `event_stream_handler` runs, can't read the state:
+    its result doesn't carry changes back.
 
     A tool call that a tool makes itself, through `ctx.tool_manager`, runs inside the outer call: its hooks read and
     change `tool_access='copy'` state on the outer call's copy. When the outer call runs in a durable unit in the run's
