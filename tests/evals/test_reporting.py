@@ -1946,6 +1946,18 @@ def _render_assertions_only(baseline_case: ReportCase, new_case: ReportCase) -> 
     return trim_trailing_whitespace(output)
 
 
+def _render_diff_table(baseline: EvaluationReport, report: EvaluationReport, *, ascii_only: bool) -> str:
+    return render_table(
+        report.console_table(
+            baseline,
+            include_input=False,
+            include_total_duration=True,
+            score_configs={},
+            ascii_only=ascii_only,
+        )
+    )
+
+
 async def test_assertions_diff_pairs_reordered_assertions_by_name(sample_report_case: ReportCase):
     """Reordering evaluators between runs must not hide a flipped assertion behind identical marks."""
     baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
@@ -2108,6 +2120,39 @@ async def test_diff_averages_match_summary_for_scores_labels_metrics_and_duratio
     assert _averages_rows(report.render(width=200, baseline=report)) == snapshot("""\
 │ Averages │ score1: 4.50  │ label1: {'x': 0.5, 'y': 0.5} │ accuracy: 4.50  │ 100.0% ✔   │     4.5s │
 └──────────┴───────────────┴──────────────────────────────┴─────────────────┴────────────┴──────────┘\
+""")
+
+
+async def test_diff_table_shows_non_finite_durations_without_a_difference(sample_report_case: ReportCase):
+    """A non-finite duration prints as `inf` or `nan`, with no unit and no difference, in case and averages rows."""
+    baseline = EvaluationReport(cases=[replace(sample_report_case, task_duration=1.0, total_duration=1.0)], name='base')
+    report = EvaluationReport(
+        cases=[replace(sample_report_case, task_duration=float('inf'), total_duration=float('nan'))], name='new'
+    )
+
+    assert _render_diff_table(baseline, report, ascii_only=False) == snapshot("""\
+                                      Evaluation Diff: base → new
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels                 ┃ Metrics         ┃ Assertions ┃         Durations ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello          │ accuracy: 0.950 │ ✔          │  task: 1.0s → inf │
+│           │              │                        │                 │            │ total: 1.0s → nan │
+├───────────┼──────────────┼────────────────────────┼─────────────────┼────────────┼───────────────────┤
+│ Averages  │ score1: 2.50 │ label1: {'hello': 1.0} │ accuracy: 0.950 │ 100.0% ✔   │  task: 1.0s → inf │
+│           │              │                        │                 │            │ total: 1.0s → nan │
+└───────────┴──────────────┴────────────────────────┴─────────────────┴────────────┴───────────────────┘
+""")
+    assert _render_diff_table(baseline, report, ascii_only=True) == snapshot("""\
+                                      Evaluation Diff: base -> new
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels                 ┃ Metrics         ┃ Assertions ┃          Durations ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello          │ accuracy: 0.950 │ v          │  task: 1.0s -> inf │
+│           │              │                        │                 │            │ total: 1.0s -> nan │
+├───────────┼──────────────┼────────────────────────┼─────────────────┼────────────┼────────────────────┤
+│ Averages  │ score1: 2.50 │ label1: {'hello': 1.0} │ accuracy: 0.950 │ 100.0% v   │  task: 1.0s -> inf │
+│           │              │                        │                 │            │ total: 1.0s -> nan │
+└───────────┴──────────────┴────────────────────────┴─────────────────┴────────────┴────────────────────┘
 """)
 
 
