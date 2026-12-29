@@ -415,6 +415,16 @@ async def test_recording_an_unserializable_value_does_not_consume_its_iterator()
     assert list(numbers) == [1, 2]
 
 
+async def test_recording_an_unserializable_generator_leaves_the_rest_of_it_readable() -> None:
+    items = (item for item in [int, 'a', 'b'])
+
+    recorded = await _recorded_run_metadata(items)
+
+    assert 'SerializationIterator(' in recorded
+    # The failed JSON dump reads up to the item it can't encode; the fallback reads no further.
+    assert list(items) == ['a', 'b']
+
+
 async def test_embedding_settings_are_recorded_without_excluded_fields() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()

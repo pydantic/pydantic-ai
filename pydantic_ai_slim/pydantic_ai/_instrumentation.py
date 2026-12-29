@@ -555,7 +555,8 @@ def serialize_any(value: Any) -> str:
         try:
             dumped = ANY_ADAPTER.dump_python(value, warnings=False)
             text = str(dumped)
-            # A JSON dump would drain a one-shot iterator, which a Python-mode dump only wraps.
+            # A JSON dump would drain a one-shot iterator, which a Python-mode dump only wraps. This text check
+            # can also match a value whose own text contains that word; it then only skips the JSON form (base64).
             if 'SerializationIterator(' not in text:
                 try:
                     return _BASE64_ANY_ADAPTER.dump_python(dumped, mode='json', warnings=False)
