@@ -879,24 +879,33 @@ async def test_root_ref_below_a_definition(allow_model_requests: None, request_c
 
 
 async def test_root_ref_keeps_the_document_definitions(allow_model_requests: None, request_capture: RequestCapture):
-    """A root definition's own `definitions` don't replace the document's, which its `$ref`s point into."""
+    """A root definition's own maps don't replace the document's, which its `$ref`s point into."""
+    properties: dict[str, JsonValue] = {
+        'inner': {'$ref': '#/definitions/Inner'},
+        'shared': {'$ref': '#/$defs/Global'},
+    }
     schema: dict[str, JsonValue] = {
         '$ref': '#/definitions/Node',
         'definitions': {
             'Node': {
                 'type': 'object',
-                'properties': {'inner': {'$ref': '#/definitions/Inner'}},
+                'properties': properties,
                 'definitions': {'Own': {'type': 'string'}},
+                '$defs': {'Local': {'type': 'string'}},
             },
             'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
         },
+        '$defs': {'Global': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
     }
 
     function = await _sent_tool_function(request_capture, schema, strict=False)
 
     parameters = function['parameters']
     assert isinstance(parameters, dict)
-    assert parameters['properties'] == {'inner': {'$ref': '#/definitions/Inner'}}
+    assert parameters['properties'] == properties
     definitions = parameters['definitions']
     assert isinstance(definitions, dict)
     assert set(definitions) == {'Node', 'Inner'}
+    defs = parameters['$defs']
+    assert isinstance(defs, dict)
+    assert set(defs) == {'Global'}
