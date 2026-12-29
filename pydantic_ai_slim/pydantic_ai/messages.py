@@ -3145,7 +3145,7 @@ model's output, not the person it is talking to (https://github.com/pydantic/pyd
 
 
 def _dump_error_details(errors: list[pydantic_core.ErrorDetails]) -> list[dict[str, Any]]:
-    """Serialize validation error details for a model, carrying each distinct `input` once.
+    """Serialize validation error details for a model, without repeating the arguments in each error.
 
     Root-level errors share one `input` — the whole value that failed — so serializing it into each
     multiplies a large payload by the error count, and a partially complete response can blow the
