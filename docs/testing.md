@@ -38,10 +38,14 @@ The simplest and fastest way to exercise most of your application code is using 
 !!! note "Testing agents with native tools"
     [`TestModel`][pydantic_ai.models.test.TestModel] cannot emulate provider-executed [native tools](native-tools.md).
     It accepts them in requests and records them on `last_model_request_parameters`, but never calls them, so its
-    responses contain no native tool calls or results. To check which native tools are passed to the model, inspect
-    `model.last_model_request_parameters.native_tools` after the run. To leave the agent's own native tools out of a
-    test, use `agent.override(model=TestModel(), native_tools=[])`. The override keeps native tools passed to the run
-    itself through `capabilities=`, so leave those out of the run call.
+    responses contain no native tool calls or results. The exception is [`ToolSearch`](capabilities/tool-search.md) with a
+    provider-native strategy such as `'bm25'`, which `TestModel` rejects. To check which native tools are passed to the
+    model, inspect `model.last_model_request_parameters.native_tools` after the run.
+
+    A capability with a local fallback, such as `WebSearch(local=...)`, doesn't offer the fallback to `TestModel`,
+    because `TestModel` reports the native tool as supported. To leave the agent's own native tools out of a test, and
+    offer their local fallbacks instead, use `agent.override(model=TestModel(), native_tools=[])`. The override keeps
+    native tools passed to the run itself through `capabilities=`, so leave those out of the run call.
 
 Let's write unit tests for the following application code:
 

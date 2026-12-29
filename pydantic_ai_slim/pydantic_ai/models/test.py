@@ -185,7 +185,7 @@ class TestModel(InMemoryBatchModel):
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
-        """TestModel accepts all native tools for testing flexibility.
+        """TestModel accepts native tools for testing flexibility.
 
         They're recorded on `last_model_request_parameters` but never called, so responses
         contain no native tool calls or results.
