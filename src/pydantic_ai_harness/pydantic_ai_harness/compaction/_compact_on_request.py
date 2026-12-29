@@ -256,7 +256,6 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if order is None:
             used = requests.accepted + (requests.pending is not None)
         else:
-            # The calls of one response share a compaction, so the last one left goes to the first of them.
             used = requests.accepted + (not _is_first_of_its_tool(ctx, order[1]))
         if self.max_per_run is not None and used >= self.max_per_run:
             return f'Not compacted: the limit of {self.max_per_run} compaction requests for this run has been reached.'
@@ -307,7 +306,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
 def _is_first_of_its_tool(ctx: RunContext[Any], position: int) -> bool:
     """Whether the call at `position` in the latest response is the first it makes to that tool."""
     response = next(message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
-    return all(call.tool_name != response.tool_calls[position].tool_name for call in response.tool_calls[:position])
+    calls = response.tool_calls
+    return all(call.tool_name != calls[position].tool_name for call in calls[:position])
 
 
 def _settle(ctx: RunContext[Any], requests: _Requests) -> None:

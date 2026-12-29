@@ -1393,6 +1393,7 @@ async def pair_workflow() -> str:
     return (await pair_agent.run('go')).output
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize(
     'function_name,occurrence',
     [
@@ -1400,7 +1401,6 @@ async def pair_workflow() -> str:
         pytest.param('dbos_compaction_pair__model.request', 1, id='both units recorded'),
     ],
 )
-@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_dbos_parallel_compact_context_calls_are_decided_once_each(
     dbos: DBOS, function_name: str, occurrence: int
 ) -> None:
