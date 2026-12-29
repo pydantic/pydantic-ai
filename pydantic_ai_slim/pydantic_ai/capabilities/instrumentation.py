@@ -978,7 +978,15 @@ class Instrumentation(AbstractCapability[Any]):
         if tool_call is not None and tool_call.tool_call_id:
             attributes['gen_ai.tool.call.id'] = tool_call.tool_call_id
         if include_content:
-            attributes[names.tool_arguments_attr] = safe_to_json(redact_binary_content(output, self.settings)).decode()
+            arguments = redact_binary_content(output, self.settings)
+            try:
+                encoded_arguments = safe_to_json(arguments)
+            except (TypeError, ValueError):
+                # `bytes` that aren't UTF-8 or a value with no JSON form (`TypeError`), or a circular one
+                # (`ValueError`). The whole value is encoded, as it isn't always a dict of arguments: a
+                # single-argument function gets the bare value.
+                encoded_arguments = safe_to_json(serialize_any(arguments))
+            attributes[names.tool_arguments_attr] = encoded_arguments.decode()
 
         attributes['logfire.json_schema'] = to_json(
             {

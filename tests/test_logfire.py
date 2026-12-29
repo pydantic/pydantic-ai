@@ -17,7 +17,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import Base64Bytes, BaseModel, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -61,7 +61,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput
+from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput, ToolOutput
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolRequests,
@@ -2111,6 +2111,75 @@ def test_unencodable_tool_args_span_attributes(
         if attributes.get('gen_ai.tool.name') == 'decode_data'
     )
     assert tool_attributes['gen_ai.tool.call.arguments'] == recorded
+
+
+_CIRCULAR: list[object] = []
+_CIRCULAR.append(_CIRCULAR)
+
+
+def _decode_base64(data: Base64Bytes) -> str:
+    return 'decoded'
+
+
+def _decode_base64_with_count(data: Base64Bytes, count: int) -> str:
+    return 'decoded'
+
+
+def _decode_object(data: object) -> str:
+    return 'decoded'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    'output_function,args,recorded',
+    [
+        (_decode_base64, '{"data":"aGVsbG8="}', snapshot('"hello"')),
+        (_decode_base64, '{"data":"iVBOR/8="}', snapshot('"iVBOR_8="')),
+        (_decode_base64_with_count, '{"data":"aGVsbG8=","count":1}', snapshot('{"data":"hello","count":1}')),
+        (_decode_base64_with_count, '{"data":"iVBOR/8=","count":1}', snapshot('{"data":"iVBOR_8=","count":1}')),
+        (_decode_object, {'data': '\udc80'}, snapshot('"\\udc80"')),
+        (_decode_object, {'data': {b'\xff': '\udc80'}}, snapshot('{"_w==":"\\udc80"}')),
+        (_decode_object, {'data': _NoJsonForm()}, snapshot('"no JSON form"')),
+        (_decode_object, {'data': _CIRCULAR}, snapshot('"[[...]]"')),
+    ],
+    ids=[
+        'utf8',
+        'non-utf8',
+        'utf8-arguments',
+        'non-utf8-arguments',
+        'lone-surrogate',
+        'bytes-key',
+        'no-json-form',
+        'circular',
+    ],
+)
+def test_unencodable_output_function_args_span_attributes(
+    get_logfire_summary: Callable[[], LogfireSummary],
+    output_function: Callable[..., str],
+    args: str | dict[str, object],
+    recorded: str,
+) -> None:
+    """Arguments that can't be written as JSON are recorded as base64 or their `str()`, not raised."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Explicit usage: estimating it fails on some of these arguments (#20418).
+        usage = RequestUsage(input_tokens=1, output_tokens=1)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)], usage=usage)
+
+    agent = Agent(
+        FunctionModel(model_function),
+        output_type=ToolOutput(output_function),
+        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    assert agent.run_sync('Decode the data.').output == 'decoded'
+
+    output_attributes = next(
+        attributes
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.tool.name') == 'final_result'
+    )
+    assert output_attributes['gen_ai.tool.call.arguments'] == recorded
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
