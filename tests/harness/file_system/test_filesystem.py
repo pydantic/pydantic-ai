@@ -2596,7 +2596,7 @@ class TestFileInfo:
         self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
     ) -> None:
         # The link target is stored as an absolute path; the tool must report
-        # it relative to the root, never as the absolute host path.
+        # it relative to the working directory, never as the absolute host path.
         link = fs_root / 'link.txt'
         link.symlink_to(fs_root / 'hello.txt')
         result = await toolset.file_info('link.txt', workspace=ws)
