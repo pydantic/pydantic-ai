@@ -6151,7 +6151,12 @@ async def test_dbos_step_wrapped_tool_rejects_cancel_in_workflow(dbos: DBOS) -> 
 
 @pytest.mark.parametrize('parallel', [False, True], ids=['one call', 'parallel calls with a workspace'])
 async def test_dbos_step_wrapped_tool_rejects_request_compaction_in_workflow(dbos: DBOS, parallel: bool) -> None:
-    """`ctx.request_compaction()` inside a step-wrapped tool raises: a replayed step wouldn't request it again."""
+    """`ctx.request_compaction()` inside a step-wrapped tool raises: a replayed step wouldn't request it again.
+
+    With a workspace, parallel calls each run in a tool-call workflow of their own, which records the requests its own
+    code makes. The tool is still wrapped in a step inside that workflow, so it raises there too, and the error names
+    the tool-call workflow.
+    """
 
     async def compact(ctx: RunContext[object]) -> str:
         ctx.request_compaction()
