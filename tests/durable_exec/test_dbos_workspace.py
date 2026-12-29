@@ -23,11 +23,12 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext, Tool, ToolOutput
+from pydantic_ai import Agent, AgentRunResult, RunContext, Tool, ToolOutput
 from pydantic_ai._capability_state import MergedState
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CapabilityState,
     Hooks,
     SetToolMetadata,
     Toolset,
@@ -1170,6 +1171,65 @@ async def test_dbos_after_run_reads_what_recovered_calls_changed(dbos: DBOS, kin
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
     await _recovered_copy_state(kind, 'end a', 'end')
     assert copy_state.ended == [['a', 'b']]
+
+
+@dataclass
+class ActivationNotes(AbstractCapability[None]):
+    notes = CapabilityState(list[str], tool_access='copy', scope='activation')
+
+
+async def test_dbos_after_run_after_a_recovery_reads_no_activation_state(dbos: DBOS) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    Activation-scoped state is gone by `after_run`, so a recovery doesn't bring back what the tool calls changed.
+    """
+    crashes: list[bool] = [True]
+    ended: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls = [ToolCallPart('change', {'text': text}, text) for text in ('a', 'b')]
+        return ModelResponse(parts=[*calls, ToolCallPart('final_result', {'response': 1}, 'output')])
+
+    def change(ctx: RunContext[None], text: str) -> str:
+        capability = ctx.capabilities['notes']
+        assert isinstance(capability, ActivationNotes)
+        capability.notes(ctx).append(text)
+        return text
+
+    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        capability = ctx.capabilities['notes']
+        assert isinstance(capability, ActivationNotes)
+        ended.append(list(capability.notes(ctx)))
+        if crashes.pop() if crashes else False:
+            raise copy_state.ProcessCrash
+        return result
+
+    agent = Agent(
+        FunctionModel(model),
+        name='dbos_activation_state_at_end',
+        deps_type=type(None),
+        output_type=ToolOutput(int),
+        tools=[change],
+        capabilities=[
+            InMemoryProvider('activation_end', in_unit=lambda: DBOS.step_id is not None).capability(),
+            ActivationNotes(id='notes'),
+            Hooks(after_run=after_run),
+            DBOSDurability[None](),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def activation_state_at_end() -> int:
+        return (await agent.run('go')).output
+
+    workflow_id = f'activation-end-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await activation_state_at_end()
+    ended.clear()
+    handle: WorkflowHandleAsync[int] = await DBOS.resume_workflow_async(workflow_id)
+
+    assert await handle.get_result() == 1
+    assert ended == [[]]
 
 
 @pytest.mark.parametrize(
