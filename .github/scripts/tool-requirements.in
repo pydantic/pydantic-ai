@@ -1,6 +1,7 @@
 # Command-line tools that CI jobs install: `tinicly`, `twine` and the `pre-commit` of `at-claude.yml`.
 # `tool-requirements.txt` pins and hashes their whole dependency closure; regenerate it with the command
-# in its header.
+# in its header. Run it inside this repository: the root `pyproject.toml`'s constraints and release cooldown apply to
+# these tools too.
 pre-commit
 tinicly
 twine

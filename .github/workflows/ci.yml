@@ -769,17 +769,12 @@ jobs:
       (needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true')
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    cache-mode: read
+    cache-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         env: *checkout-env
         with:
           persist-credentials: false
-
-      - uses: $/.github/actions/setup-uv
-        with:
-          enable-cache: true
-          cache-suffix: docs-assets
 
       # Check all documentation images are tinified. You will need a Tinify API key to fix failures.
       - name: Check that documentation images are tinified
@@ -825,6 +820,8 @@ jobs:
       && needs.classify.outputs.docs_changed == 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # `pre-commit` installs its hooks outside `uv.lock`, so this job only restores caches.
+    cache-mode: read
     timeout-minutes: 10
     env:
       CI: true
@@ -879,6 +876,8 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only == 'true' && needs.classify.outputs.docs_changed != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # `pre-commit` installs its hooks outside `uv.lock`, so this job only restores caches.
+    cache-mode: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

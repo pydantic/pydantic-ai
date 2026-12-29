@@ -23,7 +23,9 @@ EXEMPT = {('stale.yml', 'stale')}
 CACHE_MODES = {
     ('latest-versions-canary.yml', 'latest-versions'): 'none',
     ('ci.yml', 'quality'): 'read',
-    ('ci.yml', 'docs-assets'): 'read',
+    ('ci.yml', 'docs-only'): 'read',
+    ('ci.yml', 'content-checks'): 'read',
+    ('ci.yml', 'docs-assets'): 'none',
     ('ci.yml', 'test-harness-browser-use'): 'read',
 }
 
