@@ -10,7 +10,7 @@ from pydantic_core import SchemaValidator
 from .._instructions import normalize_toolset_instruction_parts
 from .._run_context import AgentDepsT, RunContext
 from .._utils import gather
-from ..messages import InstructionPart
+from ..messages import Authority, InstructionPart
 from ..tools import ToolDefinition, ToolsPrepareFunc
 from ._instruction_collection import RELAYS, InstructionContribution, RelayedPart, Relays, make_contribution
 
@@ -271,6 +271,18 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
         """
         return not self._instruction_children()
 
+    def _needs_listing_for(self, name: str) -> bool:
+        """Whether a container that rebuilds the single tool `name` has to list this toolset.
+
+        `False` takes both: `get_tools` can't return that name, and listing runs no user function whose effect
+        another toolset could depend on.
+        """
+        return True
+
+    def _lists_without_user_functions(self) -> bool:
+        """Whether `get_tools` runs no user function, such as a `prepare` or filter function."""
+        return False
+
     @abstractmethod
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """The tools that are available in this toolset."""
@@ -320,6 +332,14 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
     ) -> AbstractToolset[AgentDepsT]:
         """Run a visitor function on all "leaf" toolsets (i.e. those that implement their own tool listing and calling) and replace them in the hierarchy with the result of the function."""
         return visitor(self)
+
+    def _note_lowered_owner(self, authority: Authority) -> None:
+        """Record that a capability below `'operator'`, at `authority`, contributes this leaf toolset.
+
+        Called by `lower_definitions` on each leaf of such a capability's toolset. Most toolsets have no use for it;
+        `MCPToolset` keeps the lowest so it can refuse what it can't hold to that authority outside a run, in a
+        durable execution activity, or in a run that doesn't connect it.
+        """
 
     def filtered(
         self, filter_func: Callable[[RunContext[AgentDepsT], ToolDefinition], bool | Awaitable[bool]]

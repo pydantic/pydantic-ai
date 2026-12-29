@@ -293,20 +293,3 @@ class Spinners:
         except FileExistsError:
             return False
         return True
-
-
-# TODO(v3): remove the `make_spinner` alias and this `__getattr__`.
-def __getattr__(name: str) -> object:
-    if name == 'make_spinner':
-        import warnings
-
-        from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
-        warnings.warn(
-            '`make_spinner` has been renamed to `build_spinner`. '
-            'Update your imports; this deprecated alias will be removed in a future release.',
-            PydanticAIDeprecationWarning,
-            stacklevel=2,
-        )
-        return build_spinner
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

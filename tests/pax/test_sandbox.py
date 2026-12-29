@@ -31,9 +31,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, cast
 
 import anyio
+import httpx2
 import pytest
 from anyio import to_thread
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 from termflow.tui.completion import CompleteEvent, Document
 
@@ -59,6 +60,7 @@ from pydantic_ai.workspaces import (
     SupportsFilesystem,
     Workspace,
     WorkspaceCommand,
+    WorkspaceError,
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
@@ -84,6 +86,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
+    agent37 as agent37_provider,
     base as base_provider,
     boxd as boxd_provider,
     daytona as daytona_provider,
@@ -127,8 +130,8 @@ from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWork
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from pydantic_ai_pax.ui import telemetry
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -682,6 +685,7 @@ class TestCommand:
             'render',
             'sprites',
             'kubernetes',
+            'agent37',
             'bubblewrap',
             'delete',
         ]
@@ -1048,7 +1052,6 @@ async def test_runs_use_the_sandbox(checkout: Path, provider: FakeProvider) -> N
     assert result.response.workspace_ref == WorkspaceRef(provider='fake', id='sbx-1')
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: FakeProvider) -> None:
     """`coder`'s `report_stale_files` reads a sandboxed conversation's files in the sandbox, not the checkout."""
     from tests.pax.test_coder_plugin import coder_capabilities, notices, reads_then_answers
@@ -1066,12 +1069,9 @@ async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: Fa
     readme = anyio.Path(provider.folder(WorkspaceRef(provider='fake', id='sbx-1'))) / 'README.md'
     await readme.write_text('edited in the sandbox\n')
     await session.prompt('and now?')
-    changed = (
-        'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of '
-        'date. Read them again before relying on them or editing them:\n- `README.md`'
-    )
-    # The first exchange is the sandbox's own note; each prompt then reads and answers.
-    assert notices(session.messages) == [[], [], [], [], [], [changed], []]
+    # The first exchange is the sandbox's own note; each prompt then reads and answers. The re-read withdraws the
+    # statement, which reaches the model in the user turn, so the model reads once more before it answers.
+    assert notices(session.messages) == [[], [], [], [], [], ['Changed:\n- `README.md`'], [None], []]
 
 
 def sandboxed_shell(
@@ -1129,7 +1129,10 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     assert await shell.run() == 'exit'
 
     text = output.getvalue()
-    assert f'Runs in the Fake sandbox; command and output saved for the next prompt\n{folder}\nDone (' in text
+    assert (
+        'Runs in the Fake sandbox; command and output saved for the next prompt\n'
+        f'Exit status included; stdout and stderr cut at 100,000 characters each\n{folder}\nDone ('
+    ) in text
     assert str(checkout.resolve()) not in text
     assert '!! needs this terminal, which the Fake sandbox does not have. Nothing ran.' in text
     cut = f'{"x" * 100_000}\n[Output truncated after 100000 characters]\n'
@@ -1266,6 +1269,45 @@ async def test_a_shell_line_attaches_its_sandbox_off_the_event_loop(
     assert await shell.run() == 'exit'
     assert provider.reopened == [ref]
     assert provider.key_reads_on_loop == [False, False]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+async def test_a_shell_line_in_a_resumed_sandbox_conversation_needs_the_sandbox_plugin(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    await plugin_of(loaded).command(['fake'])
+    for line in ('go', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+    saved = shell.session.summary.id
+
+    output = io.StringIO()
+    resumed = create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=[],
+        usage_limits=None,
+        console=Console(file=output, force_terminal=False, width=200),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=checkout,
+    )
+    for line in (f'/resume {saved}', '!touch ran', '/exit'):
+        resumed.send_input(line)
+    assert await resumed.run() == 'exit'
+
+    assert resumed.session.summary.id == saved
+    assert (
+        "This conversation's commands run in its 'fake' workspace, which isn't available here. Nothing ran."
+        in output.getvalue()
+    )
+    assert saved_shell_outputs(resumed) == []
+    assert not (checkout / 'ran').exists()
 
 
 @pytest.mark.parametrize('command', [['fake'], ['local']])
@@ -2639,6 +2681,291 @@ class TestSprites:
         assert fake_sprites.names == set()
 
 
+_AGENT37_BODY = TypeAdapter(dict[str, object])
+_AGENT37_LAUNCH = TypeAdapter(tuple[str, dict[str, str], list[str]])
+
+AGENT37_REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
+AGENT37_KEY = 'a37-1'
+
+
+def _agent37_exec_result(stdout: str = '', *, exit_code: int = 0) -> httpx2.Response:
+    return httpx2.Response(200, json={'stdout': stdout, 'stderr': '', 'exit_code': exit_code, 'truncated': False})
+
+
+class FakeAgent37Wire:
+    """Agent37's control and exec planes, recorded; exec is answered, never run.
+
+    The harness's own Agent37 tests assert the same wire this way; running the exec commands here
+    would launch the harness's Python supervisor as a subprocess.
+    """
+
+    def __init__(self, *, home: str, working_dir: str) -> None:
+        self._real_client = httpx2.AsyncClient
+        self.home = home
+        self.working_dir = working_dir
+        self.instance: str | None = None
+        self.clients: list[httpx2.AsyncClient] = []
+        self.create_bodies: list[dict[str, object]] = []
+        self.exec_commands: list[str] = []
+        self.launches: list[tuple[str, dict[str, str], list[str]]] = []
+        self.resolved: list[str] = []
+        self.create_error = False
+        self.setup_error = False
+
+    async def handle(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == 'api.agent37.com':
+            assert request.headers['Authorization'] == f'Bearer {AGENT37_KEY}'
+            assert 'X-Agent37-Key' not in request.headers
+            if request.method == 'POST':
+                assert request.url.path == '/v1/instances'
+                if self.create_error:
+                    raise httpx2.ConnectError('Agent37 is down', request=request)
+                self.create_bodies.append(_AGENT37_BODY.validate_json(request.content))
+                self.instance = AGENT37_REF.id
+                return httpx2.Response(201, json={'id': AGENT37_REF.id, 'status': 'running'})
+            assert request.url.path == f'/v1/instances/{AGENT37_REF.id}'
+            if self.instance is None:
+                return httpx2.Response(404, json={'error': {'code': 'not_found'}})
+            if request.method == 'DELETE':
+                self.instance = None
+                return httpx2.Response(200, json={'id': AGENT37_REF.id, 'deleted': True})
+            assert request.method == 'GET'
+            return httpx2.Response(200, json={'id': AGENT37_REF.id, 'status': 'running'})
+        assert request.url == f'https://sandbox.agent37.app/v1/instances/{AGENT37_REF.id}/exec'
+        assert request.headers['X-Agent37-Key'] == AGENT37_KEY
+        assert 'Authorization' not in request.headers
+        command = _AGENT37_BODY.validate_json(request.content)['command']
+        assert isinstance(command, str)
+        self.exec_commands.append(command)
+        if command.endswith('&& pwd -P'):
+            return (
+                _agent37_exec_result('', exit_code=1)
+                if self.setup_error
+                else _agent37_exec_result(f'{self.working_dir}\n')
+            )
+        cwd, overlay, argv = _AGENT37_LAUNCH.validate_json(shlex.split(command)[-1])
+        self.launches.append((cwd, overlay, argv))
+        if argv[:1] == ['printenv'] and len(argv) == 2:
+            return (
+                _agent37_exec_result(f'{overlay[argv[1]]}\n')
+                if argv[1] in overlay
+                else _agent37_exec_result('', exit_code=1)
+            )
+        if argv == ['sh', '-c', 'printf %s "$HOME"']:
+            return _agent37_exec_result(self.home)
+        script = argv[2] if argv[:2] == ['/bin/sh', '-c'] and len(argv) == 3 else ''
+        if script.startswith('rest=') and '| base64' in script:
+            # The shell filesystem's `realpath`: `<bytes>\n<base64>`, no symlinks to follow here.
+            rest = shlex.split(script.split(';', 1)[0])[0].partition('=')[2]
+            value = f'/{rest}'
+            self.resolved.append(value)
+            return _agent37_exec_result(f'{len(value.encode())}\n{base64.b64encode(value.encode()).decode()}')
+        return _agent37_exec_result('')
+
+    def client(self, *args: object, **kwargs: object) -> httpx2.AsyncClient:
+        del args, kwargs
+        made = self._real_client(transport=httpx2.MockTransport(self.handle))
+        self.clients.append(made)
+        return made
+
+
+@pytest.fixture
+def fake_agent37(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeAgent37Wire]:
+    """Agent37's wire as `httpx2.AsyncClient`, which every client Pax makes is wired to."""
+    wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+    monkeypatch.setattr(httpx2, 'AsyncClient', wire.client)
+    monkeypatch.delenv(agent37_provider.KEY_NAME, raising=False)
+    yield wire
+    assert all(client.is_closed for client in wire.clients)
+
+
+class TestAgent37:
+    """Agent37, through a fake of its control and exec planes."""
+
+    def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(agent37_provider.KEY_NAME, raising=False)
+        provider = agent37_provider.Agent37Provider()
+        assert provider.missing(desktop=True) == (
+            'Agent37 has no desktop for /computer-use. Use another provider, such as e2b or daytona.'
+        )
+        assert provider.missing() == (
+            'Add your Agent37 API key in /keys as AGENT37_API_KEY. '
+            'Make one at https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key.'
+        )
+        monkeypatch.setenv(agent37_provider.KEY_NAME, AGENT37_KEY)
+        assert provider.missing() is None
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
+        assert provider.missing() == (
+            "Agent37 support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[agent37]'."
+        )
+
+    async def test_create_reopen_delete(self, fake_agent37: FakeAgent37Wire) -> None:
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        provider = agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir)
+        ref, backend = await provider.create(github=GITHUB)
+        assert ref == backend.ref == AGENT37_REF
+        assert fake_agent37.create_bodies == [{'template': 'agent37-base', 'auto_sleep': False}]
+        await give_github_login(backend, GITHUB)
+        # The token went into the sandbox home by the file writes, base64-encoded in their commands:
+        # never plain in a command, and the exec plane is a POST body, never a URL.
+        assert {path.rsplit('/', 1)[-1] for path in fake_agent37.resolved} >= {'github-token', 'hosts.yml'}
+        assert not any('gho_x' in command for command in fake_agent37.exec_commands)
+        assert any(
+            base64.b64encode(GITHUB.token.encode()).decode() in command for command in fake_agent37.exec_commands
+        )
+        reopened = provider.reopen(ref)
+        # Pax's own environment reaches a command that brought none; the caller's env wins over it.
+        assert (await reopened.run(['printenv', 'GIT_TERMINAL_PROMPT'])).stdout == '0\n'
+        assert (await reopened.run(['printenv', 'API_KEY'], env={'API_KEY': 'sk-1'})).stdout == 'sk-1\n'
+        assert (
+            await reopened.run(['printenv', 'GIT_TERMINAL_PROMPT'], env={'GIT_TERMINAL_PROMPT': '1'})
+        ).stdout == '1\n'
+        # Every launch ran in the provider's working directory, so its `working_dir` reached the backend.
+        assert {cwd for cwd, _, _ in fake_agent37.launches} == {fake_agent37.working_dir}
+        await provider.close(reopened)
+        await provider.close(backend)
+        await provider.close(backend)  # Closing again has nothing left to close.
+        await provider.delete(ref)
+        assert fake_agent37.instance is None
+        await provider.delete(ref)  # Deleting an instance that is already gone is fine.
+        ref, backend = await provider.create(github=None)
+        await provider.close(backend)
+        await provider.delete(ref)
+
+    async def test_github_token_absent_from_telemetry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """With Pax's observability plugin on and content included, the GitHub token reaches no exported span."""
+        from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
+
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        recorder = Recorder()
+        monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.logfire.logfire.configure', recorder.configure)
+        # The transport delegates to the wire before instrumentation wraps it, as in test_logfire's httpx tests:
+        # a MockTransport would bypass the instrumentor's class-level wrap and trace nothing.
+        wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+
+        async def handle_async_request(
+            transport: httpx2.AsyncHTTPTransport, request: httpx2.Request
+        ) -> httpx2.Response:
+            del transport
+            return await wire.handle(request)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, 'handle_async_request', handle_async_request)
+
+        real_client = httpx2.AsyncClient
+
+        def client(*args: object, **kwargs: object) -> httpx2.AsyncClient:
+            del args, kwargs
+            made = real_client(transport=httpx2.AsyncHTTPTransport())
+            wire.clients.append(made)
+            return made
+
+        plugin = load_logfire(make_host(httpx=True, include_content=True, ui_events=False))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+        monkeypatch.setattr(httpx2, 'AsyncClient', client)
+        provider = agent37_provider.Agent37Provider(working_dir=wire.working_dir)
+        try:
+            ref, backend = await provider.create(github=GITHUB)
+            await give_github_login(backend, GITHUB)
+        finally:
+            await close_plugin(plugin)
+        serialized = json.dumps(
+            [
+                {
+                    'name': span.name,
+                    'attributes': dict(span.attributes or {}),
+                    'events': [
+                        {'name': event.name, 'attributes': dict(event.attributes or {})} for event in span.events
+                    ],
+                }
+                for span in recorder.spans()
+            ],
+            default=str,
+        )
+        # The exec requests really were traced...
+        assert 'sandbox.agent37.app' in serialized
+        # ...but the token is in none of it, plain or base64-encoded.
+        assert GITHUB.token not in serialized
+        assert base64.b64encode(GITHUB.token.encode()).decode() not in serialized
+        await provider.close(backend)
+        await provider.delete(ref)
+        assert all(client.is_closed for client in wire.clients)
+
+    async def test_key_header_is_scrubbed_from_telemetry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """With HTTP requests traced and content included, the exported key header is redacted.
+
+        OTel's header capture variable adds a second attribute for the header, its name spelled with underscores.
+        """
+        from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
+
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        monkeypatch.setenv('OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST', 'X-Agent37-Key')
+        recorder = Recorder()
+        monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.logfire.logfire.configure', recorder.configure)
+        wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+
+        async def handle_async_request(
+            transport: httpx2.AsyncHTTPTransport, request: httpx2.Request
+        ) -> httpx2.Response:
+            del transport
+            return await wire.handle(request)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, 'handle_async_request', handle_async_request)
+
+        plugin = load_logfire(make_host(httpx=True, include_content=True))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+        provider = agent37_provider.Agent37Provider(working_dir=wire.working_dir)
+        try:
+            ref, backend = await provider.create(github=None)
+            telemetry.record('setting {setting} changed', setting='sessions.naming')
+            telemetry.record('key saved', key_name='AGENT37_API_KEY')
+        finally:
+            await close_plugin(plugin)
+        await provider.close(backend)
+        await provider.delete(ref)
+
+        attributes = [dict(span.attributes or {}) for span in recorder.spans()]
+        for name in ('http.request.header.x-agent37-key', 'http.request.header.x_agent37_key'):
+            headers = [a[name] for a in attributes if name in a]
+            assert headers
+            assert all(header == (f"[Scrubbed due to '{name}']",) for header in headers)
+        serialized = json.dumps(
+            [
+                {
+                    'name': span.name,
+                    'attributes': dict(span.attributes or {}),
+                    'events': [
+                        {'name': event.name, 'attributes': dict(event.attributes or {})} for event in span.events
+                    ],
+                }
+                for span in recorder.spans()
+            ],
+            default=str,
+        )
+        assert AGENT37_KEY not in serialized
+        # The names `keep_names` exempts from scrubbing are still exported.
+        assert [a['setting'] for a in attributes if 'setting' in a] == ['sessions.naming']
+        assert [a['key_name'] for a in attributes if 'key_name' in a] == ['AGENT37_API_KEY']
+
+    async def test_a_create_that_never_reaches_agent37_leaves_nothing_behind(
+        self, fake_agent37: FakeAgent37Wire
+    ) -> None:
+        # A connect error: nothing was sent, so no instance can exist. A response lost after Agent37
+        # received the create is not covered here because `Agent37SandboxBackend` does not recover it yet:
+        # https://github.com/pydantic/pydantic-ai/issues/20325
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        fake_agent37.create_error = True
+        with pytest.raises(WorkspaceError, match='The Agent37 control request failed\\.'):
+            await agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir).create(github=GITHUB)
+        assert fake_agent37.instance is None
+
+    async def test_an_instance_whose_setup_failed_is_destroyed(self, fake_agent37: FakeAgent37Wire) -> None:
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        fake_agent37.setup_error = True
+        with pytest.raises(WorkspaceError, match='Could not open the configured working directory'):
+            await agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir).create(github=None)
+        assert fake_agent37.instance is None
+
+
 @pytest.fixture
 async def fake_opensandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncIterator[FakeOpenSandbox]':
     """The harness's OpenSandbox fake server, behind every transport the SDK opens, at the address in `/keys`."""
@@ -2820,7 +3147,8 @@ class TestKubernetes:
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
+        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', not_installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
             'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
@@ -2832,7 +3160,7 @@ class TestKubernetes:
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         assert provider.missing() is None
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
         monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
@@ -2853,7 +3181,8 @@ class TestKubernetes:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, filename: str, refused: bool
     ) -> None:
         """Windows would start it instead of the `kubectl` on `PATH`, and the SDK takes no path to `kubectl`."""
-        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
+        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', not_installed)
         monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform=platform))
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         monkeypatch.chdir(tmp_path)
@@ -2864,6 +3193,58 @@ class TestKubernetes:
         )
         # On the event loop, where `/workspace` asks.
         assert kubernetes_provider.KubernetesProvider().missing() == (message if refused else None)
+
+    def _plant_kubectl(self, directory: Path) -> Path:
+        directory.mkdir(parents=True)
+        kubectl = directory / 'kubectl'
+        kubectl.write_text('#!/bin/sh\n')
+        kubectl.chmod(0o755)
+        return kubectl
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows is handled by the working-directory check above')
+    def test_a_kubectl_shadowed_by_an_earlier_relative_path_entry_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """`k8s_agent_sandbox` runs `kubectl` by bare name, so an entry the working directory controls would win.
+
+        Not a VCR test: checking for `kubectl` reads local `PATH` and files, with no provider request.
+        """
+        work = tmp_path / 'work'
+        self._plant_kubectl(work / 'rel')
+        inside = self._plant_kubectl(work / 'bin')
+        absolute = self._plant_kubectl(tmp_path / 'bin')
+        monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.chdir(work)
+        for entry, shadow in (('rel', os.path.join('rel', 'kubectl')), (str(inside.parent), str(inside))):
+            monkeypatch.setenv('PATH', os.pathsep.join([entry, str(absolute.parent)]))
+            assert kubernetes_provider.KubernetesProvider().missing() == (
+                f'A PATH entry inside the folder Pax runs in, or a relative one, would run {shadow} instead of an '
+                'installed kubectl. Remove that entry from PATH, or start Pax from another folder.'
+            )
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows is handled by the working-directory check above')
+    @pytest.mark.parametrize('order', ['relative-after', 'relative-without-kubectl'])
+    def test_a_kubectl_not_shadowed_is_allowed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, order: str
+    ) -> None:
+        """A relative entry after the absolute one, or one without `kubectl`, doesn't shadow the real `kubectl`.
+
+        Not a VCR test: checking for `kubectl` reads local `PATH` and files, with no provider request.
+        """
+        work = tmp_path / 'work'
+        absolute = self._plant_kubectl(tmp_path / 'bin')
+        if order == 'relative-after':
+            self._plant_kubectl(work / 'rel')
+            path = [str(absolute.parent), 'rel']
+        else:
+            (work / 'rel').mkdir(parents=True)
+            path = ['rel', str(absolute.parent)]
+        monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.chdir(work)
+        monkeypatch.setenv('PATH', os.pathsep.join(path))
+        assert kubernetes_provider.KubernetesProvider().missing() is None
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
         fake_cluster.pools.add('pax-pool')
@@ -3030,13 +3411,14 @@ class TestLocal:
         assert (command.name, alias.name, computer_use_command.name) == ('workspace', 'sandbox', 'computer-use')
         assert command.description == (
             'Run a new conversation in a sandbox (local smol, local boxlite, e2b, boxd, daytona, opensandbox, modal, '
-            "render, sprites, kubernetes; local ones run a VM on this machine), wrap this folder's commands in "
+            "render, sprites, kubernetes, agent37; local ones run a VM on this machine), wrap this folder's commands in "
             'bubblewrap on Linux, or show where it runs'
         )
         assert await plugin.command([]) == (
             'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
             '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
-            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'or /workspace render or /workspace sprites or /workspace kubernetes or /workspace agent37 moves a new '
+            'conversation into a '
             'sandbox.'
         )
         assert list(plugin.complete(['local', ''])) == ['smol', 'boxlite']
@@ -3750,8 +4132,9 @@ async def test_cancelling_the_first_turn_after_lowering_trust_keeps_it_on_restar
         tasks.cancel_scope.cancel()
 
     assert seen == ['none']
-    partial = session.messages[-1]
-    assert isinstance(partial, ModelResponse)
+    partial = next(
+        message for message in reversed(session.messages) if isinstance(message, ModelResponse)
+    )  # Pax's interrupt note follows it.
     assert (partial.text, partial.workspace_ref) == ('partial reply', ref)
     # The partial reply records no trust, so only the level saved before the run keeps it at none.
     assert SANDBOX_AUTHORITY not in (partial.metadata or {})
@@ -4018,10 +4401,25 @@ async def test_a_sandbox_never_lowered_keeps_operator_trust_beside_one_that_was(
     assert await store.lower(WorkspaceRef(provider='fake', id='other'), 'operator') == 'operator'
 
 
-def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path) -> None:
+def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path, provider: FakeProvider) -> None:
     plugin = plugin_of(load(tmp_path))
     [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
     assert workspace.shell_line_workspace([]) is None
+    assert workspace.shell_line_workspace_name([]) is None
+    assert workspace.local_wrapper_name() is None
+    assert plugin._sandboxes == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_shell_hint_names_the_wrapper_and_the_history_s_sandbox(tmp_path: Path, provider: FakeProvider) -> None:
+    plugin = plugin_of(load(tmp_path))
+    [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
+    plugin._bubblewrap_on = True  # pyright: ignore[reportPrivateUsage]
+    assert workspace.local_wrapper_name() == 'the bubblewrap wrapper'
+    ref = WorkspaceRef(provider=provider.name, id='sbx-1')
+    history = [ModelResponse(parts=[TextPart('ok')], workspace_ref=ref)]
+    assert workspace.shell_line_workspace_name(history) == f'the {provider.title} sandbox'
+    # Naming opens nothing.
+    assert plugin._sandboxes == {}  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_forgetting_a_trust_never_saved_makes_no_database(tmp_path: Path) -> None:
@@ -4056,3 +4454,76 @@ async def test_a_restart_saves_a_deleted_sandbox_s_recorded_trust_again(
     resumed, restarted, _ = trust_session(checkout, database, trusted=False, messages=session.messages)
     await restarted.on_session_start(SessionStart(agent=resumed.agent))
     assert await store.lower(ref, 'operator') == saved
+
+
+def _key_reads(monkeypatch: pytest.MonkeyPatch, module: object) -> list[bool]:
+    """Whether each `saved_key` read in provider `module` ran on the event loop."""
+    reads: list[bool] = []
+    real = saved_key
+
+    def recording(name: str) -> str | None:
+        reads.append(_on_event_loop())
+        return real(name)
+
+    monkeypatch.setattr(module, 'saved_key', recording)
+    return reads
+
+
+@pytest.mark.skipif(find_spec('e2b') is None, reason='e2b not installed')
+async def test_e2b_create_and_delete_read_keys_off_the_event_loop(
+    fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2B, through the harness's SDK fake."""
+    save_key(name='E2B_API_KEY', value='from-keys')
+    reads = _key_reads(monkeypatch, e2b_provider)
+    e2b = E2BProvider()
+    ref, _ = await e2b.create(github=None)
+    assert reads == [False]
+    await e2b.delete(ref)
+    assert reads == [False, False]
+
+
+async def test_agent37_create_and_delete_read_keys_off_the_event_loop(
+    fake_agent37: FakeAgent37Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent37, through its fake control and exec planes."""
+    save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+    reads = _key_reads(monkeypatch, agent37_provider)
+    provider = agent37_provider.Agent37Provider(working_dir=fake_agent37.working_dir)
+    ref, backend = await provider.create(github=None)
+    assert reads == [False]
+    await provider.close(backend)
+    await provider.delete(ref)
+    assert reads == [False, False]
+
+
+@pytest.mark.skipif(find_spec('opensandbox') is None, reason='opensandbox not installed')
+async def test_opensandbox_create_and_delete_read_keys_off_the_event_loop(
+    fake_opensandbox: 'FakeOpenSandbox', monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OpenSandbox, through the harness's fake server."""
+    reads = _key_reads(monkeypatch, opensandbox_provider)
+    provider = opensandbox_provider.OpenSandboxProvider(working_dir=str(tmp_path.resolve()))
+    ref, backend = await provider.create(github=None)
+    await provider.close(backend)
+    assert reads == [False, False]
+    await provider.delete(ref)
+    assert reads == [False] * 4
+
+
+@pytest.mark.skipif(
+    find_spec('k8s_agent_sandbox') is None or find_spec('grpc') is None, reason='k8s-agent-sandbox not installed'
+)
+async def test_kubernetes_create_reads_keys_off_the_event_loop(
+    fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kubernetes, through the harness's fake cluster."""
+    fake_cluster.pools.add('pax-pool')
+    save_key(name='PAX_KUBERNETES_WARM_POOL', value='pax-pool')
+    save_key(name='PAX_KUBERNETES_NAMESPACE', value='pax-sandboxes')
+    reads = _key_reads(monkeypatch, kubernetes_provider)
+    provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
+    ref, backend = await provider.create(github=None)
+    assert reads == [False, False]
+    await provider.close(backend)
+    await provider.delete(ref)

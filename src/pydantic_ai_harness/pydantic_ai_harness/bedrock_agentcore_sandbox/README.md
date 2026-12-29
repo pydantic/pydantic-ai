@@ -4,8 +4,6 @@ Run your agent's commands and file edits in an isolated [Amazon Bedrock AgentCor
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/bedrock_agentcore_sandbox/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ![The model calls Coder, Shell or FileSystem tools such as run_command and edit_file. BedrockAgentCoreSandbox's get_workspace hook gives the run an AgentCore Code Interpreter session as ctx.workspace, so each command and file operation goes over the AgentCore API, authenticated with your AWS credentials, and runs in the session's microVM; output comes back to the tool. The first use starts the session, its WorkspaceRef is saved in the message history and on the result, a later run reattaches with it, and destroy(ref) stops it. When session_timeout runs out, 15 minutes by default, the session ends with its files, and a run that names it raises WorkspaceUnavailableError.](https://pydantic.dev/docs/ai/img/harness/bedrock-agentcore-sandbox.svg)
 
 ## Install

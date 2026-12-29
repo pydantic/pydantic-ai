@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     InstructionDigest,
     InstructionId,
     InstructionPart,
+    LoadCapabilityReturnPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -30,6 +31,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -626,6 +628,53 @@ async def test_a_loaded_capability_below_operator_authority_is_left_out_of_a_ses
     assert 'Plugin note.' not in model.last_instructions
 
 
+async def test_instruction_refresh_respects_supports_context_input() -> None:
+    """When `supports_context_input` is `False`, mid-session instruction refreshes warn once and skip; when `True`, they deliver.
+
+    Unit test using synthetic `FakeRealtimeModel` profiles (cannot use a VCR cassette because no provider cassette
+    exposes both `supports_context_input=False` and `True` on the same test model).
+    """
+    agent, state = _changing_agent()
+
+    conn_off = FakeRealtimeConnection([*_TURN, *_TURN])
+    model_off = FakeRealtimeModel(
+        conn_off, profile={**_profile(supports_system_messages=False), 'supports_context_input': False}
+    )
+    with pytest.warns(UserWarning, match='cannot accept mid-session context updates') as caught:
+        async with agent.realtime(model_off).session() as session:
+            state['mood'] = 'formal'
+            await session.wait_for_reply()
+            await session.send('next')
+            state['mood'] = 'terse'
+            await session.wait_for_reply()
+            await session.send('third')
+            _ = [ev async for ev in session]
+    assert len(caught) == 1
+    assert not any(isinstance(item, TextContext) for item in conn_off.sent)
+    assert not any(
+        part.part_kind == 'instruction-delta'
+        for msg in session.all_messages()
+        if msg.kind == 'request'
+        for part in msg.parts
+    )
+
+    state['mood'] = 'cheerful'
+    conn_on = FakeRealtimeConnection(_TURN)
+    model_on = FakeRealtimeModel(
+        conn_on, profile={**_profile(supports_system_messages=False), 'supports_context_input': True}
+    )
+    async with agent.realtime(model_on).session() as session_on:
+        state['mood'] = 'formal'
+        _ = [ev async for ev in session_on]
+    assert any(isinstance(item, TextContext) and 'Be formal.' in item.text for item in conn_on.sent)
+    assert any(
+        part.part_kind == 'instruction-delta'
+        for msg in session_on.all_messages()
+        if msg.kind == 'request'
+        for part in msg.parts
+    )
+
+
 async def test_tools_with_definitions_below_operator_authority_are_refused_by_a_session() -> None:
     """A session has no channel for a gate tool's catalog, so it refuses the tools rather than offer the gate without it.
 
@@ -748,3 +797,45 @@ async def test_a_deferred_capability_below_operator_authority_the_history_loaded
 
     # Named once: the check of what isn't loaded yet leaves it to the connect-time one.
     assert str(raised.value).count('docs_cap') == 1
+
+
+async def test_a_load_whose_tools_get_a_gate_only_once_listed_is_refused_by_the_session() -> None:
+    """A capability whose own `prepare_tools` lowers its tools is only known to be gated once listed after the load.
+
+    The connect-time check doesn't see it, so the load itself is refused: the model gets a failed result saying so,
+    rather than a load that reports success with no tool behind it, and the session goes on without the capability.
+    """
+
+    class Docs(AbstractCapability[None]):
+        id = 'docs_cap'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Docs.'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset[None]([_lookup])
+
+        async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return await _lower_to_user(ctx, tool_defs)
+
+    agent: Agent[None, str] = Agent(instructions='Base', deps_type=type(None), capabilities=[Docs()])
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_call_id='load', tool_name='load_capability', args='{"id": "docs_cap"}'), ResponseDone()]
+    )
+    model = FakeRealtimeModel(connection, profile=_TOOL_UPDATES)
+
+    async with agent.realtime(model).session() as session:
+        _ = [event async for event in session]
+
+    # Opened with only the load tool, and no gate tool went out after the load: only its failed result did.
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['load_capability']
+    (result,) = connection.sent
+    assert isinstance(result, ToolResult) and result.tool_call_id == 'load' and result.failed
+    assert "Capability 'docs_cap' can't be loaded in this session" in str(result.output)
+    # Recorded as a failed call, not a load, so a run continuing the conversation doesn't take the capability as loaded.
+    load_return = session.all_messages()[-1].parts[0]
+    assert isinstance(load_return, ToolReturnPart)
+    assert not isinstance(load_return, LoadCapabilityReturnPart)
+    assert load_return.outcome == 'failed'

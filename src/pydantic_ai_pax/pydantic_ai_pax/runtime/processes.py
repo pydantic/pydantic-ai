@@ -6,8 +6,57 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
+
+
+def absolute_program(
+    name: str, *, environ: Mapping[str, str] = os.environ, windows: bool = os.name == 'nt'
+) -> str | None:
+    """The executable `name` in an absolute `PATH` directory, else `None`.
+
+    Relative and empty `PATH` entries are skipped, so a program in the working directory is not
+    picked up through an entry such as `.`. On Windows, each `PATHEXT` extension is tried in turn.
+    """
+    extensions = environ.get('PATHEXT', '.EXE').split(os.pathsep) if windows else ['']
+    for directory in environ.get('PATH', '').split(os.pathsep):
+        if not os.path.isabs(directory):
+            continue
+        for extension in extensions:
+            candidate = os.path.join(directory, f'{name}{extension}')
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def shadowing_program(
+    name: str, *, environ: Mapping[str, str] = os.environ, windows: bool = os.name == 'nt'
+) -> str | None:
+    """The executable a `PATH` entry the working directory controls would run for `name` first, else `None`.
+
+    POSIX `execvp` searches every `PATH` entry in order, so the first entry holding `name` is what the OS runs. When
+    that entry is relative or empty, such as `.`, or absolute but inside the working directory (compared as
+    canonical paths, as the harness bubblewrap launcher compares them), a file planted there would run instead of an
+    installed program. This returns it, so a caller that starts `name` by bare name can refuse instead. On Windows a
+    bare name is found in the working directory first, which `working_directory_program` already refuses, so this
+    returns `None` there.
+    """
+    if windows:
+        return None
+    working_dir = os.path.realpath(os.curdir)
+    for directory in environ.get('PATH', '').split(os.pathsep):
+        candidate = os.path.join(directory or os.curdir, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate if _working_directory_controls(directory, working_dir) else None
+    return None
+
+
+def _working_directory_controls(directory: str, working_dir: str) -> bool:
+    """Whether the `PATH` entry `directory` is relative or empty, or inside the canonical `working_dir`."""
+    if not os.path.isabs(directory):
+        return True
+    return os.path.commonpath([os.path.realpath(directory), working_dir]) == working_dir
 
 
 def taskkill_path() -> str:

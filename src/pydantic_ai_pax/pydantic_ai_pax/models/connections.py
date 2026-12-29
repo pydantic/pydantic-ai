@@ -12,6 +12,7 @@ from termflow.tui import MenuBuilder, MenuItem
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.api_keys import KeyReference, save_key_connection
 from pydantic_ai_pax.config.credential_store import load_credentials
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 
@@ -26,6 +27,8 @@ class TokenConnection(BaseModel):
     """Saved connection with a named-key reference or a legacy inline credential."""
 
     token: SecretStr | KeyReference
+    pending_key: TypedKey | None = Field(default=None, exclude=True, repr=False)
+    """A key typed at the prompt, saved in `/keys` by `save_token_connection` once a model is chosen."""
 
 
 class ServedModel(BaseModel):
@@ -45,7 +48,12 @@ class ModelList(BaseModel, Generic[ServedT]):
 
 
 def save_token_connection(connection: TokenConnection, *, account: str) -> None:
-    """Keep credentials out of command history and SQLite; `account` is `PROVIDER@PROFILE` for a profile."""
+    """Keep credentials out of command history and SQLite, saving a typed key in `/keys` first.
+
+    `account` is `PROVIDER@PROFILE` for a profile.
+    """
+    if connection.pending_key is not None:
+        connection = connection.model_copy(update={'token': connection.pending_key.save(), 'pending_key': None})
     value = connection.model_dump(mode='json')
     if isinstance(connection.token, SecretStr):
         value['token'] = connection.token.get_secret_value()

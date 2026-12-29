@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from pydantic import TypeAdapter
 from typing_extensions import TypeAliasType, TypedDict
 
-from .._utils import decode_duration
+from pydantic_ai._utils import is_list, is_str_dict
+
+from .._utils import decode_duration, pairs_bool_with_number
 
 if TYPE_CHECKING:  # pragma: no cover
     # Since opentelemetry isn't a required dependency, don't actually import these at runtime
@@ -56,9 +58,9 @@ class SpanQuery(TypedDict, total=False):
 
     ## Attribute conditions
     has_attributes: dict[str, Any]
-    """Attribute values are compared with equality; a dict or list value also matches an attribute stored as its
-    JSON serialization, as used by instrumentation libraries like Logfire. A list value also matches an attribute
-    stored as a tuple."""
+    """Attribute values are compared with equality, except that a boolean never matches a number, at any depth in
+    dicts, lists and tuples. A dict or list value also matches an attribute stored as its JSON serialization, as used
+    by instrumentation libraries like Logfire. A list value also matches an attribute stored as a tuple."""
     has_attribute_keys: list[str]
 
     ## Status conditions
@@ -124,7 +126,10 @@ class SpanNode:
 
     @property
     def descendants(self) -> list[SpanNode]:
-        """Return all descendants of this node in DFS order."""
+        """Return all descendants of this node, depth-first, visiting each node's children in order.
+
+        Spans added with `add_spans` are in start order.
+        """
         return self.find_descendants(lambda _: True)
 
     @property
@@ -198,13 +203,19 @@ class SpanNode:
     def find_descendants(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> list[SpanNode]:
-        """Return all descendant nodes that satisfy the given predicate in DFS order."""
+        """Return all descendant nodes that satisfy the given predicate, depth-first, visiting each node's children in order.
+
+        Spans added with `add_spans` are in start order.
+        """
         return list(self._filter_descendants(predicate, stop_recursing_when))
 
     def first_descendant(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None = None
     ) -> SpanNode | None:
-        """DFS: Return the first descendant (in DFS order) that satisfies the given predicate, or `None` if none match."""
+        """Return the first descendant that satisfies the given predicate, or `None` if none match.
+
+        The search is depth-first, visiting each node's children in order. Spans added with `add_spans` are in start order.
+        """
         return next(self._filter_descendants(predicate, stop_recursing_when), None)
 
     def any_descendant(
@@ -216,14 +227,15 @@ class SpanNode:
     def _filter_descendants(
         self, predicate: SpanQuery | SpanPredicate, stop_recursing_when: SpanQuery | SpanPredicate | None
     ) -> Iterator[SpanNode]:
-        stack = list(self.children)
+        # `pop()` takes from the end, so push in reverse to visit siblings in start order.
+        stack = self.children[::-1]
         while stack:
             node = stack.pop()
             if node.matches(predicate):
                 yield node
             if stop_recursing_when is not None and node.matches(stop_recursing_when):
                 continue
-            stack.extend(node.children)
+            stack.extend(reversed(node.children))
 
     # -------------------------------------------------------------------------
     # Ancestor queries (DFS "up" the chain)
@@ -270,18 +282,17 @@ class SpanNode:
     def _attribute_matches(self, key: str, expected: Any) -> bool:
         """Check if a span attribute matches an expected value, handling JSON-serialized dicts and lists."""
         stored = self.attributes.get(key)
-        if stored == expected:
-            return True
         # Instrumentation libraries like Logfire may store structured values as JSON strings.
-        if isinstance(expected, dict | list) and isinstance(stored, str):
+        if (is_str_dict(expected) or is_list(expected)) and isinstance(stored, str):
             try:
-                return json.loads(stored) == expected
+                decoded = json.loads(stored)
+                return decoded == expected and not pairs_bool_with_number(decoded, expected)
             except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
                 return False
         # The OTel SDK stores sequence attribute values as tuples
-        if isinstance(expected, list) and isinstance(stored, tuple):
-            return list(stored) == expected
-        return False
+        if is_list(expected) and isinstance(stored, tuple):
+            stored = list(stored)
+        return stored == expected and not pairs_bool_with_number(stored, expected)
 
     def _matches_query(self, query: SpanQuery) -> bool:
         """Check if the span matches the query conditions."""
@@ -491,7 +502,7 @@ SpanPredicate = Callable[[SpanNode], bool]
 class SpanTree:
     """A container that builds a hierarchy of SpanNode objects from a list of finished spans.
 
-    You can then search or iterate the tree to make your assertions (using DFS for traversal).
+    You can then search or iterate the tree to make your assertions. Iterating the tree visits spans in start order.
     """
 
     roots: list[SpanNode] = field(default_factory=list[SpanNode])
@@ -519,12 +530,19 @@ class SpanTree:
         self.nodes_by_id = {node.node_key: node for node in nodes}
 
         # Build the parent/child relationships
+        tree_children: dict[str, list[SpanNode]] = {}
         for node in self.nodes_by_id.values():
             parent_node_key = node.parent_node_key
+            # Drop a link to an earlier parent, which may no longer be in the tree; `add_child` sets the current one.
+            if node.parent is not None and node.parent.node_key != parent_node_key:
+                node.parent = None
             if parent_node_key is not None:
                 parent_node = self.nodes_by_id.get(parent_node_key)
                 if parent_node is not None:
                     parent_node.add_child(node)
+                    tree_children.setdefault(parent_node_key, []).append(node)
+
+        self._order_tree_children(tree_children)
 
         # Determine the roots
         # A node is a "root" if its parent is None or if its parent's span_id is not in the current set of spans.
@@ -534,15 +552,31 @@ class SpanTree:
             if parent_node_key is None or parent_node_key not in self.nodes_by_id:
                 self.roots.append(node)
 
+    def _order_tree_children(self, tree_children: dict[str, list[SpanNode]]) -> None:
+        """Put this tree's spans in start order under their parents, and remove those whose parent changed.
+
+        Needed after an earlier rebuild. Children that were never added to the tree keep their positions.
+        """
+        for node_key, node in self.nodes_by_id.items():
+            ordered = iter(tree_children.get(node_key, []))
+            children: dict[str, SpanNode] = {}
+            for child_key, child in node.children_by_id.items():
+                if child_key not in self.nodes_by_id:
+                    children[child_key] = child
+                elif self.nodes_by_id[child_key].parent_node_key == node_key:
+                    next_child = next(ordered)
+                    children[next_child.node_key] = next_child
+            node.children_by_id = children
+
     # -------------------------------------------------------------------------
     # Node filtering and iteration
     # -------------------------------------------------------------------------
     def find(self, predicate: SpanQuery | SpanPredicate) -> list[SpanNode]:
-        """Find all nodes in the entire tree that match the predicate, scanning from each root in DFS order."""
+        """Find all nodes in the entire tree that match the predicate, in start order."""
         return list(self._filter(predicate))
 
     def first(self, predicate: SpanQuery | SpanPredicate) -> SpanNode | None:
-        """Find the first node that matches a predicate, scanning from each root in DFS order. Returns `None` if not found."""
+        """Find the first node, in start order, that matches a predicate. Returns `None` if not found."""
         return next(self._filter(predicate), None)
 
     def any(self, predicate: SpanQuery | SpanPredicate) -> bool:

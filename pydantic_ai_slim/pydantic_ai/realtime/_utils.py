@@ -51,6 +51,7 @@ from ..models import (
     _render_append_blocks,  # pyright: ignore[reportPrivateUsage]
     _render_system_prompt_contexts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
+    _summaries_as_data,  # pyright: ignore[reportPrivateUsage]
     _wrap_non_leading_system_prompts,  # pyright: ignore[reportPrivateUsage]
     prepare_return_schemas,
     resolve_request_tools,
@@ -146,7 +147,9 @@ def wrap_seeded_system_prompts(messages: Sequence[ModelMessage]) -> list[ModelMe
     """Turn the mid-conversation `SystemPromptPart`s in seeded history into `<system>`-tagged user text.
 
     The standing system prompt is left for the seeders to skip, as `session_instructions` carries it. Capability parts
-    are rendered in place, after the standing prompt is counted: none is ever part of it.
+    are rendered in place, after the standing prompt is counted: none is ever part of it. So is a local compaction
+    summary, as data from the summarizing model with the note a standard request gives it (`_summaries_as_data`), or a
+    truncation marker with its own note.
     A later system prompt stays where it was in the conversation, and a request-scoped one whose request
     has been answered is left out: what `Model.prepare_messages` does for a model without inline or
     request-scoped system prompts.
@@ -154,7 +157,8 @@ def wrap_seeded_system_prompts(messages: Sequence[ModelMessage]) -> list[ModelMe
     # Counted on the history as authored, as `prepare_messages` does: dropping a leading request-scoped
     # prompt mustn't promote the system prompt after it into the standing one `session_instructions` skips.
     standing_prompt_count = len(_standing_system_prompt(messages))
-    messages = render_capability_parts_for_live_channel(drop_rewritten_state(list(messages)))
+    messages = _summaries_as_data(drop_rewritten_state(list(messages)), render=True)
+    messages = render_capability_parts_for_live_channel(messages)
     messages = _drop_superseded_request_scoped_prompts(list(messages))
     return _wrap_non_leading_system_prompts(
         messages, standing_prompt_count=standing_prompt_count, sealed=False, keep_request_scoped=False

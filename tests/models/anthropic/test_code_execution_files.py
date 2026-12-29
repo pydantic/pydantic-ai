@@ -49,7 +49,7 @@ with try_import() as anthropic_imports_successful:
     )
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from ..test_anthropic import (
+    from ..mock_anthropic import (
         MockAnthropic,
         completion_message,
         get_mock_chat_completion_kwargs,

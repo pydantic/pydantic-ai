@@ -30,6 +30,9 @@ SUPPORT: Mapping[str, Support] = {
         check=ran_in_foreground,
         issue=13206,
     ),
+    'BackgroundTools.reports_in_call_order': Support(
+        'limited', f'{_SEQUENTIAL_DEFAULT}, so the results arrive in call order', check=ran_in_foreground, issue=13206
+    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",

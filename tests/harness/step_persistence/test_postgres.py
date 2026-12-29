@@ -50,6 +50,7 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectStatus,
 )
 from tests.harness._postgres_sqlite import SqlitePool
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     growing_histories,
@@ -278,6 +279,19 @@ class TestPostgresStepStoreSnapshots:
         assert await store.latest_snapshot(run_id='r1') == snapshot
         assert await store.latest_snapshot(run_id='nope') is None
 
+    async def test_list_snapshots_checkpoints_between_snapshots(
+        self, pool: SqlitePool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Decoding yields to the event loop for each snapshot, so a deadline, such as a search's, can end it early."""
+        store = PostgresStepStore(pool, media_store=None)
+        for step_index in range(3):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
+        checkpoints = counting_checkpoints(monkeypatch)
+
+        assert len(await store.list_snapshots(run_id='r1')) == 3
+        # At least one per snapshot: the test pool's read takes a checkpoint of its own too.
+        assert checkpoints() >= 3
+
     async def test_interrupted_snapshots_are_read_only_on_request(self, pool: SqlitePool) -> None:
         """Snapshots list in write order, with `interrupted` ones only when asked for."""
         store = PostgresStepStore(pool, media_store=None)
@@ -380,6 +394,21 @@ class TestPostgresStepStoreRetention:
         assert [s.step_index for s in retained] == [0, 2, 3]
         resumable = await store.latest_snapshot(run_id='r1')
         assert resumable is not None and resumable.step_index == 0
+
+    async def test_pruning_is_one_statement(self, pool: SqlitePool) -> None:
+        """The prune ranks and deletes in one statement, so a save committing meanwhile isn't deleted.
+
+        Not a VCR test: this is the store's SQL, which no provider exchange involves.
+        """
+        store = PostgresStepStore(pool, media_store=None, max_snapshots_per_run=2)
+        for step in range(2):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step, messages=_user_messages()))
+        pool.statements.clear()
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=_user_messages()))
+        touching = [s for s in pool.statements if 'step_persistence_snapshots' in s and not s.startswith('INSERT')]
+        assert len(touching) == 1 and touching[0].startswith('DELETE FROM step_persistence_snapshots')
+        assert [s.step_index for s in await store.list_snapshots(run_id='r1')] == [1, 2]
 
     async def test_keyed_writes_are_idempotent_after_pruning(self, pool: SqlitePool) -> None:
         """The key ledger outlives the snapshot row, so a late replay cannot resurrect it."""
@@ -625,6 +654,28 @@ class TestPostgresStepStoreStoresEachMessageOnce:
         snap = await store.latest_snapshot(run_id='r1')
         assert snap is not None
         assert snap.messages == history
+
+    async def test_a_later_snapshot_sends_only_the_messages_not_stored_yet(self, pool: SqlitePool) -> None:
+        """A run's next snapshot repeats its history: only its new messages are sent, not the whole history again.
+
+        Not a VCR test: this is the store's SQL, which no provider exchange involves.
+        """
+        store = PostgresStepStore(pool, table='steps', media_store=None)
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=f'm{i}')]) for i in range(1001)]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+        pool.statements.clear()
+
+        longer = [*history, ModelResponse(parts=[TextPart(content='done')])]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=longer))
+        assert [s for s in pool.statements if s.startswith('INSERT INTO steps_messages')] == [
+            'INSERT INTO steps_messages (sha256, message) VALUES ($1, $2) ON CONFLICT DO NOTHING'
+        ]
+        pool.statements.clear()
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=longer))
+        assert not [s for s in pool.statements if s.startswith('INSERT INTO steps_messages')]
+        assert await pool.count_rows('steps_messages') == 1002
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history, longer, longer]
 
     async def test_repeated_instructions_are_stored_once_outside_media_and_verified(
         self, pool: SqlitePool, caplog: pytest.LogCaptureFixture

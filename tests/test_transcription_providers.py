@@ -9,7 +9,7 @@ from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import httpx2
@@ -27,11 +27,14 @@ from pydantic_ai.exceptions import (
     UnsupportedSettingWarning,
     UserError,
 )
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.providers.deepgram import DeepgramProvider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+from pydantic_ai.providers.fishaudio import FishAudioProvider
 from pydantic_ai.transcription import infer_transcription_model
 from pydantic_ai.transcription.deepgram import DeepgramTranscriptionModel, DeepgramTranscriptionSettings
 from pydantic_ai.transcription.elevenlabs import ElevenLabsTranscriptionModel, ElevenLabsTranscriptionSettings
+from pydantic_ai.transcription.fishaudio import FishAudioTranscriptionModel, FishAudioTranscriptionSettings
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
@@ -53,8 +56,12 @@ with try_import() as cohere_imports_successful:
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.transcription.cohere import CohereTranscriptionModel, CohereTranscriptionSettings
 
+with try_import() as logfire_imports_successful:
+    from logfire.testing import CaptureLogfire
+
 requires_groq = pytest.mark.skipif(not groq_imports_successful(), reason='groq not installed')
 requires_cohere = pytest.mark.skipif(not cohere_imports_successful(), reason='cohere not installed')
+requires_logfire = pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 
 
 def _httpx2_client(
@@ -81,6 +88,7 @@ def test_infer_transcription_model_native_providers(env: TestEnv):
     env.set('ELEVENLABS_API_KEY', 'k')
     env.set('DEEPGRAM_API_KEY', 'k')
     env.set('CO_API_KEY', 'k')
+    env.set('FISH_API_KEY', 'k')
     env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'k')
     env.set('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.dev/proxy')
 
@@ -89,6 +97,8 @@ def test_infer_transcription_model_native_providers(env: TestEnv):
     assert isinstance(infer_transcription_model('elevenlabs:scribe_v3'), ElevenLabsTranscriptionModel)
     assert isinstance(infer_transcription_model('deepgram:nova-3'), DeepgramTranscriptionModel)
     assert isinstance(infer_transcription_model('cohere:cohere-transcribe-2.0'), CohereTranscriptionModel)
+    assert isinstance(infer_transcription_model('fishaudio:transcribe-2-pro'), FishAudioTranscriptionModel)
+    assert isinstance(infer_transcription_model('fishaudio:transcribe-1-pro'), FishAudioTranscriptionModel)
 
 
 # ---------------------------------------------------------------------------
@@ -1521,3 +1531,573 @@ async def test_provider_language_normalization_and_raw_provider_details():
     co_res = await co_model.transcribe(AUDIO)
     assert co_res.language == 'es'
     assert co_res.provider_details == {'duration': 1.0, 'language': 'spanish'}
+
+
+# ---------------------------------------------------------------------------
+# Fish Audio ASR (offline unit tests against https://api.fish.audio/openapi.json)
+# ---------------------------------------------------------------------------
+
+
+def _fishaudio_model(
+    model_name: str,
+    respond: Callable[[httpx2.Request], httpx2.Response],
+    requests: list[httpx2.Request],
+) -> FishAudioTranscriptionModel:
+    provider = FishAudioProvider(api_key='fish-test', http_client=_httpx2_client(respond, requests))
+    return FishAudioTranscriptionModel(model_name, provider=provider)
+
+
+def test_fishaudio_transcription_profiles_and_provider_check(env: TestEnv):
+    """Not a VCR test: pins Fish Audio profile flags per model ID and `FishAudioProvider` validation."""
+    env.set('FISH_API_KEY', 'fish-env')
+    v2 = FishAudioTranscriptionModel('transcribe-2-pro', provider='fishaudio')
+    assert v2.system == 'fishaudio'
+    assert v2.base_url == 'https://api.fish.audio'
+    assert v2.profile == {
+        'supports_multiple_languages': False,
+        'supports_url_passthrough': False,
+        'supports_diarization': True,
+        'supported_timestamp_granularities': frozenset({'word', 'segment'}),
+        'supports_keyterms': True,
+    }
+
+    v1_pro = FishAudioTranscriptionModel('transcribe-1-pro', provider='fishaudio')
+    assert v1_pro.profile == {
+        'supports_multiple_languages': False,
+        'supports_url_passthrough': False,
+        'supports_diarization': True,
+        'supported_timestamp_granularities': frozenset({'word', 'segment'}),
+        'supports_keyterms': False,
+    }
+
+    # Unknown model IDs silently fall back to `transcribe-1` on Fish Audio's server.
+    for legacy_name in ('transcribe-1', 'Transcribe-1-Pro', 'transcribe-2'):
+        legacy = FishAudioTranscriptionModel(legacy_name, provider='fishaudio')
+        assert legacy.profile == {
+            'supports_multiple_languages': False,
+            'supports_url_passthrough': False,
+            'supports_diarization': False,
+            'supported_timestamp_granularities': frozenset({'word'}),
+            'supports_keyterms': False,
+        }
+
+    with pytest.raises(UserError, match='FishAudioProvider'):
+        FishAudioTranscriptionModel(
+            'transcribe-2-pro',
+            provider=ElevenLabsProvider(api_key='xi-test'),  # pyright: ignore[reportArgumentType]
+        )
+
+
+async def test_fishaudio_transcription_wire_contract_and_timestamps():
+    """Not a VCR test: pins Fish Audio `POST /v1/asr` headers, multipart fields, and timestamp mapping."""
+    requests: list[httpx2.Request] = []
+    payload: dict[str, Any] = {
+        'text': '<|speaker:0|> Hello Marcelo. [laughter]',
+        'duration': 1.234,
+        'language_code': 'en',
+        'language': 'English',
+        'request_id': 'req_body_1',
+        'segments': [
+            {'text': 'Hello', 'start': 0.1, 'end': 0.4},
+            {'text': 'Marcelo', 'start': 0.5, 'end': 1.0},
+        ],
+        'speaker_turns': [
+            {'speaker': 'speaker:0', 'text': 'Hello Marcelo. [laughter]', 'start': 0.1, 'end': 1.0},
+        ],
+    }
+    model = _fishaudio_model(
+        'transcribe-2-pro',
+        lambda req: httpx2.Response(200, json=payload, headers={'x-request-id': 'req_hdr_1'}),
+        requests,
+    )
+
+    with pytest.warns(UnsupportedSettingWarning, match='single language hint'):
+        result = await model.transcribe(
+            AUDIO,
+            settings=FishAudioTranscriptionSettings(
+                languages=['en', 'es'],
+                timestamps='word',
+                diarize=True,
+                keyterms=['Pydantic', 'Fish Audio'],
+                fishaudio_tag_audio_events=True,
+                fishaudio_num_speakers=2,
+                fishaudio_text_format='spoken',
+                fishaudio_verbatim=False,
+                extra_body={'custom_flag': True},
+                extra_query={'trace': '1'},
+                timeout=30.0,
+            ),
+        )
+
+    req = requests[0]
+    assert req.method == 'POST'
+    assert req.url.path == '/v1/asr'
+    assert req.url.params.get('trace') == '1'
+    assert req.headers['authorization'] == 'Bearer fish-test'
+    assert req.headers['model'] == 'transcribe-2-pro'
+    assert _multipart_field_values(req.content) == [
+        ('language', 'en'),
+        ('ignore_timestamps', 'false'),
+        ('diarize', 'true'),
+        ('tag_audio_events', 'true'),
+        ('num_speakers', '2'),
+        ('text_format', 'spoken'),
+        ('verbatim', 'false'),
+        ('keyterms', 'Pydantic'),
+        ('keyterms', 'Fish Audio'),
+        ('custom_flag', 'True'),
+    ]
+
+    assert result.text == '<|speaker:0|> Hello Marcelo. [laughter]'
+    assert result.language == 'en'
+    assert result.usage == RequestUsage(audio_seconds=1.234)
+    assert result.provider_response_id == 'req_body_1'
+    assert result.model_name == 'transcribe-2-pro'
+    assert result.provider_name == 'fishaudio'
+    assert result.provider_url == 'https://api.fish.audio'
+    assert result.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=100, duration_ms=300, granularity='word'),
+        SpeechTimestamp(text='Marcelo', start_ms=500, duration_ms=500, granularity='word'),
+    ]
+    assert result.provider_details == {
+        'duration': 1.234,
+        'language_code': 'en',
+        'language': 'English',
+        'speaker_turns': [{'speaker': 'speaker:0', 'text': 'Hello Marcelo. [laughter]', 'start': 0.1, 'end': 1.0}],
+    }
+
+    # `timestamps='segment'` maps `speaker_turns` with `speaker_id` and preserves raw `segments`.
+    seg_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps='segment'))
+    assert seg_res.timestamps == [
+        SpeechTimestamp(
+            text='Hello Marcelo. [laughter]',
+            start_ms=100,
+            duration_ms=900,
+            granularity='segment',
+            speaker_id='speaker:0',
+        )
+    ]
+    assert seg_res.provider_details is not None
+    assert seg_res.provider_details['segments'] == payload['segments']
+
+    # `timestamps=True` with explicit `diarize=True` also surfaces speaker turns.
+    auto_diarize_res = await model.transcribe(
+        AUDIO, settings=FishAudioTranscriptionSettings(timestamps=True, diarize=True)
+    )
+    assert auto_diarize_res.timestamps[0].granularity == 'segment'
+    assert auto_diarize_res.timestamps[0].speaker_id == 'speaker:0'
+
+    # `diarize=True` without `timestamps` still sends `ignore_timestamps='false'` and returns speaker turns.
+    diarize_only_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True))
+    assert ('ignore_timestamps', 'false') in _multipart_field_values(requests[-1].content)
+    assert ('diarize', 'true') in _multipart_field_values(requests[-1].content)
+    assert diarize_only_res.timestamps == [
+        SpeechTimestamp(
+            text='Hello Marcelo. [laughter]',
+            start_ms=100,
+            duration_ms=900,
+            granularity='segment',
+            speaker_id='speaker:0',
+        )
+    ]
+
+    # `timestamps=True` without explicit `diarize=True` returns word `segments`.
+    auto_word_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=True))
+    assert auto_word_res.timestamps[0].granularity == 'word'
+
+    # `timestamps=False` sends `ignore_timestamps='true'` explicitly and returns empty timestamps even with `diarize=True`.
+    no_ts_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=False, diarize=True))
+    assert ('ignore_timestamps', 'true') in _multipart_field_values(requests[-1].content)
+    assert no_ts_res.timestamps == []
+
+    # `timestamps='segment'` with `diarize=False` warns, omits `ignore_timestamps='false'`, and ignores `speaker_turns` even if returned.
+    with pytest.warns(UnsupportedSettingWarning, match="timestamps='segment'"):
+        no_diarize_seg = await model.transcribe(
+            AUDIO, settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=False)
+        )
+    assert ('ignore_timestamps', 'false') not in _multipart_field_values(requests[-1].content)
+    assert no_diarize_seg.timestamps == []
+
+
+async def test_fishaudio_transcription_headers_speaker_range_usage_and_language_fallback():
+    """Not a VCR test: pins case-insensitive headers, speaker range, usage edge cases, and language/id fallbacks."""
+    requests: list[httpx2.Request] = []
+    responses = iter(
+        [
+            httpx2.Response(
+                200,
+                json={'text': 'hi', 'duration': 0, 'language': 'Spanish', 'segments': []},
+                headers={'x-request-id': 'hdr_only_id'},
+            ),
+            httpx2.Response(200, json={'text': 'hi', 'segments': []}),
+        ]
+    )
+    model = _fishaudio_model('transcribe-2-pro', lambda req: next(responses), requests)
+
+    res1 = await model.transcribe(
+        AUDIO,
+        settings=FishAudioTranscriptionSettings(
+            fishaudio_min_speakers=1,
+            fishaudio_max_speakers=3,
+            extra_headers={'Authorization': 'Bearer scoped', 'MODEL': 'transcribe-1-pro'},
+        ),
+    )
+    assert requests[0].headers.get_list('authorization') == ['Bearer scoped']
+    assert requests[0].headers.get_list('model') == ['transcribe-1-pro']
+    assert _multipart_field_values(requests[0].content) == [('min_speakers', '1'), ('max_speakers', '3')]
+    assert res1.usage == RequestUsage()
+    assert res1.language == 'es'
+    assert res1.provider_response_id == 'hdr_only_id'
+    assert res1.provider_details == {'duration': 0, 'language': 'Spanish'}
+
+    res2 = await model.transcribe(AUDIO)
+    assert res2.usage == RequestUsage(unmeasured_requests=1)
+    assert res2.language is None
+
+
+async def test_fishaudio_transcription_legacy_and_v1_pro_warnings_and_media_types():
+    """Not a VCR test: pins scoped settings warnings and Pro vs `transcribe-1` media-type checks."""
+    requests: list[httpx2.Request] = []
+    v1_pro = _fishaudio_model(
+        'transcribe-1-pro',
+        lambda req: httpx2.Response(200, json={'text': 'ok', 'duration': 1.0, 'segments': []}),
+        requests,
+    )
+    with pytest.warns(UnsupportedSettingWarning) as v1_pro_warnings:
+        await v1_pro.transcribe(
+            AUDIO,
+            settings=FishAudioTranscriptionSettings(
+                keyterms=['Pydantic'],
+                fishaudio_text_format='spoken',
+                fishaudio_verbatim=False,
+            ),
+        )
+    warn_msgs = [str(w.message) for w in v1_pro_warnings]
+    assert any('keyterms' in m for m in warn_msgs)
+    assert any('fishaudio_text_format' in m for m in warn_msgs)
+    assert any('fishaudio_verbatim' in m for m in warn_msgs)
+    assert _multipart_field_values(requests[-1].content) == []
+
+    # Pro models accept AAC, Opus, Matroska, WebM, MOV; reject AIFF.
+    for media_type in ('audio/aac', 'audio/opus', 'video/webm', 'video/x-matroska', 'video/quicktime'):
+        await v1_pro.transcribe(BinaryContent(data=b'fake', media_type=media_type))
+    with pytest.raises(UserError, match='Fish Audio Pro transcription supports'):
+        await v1_pro.transcribe(BinaryContent(data=b'fake', media_type='audio/aiff'))
+
+    legacy = _fishaudio_model(
+        'transcribe-1', lambda req: httpx2.Response(200, json={'text': 'ok', 'duration': 1.0, 'segments': []}), requests
+    )
+    with pytest.warns(UnsupportedSettingWarning) as legacy_warnings:
+        await legacy.transcribe(
+            AUDIO,
+            settings=FishAudioTranscriptionSettings(
+                diarize=True,
+                keyterms=['Pydantic'],
+                timestamps='segment',
+                fishaudio_tag_audio_events=False,
+                fishaudio_num_speakers=2,
+                fishaudio_text_format='spoken',
+                fishaudio_verbatim=False,
+            ),
+        )
+    legacy_msgs = [str(w.message) for w in legacy_warnings]
+    assert any('diarize' in m for m in legacy_msgs)
+    assert any('timestamps=' in m for m in legacy_msgs)
+    assert any('fishaudio_tag_audio_events' in m for m in legacy_msgs)
+    assert any('fishaudio_num_speakers' in m for m in legacy_msgs)
+    assert _multipart_field_values(requests[-1].content) == []
+
+    await legacy.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=True))
+    assert ('ignore_timestamps', 'false') in _multipart_field_values(requests[-1].content)
+
+    with pytest.raises(UserError, match='Fish Audio `transcribe-1` supports'):
+        await legacy.transcribe(BinaryContent(data=b'fake', media_type='video/webm'))
+
+
+async def test_fishaudio_transcription_url_inputs_download_locally():
+    """Not a VCR test: pins that `AudioUrl` inputs are downloaded and validated against the model's media table."""
+    requests: list[httpx2.Request] = []
+    model = _fishaudio_model(
+        'transcribe-2-pro', lambda req: httpx2.Response(200, json={'text': 'ok', 'duration': 1.0}), requests
+    )
+    with patch(
+        'pydantic_ai.transcription._helpers._download_item',
+        new=AsyncMock(return_value={'data': b'fake', 'data_type': 'video/webm'}),
+    ):
+        await model.transcribe(AudioUrl('https://example.com/call.webm'))
+    assert requests[-1].url.path == '/v1/asr'
+
+    legacy = _fishaudio_model(
+        'transcribe-1', lambda req: httpx2.Response(200, json={'text': 'ok', 'duration': 1.0}), requests
+    )
+    with patch(
+        'pydantic_ai.transcription._helpers._download_item',
+        new=AsyncMock(return_value={'data': b'fake', 'data_type': 'video/webm'}),
+    ):
+        with pytest.raises(UserError, match='Fish Audio `transcribe-1` supports'):
+            await legacy.transcribe(AudioUrl('https://example.com/call.webm'))
+
+
+async def test_fishaudio_transcription_validation_and_errors():
+    """Not a VCR test: pins speaker-count validation, `extra_body` guards, and HTTP/transport error mapping."""
+    requests: list[httpx2.Request] = []
+    model = _fishaudio_model(
+        'transcribe-2-pro',
+        lambda req: httpx2.Response(
+            429, json={'status': 429, 'message': 'Concurrency limit', 'code': 'rate_limit', 'request_id': 'err_1'}
+        ),
+        requests,
+    )
+
+    with pytest.raises(UserError, match='Cannot combine `fishaudio_num_speakers`'):
+        await model.transcribe(
+            AUDIO, settings=FishAudioTranscriptionSettings(fishaudio_num_speakers=2, fishaudio_min_speakers=1)
+        )
+    with pytest.raises(UserError, match='cannot exceed'):
+        await model.transcribe(
+            AUDIO, settings=FishAudioTranscriptionSettings(fishaudio_min_speakers=3, fishaudio_max_speakers=1)
+        )
+    with pytest.raises(UserError, match='diarize=False'):
+        await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=False, fishaudio_num_speakers=2))
+    with pytest.raises(UserError, match='integer >= 1'):
+        await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(fishaudio_num_speakers=0))
+    with pytest.raises(UserError, match='integer >= 1'):
+        await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(fishaudio_min_speakers=True))
+    with pytest.raises(UserError, match='HTTP header'):
+        await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(extra_body={'model': 'transcribe-1'}))
+    with pytest.raises(UserError, match='HTTP header'):
+        await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(extra_body={'audio': 'bad'}))
+
+    assert requests == []
+
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await model.transcribe(AUDIO)
+    assert isinstance(exc_info.value, ModelHTTPError)
+    assert exc_info.value.status_code == 429
+
+    err_responses = iter([httpx2.Response(401, json={'status': 401, 'message': 'Unauthorized'})])
+    auth_model = _fishaudio_model('transcribe-2-pro', lambda req: next(err_responses), [])
+    with pytest.raises(ModelAuthenticationError):
+        await auth_model.transcribe(AUDIO)
+
+    def raise_connect(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('refused')
+
+    with pytest.raises(ModelConnectionError):
+        await _fishaudio_model('transcribe-2-pro', raise_connect, []).transcribe(AUDIO)
+
+    def raise_timeout(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout('timed out')
+
+    with pytest.raises(ModelTimeoutError):
+        await _fishaudio_model('transcribe-2-pro', raise_timeout, []).transcribe(AUDIO)
+
+
+@requires_logfire
+async def test_fishaudio_transcription_instrumentation_redacts_content(capfire: CaptureLogfire):
+    """Not a VCR test: pins that `include_content=False` omits transcript, `keyterms`, and escape hatches."""
+    model = _fishaudio_model(
+        'transcribe-2-pro',
+        lambda req: httpx2.Response(
+            200,
+            json={'text': 'secret transcript', 'duration': 2.5, 'language_code': 'en', 'segments': []},
+        ),
+        [],
+    )
+    transcriber = Transcriber(model, instrument=InstrumentationSettings(include_content=False))
+    result = await transcriber.transcribe(
+        AUDIO,
+        settings=FishAudioTranscriptionSettings(
+            languages=['en'],
+            keyterms=['SecretPatient'],
+            extra_headers={'X-Secret': 'val'},
+            extra_body={'secret_field': 'hidden'},
+        ),
+    )
+    assert result.text == 'secret transcript'
+    span = capfire.exporter.exported_spans[0]
+    assert span.attributes is not None
+    attrs = dict(span.attributes)
+    assert 'transcript' not in attrs
+    assert 'transcription_settings' not in attrs
+    assert attrs['gen_ai.provider.name'] == 'fishaudio'
+    assert attrs['gen_ai.request.model'] == 'transcribe-2-pro'
+    assert attrs['pydantic_ai.request.languages'] == ('en',)
+    serialized = json.dumps(attrs)
+    assert 'SecretPatient' not in serialized
+    assert 'X-Secret' not in serialized
+    assert 'secret_field' not in serialized
+
+
+async def test_fishaudio_transcription_diarize_respects_profile_overrides():
+    """Not a VCR test: pins that `diarize`, speaker counts, and `timestamps='segment'` follow `profile=` overrides."""
+    requests: list[httpx2.Request] = []
+    client = _httpx2_client(lambda req: httpx2.Response(200, json={'text': 'ok', 'segments': []}), requests)
+    provider = FishAudioProvider(api_key='fish-test', http_client=client)
+
+    # Disabling diarization via `profile=` warns and omits `diarize` and speaker counts even on `transcribe-2-pro`.
+    disabled = FishAudioTranscriptionModel(
+        'transcribe-2-pro', provider=provider, profile={'supports_diarization': False}
+    )
+    with pytest.warns(UnsupportedSettingWarning) as disabled_warnings:
+        await disabled.transcribe(
+            AUDIO, settings=FishAudioTranscriptionSettings(diarize=True, fishaudio_num_speakers=2)
+        )
+    disabled_msgs = [str(w.message) for w in disabled_warnings]
+    assert any('diarize' in m for m in disabled_msgs)
+    assert any('fishaudio_num_speakers' in m for m in disabled_msgs)
+    assert _multipart_field_values(requests[-1].content) == []
+
+    # Enabling diarization via `profile=` on an unlisted model forwards `diarize` and speaker counts, and validates them.
+    enabled = FishAudioTranscriptionModel(
+        'future-pro-model',
+        provider=provider,
+        profile={
+            'supports_diarization': True,
+            'supported_timestamp_granularities': frozenset({'word', 'segment'}),
+        },
+    )
+    await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True, fishaudio_num_speakers=2))
+    assert _multipart_field_values(requests[-1].content) == [
+        ('ignore_timestamps', 'false'),
+        ('diarize', 'true'),
+        ('num_speakers', '2'),
+    ]
+
+    with pytest.raises(UserError, match='integer >= 1'):
+        await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(fishaudio_num_speakers=0))
+
+    with pytest.warns(UnsupportedSettingWarning, match="timestamps='segment'"):
+        await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=False))
+    assert ('ignore_timestamps', 'false') not in _multipart_field_values(requests[-1].content)
+
+
+@pytest.mark.vcr
+async def test_fishaudio_transcribe_2_pro_vcr(
+    fishaudio_api_key: str,
+    audio_content: BinaryContent,
+    request_capture: RequestCapture,
+):
+    model = FishAudioTranscriptionModel(
+        'transcribe-2-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=FishAudioTranscriptionSettings(
+            languages=['en'],
+            timestamps='word',
+            diarize=True,
+            keyterms=['Marcelo'],
+            fishaudio_tag_audio_events=True,
+            fishaudio_text_format='written',
+            fishaudio_verbatim=False,
+        ),
+    )
+
+    assert request_capture.headers[0]['model'] == 'transcribe-2-pro'
+    assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot(
+        [
+            ('language', 'en'),
+            ('ignore_timestamps', 'false'),
+            ('diarize', 'true'),
+            ('tag_audio_events', 'true'),
+            ('text_format', 'written'),
+            ('verbatim', 'false'),
+            ('keyterms', 'Marcelo'),
+        ]
+    )
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.language == snapshot('en')
+    assert result.model_name == 'transcribe-2-pro'
+    assert result.provider_name == 'fishaudio'
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello', start_ms=1680, duration_ms=480),
+            SpeechTimestamp(text='my', start_ms=2320, duration_ms=240),
+            SpeechTimestamp(text='name', start_ms=2560, duration_ms=560),
+            SpeechTimestamp(text='is', start_ms=3200, duration_ms=240),
+            SpeechTimestamp(text='Marcelo', start_ms=3440, duration_ms=560),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+    assert result.provider_response_id is not None
+    assert result.provider_details == snapshot(
+        {
+            'duration': 4.488,
+            'language_code': 'en',
+            'speaker_turns': [
+                {'speaker': 'speaker:0', 'text': 'Hello, my name is Marcelo.', 'start': 1.68, 'end': 4.0}
+            ],
+        }
+    )
+
+
+@pytest.mark.vcr
+async def test_fishaudio_transcribe_2_pro_segment_diarize_vcr(
+    fishaudio_api_key: str,
+    audio_content: BinaryContent,
+    request_capture: RequestCapture,
+):
+    model = FishAudioTranscriptionModel(
+        'transcribe-2-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=True),
+    )
+
+    assert request_capture.headers[0]['model'] == 'transcribe-2-pro'
+    assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot(
+        [('ignore_timestamps', 'false'), ('diarize', 'true')]
+    )
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(
+                text='Hello, my name is Marcelo.',
+                start_ms=1680,
+                duration_ms=2320,
+                granularity='segment',
+                speaker_id='speaker:0',
+            )
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+    assert result.provider_details is not None
+    assert 'segments' in result.provider_details
+
+
+@pytest.mark.vcr
+async def test_fishaudio_transcribe_1_pro_vcr(
+    fishaudio_api_key: str,
+    audio_content: BinaryContent,
+    request_capture: RequestCapture,
+):
+    model = FishAudioTranscriptionModel(
+        'transcribe-1-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=FishAudioTranscriptionSettings(timestamps='word'),
+    )
+
+    assert request_capture.headers[0]['model'] == 'transcribe-1-pro'
+    assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot([('ignore_timestamps', 'false')])
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.language == snapshot(None)
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello', start_ms=1680, duration_ms=480),
+            SpeechTimestamp(text='my', start_ms=2320, duration_ms=240),
+            SpeechTimestamp(text='name', start_ms=2560, duration_ms=560),
+            SpeechTimestamp(text='is', start_ms=3200, duration_ms=240),
+            SpeechTimestamp(text='Marcelo', start_ms=3440, duration_ms=560),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))

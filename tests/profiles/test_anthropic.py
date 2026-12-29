@@ -18,11 +18,9 @@ from __future__ import annotations as _annotations
 
 import warnings
 from enum import Enum, IntEnum
-from importlib.metadata import version
 from typing import Annotated, Any, Literal
 
 import pytest
-from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from pydantic_ai import BoolCriteria, Choices, UseEnumMemberDocstrings
@@ -34,6 +32,8 @@ from .._inline_snapshot import Is, snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from anthropic import AsyncAnthropicBedrock, AsyncAnthropicGoogleCloud
+
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.native_tools import (
         AdvisorTool,
@@ -50,6 +50,9 @@ with try_import() as imports_successful:
         AnthropicProvider,
         _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.providers.bedrock import BedrockProvider
+    from pydantic_ai.providers.gateway import gateway_provider
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -174,9 +177,8 @@ class Weight(UseEnumMemberDocstrings, Enum):
 
 
 def _enum_schema(type_: str, value: str | int | float, *, description: str | None = None) -> dict[str, Any]:
-    """Expected literal constraint: SDK 2.7.0 drops the redundant type beside an enum."""
-    schema: dict[str, Any] = {'type': type_} if Version(version('anthropic')) < Version('2.7.0') else {}
-    schema['enum'] = [value]
+    """Expected literal constraint from `AnthropicJsonSchemaTransformer`: keeps `type` beside `enum` on 1.x and 2.x."""
+    schema: dict[str, Any] = {'type': type_, 'enum': [value]}
     if description is not None:
         schema['description'] = description
     return schema
@@ -298,6 +300,31 @@ def test_strict_true_typed_const():
             'required': ['pet', 'legs'],
         }
     )
+
+
+def test_strict_true_string_enum_keeps_type():
+    """With strict=True, an `enum` of strings keeps its `type`, so the model answers a string.
+
+    From SDK 2.x, `transform_schema()` drops the `type` beside an `enum`, and given `{'enum': ['1', '2', '3']}`
+    `claude-haiku-5-5` answers `2`, which fails validation. `AnthropicJsonSchemaTransformer` puts the `type` back for
+    all Anthropic clients so 2.x matches locked 1.x. Unit (not VCR): the SDK version decides the schema, and the locked
+    SDK keeps the `type`; `tests/models/anthropic/test_strict_schema_warning.py` simulates 2.x on the locked SDK too.
+    """
+
+    class Clearance(BaseModel):
+        device_class: Literal['1', '2', '3'] | None
+
+    expected = snapshot(
+        {
+            'type': 'object',
+            'properties': {'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]}},
+            'additionalProperties': False,
+            'required': ['device_class'],
+        }
+    )
+
+    assert AnthropicJsonSchemaTransformer(Clearance.model_json_schema(), strict=True).walk() == expected
+    assert _ClaudeAPIJsonSchemaTransformer(Clearance.model_json_schema(), strict=True).walk() == expected
 
 
 # =============================================================================
@@ -431,7 +458,7 @@ def test_strict_true_draft07_definitions():
                     'additionalProperties': False,
                     'required': ['name', 'children'],
                 },
-                'Kind': Is(_enum_schema('string', 'tree')),
+                'Kind': {'type': 'string', 'enum': ['tree']},
             },
             'type': 'object',
             'properties': {'root': {'$ref': '#/$defs/Node'}, 'kind': {'$ref': '#/$defs/Kind'}},
@@ -895,6 +922,8 @@ def test_model_profile_fable_5():
         ('claude-sonnet-5', True, False),
         ('claude-opus-5-5', True, True),
         ('claude-sonnet-5-5', True, False),
+        ('claude-opus-5-6', True, True),
+        ('claude-sonnet-5-6', True, True),
         ('claude-haiku-5-5', True, False),
         ('claude-fable-5', True, True),
         ('claude-fable-5-1', True, True),
@@ -935,8 +964,10 @@ def test_model_profile_thinking_defaults(model_name: str, thinks_by_default: boo
         ('claude-mythos-5', True),
         ('claude-mythos-preview', True),
         ('claude-opus-5-5', False),
+        ('claude-opus-5-6', False),
         ('claude-opus-5', True),
         ('claude-sonnet-5-5', False),
+        ('claude-sonnet-5-6', False),
         ('claude-haiku-5-5', True),
         ('claude-sonnet-5', True),
     ],
@@ -1000,6 +1031,7 @@ def test_model_profile_fable_5_1():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'anthropic_supports_fast_speed': False,
             'supports_thinking': True,
@@ -1025,6 +1057,9 @@ def test_model_profile_fable_5_1():
             'supports_forced_tool_choice': False,
             'anthropic_binds_thinking_blocks': True,
             'anthropic_max_output_tokens': 128000,
+            'anthropic_max_strict_optional_parameters': 24,
+            'anthropic_max_strict_tools': 20,
+            'anthropic_max_strict_union_parameters': 16,
             'anthropic_rejects_max_tokens_beyond_context_window': False,
             'tool_deferral_mode': 'standalone',
             'supported_native_tools': frozenset(
@@ -1108,6 +1143,7 @@ def test_model_profile_opus_5():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'anthropic_supports_fast_speed': True,
             'supports_thinking': True,
@@ -1133,6 +1169,9 @@ def test_model_profile_opus_5():
             'supports_forced_tool_choice': True,
             'anthropic_binds_thinking_blocks': False,
             'anthropic_max_output_tokens': 128000,
+            'anthropic_max_strict_optional_parameters': 24,
+            'anthropic_max_strict_tools': 20,
+            'anthropic_max_strict_union_parameters': 16,
             'anthropic_rejects_max_tokens_beyond_context_window': False,
             'tool_deferral_mode': 'standalone',
             'supported_native_tools': frozenset(
@@ -1204,6 +1243,127 @@ def test_model_profile_sonnet_5_5():
     }
 
 
+def test_model_profile_opus_5_6():
+    """Claude Opus 5.6 carries Opus 5's capability surface plus the forcing, binding, and always-on changes.
+
+    Verified live against the Anthropic API by probing `claude-opus-5-6` side by side with `claude-opus-5` and
+    `claude-opus-5-5`: both 5.6 models reject sampling settings, budget-based thinking, `disabled` and
+    `between_tools` thinking, and a forced `tool_choice`, and both accept adaptive thinking at every effort
+    level (`low` to `max`), task budgets, json-schema output, strict tools, tool search, the advisor tool,
+    code execution `20260120`, and web search `20260209`. Opus 5.6 rejects `speed: 'fast'` on the Claude API
+    where Opus 5.5 accepts it, and the Gateway relays the same rejection (both verified live), so the shared
+    profile excludes fast mode for it; Anthropic documents fast mode for Opus 5.6 on Claude Models on Google
+    Cloud first, where the Google Cloud client opts it back in (see `test_opus_5_6_fast_speed_by_client_kind`).
+    Both bind thinking blocks on every account: a replay after the `system`
+    prompt changes returns a 400 with the behavior unset and explicit, and the `drop_block` retry shape
+    (`adaptive` plus `block_binding`) drops the block.
+
+    [What's new in Claude Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6) and
+    its [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide).
+    """
+    profile = anthropic_model_profile('claude-opus-5-6')
+    opus_5 = anthropic_model_profile('claude-opus-5')
+    assert profile is not None
+    assert opus_5 is not None
+    assert profile == {
+        **opus_5,
+        'thinking_always_enabled': True,
+        'anthropic_disallows_top_effort_when_thinking_disabled': False,
+        'supports_forced_tool_choice': False,
+        'anthropic_binds_thinking_blocks': True,
+        'anthropic_supports_fast_speed': False,
+    }
+
+
+def test_model_profile_sonnet_5_6():
+    """Claude Sonnet 5.6 carries Sonnet 5's capability surface plus the forcing, binding, and always-on changes.
+
+    Verified live against the Anthropic API by probing `claude-sonnet-5-6` side by side with `claude-sonnet-5`
+    and `claude-sonnet-5-5`: Sonnet 5.6 rejects sampling settings, budget-based thinking, `disabled` and
+    `between_tools` thinking (Sonnet 5.5's way to turn thinking off), `speed: 'fast'`, and a forced
+    `tool_choice`, and it accepts adaptive thinking at every effort level, task budgets, and json-schema
+    output. Unlike Sonnet 5.5, it honours a native mid-conversation `system` entry (6 of 6 live runs against
+    an opposing top-level instruction, where Sonnet 5 and 5.5 honoured it on none), so it keeps Sonnet 5's
+    unsealed rendering. Both 5.6 models bind thinking blocks on every account, like Opus 5.6.
+
+    [What's new in Claude Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6) and
+    its [migration guide](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide).
+    """
+    profile = anthropic_model_profile('claude-sonnet-5-6')
+    sonnet_5 = anthropic_model_profile('claude-sonnet-5')
+    assert profile is not None
+    assert sonnet_5 is not None
+    assert profile == {
+        **sonnet_5,
+        'thinking_always_enabled': True,
+        'supports_forced_tool_choice': False,
+        'anthropic_binds_thinking_blocks': True,
+    }
+
+
+def test_opus_5_6_fast_speed_by_client_kind():
+    """Fast mode for Claude Opus 5.6 is off in the shared profile and on only for the Google Cloud client.
+
+    The Claude API rejects `speed: 'fast'` on Opus 5.6 (400, verified live), and the Pydantic AI Gateway
+    relays the same rejection (verified live; Opus 5.5 through the Gateway still accepts fast mode), so
+    `anthropic_model_profile` excludes `claude-opus-5-6` from the `claude-opus-5` prefix. Anthropic
+    documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so the Google Cloud client
+    opts it back in; Bedrock (both transports) and OpenRouter surfaces read the shared profile's `False`.
+    """
+    shared = anthropic_model_profile('claude-opus-5-6')
+    assert shared is not None
+    assert shared.get('anthropic_supports_fast_speed') is False
+
+    direct = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(api_key='test'))
+    assert direct.profile.get('anthropic_supports_fast_speed') is False
+    direct_5_5 = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test'))
+    assert direct_5_5.profile.get('anthropic_supports_fast_speed') is True
+
+    # Explicit stub credentials, so constructing the client never falls back to ADC / the metadata server.
+    from google.auth.credentials import Credentials
+
+    class _StubCredentials(Credentials):
+        token = 'test-token'
+
+        @property
+        def expired(self) -> Literal[False]:  # pragma: no cover
+            return False
+
+        def refresh(self, request: Any) -> None: ...  # pragma: no cover
+
+    google_cloud = AnthropicModel(
+        'claude-opus-5-6',
+        provider=AnthropicProvider(
+            anthropic_client=AsyncAnthropicGoogleCloud(
+                project='test-project', location='us-east5', workspace_id='ws-test', credentials=_StubCredentials()
+            )
+        ),
+    )
+    assert google_cloud.profile.get('anthropic_supports_fast_speed') is True
+
+    bedrock_messages = AnthropicModel(
+        'global.anthropic.claude-opus-5-6',
+        provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='test', aws_region='us-east-1')),
+    )
+    assert bedrock_messages.profile.get('anthropic_supports_fast_speed') is False
+
+    bedrock_converse = BedrockProvider(api_key='test', region_name='us-east-1').model_profile(
+        'global.anthropic.claude-opus-5-6'
+    )
+    assert bedrock_converse is not None
+    assert bedrock_converse.get('anthropic_supports_fast_speed') is False
+
+    gateway = AnthropicModel(
+        'claude-opus-5-6',
+        provider=gateway_provider('anthropic', api_key='x', base_url='https://gateway.example.com/proxy'),
+    )
+    assert gateway.profile.get('anthropic_supports_fast_speed') is False
+
+    openrouter = OpenRouterProvider(api_key='api-key').model_profile('anthropic/claude-opus-5.6')
+    assert openrouter is not None
+    assert openrouter.get('anthropic_supports_fast_speed') is False
+
+
 def test_model_profile_haiku_5_5():
     """Haiku 5.5 uses Opus 5's existing defaults with two model-specific overrides.
 
@@ -1258,6 +1418,8 @@ def test_anthropic_tool_deferral_mode_tracks_tool_search_support(model_name: str
         ('claude-sonnet-4-5', False),
         ('claude-sonnet-5', False),
         ('claude-sonnet-5-5', True),
+        ('claude-sonnet-5-6', False),
+        ('claude-opus-5-6', False),
         ('claude-opus-5', False),
         ('claude-haiku-4-5', False),
     ],

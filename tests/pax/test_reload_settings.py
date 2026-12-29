@@ -31,6 +31,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
+from tests.pax.function_models import without_working_directory
 from tests.pax.test_app_edges import inputs
 
 
@@ -353,7 +354,7 @@ async def test_reload_keeps_the_write_diffs_of_earlier_turns(tmp_path: Path, mon
         (tmp_path / name).write_text('old\n', encoding='utf-8')
 
     async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        last = messages[-1]
+        last = without_working_directory(messages[-1:])[0]
         if any(isinstance(part, ToolReturnPart) for part in last.parts):
             yield 'Done.'
             return

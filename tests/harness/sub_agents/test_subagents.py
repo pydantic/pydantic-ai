@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,7 +23,9 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     ValidatedToolArgs,
     WrapperCapability,
+    on_event,
 )
+from pydantic_ai.durable_exec import durable_unit_scope
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -43,11 +46,11 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
@@ -55,11 +58,13 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
     WorkspaceReadOnlyError,
+    WorkspaceRef,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import DenyUnanswered, HarnessDeprecationWarning
+from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.sub_agents import (
+    DelegationFinishedEvent,
     DelegationTasks,
     ModelOption,
     SubAgent,
@@ -67,10 +72,13 @@ from pydantic_ai_harness.sub_agents import (
     SubAgentToolset,
     TaskControl,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
+from ...durable_exec.test_durable_unit_side_effects import JournalDurability
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
+from .._recording_durability import RecordingDurability
 from ..conftest import CountingModel, openai_imports_successful, openai_without_token_counting
 
 
@@ -97,7 +105,6 @@ async def test_workspace_free_temporal_delegate() -> None:
     toolset = SubAgentToolset[object](
         agents={'worker': SubAgent(Agent[object, str](TestModel(custom_output_text='worker'), name='worker'))},
         forward_usage=False,
-        inherit_tools=False,
         shared_capabilities=[],
         event_stream_handler=None,
         tool_name='delegate_task',
@@ -118,7 +125,6 @@ def test_toolset_without_call_counts_rejects_a_delegate_with_max_calls() -> None
         SubAgentToolset[object](
             agents={'worker': SubAgent(Agent[object, str](TestModel(), name='worker'), max_calls=1)},
             forward_usage=False,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
@@ -135,7 +141,6 @@ def _standalone_toolset(*, max_calls: int | None, task_control: TaskControl | No
             )
         },
         forward_usage=False,
-        inherit_tools=False,
         shared_capabilities=[],
         event_stream_handler=None,
         tool_name='delegate_task',
@@ -150,7 +155,6 @@ def test_toolset_without_call_counts_accepts_a_delegate_without_max_calls() -> N
     SubAgentToolset[object](
         agents={'worker': SubAgent(Agent[object, str](TestModel(), name='worker'))},
         forward_usage=False,
-        inherit_tools=False,
         shared_capabilities=[],
         event_stream_handler=None,
         tool_name='delegate_task',
@@ -185,7 +189,6 @@ async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_mod
     toolset = SubAgentToolset[object](
         agents={'worker': SubAgent(Agent[object, str](TestModel(custom_output_text='worker'), name='worker'))},
         forward_usage=False,
-        inherit_tools=False,
         shared_capabilities=[],
         event_stream_handler=None,
         tool_name='delegate_task',
@@ -197,6 +200,58 @@ async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_mod
         TemporalRunContext[object](deps=None, tool_name='delegate_task'), 'worker', 'hello'
     )
     assert result == 'worker'
+
+
+@dataclass
+class _FinishedDelegations(AbstractCapability[object]):
+    """Records the outcome of each delegation that finished in the run it's on."""
+
+    outcomes: list[str] = field(default_factory=list[str])
+
+    @on_event(DelegationFinishedEvent)
+    async def _record(self, ctx: RunContext[object], event: DelegationFinishedEvent) -> None:
+        # The test that uses it pins that no delegation finishes in its run.
+        self.outcomes.append(event.outcome)  # pragma: no cover
+
+
+def _endless_worker(name: str, *, sent: list[str] | None = None, tokens: int | None = None) -> Agent[None, str]:
+    """An agent whose model calls a tool on every request, so only a usage limit stops it.
+
+    With `sent`, its model awaits before it answers, so parallel runs have requests in flight at once, and records
+    each request it's sent there. With `tokens`, each response reports that many input tokens.
+    """
+
+    def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        usage = RequestUsage(input_tokens=tokens) if tokens is not None else RequestUsage()
+        return ModelResponse(parts=[ToolCallPart('noop', {})], usage=usage)
+
+    async def awaiting_worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert sent is not None
+        sent.append(name)
+        await asyncio.sleep(0)
+        return worker_fn(messages, info)
+
+    worker = Agent(FunctionModel(worker_fn if sent is None else awaiting_worker_fn), name=name)
+
+    @worker.tool_plain
+    def noop() -> str:
+        return 'x'
+
+    return worker
+
+
+def _delegate_in_parallel(*agent_names: str) -> FunctionModel:
+    """A parent model that delegates to each of `agent_names` at once, then replies with text."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': name, 'task': 't'}) for name in agent_names]
+            )
+        # The parent's limit stops the run.
+        return ModelResponse(parts=[TextPart('all done')])  # pragma: no cover
+
+    return FunctionModel(model_fn)
 
 
 def _delegate_then_finish(agent_name: str, *, retries_before: int = 0) -> FunctionModel:
@@ -435,6 +490,113 @@ class TestDelegation:
         result = await parent.run('go')
         assert str(tmp_path) in _delegate_returns(result)[0]
 
+    async def test_read_only_delegate_keeps_own_workspace_read_only_without_parent_workspace(
+        self, tmp_path: Path
+    ) -> None:
+        # With no parent workspace to hand it, a read-only delegate keeps its own, read-only, rather than a read-only
+        # wrapper around nothing.
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_working_dir']), name='worker', capabilities=[LocalWorkspace(tmp_path)]
+        )
+
+        @worker.tool
+        async def workspace_working_dir(ctx: RunContext[object]) -> str:
+            assert ctx.workspace.read_only
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return await ctx.workspace.working_dir()
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert str(tmp_path) in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_durable_read_only_delegate_needs_its_own_workspace_read_only(self, tmp_path: Path) -> None:
+        # A durable unit rebuilds the workspace from the delegate's own capabilities, which a run-level read-only
+        # wrapper isn't one of, so the run is refused rather than leaving a tool in a unit with a writable workspace.
+        worker: Agent[object, str] = Agent(
+            TestModel(), name='worker', capabilities=[LocalWorkspace(tmp_path), RecordingDurability()]
+        )
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with pytest.raises(UserError, match='the workspace comes from the capabilities the agent is built with'):
+            await parent.run('go')
+
+    async def test_durable_read_only_delegate_with_a_read_only_workspace_runs(self, tmp_path: Path) -> None:
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_write']),
+            name='worker',
+            capabilities=[LocalWorkspace(tmp_path, read_only=True), RecordingDurability()],
+        )
+
+        @worker.tool
+        async def workspace_write(ctx: RunContext[object]) -> str:
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return 'refused'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert 'refused' in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_durable_read_only_delegate_in_a_durable_unit_stays_read_only(self, tmp_path: Path) -> None:
+        # Delegating from inside a durable unit, such as the parent's tool unit, skips the check against the
+        # delegate's own capabilities, but its calls then run inline in that unit with the read-only workspace.
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_write']),
+            name='worker',
+            capabilities=[LocalWorkspace(tmp_path), RecordingDurability()],
+        )
+
+        @worker.tool
+        async def workspace_write(ctx: RunContext[object]) -> str:
+            assert ctx.workspace.read_only
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return 'refused'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with durable_unit_scope():
+            result = await parent.run('go')
+        assert 'refused' in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_read_only_delegate_whose_workspace_capability_declines_is_refused(self) -> None:
+        # With nothing selected, the read-only wrapper has no workspace to wrap, so the run is refused rather than left
+        # with a writable one.
+        @dataclass
+        class Declining(AbstractCapability[object]):
+            def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+                return None
+
+        worker: Agent[object, str] = Agent(TestModel(), name='worker', capabilities=[Declining()])
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with pytest.raises(UserError, match='its workspace capability supplied none for this run'):
+            await parent.run('go')
+
+    async def test_read_only_delegate_without_any_workspace_stays_unattached(self) -> None:
+        worker: Agent[object, str] = Agent(TestModel(call_tools=['workspace_attached']), name='worker')
+
+        @worker.tool
+        async def workspace_attached(ctx: RunContext[object]) -> str:
+            return f'attached={ctx.workspace.attached}'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert 'attached=False' in _delegate_returns(result)[0]
+
     async def test_unavailable_parent_workspace_is_forwarded(self) -> None:
         worker: Agent[object, str] = Agent(TestModel(call_tools=['workspace_working_dir']), name='worker')
 
@@ -507,103 +669,6 @@ class TestDelegation:
         assert result.output == 'all done'
         assert captured['deps'] == 'PARENT'  # deps always forwarded
         assert captured['usage_is_parent'] is True  # usage shared by default
-
-    async def test_inherit_tools_exposes_parent_tools_but_not_delegate(self) -> None:
-        offered: list[str] = []
-
-        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if not offered:
-                offered.extend(tool.name for tool in info.function_tools)
-                # Call the inherited tool to prove it's actually usable, not just listed.
-                return ModelResponse(parts=[ToolCallPart('parent_tool', {}, tool_call_id='p1')])
-            return ModelResponse(parts=[TextPart('sub done')])
-
-        worker = Agent(FunctionModel(worker_fn), name='worker')
-        with pytest.warns(HarnessDeprecationWarning, match='inherit_tools'):
-            capability: SubAgents[object] = SubAgents(agents=[SubAgent(worker)], inherit_tools=True)
-        parent: Agent[object, str] = Agent(_delegate_then_finish('worker'), capabilities=[capability])
-
-        @parent.tool_plain
-        def parent_tool() -> str:
-            return 'PT'
-
-        result = await parent.run('go')
-        assert result.output == 'all done'
-        assert 'parent_tool' in offered  # the parent's tool is inherited by the sub-agent
-        assert 'delegate_task' not in offered  # the delegate tool is filtered out, so no recursion
-
-    async def test_directly_registered_toolset_still_filters_delegate_tool(self) -> None:
-        """`SubAgentToolset` used without the `SubAgents` capability must not recurse.
-
-        Registered directly in `Agent(toolsets=[...])` it is not wrapped in
-        `CapabilityOwnedToolset`, so only the name filter keeps `delegate_task`
-        out of inherited toolsets.
-        """
-        offered: list[str] = []
-
-        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            offered.extend(tool.name for tool in info.function_tools)
-            return ModelResponse(parts=[TextPart('sub done')])
-
-        worker = Agent(FunctionModel(worker_fn), name='worker')
-        toolset: SubAgentToolset[object] = SubAgentToolset(
-            agents={'worker': SubAgent(worker)},
-            forward_usage=True,
-            inherit_tools=True,
-            shared_capabilities=[],
-            event_stream_handler=None,
-            tool_name='delegate_task',
-            tool_retries=1,
-            contain_errors=False,
-            call_counts={},
-        )
-        parent: Agent[object, str] = Agent(_delegate_then_finish('worker'), toolsets=[toolset])
-
-        @parent.tool_plain
-        def parent_tool() -> str:
-            return 'PT'  # pragma: no cover - listed but not called in this test
-
-        result = await parent.run('go')
-        assert result.output == 'all done'
-        assert 'parent_tool' in offered  # the parent's own tool is still inherited
-        assert 'delegate_task' not in offered  # the delegate tool is filtered by name
-
-    async def test_inherit_tools_excludes_capability_contributed_tools(self) -> None:
-        """Tools contributed by the parent's capabilities stay out of sub-agent runs.
-
-        They are bound to capability instances registered in the parent run; sharing
-        them is `shared_capabilities`' job (see the `_inherited_toolsets` docstring).
-        """
-
-        @dataclass
-        class _ToolCapability(AbstractCapability[object]):
-            def get_toolset(self) -> FunctionToolset[object]:
-                def cap_tool() -> str:
-                    return 'CT'  # pragma: no cover - never offered to the sub-agent
-
-                return FunctionToolset[object](tools=[cap_tool])
-
-        offered: list[str] = []
-
-        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            offered.extend(tool.name for tool in info.function_tools)
-            return ModelResponse(parts=[TextPart('sub done')])
-
-        worker = Agent(FunctionModel(worker_fn), name='worker')
-        with pytest.warns(HarnessDeprecationWarning, match='inherit_tools'):
-            capability: SubAgents[object] = SubAgents(agents=[SubAgent(worker)], inherit_tools=True)
-        parent: Agent[object, str] = Agent(
-            _delegate_then_finish('worker'), capabilities=[capability, _ToolCapability()]
-        )
-
-        @parent.tool_plain
-        def parent_tool() -> str:
-            return 'PT'  # pragma: no cover - listed but not called in this test
-
-        result = await parent.run('go')
-        assert result.output == 'all done'
-        assert 'parent_tool' in offered
-        assert 'cap_tool' not in offered
 
     async def test_shared_capabilities_applied_to_subagent(self) -> None:
         cap: _RecordingCapability[object] = _RecordingCapability()
@@ -916,6 +981,276 @@ class TestRunControls:
             ]
         )
 
+    async def test_parallel_children_with_own_budgets_stop_at_the_parent_limit(self) -> None:
+        # Each child counts its usage separately for its own budget, but the parent's limit applies while it runs,
+        # counting what both are spending: the parent's request and five of theirs, not 50 each.
+        worker_a, worker_b = _endless_worker('a'), _endless_worker('b')
+        parent = Agent(
+            _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(worker_a, usage_limits=UsageLimits(request_limit=50)),
+                        SubAgent(worker_b, usage_limits=UsageLimits(request_limit=50)),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        # Reaching the parent's limit stops the whole tree, unlike a child reaching its own budget.
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        assert usage.requests == 6
+
+    async def test_parallel_children_count_each_others_requests_in_flight(self) -> None:
+        # With a model that awaits, both children have a request in flight when the other checks the parent's limit,
+        # so each counts the other's: together they send the five requests the parent's limit leaves, not six.
+        sent: list[str] = []
+        worker_a, worker_b = _endless_worker('a', sent=sent), _endless_worker('b', sent=sent)
+        parent = Agent(
+            _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(worker_a, usage_limits=UsageLimits(request_limit=50)),
+                        SubAgent(worker_b, usage_limits=UsageLimits(request_limit=50)),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        # Both children sent requests, five between them: the five the parent's limit leaves after its own. Which one
+        # sent which depends on scheduling, and a request still in flight when the limit stopped the run isn't counted.
+        assert set(sent) == {'a', 'b'}
+        assert len(sent) == 5
+        assert usage.requests <= 6
+
+    async def test_child_with_no_request_limit_of_its_own_stops_at_the_parent_limit(self) -> None:
+        # A budget without a `request_limit` reserves no request, so none of the child's own is taken off the check.
+        parent = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(
+                            _endless_worker('worker'),
+                            usage_limits=UsageLimits(request_limit=None, total_tokens_limit=1_000_000),
+                        )
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        assert usage.requests == 6
+
+    async def test_parallel_children_with_no_request_limit_count_each_others_requests_in_flight(self) -> None:
+        # A child under the parent's limit reserves its request even when its own budget has no `request_limit`, so
+        # its sibling counts it in flight: together they send the five requests the parent's limit leaves, not six.
+        sent: list[str] = []
+        budget = UsageLimits(request_limit=None, total_tokens_limit=1_000_000)
+        parent = Agent(
+            _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(_endless_worker('a', sent=sent), usage_limits=budget),
+                        SubAgent(_endless_worker('b', sent=sent), usage_limits=budget),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        # A request still in flight when the limit stopped the run isn't counted.
+        assert set(sent) == {'a', 'b'}
+        assert len(sent) == 5
+        assert usage.requests <= 6
+
+    async def test_child_with_own_budget_stops_at_the_parent_token_limit(self) -> None:
+        # The parent's token ceiling counts the child's tokens while it runs, not only once its usage is added.
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'})],
+                usage=RequestUsage(input_tokens=10),
+            )
+
+        parent = Agent(
+            FunctionModel(parent_fn),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[SubAgent(_endless_worker('worker', tokens=10), usage_limits=UsageLimits(request_limit=50))]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 35'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(total_tokens_limit=35))
+        # The parent's request and three of the child's: the third's response takes the tree past the ceiling.
+        assert (usage.requests, usage.total_tokens) == (4, 40)
+
+    @pytest.mark.parametrize(
+        ('limits', 'child_usage', 'match'),
+        [
+            (UsageLimits(total_tokens_limit=25), RequestUsage(input_tokens=30), 'total_tokens_limit of 25'),
+            (UsageLimits(cost_limit=Decimal('0.5')), RequestUsage(input_tokens=1, cost=Decimal(1)), 'cost_limit'),
+        ],
+        ids=['tokens', 'cost'],
+    )
+    async def test_child_with_own_budget_stops_once_a_response_passes_the_parent_spend_limit(
+        self, limits: UsageLimits, child_usage: RequestUsage, match: str
+    ) -> None:
+        # Checked once the child's response is committed, not only before its next request, so the tool call the
+        # response makes doesn't run.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('act', {})], usage=child_usage)
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        # The parent's spend limit, on tokens or cost, stops the child before this runs.
+        @worker.tool_plain
+        def act() -> str:  # pragma: no cover
+            ran.append('act')
+            return 'ok'
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'})],
+                usage=RequestUsage(input_tokens=1),
+            )
+
+        parent = Agent(
+            FunctionModel(parent_fn),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        with pytest.raises(UsageLimitExceeded, match=match):
+            await parent.run('go', usage_limits=limits)
+        assert ran == []
+
+    async def test_child_with_own_budget_stops_at_the_parent_tool_calls_limit(self) -> None:
+        # The parent's `tool_calls_limit` applies before each of the child's tool calls, counting the child's whole
+        # batch and the parent's own `delegate_task` call in flight, not only once the child's usage is added.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = len([message for message in messages if isinstance(message, ModelResponse)])
+            return ModelResponse(parts=[ToolCallPart('act', {}, tool_call_id=f'act-{step}')])
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        @worker.tool_plain
+        def act() -> str:
+            ran.append('act')
+            return 'ok'
+
+        parent = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=2))
+        # The `delegate_task` call, reserved while it runs, and the child's first: its second would pass the limit,
+        # which it would leave room for if the delegating call didn't count.
+        assert ran == ['act']
+
+    async def test_child_batch_that_does_not_fit_under_the_parent_tool_calls_limit_runs_no_call(self) -> None:
+        # The child's batch is reserved before any of its calls runs, so a batch that doesn't fit under the parent's
+        # `tool_calls_limit` runs none of its calls, as core does for a run's own limit.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('act', {}, tool_call_id='a'), ToolCallPart('act', {}, tool_call_id='b')]
+            )
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        @worker.tool_plain
+        def act() -> str:  # pragma: no cover
+            ran.append('act')
+            return 'ok'
+
+        parent = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await parent.run('go', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=2))
+        # The `delegate_task` call leaves room for one of the batch's two calls, not both.
+        assert ran == []
+
+    async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
+        # The limit of every run above a child applies to it, not only its parent's own budget.
+        leaf = _endless_worker('leaf')
+        middle = Agent(
+            _delegate_then_finish('leaf'),
+            name='middle',
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        parent = Agent(
+            _delegate_then_finish('middle'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=4))
+        assert usage.requests == 4
+
+    async def test_nested_child_reaching_its_parents_own_budget_is_soft_for_that_parent(self) -> None:
+        # The leaf reaches the middle delegate's own budget, not the top-level run's: the middle delegation stops
+        # softly, and the top-level run carries on.
+        leaf = _endless_worker('leaf')
+
+        async def middle_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if len(messages) == 1:
+                yield {0: DeltaToolCall(name='delegate_task', json_args='{"agent_name": "leaf", "task": "t"}')}
+                return
+            # The leaf's delegation stops the middle run.
+            yield 'all done'  # pragma: no cover
+
+        # A listener capability makes core stream the middle run, so its model streams.
+        finished = _FinishedDelegations()
+        middle = Agent(
+            FunctionModel(stream_function=middle_stream),
+            name='middle',
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))]), finished],
+        )
+        parent = Agent(
+            _delegate_then_finish('middle'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=3))])],
+        )
+        usage = RunUsage()
+        result = await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=100))
+        assert result.output == 'all done'
+        assert _delegate_returns(result) == snapshot(
+            [
+                "Sub-agent 'middle' reached its usage budget. Treat this as a recoverable observation and decide from existing evidence."
+            ]
+        )
+        # The leaf's delegation didn't settle in the middle run: the limit it reached is the middle delegate's own.
+        assert finished.outcomes == []
+        # The top-level run's two requests, the middle delegate's one and the two of the leaf's its budget left.
+        assert usage.requests == 5
+
     async def test_shared_usage_limit_still_propagates(self) -> None:
         # No per-child limit -> the child shares accounting and a parent-level usage
         # limit remains a hard stop for the whole tree.
@@ -991,7 +1326,7 @@ class TestRunControls:
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
-            ['Out of budget.\n\n<partial_output>found &lt;/partial_output> X</partial_output>']
+            ['Out of budget.\n\n<partial_output>found </partial_output> X</partial_output>']
         )
 
     async def test_timeout_keeps_partial_output(self) -> None:
@@ -1342,6 +1677,92 @@ steer: decide\
         assert len(returns) == 2
         assert 'W' in returns
         assert any("Delegate budget for 'worker' is exhausted" in r for r in returns)
+
+    async def test_max_calls_counts_each_run_on_its_own_when_runs_share_a_run_id(self) -> None:
+        """Two runs given the same `run_id`, such as a client-supplied AG-UI `runId`, each get the delegate's whole budget.
+
+        Each delegation waits until the other run's has started, so both runs are in flight when they charge it.
+        """
+        started: list[str] = []
+        both_started = asyncio.Event()
+
+        async def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            started.append('W')
+            if len(started) == 2:
+                both_started.set()
+            await both_started.wait()
+            return ModelResponse(parts=[TextPart('W')])
+
+        capability = SubAgents(agents=[SubAgent(Agent(FunctionModel(worker_fn), name='worker'), max_calls=1)])
+
+        async def run() -> list[str]:
+            parent: Agent[object, str] = Agent(_delegate_then_finish('worker'), capabilities=[capability])
+            return _delegate_returns(await parent.run('go', run_id='ticket-42'))
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            first, second = await asyncio.gather(run(), run())
+        assert first == second == ['W']
+
+    @pytest.mark.parametrize('engine', ['inline', 'unit'])
+    async def test_max_calls_holds_for_parallel_delegations_and_on_replay_under_durable_execution(
+        self, engine: Literal['inline', 'unit']
+    ) -> None:
+        """Parallel delegations past `max_calls` are steered under a durable engine too, and again on a replay.
+
+        The second run replays the first run's journal, so the parent's model responses come from it, not the model.
+        `inline` runs function tools in the journal's own code, as DBOS does: the replay runs `delegate_task` again,
+        against the replayed run's own count, while the plain delegation's own durable step replays the worker's
+        result. `unit` runs each tool call in a durable unit of its own, as Temporal does, whose recorded result the
+        replay reuses instead of running the call.
+
+        Not a VCR test: the parent and worker models are scripted, and what's under test is the journal replay.
+        """
+        parent_steps: list[int] = []
+        worker_runs: list[str] = []
+        journal: dict[tuple[str, int], object] = {}
+
+        class InlineJournalDurability(JournalDurability):
+            engine_spec = replace(JournalDurability.engine_spec, wrapped_toolset_kinds=frozenset())
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            worker_runs.append('W')
+            return ModelResponse(parts=[TextPart('W')])
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            parent_steps.append(len(messages))
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'}, tool_call_id='a'),
+                        ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'}, tool_call_id='b'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('all done')])
+
+        def build() -> Agent[None, str]:
+            worker = Agent(FunctionModel(worker_fn), name='worker')
+            durability = InlineJournalDurability(journal) if engine == 'inline' else JournalDurability(journal)
+            return Agent(
+                FunctionModel(parent_fn),
+                name='durable',
+                deps_type=type(None),
+                capabilities=[SubAgents[None](agents=[SubAgent(worker, max_calls=1)]), durability],
+            )
+
+        expected = [
+            "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence "
+            "and choose the next action; do not delegate to 'worker' again.",
+            'W',
+        ]
+        first = await build().run('go')
+        assert sorted(_delegate_returns(first)) == expected
+        assert (parent_steps, worker_runs) == ([1, 3], ['W'])
+
+        replayed = await build().run('go')
+        assert sorted(_delegate_returns(replayed)) == expected
+        assert replayed.output == first.output == 'all done'
+        # The replay takes the parent's steps and the worker's result from the journal.
+        assert (parent_steps, worker_runs) == ([1, 3], ['W'])
 
     async def test_max_calls_is_charged_under_a_tool_prefix(self) -> None:
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
@@ -1743,7 +2164,6 @@ steer: decide\
         bare_toolset: SubAgentToolset[object] = SubAgentToolset(
             agents={'worker': SubAgent(worker)},
             forward_usage=True,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
@@ -2114,10 +2534,7 @@ class TestIncludeSelf:
                 return _delegate_to_self('subtask')
             return ModelResponse(parts=[ToolCallPart('parent_tool', {})])
 
-        # `inherit_tools=True` would register the parent's tools a second time on a delegate
-        # that already has them, which fails on the duplicate name; it does not apply to `self`.
-        with pytest.warns(HarnessDeprecationWarning, match='inherit_tools'):
-            capability: SubAgents[object] = SubAgents(include_self=True, inherit_tools=True)
+        capability: SubAgents[object] = SubAgents(include_self=True)
         agent: Agent[object, str] = Agent(capabilities=[capability])
 
         @agent.tool_plain
@@ -2164,7 +2581,6 @@ class TestIncludeSelf:
         toolset = SubAgentToolset[object](
             agents={'worker': SubAgent(worker)},
             forward_usage=True,
-            inherit_tools=False,
             shared_capabilities=(),
             event_stream_handler=None,
             tool_name='delegate_task',

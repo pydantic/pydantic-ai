@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import anyio.to_thread
 
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai.conversation_store import ConversationEntry, ConversationStore
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai_harness._history_bm25 import Bm25Params
@@ -34,11 +35,15 @@ def _unclaimed_messages(
 
     Adds the history's entry ids to `seen`. Histories share only their beginnings, so without `run_id` what is
     left is one unbroken tail, numbered from the first. With `run_id`, only that run's messages are returned.
+    A `StatePart` value a later statement replaced under `on_change='rewrite'` is left out, as the agent's own
+    requests leave it off, deciding against the whole history.
     """
     searchable = [(entry, message) for entry in entries for message in without_compaction_artifacts([entry.message])]
+    # One message for each, so positions in the history still hold.
+    kept = drop_rewritten_state([message for _, message in searchable], history=[entry.message for entry in entries])
     messages: list[ModelMessage] = []
     first_index = 0
-    for position, (entry, message) in enumerate(searchable):
+    for position, ((entry, _), message) in enumerate(zip(searchable, kept, strict=True)):
         if entry.id not in seen and run_id in (None, message.run_id):
             first_index = first_index if messages else position
             messages.append(message)

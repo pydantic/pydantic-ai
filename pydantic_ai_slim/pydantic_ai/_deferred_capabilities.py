@@ -17,6 +17,8 @@ from typing_extensions import TypedDict
 from ._framing import neutralize_tags
 from ._utils import is_str_dict
 from .messages import (
+    _LOWERED_CATALOG_BLOCK_PREFIX,  # pyright: ignore[reportPrivateUsage]
+    _LOWERED_CATALOG_HASHED_BLOCK_PREFIX,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
     CapabilityLoadDeltaPart,
@@ -69,6 +71,49 @@ class LoadCapabilityReturn(TypedDict):
 
 DEFERRED_CAPABILITY_CATALOG_ID = 'deferred_capabilities'
 """The source key of the deferred capability catalog's instruction block, whose id is `capability:deferred_capabilities`."""
+
+
+def catalog_lists(catalog: str, capability_id: str) -> bool:
+    """Whether the catalog's text `catalog`, as the model received it, lists `capability_id` in the operator's voice.
+
+    The catalog is the framework's own block, rendered from the capabilities' ids and descriptions, never stored from
+    a client: `sanitize_messages` drops every instruction record. Each entry is a line of its own after the catalog's
+    first line, `- <id>: <description>` or `- <id>`, and an id can't contain `:`. Only the operator's own description,
+    spanning lines, could hold a line that reads as another entry.
+    """
+    entry = f'- {capability_id}'
+    return any(line == entry or line.startswith(f'{entry}: ') for line in catalog.splitlines()[1:])
+
+
+_BLOCK_ID_SAFE = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+_BLOCK_ID_UNSAFE = re.compile(r'[^A-Za-z0-9_.-]')
+
+
+def lowered_catalog_block_id(capability_id: str) -> str:
+    """The id of the block that states a lowered deferred capability's catalog entry.
+
+    A capability id of no more than 64 letters, digits, `_`, `.` or `-` is used as is. Any other id (the
+    capability-id rule only forbids `:`) has its other characters replaced with `_` and is cut to 48 characters, with
+    a hash of the whole id appended, so two ids that differ only in what was replaced or cut still get distinct blocks.
+    The two kinds take different prefixes, so an id used as is never collides with another id's hashed form.
+    """
+    if _BLOCK_ID_SAFE.fullmatch(capability_id):
+        return f'{_LOWERED_CATALOG_BLOCK_PREFIX}{capability_id}'
+    digest = hashlib.sha256(capability_id.encode()).hexdigest()[:12]
+    return f'{_LOWERED_CATALOG_HASHED_BLOCK_PREFIX}{_BLOCK_ID_UNSAFE.sub("_", capability_id)[:48]}-{digest}'
+
+
+def hashed_catalog_entry_capability_id(block_id: str, entry: str) -> str | None:
+    """The capability a lowered catalog entry keyed by a hash of its id is for, or `None` when `block_id` isn't one.
+
+    The entry's text, `<id>: <description>` or `<id>`, starts with the capability's id, which can't contain `:`. It's
+    only taken for the id when it hashes to `block_id` too, so text a hook changed names no capability.
+    """
+    if not block_id.startswith(_LOWERED_CATALOG_HASHED_BLOCK_PREFIX):
+        return None
+    capability_id = entry.partition(':')[0]
+    return capability_id if lowered_catalog_block_id(capability_id) == block_id else None
+
 
 CAPABILITY_LOAD_KIND = ToolKind._core(  # pyright: ignore[reportPrivateUsage]
     'capability-load', args=LoadCapabilityArgs, content=LoadCapabilityReturn
@@ -416,9 +461,12 @@ def prepared_tools_record(
     """
     if not raw and not prepared:
         return None
+    private = [tool_def.name for tool_def in prepared if tool_def.ui_visibility == 'private']
     if store_definitions:
         return _PreparedToolsRecord(
-            definitions=[_tool_def_json(tool_def) for tool_def in prepared], hash=_tool_defs_hash(prepared)
+            definitions=[_tool_def_json(tool_def) for tool_def in prepared],
+            private=private,
+            hash=_tool_defs_hash(prepared),
         )
     raw_by_name = {tool_def.name: _tool_def_json(tool_def) for tool_def in raw}
     changed: dict[str, dict[str, pydantic.JsonValue]] = {}
@@ -430,6 +478,7 @@ def prepared_tools_record(
     return _PreparedToolsRecord(
         changed=changed,
         hidden=[name for name in raw_by_name if name not in kept],
+        private=private,
         hash=_tool_defs_hash(prepared),
     )
 

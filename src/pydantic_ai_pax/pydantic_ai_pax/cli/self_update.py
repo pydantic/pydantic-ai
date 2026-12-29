@@ -50,6 +50,7 @@ from pydantic_ai_pax.cli.install import (
 )
 from pydantic_ai_pax.config import UpdateChannel
 from pydantic_ai_pax.plugins import InstallProgress, UpdateStage
+from pydantic_ai_pax.runtime.processes import absolute_program
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
 if TYPE_CHECKING:
@@ -58,7 +59,6 @@ if TYPE_CHECKING:
 
 PACKAGES = (
     'pydantic-ai-pax',
-    'pydantic-clai2',
     'pydantic-ai-harness[coder,skills]',
     'pydantic-ai-slim[anthropic,google,mcp,openai]',
     'pydantic-graph',
@@ -290,16 +290,10 @@ class Update:
 
 
 def _requires(name: str, extras: set[str]) -> 'list[Requirement]':
-    """What the installed `name` requires with `extras`, or nothing when it is not installed.
-
-    The `pydantic-clai2` shim is installed only in its own environment.
-    """
+    """What the installed `name` requires with `extras`."""
     from packaging.requirements import Requirement
 
-    try:
-        requires = metadata.requires(name) or []
-    except metadata.PackageNotFoundError:
-        return []
+    requires = metadata.requires(name) or []
     active = {'', *extras}
     return [
         requirement
@@ -347,15 +341,7 @@ def find_uv(*, environ: Mapping[str, str] = os.environ, windows: bool = os.name 
     Not `shutil.which`: on Windows before Python 3.12 it searches the working directory first, even with
     `path=`, so a repository could supply its own `uv.exe`.
     """
-    extensions = environ.get('PATHEXT', '.EXE').split(os.pathsep) if windows else ['']
-    for directory in environ.get('PATH', '').split(os.pathsep):
-        if not os.path.isabs(directory):
-            continue
-        for extension in extensions:
-            candidate = os.path.join(directory, f'uv{extension}')
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-    return None
+    return absolute_program('uv', environ=environ, windows=windows)
 
 
 def _powershell_quote(text: str) -> str:
@@ -440,6 +426,7 @@ class Relaunch(SystemExit):
         launch_plugins: Sequence[str] = (),
         only_plugins: Collection[str] | None = None,
         workspace: str | None = None,
+        model: str | None = None,
     ) -> None:
         """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
 
@@ -447,6 +434,8 @@ class Relaunch(SystemExit):
         `only_plugins` are the plugins a `--minimal` launch may load by now, with those enabled or added since, which
         the new build's `--minimal` launch may load too.
         `workspace` is the directory to start in, when the session may have left the one Pax started in.
+        `model` replaces the launch's `--model` flag with the model the session switched to, and only when the
+        launch passed `--model`.
         """
         super().__init__(0)
         self.executable = executable
@@ -456,6 +445,7 @@ class Relaunch(SystemExit):
         self.launch_plugins = tuple(launch_plugins)
         self.only_plugins = None if only_plugins is None else frozenset(only_plugins)
         self.workspace = workspace
+        self.model = model
 
 
 async def _tool_dir(uv: str, *options: str) -> Path | None:

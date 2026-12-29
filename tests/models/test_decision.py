@@ -18,6 +18,7 @@ from pydantic_ai import (
     BinaryContent,
     BoolCriteria,
     Choices,
+    DeferredToolRequests,
     DocumentUrl,
     ModelRetry,
     PartialRubricWarning,
@@ -73,6 +74,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles.decision import DecisionModelProfile
 from pydantic_ai.tools import GenerateToolJsonSchema, ToolDefinition
+from pydantic_ai.toolsets import ExternalToolset
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsStr, legacy_retry_prompt_part, try_import
@@ -239,6 +241,8 @@ async def test_decision_model_preserves_image_evidence_in_state(allow_model_requ
                     'content': json.dumps({'error': '["before","<image 5>","after"]'}, separators=(',', ':')),
                 }
             },
+            # The history shows the model calling tools this agent doesn't define.
+            {'system': 'The following tool(s) are no longer available: `failed_lookup`, `lookup`'},
         ],
         'text': 'Current prompt.\n\n<image 6>',
     }
@@ -268,6 +272,7 @@ async def test_decision_model_keeps_structured_tool_return_items_beside_an_image
                 {'tool_return': {'name': 'weather', 'content': '[{"temp":20},"<image 1>"]'}},
                 {'tool_call': {'name': 'weather', 'args': {}}},
                 {'tool_return': {'name': 'weather', 'content': '{"error":"[{\\"temp\\":20},\\"<image 2>\\"]"}'}},
+                {'system': 'The following tool(s) are no longer available: `weather`'},
             ],
             'text': 'Decide.',
         }
@@ -978,6 +983,7 @@ async def test_thinking_goes_into_the_history(allow_model_requests: None):
                 {'tool_call': {'name': 'look_up_order', 'args': {'order_id': 42}}},
                 {'tool_return': {'name': 'look_up_order', 'content': 'Shipped.'}},
                 {'assistant': 'It has shipped.'},
+                {'system': 'The following tool(s) are no longer available: `look_up_order`'},
             ],
             'text': 'Thanks!',
         }
@@ -3773,4 +3779,130 @@ async def test_a_capability_added_between_runs_is_a_route_and_the_catalog_change
             ],
             'text': 'And where is my order?',
         }
+    )
+
+
+async def test_percent_encoded_refs_to_defs_resolve(allow_model_requests: None):
+    """A `$ref` that percent-encodes a `$defs` name (RFC 6901 section 6) resolves, and a name written as is wins.
+
+    Not a VCR test: Pydantic never renders such a name, and what's checked is the questions built from the schema,
+    which don't depend on the backend's answer.
+    """
+    schema = {
+        '$ref': '#/$defs/support%20ticket',
+        '$defs': {
+            'support ticket': {
+                'type': 'object',
+                'properties': {
+                    'sender': {'$ref': '#/$defs/a%20person'},
+                    'colour': {'$ref': '#/$defs/a%20colour', 'description': 'Which colour?'},
+                    'literal': {'$ref': '#/$defs/as%20written'},
+                },
+                'required': ['sender', 'colour', 'literal'],
+            },
+            'a person': {
+                'type': 'object',
+                'description': 'Who wrote in.',
+                'properties': {'vip': {'type': 'boolean', 'description': 'Are they a VIP?'}},
+                'required': ['vip'],
+            },
+            'a colour': {'type': 'string', 'enum': ['red', 'blue'], 'description': 'The colour of the product.'},
+            'as%20written': {'type': 'boolean', 'description': 'The name as written.'},
+            'as written': {'type': 'boolean', 'description': 'The decoded name.'},
+        },
+    }
+    model = InMemoryDecisionModel()
+    # Named `review`, the route `InMemoryDecisionModel` picks.
+    toolset = ExternalToolset([ToolDefinition(name='review', parameters_json_schema=schema)])
+    agent = Agent(model, output_type=[bool, DeferredToolRequests], toolsets=[toolset], instructions='Triage.')
+
+    await agent.run('My red kettle broke.')
+
+    assert [request.questions for request in model.requests][-1] == snapshot(
+        {
+            'output.response': NoulQuestion(
+                instructions={'premise': "If the user's request calls for output.", 'question': 'Triage.'}
+            ),
+            'review.sender.vip': NoulQuestion(
+                instructions={
+                    'field': 'sender.vip',
+                    'premise': "If the user's request calls for review.",
+                    'context': ['a person: Who wrote in.'],
+                    'question': 'Are they a VIP?',
+                    'background': 'Triage.',
+                }
+            ),
+            'review.colour': ChoiceQuestion(
+                criteria={'red': None, 'blue': None},
+                instructions={
+                    'field': 'colour',
+                    'premise': "If the user's request calls for review.",
+                    'context': ['a colour: The colour of the product.'],
+                    'question': 'Which colour?',
+                    'background': 'Triage.',
+                },
+            ),
+            'review.literal': NoulQuestion(
+                instructions={
+                    'field': 'literal',
+                    'premise': "If the user's request calls for review.",
+                    'question': 'The name as written.',
+                    'background': 'Triage.',
+                }
+            ),
+            'route': ChoiceQuestion(
+                criteria={'output': 'Triage.', 'review': None},
+                instructions={'question': 'Which of these does this call for?', 'background': 'Triage.'},
+            ),
+        }
+    )
+
+
+async def test_refs_that_name_defs_as_written_resolve(allow_model_requests: None):
+    """A `$defs` name the `$ref` spells as is resolves, though the `$ref` is not a valid JSON pointer to it.
+
+    A title-less definition is named by what follows the last `/`. Not a VCR test, as above.
+    """
+    schema = {
+        'type': 'object',
+        'properties': {
+            'sender': {'$ref': '#/$defs/a~1b'},
+            'colour': {'$ref': '#/$defs/shop/colour', 'description': 'Which colour?'},
+        },
+        'required': ['sender', 'colour'],
+        '$defs': {
+            'a~1b': {
+                'type': 'object',
+                'description': 'Who wrote in.',
+                'properties': {'vip': {'type': 'boolean', 'description': 'Are they a VIP?'}},
+                'required': ['vip'],
+            },
+            'a/b': {'type': 'string'},
+            'shop/colour': {'type': 'string', 'enum': ['red', 'blue'], 'description': 'The colour of the product.'},
+        },
+    }
+    model = InMemoryDecisionModel()
+    toolset = ExternalToolset([ToolDefinition(name='review', parameters_json_schema=schema)])
+    agent = Agent(model, output_type=[bool, DeferredToolRequests], toolsets=[toolset], instructions='Triage.')
+
+    await agent.run('My red kettle broke.')
+
+    questions = model.requests[-1].questions
+    assert [questions[name].instructions for name in ('review.sender.vip', 'review.colour')] == snapshot(
+        [
+            {
+                'field': 'sender.vip',
+                'premise': "If the user's request calls for review.",
+                'context': ['a~1b: Who wrote in.'],
+                'question': 'Are they a VIP?',
+                'background': 'Triage.',
+            },
+            {
+                'field': 'colour',
+                'premise': "If the user's request calls for review.",
+                'context': ['colour: The colour of the product.'],
+                'question': 'Which colour?',
+                'background': 'Triage.',
+            },
+        ]
     )

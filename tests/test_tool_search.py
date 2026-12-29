@@ -160,7 +160,7 @@ with try_import() as anthropic_available:
     )
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from .models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as openai_available:
     from openai.types.responses import (
@@ -8825,8 +8825,9 @@ async def test_capability_tool_called_without_any_load_is_refused() -> None:
 
     assert executed == []
     assert capability.hook_log == []
-    # Its toolset isn't listed until the capability loads, so the tool is unknown, not merely unavailable.
-    assert refusals and 'Unknown tool name' in refusals[0]
+    # Its toolset isn't listed until the capability loads. The history's reveal says the model was given the tool, so
+    # the run records it as withdrawn and refuses the call as such.
+    assert refusals == ["Tool 'issue_refund' is no longer available, so it wasn't run."]
 
 
 async def test_searchable_corpus_survives_discovery_and_compaction() -> None:

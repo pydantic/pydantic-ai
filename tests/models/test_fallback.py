@@ -94,15 +94,15 @@ with try_import() as openai_imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
+    from .mock_anthropic import (
+        MockAnthropic,
+        completion_message as anthropic_completion_message,
+        get_mock_chat_completion_kwargs as get_mock_anthropic_kwargs,
+    )
     from .mock_openai import (
         MockOpenAI,
         completion_message as openai_completion_message,
         get_mock_chat_completion_kwargs,
-    )
-    from .test_anthropic import (
-        MockAnthropic,
-        completion_message as anthropic_completion_message,
-        get_mock_chat_completion_kwargs as get_mock_anthropic_kwargs,
     )
 
 requires_openai = pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')

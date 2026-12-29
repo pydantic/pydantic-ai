@@ -40,7 +40,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from .mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 

@@ -61,6 +61,9 @@ class ClaudeAgentProvider(AnthropicProvider):
             api_key='claude-agent',
             base_url='https://claude-agent.invalid',
             http_client=httpx2.AsyncClient(transport=transport, trust_env=False),
+            # `anthropic>=2` defaults to an API version that rejects sampling settings, which `AnthropicModel`
+            # warns about. That doesn't apply here: requests only reach the in-process Claude Code transport.
+            default_headers={'anthropic-version': '2023-06-01'},
         )
         super().__init__(anthropic_client=client)
 

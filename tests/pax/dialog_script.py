@@ -5,7 +5,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+import pytest
+
 from pydantic_ai_pax.plugins.menus import Option
+from pydantic_ai_pax.ui.menus import dialogs as command_dialogs
 
 Kind = Literal['choose', 'text', 'confirm', 'wait', 'view']
 
@@ -177,3 +180,10 @@ class ScriptedDialogs:
             return False
         running.result()
         return True
+
+
+def script_command_dialogs(monkeypatch: pytest.MonkeyPatch, answers: Sequence[Answer]) -> ScriptedDialogs:
+    """Answer the dialogs a command asks through `command_dialogs()` from `answers`, as the web UI would."""
+    scripted = ScriptedDialogs(answers)
+    monkeypatch.setattr(command_dialogs, 'remote_dialogs', lambda: scripted)
+    return scripted

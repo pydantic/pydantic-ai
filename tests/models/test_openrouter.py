@@ -82,6 +82,7 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.native_tools import OpenRouterWebSearchToolSettings
+    from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 pytestmark = [
@@ -634,6 +635,73 @@ async def test_openrouter_context_window_exceeded_via_metadata_raw(
     cause = error.__cause__
     assert isinstance(cause, APIError)
     assert error.body == cause.body
+
+
+@pytest.mark.vcr(ignore_hosts=['openrouter.example'])
+@pytest.mark.parametrize(
+    ('provider_name', 'raw', 'expected_tool_choices'),
+    [
+        pytest.param(
+            'openrouter',
+            'only "auto" is supported for `tool_choice`',
+            ['required', 'auto'],
+            id='plain_text',
+        ),
+        pytest.param(
+            'openrouter',
+            '{"error": {"message": "Invalid value", "param": "tool_choice"}}',
+            ['required', 'auto'],
+            id='param_in_json',
+        ),
+        pytest.param('openrouter', 'Invalid `temperature`', ['required'], id='unrelated_text'),
+        pytest.param(
+            'openrouter',
+            '{"error": {"message": "Invalid value", "param": "temperature"}}',
+            ['required'],
+            id='unrelated_json',
+        ),
+        pytest.param('openrouter', '{"param": "tool_choice"}', ['required'], id='json_without_error'),
+        pytest.param('openai', 'only "auto" is supported for `tool_choice`', ['required'], id='not_openrouter'),
+    ],
+)
+async def test_openrouter_tool_choice_rejection_via_metadata_raw(
+    allow_model_requests: None,
+    provider_name: Literal['openrouter', 'openai'],
+    raw: str,
+    expected_tool_choices: list[str],
+) -> None:
+    """Only OpenRouter's wrapped `tool_choice` rejection is resent unforced; other 400s raise as they are.
+
+    A mock transport stands in for a cassette: these upstream error shapes can't be provoked on demand.
+    """
+
+    class Answer(BaseModel):
+        answer: str
+
+    tool_choices: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        tool_choices.append(json.loads(request.content)['tool_choice'])
+        error = {'message': 'Provider returned error', 'code': 400, 'metadata': {'raw': raw}}
+        return httpx2.Response(400, json={'error': error})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://openrouter.example/api/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        provider = (
+            OpenRouterProvider(openai_client=client)
+            if provider_name == 'openrouter'
+            else OpenAIProvider(openai_client=client)
+        )
+        agent = Agent(OpenAIChatModel('openai/gpt-oss-120b', provider=provider), output_type=Answer)
+        with pytest.raises(ModelRequestRejectedError) as exc_info:
+            await agent.run('test')
+
+    assert isinstance(exc_info.value, ModelHTTPError)
+    assert exc_info.value.status_code == 400
+    assert tool_choices == expected_tool_choices
 
 
 async def test_openrouter_usage(allow_model_requests: None, openrouter_api_key: str) -> None:
@@ -1912,6 +1980,7 @@ async def test_openrouter_anthropic_system_message_moves_past_tool_results(allow
             ('system', 'Answer in French.'),
             ('assistant', 'Trouvé.'),
             ('user', 'Thanks.'),
+            ('system', 'The following tool(s) are no longer available: `lookup`'),
         ]
     )
 
@@ -2477,6 +2546,25 @@ data: {"error":{"code":"invalid_parameter_error","param":null,"message":"The too
             },
         }
     )
+
+
+async def test_openrouter_resends_unforced_after_upstream_tool_choice_rejection(
+    allow_model_requests: None, openrouter_api_key: str, request_capture: RequestCapture
+) -> None:
+    """Meta only accepts `tool_choice='auto'` for Muse, and OpenRouter wraps its 400 in `metadata.raw`."""
+
+    class Answer(BaseModel):
+        answer: str
+
+    provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
+    agent = Agent(OpenRouterModel('meta/muse-ember-1.1', provider=provider), output_type=Answer)
+
+    # Pinned to Meta: another host, Google Vertex, accepts a forced choice.
+    settings = OpenRouterModelSettings(openrouter_provider={'only': ['meta']})
+    result = await agent.run('What is 2+2?', model_settings=settings)
+
+    assert result.output == snapshot(Answer(answer='4'))
+    assert [body['tool_choice'] for body in request_capture.bodies()] == ['required', 'auto']
 
 
 @pytest.mark.parametrize(
@@ -3647,6 +3735,33 @@ async def test_eager_input_streaming_sent_to_openrouter(
     assert ('eager_input_streaming' in tool_param) is expected_eager_key
     if expected_eager_key:
         assert tool_param['eager_input_streaming'] is True
+
+
+@pytest.mark.parametrize(
+    'model_name,expected_eager_key',
+    [('~anthropic/claude-haiku-latest', True), ('~openai/gpt-sol-latest', False)],
+    ids=['anthropic-alias', 'non-anthropic-alias'],
+)
+async def test_eager_input_streaming_sent_for_latest_alias(
+    allow_model_requests: None, model_name: str, expected_eager_key: bool
+) -> None:
+    """A `~provider/...` latest alias gets `eager_input_streaming` as its provider's pinned ids do.
+
+    A mock: the request is what's checked, and OpenRouter answers an alias as it does the model it routes to.
+    """
+    mock_client = MockOpenAI.create_mock(_openrouter_completion('ok'))
+    model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=mock_client))
+    my_tool = ToolDefinition(name='get_weather', description='Get weather for a city')
+
+    await model_request(
+        model,
+        [ModelRequest(parts=[UserPromptPart(content='hello')])],
+        model_settings=AnthropicModelSettings(anthropic_eager_input_streaming=True),
+        model_request_parameters=ModelRequestParameters(function_tools=[my_tool], allow_text_output=True),
+    )
+
+    tool_param = get_mock_chat_completion_kwargs(mock_client)[0]['tools'][0]
+    assert ('eager_input_streaming' in tool_param) is expected_eager_key
 
 
 @pytest.mark.parametrize(

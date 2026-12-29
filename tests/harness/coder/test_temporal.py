@@ -37,7 +37,7 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandStartedEvent,
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-coder')]
 
 TEMPORAL_PORT = 7259  # avoid conflict with the other Temporal suites
 TASK_QUEUE = 'pydantic-ai-harness-coder-queue'

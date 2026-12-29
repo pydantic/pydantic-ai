@@ -10,17 +10,19 @@ import re
 import shutil
 import stat as stat_module
 import tempfile
-from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
+import threading
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from importlib.metadata import version
+from os import PathLike, fspath
 from pathlib import Path
-from typing import ClassVar, NoReturn, cast
+from typing import ClassVar, Generic, NoReturn, TypeVar, cast
 
 import anyio
 import anyio.abc
 
-from pydantic_ai._utils import BaseExceptionGroup, run_in_executor
+from pydantic_ai._utils import BaseExceptionGroup, abandon_threads_on_cancel, run_in_executor
 
 from .protocol import (
     CommandResult,
@@ -39,7 +41,7 @@ from .protocol import (
     validate_timeout,
 )
 
-__all__ = ('HostWorkspaceBackend',)
+__all__ = ('HostWorkspaceBackend', 'host_realpath')
 
 _MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 """Ceiling on the combined stdout and stderr a single command may produce."""
@@ -56,6 +58,8 @@ _ANYIO_WAITS_FOR_PIPES = tuple(int(part) for part in version('anyio').split('.')
 _EXIT_POLL_INTERVAL = 0.005
 _SPAWN_GRACE = 5.0
 _REAP_GRACE = 2.0
+
+_R = TypeVar('_R')
 
 
 def _waits_for_pipes() -> bool:
@@ -143,12 +147,15 @@ _LOCAL_DRIVE = re.compile(r'(\\\\[?.]\\)?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGN
 """A drive on this machine: a letter or volume, maybe with the extended-length prefix, or none (a relative path)."""
 
 
-def _realpath(path: str) -> str:
-    """`os.path.realpath`, except that on Windows a symlink to a network share is not followed past its target.
+def host_realpath(path: str | PathLike[str]) -> str:
+    """`os.path.realpath`, except that on Windows a symlink from a local drive to a network share stops at its target.
 
-    Following it would make Windows connect to the share, which can send the user's credentials to its host.
+    Following such a link would make Windows connect to the share, which can send the user's credentials to its host.
+    The result is then the share path joined with the rest of `path`, unresolved, so that part may still hold links.
+    Raises `OSError` past 40 links on the way, where `os.path.realpath` would not. Elsewhere it is `os.path.realpath`.
     """
-    return (os.name == 'nt' and _share_target(path)) or os.path.realpath(path)
+    raw = fspath(path)
+    return (os.name == 'nt' and _share_target(raw)) or os.path.realpath(raw)
 
 
 def _share_target(path: str) -> str | None:
@@ -156,7 +163,7 @@ def _share_target(path: str) -> str | None:
 
     `None` when none does, or when `path` is on a share already, which resolving it connects to anyway.
     """
-    drive, rest = ntpath.splitdrive(ntpath.normpath(path))
+    drive, rest = ntpath.splitdrive(os.path.abspath(path))
     if not _LOCAL_DRIVE.fullmatch(drive):
         return None
     # Components still to walk, last first, so each step pops in constant time.
@@ -184,6 +191,42 @@ def _share_target(path: str) -> str | None:
 class _FileLock:
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     users: int = 0
+    unfinished: threading.Event | None = None
+    """Set once the thread of an operation its caller stopped waiting for returns; the next holder waits for it."""
+
+
+class _FileOperation(Generic[_R]):
+    """A file operation for a worker thread, which can outlive the call that started it."""
+
+    def __init__(self, func: Callable[[], _R]):
+        self._func = func
+        self._state = threading.Lock()
+        self._started = False
+        self._abandoned = False
+        self.finished = threading.Event()
+
+    def __call__(self) -> _R:
+        with self._state:
+            if self._abandoned:
+                # The caller gave up before this thread got to it, so nothing waits for it and it must not run.
+                raise RuntimeError('file operation abandoned before it started')
+            self._started = True
+        try:
+            return self._func()
+        finally:
+            self.finished.set()
+
+    def abandon(self) -> bool:
+        """Stop it from starting if it hasn't yet; return whether its thread is still running."""
+        with self._state:
+            self._abandoned = True
+            return self._started and not self.finished.is_set()
+
+
+async def _wait_for(event: threading.Event) -> None:
+    # Abandoning the waiting thread when cancelled is harmless: it only waits.
+    with abandon_threads_on_cancel():
+        await run_in_executor(event.wait)
 
 
 class HostWorkspaceBackend(
@@ -250,15 +293,16 @@ class HostWorkspaceBackend(
         return target
 
     @asynccontextmanager
-    async def _file_lock(self, *paths: str) -> AsyncGenerator[None]:
+    async def _file_lock(self, *paths: str) -> AsyncGenerator[list[_FileLock]]:
         """Serialize this backend's reads and writes of the files at `paths`.
 
         A write truncates in place from a worker thread, so parallel tool calls on the same file
         would otherwise interleave into mixed content or read a partial file. Keyed by the real
-        path so aliases share a lock; an entry lives only while someone holds or waits on it.
+        path so aliases share a lock; an entry lives while someone holds or waits on it, or while
+        the thread of an abandoned operation on it may still run.
         Several files are locked in order of their keys, so two calls on the same files can't deadlock.
         """
-        keys = sorted({await run_in_executor(_realpath, path) for path in paths})
+        keys = sorted({await run_in_executor(host_realpath, path) for path in paths})
         entries = [self._file_locks.setdefault(key, _FileLock()) for key in keys]
         for entry in entries:
             entry.users += 1
@@ -266,12 +310,33 @@ class HostWorkspaceBackend(
             async with AsyncExitStack() as stack:
                 for entry in entries:
                     await stack.enter_async_context(entry.lock)
-                yield
+                for entry in entries:
+                    if entry.unfinished is not None:
+                        await _wait_for(entry.unfinished)
+                        entry.unfinished = None
+                yield entries
         finally:
             for key, entry in zip(keys, entries):
                 entry.users -= 1
-                if not entry.users:
+                if not entry.users and (entry.unfinished is None or entry.unfinished.is_set()):
                     del self._file_locks[key]
+
+    async def _run_locked(self, func: Callable[[], _R], *paths: str) -> _R:
+        """Run the file operation `func` in a worker thread, keeping the files at `paths` locked until it returns.
+
+        A tool or hook timeout, or a custom executor set by `Agent.using_thread_executor()`, stops waiting
+        for the thread when the call is cancelled, but the thread runs on. The call still raises right away,
+        and the next call on these files waits for the thread, so an abandoned write can't land after a later one.
+        """
+        operation = _FileOperation(func)
+        async with self._file_lock(*paths) as entries:
+            try:
+                return await run_in_executor(operation)
+            except BaseException:
+                if operation.abandon():
+                    for entry in entries:
+                        entry.unfinished = operation.finished
+                raise
 
     # File operations run in a thread: filesystem calls block, and must not stall the event loop.
 
@@ -291,8 +356,7 @@ class HostWorkspaceBackend(
             finally:
                 os.close(fd)
 
-        async with self._file_lock(path):
-            return await run_in_executor(read)
+        return await self._run_locked(read, path)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         """Write bytes to a file, creating missing parents and writing through an existing symlink.
@@ -312,8 +376,7 @@ class HostWorkspaceBackend(
                     raise OSError(f'not a regular file: {path!r}')
             target.write_bytes(data)
 
-        async with self._file_lock(path):
-            await run_in_executor(write)
+        await self._run_locked(write, path)
 
     @staticmethod
     def _make_parents(target: Path, path: str) -> None:
@@ -372,9 +435,14 @@ class HostWorkspaceBackend(
         def remove() -> None:
             target = self._path(path)
             root = self._ensure_alive()
-            # Never allow a recursive delete to take the workspace itself or its parents.
-            if not target.is_symlink() and target.resolve() in (root, *root.parents):
-                raise ValueError('cannot remove the workspace root or its ancestor')
+            # Never allow a recursive delete to take the workspace itself or its parents. Compared by file identity:
+            # on a case-insensitive filesystem `Path.resolve` keeps the spelling it is given, so `<base>/WS` names a
+            # root at `<base>/ws` without resolving to it. A missing target falls through to `unlink`'s error.
+            if not target.is_symlink():
+                with suppress(FileNotFoundError):
+                    target_stat = target.stat()
+                    if any(os.path.samestat(target_stat, candidate.stat()) for candidate in (root, *root.parents)):
+                        raise ValueError('cannot remove the workspace root or its ancestor')
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target)
             else:
@@ -405,8 +473,7 @@ class HostWorkspaceBackend(
                 else:
                     source.unlink()
 
-        async with self._file_lock(src, dst):
-            await run_in_executor(move)
+        await self._run_locked(move, src, dst)
 
     async def copy(self, src: str, dst: str) -> None:
         """Copy beside `dst`, then `os.replace` the copy into place.
@@ -421,8 +488,7 @@ class HostWorkspaceBackend(
             self._make_parents(destination, dst)
             _replace_with_copy(source, destination)
 
-        async with self._file_lock(src, dst):
-            await run_in_executor(copy)
+        await self._run_locked(copy, src, dst)
 
     async def exists(self, path: str) -> bool:
         def check() -> bool:
@@ -434,7 +500,7 @@ class HostWorkspaceBackend(
     async def realpath(self, path: str) -> str:
         def resolve() -> str:
             self._ensure_alive()
-            return _realpath(str(self._path(path)))
+            return host_realpath(str(self._path(path)))
 
         return await run_in_executor(resolve)
 

@@ -5,6 +5,7 @@ import io
 import signal
 import threading
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -20,8 +21,8 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.app import create_stock_agent
@@ -31,6 +32,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings, api_keys
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import key_menu
@@ -109,6 +111,45 @@ async def test_chat_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         assert 'Input cleared' in output.getvalue()
 
 
+@pytest.mark.parametrize('mode', ['error', 'cancel'])
+async def test_a_turn_that_stops_while_a_tool_runs_names_it_as_unknown_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    calls: list[str] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'done'
+        else:
+            yield {0: DeltaToolCall(name='send', json_args='{}', tool_call_id='send-1')}
+
+    agent = Agent(FunctionModel(stream_function=model), deps_type=type(None))
+
+    @agent.tool_plain
+    async def send() -> str:
+        calls.append('send')
+        if mode == 'error':
+            raise ConnectionError('connection dropped')
+        signal.raise_signal(signal.SIGINT)
+        await asyncio.Event().wait()
+        # The turn is interrupted while `send` waits.
+        return 'sent'  # pragma: no cover
+
+    inputs(monkeypatch, ['send it', 'continue', '/exit'])
+    output = io.StringIO()
+    await chat(
+        agent,
+        deps=None,
+        console=Console(file=output, width=120),
+        settings=Settings(model=None, code_mode=False, session_namer=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    assert 'Outcome unknown, not run again: send. Check their effects before continuing.' in output.getvalue()
+    # The next prompt continues from the unknown-outcome result instead of running `send` again.
+    assert calls == ['send']
+    assert 'done' in output.getvalue()
+
+
 def stock_shell(tmp_path: Path, output: io.StringIO, model: FunctionModel | None = None):
     return create_shell(
         create_stock_agent(model),
@@ -121,6 +162,41 @@ def stock_shell(tmp_path: Path, output: io.StringIO, model: FunctionModel | None
         builtin_plugins=(),
         project=ProjectSettings(),
     )
+
+
+@pytest.mark.parametrize(
+    ('fails', 'shown'),
+    [(False, 'first\\x1bc\\x9b\nsecond\xa0third\n'), (True, 'RuntimeError: first\\x1bc\\x9b\nsecond\xa0third\n')],
+)
+async def test_turn_prints_escape_control_characters(tmp_path: Path, fails: bool, shown: str) -> None:
+    text = 'first\x1bc\x9b\r\nsecond\xa0third'
+
+    @dataclass
+    class Answer:
+        def __str__(self) -> str:
+            return text
+
+    def finish() -> Answer:
+        if fails:
+            raise RuntimeError(text)
+        return Answer()
+
+    output = io.StringIO()
+    shell = create_shell(
+        Agent(TestModel(), output_type=finish),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=Settings(model=None, code_mode=False, session_namer=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    ended = await shell.run_turn(TurnStart(text='hello'))
+    assert ended.outcome == ('failed' if fails else 'completed')
+    assert shown in output.getvalue()
 
 
 async def test_plugin_commands_wait_for_a_running_delegated_task(

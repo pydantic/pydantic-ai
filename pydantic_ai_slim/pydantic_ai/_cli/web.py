@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from rich.console import Console
+from rich.markup import escape
 
 from pydantic_ai import Agent
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
@@ -44,7 +45,7 @@ def run_web_command(
     if agent_path:
         agent = load_agent(agent_path)
         if agent is None:
-            console.print(f'[red]Error: Could not load agent from {agent_path}[/red]')
+            console.print(f'[red]Error: Could not load agent from {escape(agent_path)}[/red]')
             return 1
     else:
         agent = Agent()
@@ -57,7 +58,7 @@ def run_web_command(
     for tool_id in tools:
         tool_cls = NATIVE_TOOL_TYPES.get(tool_id)
         if tool_cls is None:
-            console.print(f'[yellow]Warning: Unknown tool "{tool_id}", skipping[/yellow]')
+            console.print(f'[yellow]Warning: Unknown tool "{escape(tool_id)}", skipping[/yellow]')
             continue
         if tool_id not in SUPPORTED_CLI_TOOL_IDS:
             console.print(
@@ -79,8 +80,11 @@ def run_web_command(
     )
 
     agent_desc = agent_path or 'generic agent'
-    console.print(f'\n[green]Starting chat UI for {agent_desc}...[/green]')
-    console.print(f'Open your browser at: [link=http://{host}:{port}]http://{host}:{port}[/link]')
+    console.print(f'\n[green]Starting chat UI for {escape(agent_desc)}...[/green]')
+    url = f'http://{host}:{port}'
+    # `escape()` can't protect a tag's parameter, where a bracket ends the tag early or stops it from being one.
+    link = url.replace('[', '%5B').replace(']', '%5D')
+    console.print(f'Open your browser at: [link={link}]{escape(url)}[/link]')
     console.print('[dim]Press Ctrl+C to stop the server[/dim]\n')
 
     try:
@@ -88,13 +92,13 @@ def run_web_command(
 
         uvicorn.run(app, host=host, port=port)
         return 0
-    except KeyboardInterrupt:  # pragma: no cover
+    except KeyboardInterrupt:
         console.print('\n[dim]Server stopped.[/dim]')
         return 0
-    except ImportError:  # pragma: no cover
+    except ImportError:
         console.print('[red]Error: uvicorn is required to run the chat UI[/red]')
         console.print('[dim]Install it with: pip install uvicorn[/dim]')
         return 1
-    except Exception as e:  # pragma: no cover
-        console.print(f'[red]Error starting server: {e}[/red]')
+    except Exception as e:
+        console.print(f'[red]Error starting server: {escape(str(e))}[/red]')
         return 1

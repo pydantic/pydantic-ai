@@ -34,11 +34,18 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Generator,
     Iterator,
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -51,6 +58,7 @@ import pytest
 from pydantic_core import to_json
 
 from pydantic_ai import Agent
+from pydantic_ai._instrumentation import _model_request_parameters_adapter  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.conformance import CapabilityBuilder
@@ -68,6 +76,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.native_tools import NATIVE_TOOL_TYPES
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -134,9 +143,12 @@ def inject_clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     CLOCK.now = START
     # Build the history schema first: built after the swap, it would see the clock's `datetime` subclass. Rebuilt, so
     # it knows every capability part kind defined since it was first built, which would otherwise get an adapter of
-    # their own built after the swap.
+    # their own built after the swap. The request-parameters adapter the same way: built after the swap, it fails on
+    # `XSearchTool`'s `datetime` fields and the failure stays cached under the clean registry key, so later requests
+    # in this process serialize by inference instead (#20212).
     ModelMessagesTypeAdapter.rebuild(force=True)
     ModelMessagesTypeAdapter.validate_json(b'[]')
+    _model_request_parameters_adapter(tuple(NATIVE_TOOL_TYPES.values()))
     for name, module in list(sys.modules.items()):
         if name.startswith('pydantic_ai') and getattr(module, 'datetime', None) is _real_datetime:
             monkeypatch.setattr(module, 'datetime', _ClockDatetime)
@@ -1123,8 +1135,10 @@ async def build_calls(build: CapabilityBuilder, directory: Path) -> list[Abstrac
 class OneCallPerResponse:
     """A model that makes `made` in order, one call per response, then answers; call `i` gets the ID `call_{i}`.
 
-    `prefix` goes before each tool name, as `prefix_tools()` renames them. With `wrap`, a call to a tool the model
-    isn't offered goes through what `wrap` returns, such as a route's dispatcher, and `wrapped` counts those. A run
+    `prefix` goes before each tool name, as `prefix_tools()` renames them. A call to a tool the model isn't offered
+    but finds in a gate tool's catalog, as a capability lowered below `'operator'` offers its tools, goes through that
+    gate tool, as a model reading the catalog would call it. With `wrap`, a call to a tool the model isn't offered
+    otherwise goes through what `wrap` returns, such as a route's dispatcher, and `wrapped` counts those. A run
     that streams its requests makes the calls from those, so by default a request that isn't streamed is a
     capability's own run on the run's model, such as `BrowserUse`'s browser agent, and gets the answer: `unstreamed`
     makes the calls from those too, for an agent whose runs don't stream, such as a sub-agent.
@@ -1142,7 +1156,10 @@ class OneCallPerResponse:
             return None
         name, args = self.made[step]
         name = f'{self.prefix}{name}'
-        if self.wrap is not None and name not in {tool.name for tool in info.function_tools}:
+        offered = {tool.name for tool in info.function_tools}
+        if name not in offered and (gate := _gate_tool_for(name, messages)) in offered:
+            name, args = gate, {'tool_name': name, 'args_json': json.dumps(args)}
+        elif self.wrap is not None and name not in offered:
             self.wrapped += 1
             name, args = self.wrap(name, args, info)
         return ToolCallPart(name, args, tool_call_id=f'call_{step}')
@@ -1160,6 +1177,31 @@ class OneCallPerResponse:
     @property
     def model(self) -> FunctionModel:
         return FunctionModel(self._respond, stream_function=self._stream)
+
+
+def _gate_tool_for(name: str, messages: list[ModelMessage]) -> str | None:
+    """The gate tool whose catalog, stated in `messages` as data, lists the tool `name`, if any."""
+    decoder = json.JSONDecoder()
+    for text in _request_texts(messages):
+        start = text.find('{"gate_tool"')
+        while start != -1:
+            catalog, end = decoder.raw_decode(text, start)
+            if any(tool['name'] == name for tool in catalog['tools']):
+                return catalog['gate_tool']
+            start = text.find('{"gate_tool"', end)
+    return None
+
+
+def _request_texts(messages: list[ModelMessage]) -> Iterator[str]:
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            content = getattr(part, 'content', None)
+            if isinstance(content, str):
+                yield content
+            elif _is_list(content):
+                yield from (item if isinstance(item, str) else getattr(item, 'content', '') for item in content)
 
 
 def build_capabilities(
@@ -1375,3 +1417,20 @@ def check_conversation(
         pytest.fail(message.strip(), pytrace=False)
     if expected:
         pytest.xfail(f'known: {", ".join(expected)}')
+
+
+@contextmanager
+def collect_provider_xfails() -> Generator[Callable[[Provider], AbstractContextManager[None]], None, None]:
+    """Run per-provider checks without letting an xfail on one provider skip the rest."""
+    xfailed: list[str] = []
+
+    @contextmanager
+    def check_provider(provider: Provider) -> Generator[None, None, None]:
+        try:
+            yield
+        except pytest.xfail.Exception as exc:
+            xfailed.append(f'{provider}: {exc}')
+
+    yield check_provider
+    if xfailed:
+        pytest.xfail('; '.join(xfailed))

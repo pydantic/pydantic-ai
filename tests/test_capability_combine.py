@@ -1374,6 +1374,35 @@ async def test_combining_keeps_the_lowest_authority_of_what_it_merged(level: str
     assert seen == [(('trusted', 'vendor'), 'none')]
 
 
+@pytest.mark.parametrize('deferred_first', [True, False], ids=['deferred-first', 'deferred-last'])
+async def test_combining_keeps_the_deferral_of_what_it_merged(deferred_first: bool) -> None:
+    """A deferred capability merged with a non-deferred duplicate stays deferred, whichever comes first.
+
+    The default merge takes the later `defer_loading`, so a plain `WebSearch()` after a deferred one
+    revealed it on the first request, with no `load_capability` call (#16731).
+    """
+    capabilities: list[AbstractCapability[Any]] = [WebSearch(defer_loading=True), WebSearch()]
+    if not deferred_first:
+        capabilities.reverse()
+
+    combined = find_capability(
+        [_combine_duplicate_capabilities(CombinedCapability(capabilities), [capabilities])], WebSearch
+    )
+    assert combined is not None
+    assert combined.defer_loading is True
+
+    seen: list[tuple[list[str], list[str]]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        native_tools = info.model_request_parameters.native_tools
+        seen.append((sorted(tool.name for tool in info.function_tools), [tool.kind for tool in native_tools]))
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(model_fn), capabilities=capabilities).run('hi')
+
+    assert seen == [(['load_capability'], [])]
+
+
 async def test_two_capabilities_supplied_for_one_run_combine_before_for_run() -> None:
     """A run's layer is combined before `for_run`, as the agent's is at construction.
 
