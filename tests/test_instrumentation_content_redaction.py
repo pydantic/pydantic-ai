@@ -447,8 +447,11 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
     parameters = ModelRequestParameters(native_tools=[CodeExecutionTool()])
     serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
     assert isinstance(serialized, str)
+    inferred = serialize_any(parameters)
+    assert isinstance(inferred, dict)
     # Inference ignores the field's exclusion, so it's the one key dropped by hand.
-    assert {**json.loads(serialized), '_telemetry_content_capability_ids': []} == serialize_any(parameters)
+    del inferred['_telemetry_content_capability_ids']
+    assert json.loads(serialized) == inferred
 
 
 @pytest.mark.usefixtures('native_tool_type_without_schema')
