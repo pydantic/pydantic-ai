@@ -1662,6 +1662,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # There's nothing to connect with until a run resolves `auth`/`headers`: each run enters
             # its own copy instead, so entering this one (e.g. via `async with agent:`) is a no-op.
             return self
+        # With FastMCP 4, a cancelled last exit can leave its close holding this lock, so when the server hangs on
+        # shutdown, this entry waits, up to about 5s, for FastMCP to give up on it.
         async with self._enter_lock:
             # With FastMCP 4, a last exit releases its entry before it has this lock, so the count can be zero
             # while the session it left is still here to reuse.

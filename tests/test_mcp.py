@@ -1358,6 +1358,7 @@ class TestMCPToolsetIntegration:
                     scope.cancel()
         assert not mcp_toolset.is_running
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     async def test_second_native_cancel_at_any_point_of_exit_closes_session(self):
         """A second `Task.cancel()` while the first one's teardown runs still closes the session and stops the server."""
         async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
@@ -1398,6 +1399,7 @@ class TestMCPToolsetIntegration:
                 if torn_down:
                     break
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     async def test_exit_leaving_other_users_does_not_wait_for_their_connect(self):
         """An exit that isn't the last one returns, cancelled or not, while another user's connect never finishes."""
         connecting = asyncio.Event()
@@ -1427,6 +1429,7 @@ class TestMCPToolsetIntegration:
             await asyncio.wait((user, exiting))
         assert not toolset.is_running
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     async def test_second_native_cancel_returns_when_shutdown_hangs(self):
         """The second cancel reaches a shutdown that hangs, so the caller isn't stuck behind it."""
         finish_shutdown = asyncio.Event()
@@ -1466,6 +1469,7 @@ class TestMCPToolsetIntegration:
             finish_shutdown.set()
             await shutdown_over.wait()
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     @pytest.mark.parametrize('enter_first', [True, False], ids=['enter-first', 'exit-first'])
     async def test_last_exit_and_new_enter_in_the_same_tick(self, enter_first: bool):
         """However a last exit and a new entry interleave, cancelled or not, one session is left and then closed."""
@@ -1519,6 +1523,7 @@ class TestMCPToolsetIntegration:
                 # The server's side of the session ends a moment after the client's.
                 await all_closed.wait()
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     @pytest.mark.parametrize('ticks', range(8))
     async def test_second_last_exit_returns_behind_a_hung_close(self, ticks: int):
         """A cancelled exit queued behind another one's close that hangs returns instead of waiting for it."""
@@ -1568,6 +1573,7 @@ class TestMCPToolsetIntegration:
             finish_shutdown.set()
             await shutdown_over.wait()
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     async def test_cancelled_exit_does_not_hold_the_cancel_back_from_a_hung_shutdown(self):
         """A last exit that finds `_enter_lock` taken by an entry that's then cancelled still returns promptly."""
         finish_shutdown = asyncio.Event()
@@ -1648,6 +1654,7 @@ class TestMCPToolsetIntegration:
                 task.cancel()
             await asyncio.gather(*users, leaving, return_exceptions=True)
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_second_native_cancel_during_exit_stops_stdio_server(self):
         tasks_before = asyncio.all_tasks()
