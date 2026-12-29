@@ -78,13 +78,13 @@ from pydantic_ai_harness.tool_output_limits._payload import (
     to_bytes,
     to_text,
 )
-from pydantic_ai_harness.tool_output_limits._store import _safe_segment  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import try_import
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import CountingModel, agent_run_names
 from tests.harness.tool_output_limits._spill_query import query_spill
+from tests.harness.tool_output_limits._store_keys import DISTINCT_KEYS, KEY_FILENAMES
 
 with try_import() as ag_ui_imports_successful:
     from ag_ui.core import CustomEvent, RunAgentInput, UserMessage
@@ -322,12 +322,59 @@ class TestPayloadHelpers:
 
 
 class TestStore:
-    def test_safe_segment(self):
-        assert _safe_segment('a b!@#') == 'a_b_'
-        assert _safe_segment('') == '_'
-        assert _safe_segment('..') == '_'
-        assert _safe_segment('.') == '_'
-        assert _safe_segment('ok-1.2') == 'ok-1.2'
+    @pytest.mark.parametrize(('key', 'filename'), KEY_FILENAMES)
+    async def test_key_names_the_file(self, tmp_path: Path, key: str, filename: str):
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        handle = await store.write(key, b'payload')
+        assert handle == key
+        assert [path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob('*') if path.is_file()] == [filename]
+        assert await store.read(handle) == b'payload'
+
+    async def test_distinct_keys_do_not_overwrite_each_other(self, tmp_path: Path):
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        payloads = [f'payload {index}'.encode() for index in range(len(DISTINCT_KEYS))]
+        for key, payload in zip(DISTINCT_KEYS, payloads):
+            await store.write(key, payload)
+        assert [await store.read(key) for key in DISTINCT_KEYS] == payloads
+        await store.write(DISTINCT_KEYS[0], b'replaced')
+        assert await store.read(DISTINCT_KEYS[0]) == b'replaced'
+
+    @pytest.mark.parametrize(
+        ('handle', 'old_filename'),
+        [
+            ('run/call:?one.0', 'run/call_one.0'),
+            ('run/50%.0', 'run/50_.0'),
+            (f'run/{"?" * 300}.0', 'run/_.0'),
+            ('/'.join(['?' * 80] * 18), '/'.join(['_'] * 18)),
+        ],
+    )
+    async def test_old_handle_reads_the_old_file(self, tmp_path: Path, handle: str, old_filename: str):
+        old = tmp_path / old_filename
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b'old')
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+        assert await store.read(handle) == b'old'
+        await store.write(handle, b'new')
+        assert await store.read(handle) == b'new'
+        assert old.read_bytes() == b'old'
+
+    async def test_old_handle_is_read_by_the_read_tool(self, tmp_path: Path):
+        (tmp_path / 'run').mkdir()
+        (tmp_path / 'run' / 'call_one.0').write_bytes(b'old first\nold second')
+        out = await query_spill(tmp_path, 'x' * 100, 'read_tool_result', {}, handle='run/call:one.0')
+        assert out == "[handle 'run/call:one.0': 2 matching line(s); showing 2]\nold first\nold second"
+
+    async def test_old_name_cannot_escape_the_root(self, tmp_path: Path):
+        (tmp_path / 'secret').write_bytes(b'secret')
+        root = tmp_path / 'store'
+        root.mkdir()
+        (root / 'call_one').symlink_to(tmp_path / 'secret')
+        with pytest.raises(PermissionError, match='outside the store root'):
+            await LocalFileOverflowStore(base_dir=root).read('call:one')
+
+    async def test_too_long_ordinary_name_is_not_renamed(self, tmp_path: Path):
+        with pytest.raises(OSError):
+            await LocalFileOverflowStore(base_dir=tmp_path).write('x' * 256, b'payload')
 
     def test_default_root(self):
         store = LocalFileOverflowStore()

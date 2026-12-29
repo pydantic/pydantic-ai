@@ -18,9 +18,11 @@ import warnings
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from datetime import timedelta
+from hashlib import sha256
 from io import BufferedReader
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from urllib.parse import quote
 
 import anyio.lowlevel
 import anyio.to_thread
@@ -68,22 +70,44 @@ class OverflowStore(Protocol):
 
 
 _UNSAFE_SEGMENT = re.compile(r'[^A-Za-z0-9._-]+')
+_MAX_NAME = 255
+_MAX_ENCODED_PATH = 768
+"""Leaves room for the store directory within 1024 bytes, the smallest path limit of the supported Unix systems."""
 
 
 def _safe_segment(segment: str) -> str:
-    """Make one path segment filesystem-safe without collapsing distinct keys.
+    """Make one path segment filesystem-safe, percent-encoding characters rather than merging them.
 
     Empty or dot-only segments are replaced so a handle can never escape the root via
     `.`/`..`; the resolve-within-root check in `read` and `write` is the second line of defense.
     """
-    cleaned = _UNSAFE_SEGMENT.sub('_', segment)
+    cleaned = quote(segment, safe='', errors='surrogatepass')
     if cleaned in ('', '.', '..'):
         return '_'
     return cleaned
 
 
+def _digest_name(text: str) -> str:
+    # `%h` cannot occur in a percent-encoded name.
+    return f'%h{sha256(text.encode(errors="surrogatepass")).hexdigest()}'
+
+
 def _segments(key: str) -> list[str]:
-    return [_safe_segment(part) for part in key.split('/') if part] or ['_']
+    parts = [part for part in key.split('/') if part]
+    segments: list[str] = []
+    encoded = False
+    for part in parts:
+        name = _safe_segment(part)
+        if _UNSAFE_SEGMENT.search(part):
+            encoded = True
+            # Encoding lengthens a name, which could push it over the file system's limit.
+            if len(name) > _MAX_NAME:
+                name = _digest_name(part)
+        segments.append(name)
+    # Many encoded directories can still outgrow the path limit, so such a key gets a single name.
+    if encoded and len('/'.join(segments)) > _MAX_ENCODED_PATH:
+        return [_digest_name(key)]
+    return segments or ['_']
 
 
 @dataclass
@@ -219,7 +243,8 @@ class LocalFileOverflowStore:
 
     The handle equals the key: a relative `run_id/tool_call_id.retry` path under
     `base_dir`, with a `run_step/` segment before the file name when a later response in the run
-    reuses a `tool_call_id` an earlier response in the run already spilled. The root is stable on purpose -- a
+    reuses a `tool_call_id` an earlier response in the run already spilled. The file's name percent-encodes
+    characters such as `:`, so it can differ from the handle. The root is stable on purpose -- a
     later agent or run by the same user can read a spill a previous run produced, so the store is
     not isolated per instance.
 
@@ -304,7 +329,13 @@ class LocalFileOverflowStore:
 
     def _open(self, handle: str) -> BufferedReader:
         self._check_root()
-        return self._confined_path(handle).open('rb')
+        try:
+            return self._confined_path(handle).open('rb')
+        except FileNotFoundError:
+            # A handle issued before keys were percent-encoded names a file with `_` for each run of unsafe
+            # characters. A durable run resumed across the upgrade still holds such handles.
+            legacy = '/'.join(_UNSAFE_SEGMENT.sub('_', part) for part in handle.split('/'))
+            return self._confined_path(legacy).open('rb')
 
     def _confined_path(self, handle: str) -> Path:
         """Return the file for `handle` with symlinks resolved, refusing one outside the root."""

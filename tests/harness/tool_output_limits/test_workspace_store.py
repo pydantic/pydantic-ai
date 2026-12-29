@@ -38,6 +38,7 @@ from pydantic_ai_harness.tool_output_limits import (
 )
 
 from .._fake_remote_tools import require_bwrap
+from ._store_keys import DISTINCT_KEYS, KEY_FILENAMES
 
 
 def _returns(messages: Sequence[ModelMessage], tool_name: str) -> list[ToolReturnPart]:
@@ -247,10 +248,34 @@ class TestWorkspaceOverflowStore:
         store = WorkspaceOverflowStore()
         directory = f'{tmp_path.resolve()}/.pydantic-ai-harness/tool-output'
         handle = await store.write(workspace, 'run-1/../call 1.0', b'payload')
-        assert handle == f'{directory}/run-1/_/call_1.0'
+        assert handle == f'{directory}/run-1/_/call%201.0'
         assert await store.read(workspace, handle) == b'payload'
-        assert await store.read(workspace, 'run-1/_/call_1.0') == b'payload'
+        assert await store.read(workspace, 'run-1/_/call%201.0') == b'payload'
         assert await store.write(workspace, '', b'empty') == f'{directory}/_'
+
+    @pytest.mark.parametrize(('key', 'filename'), KEY_FILENAMES)
+    async def test_key_names_the_file(self, tmp_path: Path, key: str, filename: str):
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        handle = await store.write(workspace, key, b'payload')
+        assert handle == f'{tmp_path.resolve()}/.pydantic-ai-harness/tool-output/{filename}'
+        assert await store.read(workspace, handle) == b'payload'
+
+    async def test_distinct_keys_do_not_overwrite_each_other(self, tmp_path: Path):
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        payloads = [f'payload {index}'.encode() for index in range(len(DISTINCT_KEYS))]
+        handles = [await store.write(workspace, key, payload) for key, payload in zip(DISTINCT_KEYS, payloads)]
+        assert [await store.read(workspace, handle) for handle in handles] == payloads
+
+    async def test_old_handle_reads_the_old_file(self, tmp_path: Path):
+        old = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'run' / 'call_one.0'
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b'old')
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        await store.write(workspace, 'run/call:one.0', b'new')
+        assert await store.read(workspace, str(old.resolve())) == b'old'
 
     @pytest.mark.parametrize('handle', ['../secret.txt', '/etc/passwd', '.'])
     async def test_read_outside_directory_is_refused(self, tmp_path: Path, handle: str):

@@ -346,6 +346,12 @@ sandbox the files live in the sandbox. The handle is the file's absolute path, s
 such as `FileSystem`'s `read_file` can open it too.
 `read_tool_result` only opens handles inside the store's directory.
 
+Both file stores name a spill after its key. ASCII letters, digits, `.`, `_`, `-` and `/` are kept; other characters,
+except `~`, are percent-encoded, so `call:1` and `call?1` get separate files. A file or directory name with characters
+outside that set that would encode to more than 255 characters is replaced by a digest of it, and the other
+directories are kept. If the encoded path of such a key would still be longer than 768 characters, the whole key is
+stored under one digest.
+
 With a `LocalWorkspace`, or a `LocalWorkspaceBackend` passed as `workspace=`,
 `.pydantic-ai-harness/` is made owner-only (`0700`) and each spill file the store creates is `0600`, except a file
 already at the key, which keeps its mode, and the target of a link planted there, which gets the umask mode.
@@ -428,6 +434,11 @@ security does not come from per-instance isolation:
   `then` fallback. Handle segments are sanitized so a crafted handle cannot traverse out.
 
 Set `cleanup_after` to delete spills older than that age.
+
+Earlier releases replaced each run of characters other than ASCII letters, digits, `.`, `_` and `-` with `_`. So that
+handles issued then still work, `LocalFileOverflowStore` reads that older name when a handle's file is missing. The
+older name can belong to a different key, so if a handle's own file was pruned, deleted or never written, the read can
+return another key's payload.
 
 Any other backend (a blob store, a durable engine's storage) implements the `OverflowStore`
 protocol and is passed as `store=...`:
