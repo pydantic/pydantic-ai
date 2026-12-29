@@ -3708,13 +3708,15 @@ async def test_advancing_after_a_caught_timeout_raises(advance: Literal['next', 
             scope.cancel()
             await agent_run.next(node)  # pyright: ignore[reportArgumentType]
 
+        if advance == 'async for':
+            # Iteration hasn't yielded the pending node yet, so it hands that out before trying to run it.
+            assert await anext(agent_run) is node
+
         with pytest.raises(UserError, match="This `AgentRun` can't be advanced"):
-            # Bounded, as `while not isinstance(node, End)` never ends when `next()` hands the node back.
-            for _ in range(3):  # pragma: no branch
-                if advance == 'next':
-                    node = await agent_run.next(node)  # pyright: ignore[reportArgumentType]
-                else:
-                    node = await anext(agent_run)
+            if advance == 'next':
+                await agent_run.next(node)  # pyright: ignore[reportArgumentType]
+            else:
+                await anext(agent_run)
 
 
 @pytest.mark.parametrize('ended', [True, False])
