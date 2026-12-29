@@ -10,8 +10,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import AsyncGenerator, Callable, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Coroutine
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -256,45 +255,6 @@ class TestCommands:
             await backend.run(['true'], timeout=0.01)
         assert (exc_info.value.stdout, exc_info.value.stderr) == (('abc' * 20000)[-4096:], ('def' * 20000)[-4096:])
 
-    async def test_small_output_takes_one_request(
-        self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Each request is a round trip, and most commands print little. The output is read by a request that only
-        reads, so a repeat of it after a lost response can't find the files gone."""
-        backend = await started()
-        sandbox = fake_daytona.sandboxes[0]
-        sandbox.process_stdout = ['out\n']
-        sandbox.process_stderr = ['err\n']
-        sandbox.exec_commands.clear()
-        monkeypatch.delattr(type(sandbox.fs), 'download_file')
-        result = await backend.run(['true'])
-        assert (result.stdout, result.stderr) == ('out\n', 'err\n')
-        read, remove = sandbox.exec_commands
-        assert 'rm ' not in read
-        assert remove.startswith('rm -f -- ')
-        assert sandbox.process_sessions == set()
-
-    async def test_output_is_downloaded_when_it_does_not_come_with_its_size(self, fake_daytona: FakeDaytona) -> None:
-        """As on an image without `base64`."""
-        backend = await started()
-        sandbox = fake_daytona.sandboxes[0]
-        sandbox.process_stdout = ['out']
-        sandbox.process_stderr = ['error']
-        sandbox.output_reply = '3:\n5:\n'
-        result = await backend.run(['true'])
-        assert (result.stdout, result.stderr) == ('out', 'error')
-
-    @posix_only
-    async def test_output_read_by_a_real_shell_is_exact(self, fake_daytona: FakeDaytona, tmp_path: Path) -> None:
-        fake_daytona.host_root = tmp_path.resolve()
-        backend = await started()
-        small = await backend.run(['sh', '-c', r"printf 'a\n\n\000\303\251 $x\n\n'; printf 'e' >&2"])
-        assert (small.stdout, small.stderr) == ('a\n\n\0é $x\n\n', 'e')
-        # At the limit, then one byte over it.
-        for size in (64 * 1024, 64 * 1024 + 1):
-            large = await backend.run(['sh', '-c', f'head -c {size} /dev/zero | tr "\\0" x; exit 3'])
-            assert (large.exit_code, large.stdout, large.stderr) == (3, 'x' * size, '')
-
     async def test_a_stalled_removal_of_the_output_files_does_not_outlive_the_run(
         self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -323,45 +283,6 @@ class TestCommands:
         assert (await backend.run(['true'])).stdout == 'out'
         assert removals == ['started', 'ended']
         assert sandbox.process_sessions == set()
-
-    async def test_a_timeout_removes_the_output_files_when_reading_them_stalls(
-        self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A command cut off by its timeout can have written the most, in a sandbox that goes on being used."""
-        backend = await started()
-        sandbox = fake_daytona.sandboxes[0]
-        original = sandbox.process.exec
-        stalled = anyio.Event()
-
-        async def stalled_excerpts(
-            command: str, cwd: str | None = None, env: dict[str, str] | None = None, timeout: int | None = None
-        ) -> SimpleNamespace:
-            if command.startswith('tail -c '):
-                stalled.set()
-                await anyio.sleep_forever()
-            # A real request suspends, which is where a cancelled one ends.
-            await anyio.lowlevel.checkpoint()
-            return await original(command, cwd, env, timeout)
-
-        @asynccontextmanager
-        async def brief_deadline(
-            timeout: float,
-            *,
-            stop: Callable[[], Coroutine[object, object, object]],
-            output: Callable[[], tuple[str, str]],
-        ) -> AsyncGenerator[None]:
-            with anyio.move_on_after(timeout):
-                yield
-            await _stop_until(stalled, stop)
-            stdout, stderr = output()
-            raise WorkspaceTimeoutError('Command timed out', stdout=stdout, stderr=stderr)
-
-        monkeypatch.setattr(sandbox.process, 'exec', stalled_excerpts)
-        monkeypatch.setattr('pydantic_ai_harness.daytona_sandbox._backend.command_deadline', brief_deadline)
-        sandbox.process_hangs = True
-        with pytest.raises(WorkspaceTimeoutError):
-            await backend.run(['true'], timeout=0.01)
-        assert not [path for path in sandbox.files if path.startswith('/tmp/pydantic-ai-end-')]
 
     async def test_status_is_polled_until_the_command_exits(
         self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
@@ -397,21 +318,20 @@ class TestCommands:
         # A lost output file on a live sandbox is a failed command result, not a missing path.
         backend = await started()
         sandbox = fake_daytona.sandboxes[0]
-        # Too large to come with its size.
-        sandbox.process_stdout = ['x' * (64 * 1024 + 1)]
+        sandbox.process_stdout = ['out']
         sandbox.download_error = error
         with pytest.raises(expected):
             await backend.run(['true'])
         assert not [path for path in sandbox.files if path.startswith('/tmp/pydantic-ai-end-')]
 
-    # `reply` stands in for the files growing after their sizes were read, as a background child can make them.
-    @pytest.mark.parametrize('reply', ['', '1:\n1:\n'], ids=['checked-by-size', 'grown-after-the-size-check'])
-    async def test_output_over_the_limit_raises_with_a_preview(self, fake_daytona: FakeDaytona, reply: str) -> None:
+    # `sizes` stands in for the files growing after their sizes were read, as a background child can make them.
+    @pytest.mark.parametrize('sizes', ['', '1\n1\n'], ids=['checked-by-size', 'grown-after-the-size-check'])
+    async def test_output_over_the_limit_raises_with_a_preview(self, fake_daytona: FakeDaytona, sizes: str) -> None:
         backend = await started()
         sandbox = fake_daytona.sandboxes[0]
         sandbox.process_stdout = ['x' * (10 * 1024 * 1024 + 1)]
         sandbox.process_stderr = ['oops']
-        sandbox.output_reply = reply
+        sandbox.output_sizes_reply = sizes
         with pytest.raises(WorkspaceOutputLimitError) as exc_info:
             await backend.run(['yes'])
         assert (exc_info.value.limit, len(exc_info.value.stdout), exc_info.value.stderr) == (
@@ -421,11 +341,11 @@ class TestCommands:
         )
         assert not [path for path in sandbox.files if path.startswith('/tmp/pydantic-ai-end-')]
 
-    async def test_a_garbled_output_reply_is_a_workspace_error(self, fake_daytona: FakeDaytona) -> None:
+    async def test_a_garbled_output_size_reply_is_a_workspace_error(self, fake_daytona: FakeDaytona) -> None:
         backend = await started()
         sandbox = fake_daytona.sandboxes[0]
-        sandbox.output_reply = 'wc: oops'
-        with pytest.raises(WorkspaceError, match=r"^Could not read the command output: 'wc: oops'$"):
+        sandbox.output_sizes_reply = 'wc: oops'
+        with pytest.raises(WorkspaceError, match=r"^Could not read the command output sizes: 'wc: oops'$"):
             await backend.run(['true'])
 
     @pytest.mark.usefixtures('no_retry_delay')
