@@ -3804,6 +3804,20 @@ async def test_cancelled_resume_keeps_supplied_denial(block: _DeniedCancelPoint)
     assert ran == ['approved']
 
 
+async def test_resume_cancelled_twice_keeps_one_denial():
+    history = _denial_history(ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2'))
+    messages = await _cancel_denial_run(history, 'prepare', _denial_results())
+    messages = await _cancel_denial_run(messages, 'parallel execute', _denial_results())
+    assert _returns(messages) == [_DENIED_RETURN]
+
+    ran: list[str] = []
+    agent, _ = _denial_agent(ran)
+    resumed = await agent.run(message_history=messages, deferred_tool_results=_denial_results())
+
+    assert _returns(resumed.all_messages()) == [_DENIED_RETURN, _APPROVED_RETURN]
+    assert ran == ['approved']
+
+
 async def test_cancelled_resume_of_only_a_denied_call_can_be_resumed_again():
     ran: list[str] = []
     agent, _ = _denial_agent(ran)
