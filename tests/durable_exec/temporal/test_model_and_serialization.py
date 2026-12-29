@@ -59,7 +59,7 @@ from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
-from pydantic_ai._run_context import get_current_run_context, with_tool_name_layer
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context, with_tool_name_layer
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
@@ -173,6 +173,7 @@ try:
         TemporalAgent,  # pyright: ignore[reportDeprecated]
         TemporalDurability,
         _logfire as temporal_logfire,  # pyright: ignore[reportPrivateUsage]
+        _model as temporal_model_module,
         _payload_converter as temporal_payload_converter,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.durable_exec.temporal._activity_execution import (
@@ -2503,6 +2504,61 @@ async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: 
         await ActivityEnvironment().run(temporal_model.request_activity, decoded, deps)
 
     assert observed_ids == [{identity}]
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_temporal_model_sends_content_capability_ids_to_the_activity(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    """Not a VCR test: telemetry read inside the activity is what shows whether the ids crossed."""
+    observed_ids: list[object] = []
+
+    def check_parameters(info: AgentInfo) -> None:
+        attributes = model_request_parameters_attributes(info.model_request_parameters, include_content=False)
+        serialized = attributes['model_request_parameters']
+        assert isinstance(serialized, str)
+        observed_ids.append(json.loads(serialized)['deferred_capability_ids'])
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        check_parameters(info)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def respond_stream(_messages: list[ModelMessage], info: AgentInfo) -> AsyncGenerator[str, None]:
+        check_parameters(info)
+        yield 'ok'
+
+    async def handle_stream(_ctx: RunContext[object], _stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass
+
+    async def execute_activity(*, activity: Callable[..., Any], args: list[Any], **_config: Any) -> Any:
+        params, deps = args
+        wire = TypeAdapter(_RequestParams).dump_python(params, mode='json')
+        return await ActivityEnvironment().run(activity, TypeAdapter(_RequestParams).validate_python(wire), deps)
+
+    model = FunctionModel(respond, stream_function=respond_stream)
+    temporal_model = TemporalModel(
+        model,
+        activity_name_prefix='test__content_capability_ids',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+        event_stream_handler=handle_stream,
+    )
+    monkeypatch.setattr(workflow, 'in_workflow', lambda: True)
+    monkeypatch.setattr(temporal_model_module, 'execute_activity', execute_activity)
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    parameters = ModelRequestParameters(
+        deferred_capability_ids={'SENTINEL-skill'}, _telemetry_content_capability_ids={'SENTINEL-skill'}
+    )
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+
+    with set_current_run_context(ctx):
+        if streaming:
+            async with temporal_model.request_stream(messages, None, parameters, ctx):
+                pass
+        else:
+            await temporal_model.request(messages, None, parameters)
+
+    assert observed_ids == [['[REDACTED]']]
 
 
 async def test_temporal_direct_activity_recovers_url_derived_native_mcp_id() -> None:
