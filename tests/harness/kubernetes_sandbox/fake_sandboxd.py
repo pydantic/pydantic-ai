@@ -370,6 +370,11 @@ class FakeCluster:
         """When set, `get_sandbox` fails although the claim exists, as the SDK reports any failed lookup."""
         self.deleted_sandboxes: set[str] = set()
         """Sandbox objects deleted while the claim that binds them remains."""
+        self.ended_pods: dict[str, str] = {}
+        """Sandboxes whose pod reached a terminal phase, with the `Ready` reason the controller gives.
+
+        `PodFailed` and `PodSucceeded` are final; `PodTerminating` is a deleted pod about to be replaced.
+        """
         self.delete_error: Exception | None = None
         self.delete_gate: anyio.Event | None = None
         """When set, deleting a claim waits for the gate, as an API server that does not answer."""
@@ -426,6 +431,7 @@ class FakeClient:
         return self._handle(claim_name, namespace, sandboxd)
 
     async def get_sandbox(self, claim_name: str, namespace: str = 'default') -> FakeSandbox:
+        from k8s_agent_sandbox.constants import TERMINAL_CLAIM_READY_REASONS
         from k8s_agent_sandbox.exceptions import SandboxNotFoundError
 
         sandboxd = self.cluster.claims.get((namespace, claim_name))
@@ -433,6 +439,8 @@ class FakeClient:
             raise SandboxNotFoundError(f"SandboxClaim '{claim_name}' not found in namespace '{namespace}'")
         if sandboxd.sandbox_id in self.cluster.deleted_sandboxes:
             raise SandboxNotFoundError(f"Underlying Sandbox '{sandboxd.sandbox_id}' not found.")
+        if self.cluster.ended_pods.get(sandboxd.sandbox_id) in TERMINAL_CLAIM_READY_REASONS:
+            raise SandboxNotFoundError(f"Sandbox claim '{claim_name}' not found or resolution failed")
         return self._handle(claim_name, namespace, sandboxd)
 
     def _handle(self, claim_name: str, namespace: str, sandboxd: FakeSandboxd) -> FakeSandbox:
@@ -453,7 +461,7 @@ class FakeK8sHelper:
     def __init__(self, cluster: FakeCluster) -> None:
         self.cluster = cluster
 
-    async def get_sandbox(self, name: str, namespace: str) -> dict[str, dict[str, str]] | None:
+    async def get_sandbox(self, name: str, namespace: str) -> dict[str, dict[str, object]] | None:
         if self.cluster.sandbox_lookup_gate is not None:
             await self.cluster.sandbox_lookup_gate.wait()
         if self.cluster.sandbox_lookup_error is not None:
@@ -461,14 +469,30 @@ class FakeK8sHelper:
         if name in self.cluster.deleted_sandboxes:
             return None
         bound = (sandboxd for (ns, _), sandboxd in self.cluster.claims.items() if ns == namespace)
-        return {'metadata': {'name': name}} if any(sandboxd.sandbox_id == name for sandboxd in bound) else None
+        if not any(sandboxd.sandbox_id == name for sandboxd in bound):
+            return None
+        conditions = [{'type': 'Ready', 'status': 'True', 'reason': 'DependenciesReady'}]
+        if (reason := self.cluster.ended_pods.get(name)) is not None:
+            # Before agent-sandbox v1.0.13, `Finished` is true for a deleted pod too, with the phase it ended in.
+            phase = 'PodFailed' if reason == 'PodTerminating' else reason
+            conditions = [
+                {'type': 'Ready', 'status': 'False', 'reason': reason},
+                {'type': 'Finished', 'status': 'True', 'reason': phase},
+            ]
+        return {'metadata': {'name': name}, 'status': {'conditions': conditions}}
 
     async def get_sandbox_claim(self, name: str, namespace: str) -> dict[str, dict[str, str]] | None:
         return {'metadata': {'name': name}} if (namespace, name) in self.cluster.claims else None
 
     async def resolve_sandbox_name(self, claim_name: str, namespace: str, timeout: int) -> str:
         """The name of the Sandbox a claim binds, from the claim's status."""
-        return self.cluster.claims[namespace, claim_name].sandbox_id
+        from k8s_agent_sandbox.constants import TERMINAL_CLAIM_READY_REASONS
+        from k8s_agent_sandbox.exceptions import SandboxClaimFailedError
+
+        sandbox_id = self.cluster.claims[namespace, claim_name].sandbox_id
+        if (reason := self.cluster.ended_pods.get(sandbox_id)) in TERMINAL_CLAIM_READY_REASONS:
+            raise SandboxClaimFailedError(f"SandboxClaim '{claim_name}' failed with terminal reason {reason}")
+        return sandbox_id
 
     async def delete_sandbox_claim(self, name: str, namespace: str) -> None:
         if self.cluster.delete_gate is not None:

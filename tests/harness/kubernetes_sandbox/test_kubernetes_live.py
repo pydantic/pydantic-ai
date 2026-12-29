@@ -334,6 +334,27 @@ async def test_a_recreated_pod_is_not_gone() -> None:
     await _destroy(backend)
 
 
+async def test_a_pod_that_ended_is_unavailable() -> None:
+    """The controller does not replace a pod the kubelet stopped, so its owner and a reattach both find it gone."""
+    owner = _new_backend()
+    pod = (await owner.run(['hostname'])).stdout.strip()
+    # Ends like an evicted pod, which takes the kubelet minutes: the pod stays, in a terminal phase.
+    await _kubectl('patch', 'pod', pod, '--patch', '{"spec": {"activeDeadlineSeconds": 1}}')
+
+    async def ended() -> bool:
+        reason = '{.status.conditions[?(@.type=="Ready")].reason}'
+        return await _kubectl('get', 'sandbox', pod, '-o', f'jsonpath={reason}') in ('PodFailed', 'PodSucceeded')
+
+    await _eventually(ended)
+    with pytest.raises(WorkspaceUnavailableError):
+        await owner.run(['true'])
+    attached = KubernetesSandboxBackend(ref=owner.ref)
+    with pytest.raises(WorkspaceUnavailableError):
+        await attached.run(['true'])
+    await attached.aclose()
+    await _destroy(owner)
+
+
 async def test_a_connection_config_reaches_sandboxd_on_other_ports() -> None:
     """An SDK connection config reaches sandboxd on the ports it names."""
     connection = SandboxdPodTunnelConnectionConfig(grpc_port=9191, rest_port=8181)

@@ -302,7 +302,7 @@ sandbox = KubernetesSandbox(
 - A timeout or cancellation kills the command's process group, not the sandbox. A job that detaches with `setsid` may keep running.
 - A background job that keeps the command's output open delays the result by about 5 seconds. Redirect its output to a file; `Shell.start_command` does this for you.
 - A command whose output passes 10 MiB is stopped with `WorkspaceOutputLimitError`. Redirect large output to a file.
-- While a lost pod is replaced, commands fail with an error durable execution retries.
+- While a lost pod is replaced, commands fail with an error durable execution retries. A pod that fails or exits, for example when the kubelet evicts it for passing a volume's `sizeLimit`, is not replaced by default: commands then raise `WorkspaceUnavailableError`.
 - The agent-sandbox SDK needs asyncio. Under Trio, every operation raises `UserError`.
 
 ## Durable execution

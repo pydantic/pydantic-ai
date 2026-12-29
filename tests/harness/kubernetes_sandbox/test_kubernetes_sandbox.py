@@ -419,6 +419,33 @@ async def test_attaching_to_a_claim_whose_sandbox_was_deleted_is_unavailable(clu
     await probe.aclose()
 
 
+@pytest.mark.parametrize('reason', ['PodFailed', 'PodSucceeded'])
+async def test_a_sandbox_whose_pod_ended_is_unavailable(cluster: FakeCluster, reason: str) -> None:
+    backend = KubernetesSandboxBackend(warm_pool='pool')
+    await backend.run(['true'])
+    # The kubelet evicted the pod: its Sandbox and claim both remain, and the controller does not replace it.
+    cluster.ended_pods[_sandboxd(cluster, backend.ref).sandbox_id] = reason
+    cluster.channel_error = ConnectionError('port-forward dropped')
+    with pytest.raises(WorkspaceUnavailableError, match='is gone: its pod ended and is not being replaced') as caught:
+        await backend.run(['true'])
+    assert isinstance(caught.value.__cause__, ConnectionError)
+    with pytest.raises(WorkspaceUnavailableError, match=f'is gone: .* terminal reason {reason}') as caught:
+        await KubernetesSandboxBackend(ref=backend.ref).run(['true'])
+    assert isinstance(caught.value.__cause__, SandboxClaimFailedError)
+    await backend.aclose()
+
+
+async def test_a_sandbox_whose_deleted_pod_is_being_replaced_is_not_gone(cluster: FakeCluster) -> None:
+    backend = KubernetesSandboxBackend(warm_pool='pool')
+    await backend.run(['true'])
+    # A deleted pod reaches a terminal phase too, before the controller replaces it.
+    cluster.ended_pods[_sandboxd(cluster, backend.ref).sandbox_id] = 'PodTerminating'
+    cluster.channel_error = ConnectionError('port-forward dropped')
+    with pytest.raises(ConnectionError):
+        await backend.run(['true'])
+    await backend.aclose()
+
+
 async def test_a_claim_that_stalls_times_out_and_is_deleted(
     cluster: FakeCluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
