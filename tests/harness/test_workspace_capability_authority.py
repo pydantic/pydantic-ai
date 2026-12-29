@@ -20,6 +20,7 @@ from pydantic_ai.workspaces import AuthorityWorkspace
 
 CAPABILITIES: dict[str, dict[str, str]] = {
     'Agent37Sandbox': {},
+    'AzureContainerAppsSandbox': {},
     'BedrockAgentCoreSandbox': {},
     'BoxdSandbox': {},
     'BoxLiteSandbox': {},
