@@ -93,6 +93,16 @@ def reset_sniffio_cvar() -> Iterator[None]:
         sniffio.current_async_library_cvar.reset(token)
 
 
+@pytest.fixture(autouse=True)
+def restore_cli_agent_model() -> Iterator[None]:
+    # `cli(['--model', ...])` assigns to the module-level `cli_agent`, which would leak into later tests.
+    model = cli_agent.model
+    try:
+        yield
+    finally:
+        cli_agent.model = model
+
+
 def test_cli_version(capfd: CaptureFixture[str]):
     assert cli(['--version']) == 0
     assert capfd.readouterr().out.startswith('clai - Pydantic AI CLI')
@@ -216,15 +226,11 @@ def test_agent_flag_set_model(
 def test_intro_markup_model_name_prints_literally(
     capfd: CaptureFixture[str],
     mocker: MockerFixture,
-    monkeypatch: pytest.MonkeyPatch,
     env: TestEnv,
     tmp_path: Path,
     create_test_module: Callable[..., None],
 ):
     # A markup-shaped model name in the intro line prints literally, not `MarkupError`.
-    # The bare `--model` call below runs on the module-level `cli_agent` and sets its model;
-    # restore it so later banner tests still see the unset default.
-    monkeypatch.setattr(cli_agent, 'model', None)
     env.set('OPENAI_API_KEY', 'xxx')
     env.set('COLUMNS', '150')
     create_test_module(custom_agent=Agent(TestModel(custom_output_text='hi')))
