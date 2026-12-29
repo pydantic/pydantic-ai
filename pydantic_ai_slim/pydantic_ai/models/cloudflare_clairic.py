@@ -112,7 +112,7 @@ class ClairicField:
     unit: str | None = None
     """Unit label. Durations accept seconds, minutes, hours, days, weeks, months or years."""
     integer: bool | None = None
-    """Integer precision for scalar numbers and numeric durations only."""
+    """Integer precision for scalar numbers, numeric durations and number lists only."""
     decimals: int | None = None
     """Decimal places, from zero to six, for numbers, durations and number lists."""
     min: int | float | date | None = None
@@ -428,9 +428,11 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
                     if key not in ('input_tokens', 'output_tokens') and isinstance(value, int)
                 },
             ),
-            # `truncated` means a generated answer or list is invalid or incomplete, and the input is never truncated
+            # `truncated` means a generated answer or list is invalid or incomplete
             # (https://developers.cloudflare.com/workers-ai/models/clairic/schema-output.json). That is not the
-            # output-token limit `'length'` means, so the flag stays in `provider_details`.
+            # output-token limit `'length'` means, so the flag stays in `provider_details`. Text-only input is never
+            # truncated; with media, https://developers.cloudflare.com/workers-ai/models/clairic/ also says the text
+            # state is truncated to fit.
             finish_reason='stop',
         )
 

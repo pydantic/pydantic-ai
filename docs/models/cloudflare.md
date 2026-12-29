@@ -266,7 +266,7 @@ Use field names and `Field(description=...)` to describe each task.
 
 Nested objects other than the distribution types, integer and non-string enums, non-null unions, arbitrary
 JSON Schema constraints and nullable list items are unsupported. Clairic's `integer` flag applies to scalar
-numbers and numeric durations; `list[int]` is an integer number list. Cloudflare's `compute` field type is not exposed yet:
+numbers, numeric durations and number lists; `list[int]` is an integer number list. Cloudflare's `compute` field type is not exposed yet:
 [#17824](https://github.com/pydantic/pydantic-ai/issues/17824) tracks it. Unsupported field schemas raise
 [`UserError`][pydantic_ai.exceptions.UserError] before HTTP.
 A field whose type does not allow `None` is sent with `nullable: false`. Text, number, boolean and enum fields
@@ -403,7 +403,8 @@ each response larger; disable it when you do not read spans, and no response sto
 Clairic forwards standard `timeout`, `extra_headers` and `extra_body`; generic tuning settings are ignored.
 To preserve output validation and span correspondence, `extra_body` cannot replace `model`, `state`,
 `fields`, `images`, `documents` or `options`. Other body overrides apply after typed settings, including `reference_date`.
-Both models have a 65,536-token context window, and Cloudflare never truncates the input: a request that does
-not fit is rejected.
+Both models have a 65,536-token context window. A text-only request that does not fit is rejected without
+truncating the input. For requests with media, Cloudflare's model pages also say Clairic truncates the text state to
+fit the remaining space.
 Clairic has no top-level instructions, so the agent's instructions and the output description are repeated in every
 field's `instructions`; with many fields, long instructions use that window and the billed input several times over.
