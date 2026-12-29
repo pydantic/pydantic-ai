@@ -5,9 +5,9 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Any, Generic, Protocol, TypeVar, cast, runtime_checkable
+from typing import Annotated, Any, Generic, Protocol, TypeVar, cast, runtime_checkable
 
-from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, with_config
 
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec import (
@@ -251,7 +251,7 @@ class _Request:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
-    telemetry_content_capability_ids: set[str] | None = None
+    telemetry_content_capability_ids: Annotated[set[str] | None, Field(exclude_if=lambda ids: not ids)] = None
     context: ContextSnapshot
     streaming: bool = False
     instructions: str | None = None

@@ -239,7 +239,7 @@ class _RequestParams:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
-    telemetry_content_capability_ids: set[str] | None = None
+    telemetry_content_capability_ids: Annotated[set[str] | None, Field(exclude_if=lambda ids: not ids)] = None
     serialized_run_context: Any
     model_id: str | None = None
     attempt: int = 1
@@ -295,7 +295,7 @@ class _CompactMessagesParams:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
-    telemetry_content_capability_ids: set[str] | None = None
+    telemetry_content_capability_ids: Annotated[set[str] | None, Field(exclude_if=lambda ids: not ids)] = None
     streaming: bool
     instructions: str | None
     serialized_run_context: Any

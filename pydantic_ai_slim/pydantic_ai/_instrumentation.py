@@ -704,6 +704,7 @@ def model_metric_attributes(
 def model_request_parameters_attributes(
     model_request_parameters: ModelRequestParameters, *, include_content: bool = True
 ) -> dict[str, AttributeValue]:
+    model_request_parameters = with_restored_telemetry_ids(model_request_parameters)
     if not include_content:
         # Before serializing, while an instruction part's source is still typed.
         model_request_parameters = replace(
@@ -719,6 +720,7 @@ def model_request_parameters_attributes(
         # Serialization by inference ignores `Field(exclude=True)`.
         serialized = cast('dict[str, Any]', serialized)
         serialized.pop('_telemetry_content_capability_ids', None)
+        serialized.pop('_telemetry_hook_restored_ids', None)
     if not include_content:
         serialized = _redact_model_request_parameters(
             serialized,
@@ -1234,7 +1236,7 @@ def restore_telemetry_ids(
     built: ModelRequestParameters,
     before_hooks: ModelRequestParameters | None = None,
 ) -> ModelRequestParameters:
-    """`parameters` with the trace-only ids of `built`, the parameters the run built for this step.
+    """`parameters` carrying the trace-only ids of `built`, the parameters the run built for this step.
 
     A request hook that returns a `ModelRequestParameters` of its own leaves them out, and with them what says which
     of the ids it was given a trace withholds.
@@ -1244,24 +1246,42 @@ def restore_telemetry_ids(
     # The run always sets the URL ids, so parameters without them aren't derived from the ones it built.
     if parameters._telemetry_mcp_url_ids is not None:  # pyright: ignore[reportPrivateUsage]
         return parameters
-    built_names = built._telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
-    before_hooks = before_hooks or built
+    before_hooks = with_restored_telemetry_ids(before_hooks or built)
+    built = with_restored_telemetry_ids(built)
     return replace(
         parameters,
-        _telemetry_mcp_url_ids=model_request_telemetry_url_ids(
-            parameters,
-            known_ids=built._telemetry_mcp_url_ids,  # pyright: ignore[reportPrivateUsage]
+        _telemetry_hook_restored_ids=(
+            model_request_telemetry_url_ids(parameters, known_ids=built._telemetry_mcp_url_ids),  # pyright: ignore[reportPrivateUsage]
+            built._telemetry_mcp_url_toolset_ids | before_hooks._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            built._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
         ),
-        _telemetry_mcp_url_toolset_ids=(
-            parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
-            | built._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
-            | before_hooks._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
-        ),
-        _telemetry_mcp_url_tool_names=built_names,
         _telemetry_content_capability_ids=(
             parameters._telemetry_content_capability_ids | built._telemetry_content_capability_ids  # pyright: ignore[reportPrivateUsage]
         ),
     )
+
+
+def with_restored_telemetry_ids(parameters: ModelRequestParameters) -> ModelRequestParameters:
+    """`parameters` as telemetry reads them, with the ids `restore_telemetry_ids` set apart merged in."""
+    restored = parameters._telemetry_hook_restored_ids  # pyright: ignore[reportPrivateUsage]
+    if restored is None:
+        return parameters
+    url_ids, toolset_ids, tool_names = restored
+    own_names = parameters._telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+    return replace(
+        parameters,
+        _telemetry_hook_restored_ids=None,
+        _telemetry_mcp_url_ids=url_ids | model_request_telemetry_url_ids(parameters),
+        _telemetry_mcp_url_toolset_ids=toolset_ids | parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+        _telemetry_mcp_url_tool_names=tool_names if own_names is None else own_names,
+    )
+
+
+_HISTORY_ONLY_ID_PREFIX = '\0'
+"""Marks an id in the trace's masking set that only a native MCP call in history names.
+
+No capability is known to have it, so a capability load record that names it is left as it is.
+"""
 
 
 def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: frozenset[str]) -> frozenset[str]:
@@ -1278,7 +1298,12 @@ def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: froze
                     # A resumed response carries the name but not the request that classified its ID.
                     # Trace-only masking is conservative; provider history is left intact.
                     ids.add(part.tool_name.removeprefix('mcp_server:'))
-    return frozenset(ids)
+    return frozenset(ids | {_HISTORY_ONLY_ID_PREFIX + name for name in ids - known_ids})
+
+
+def load_record_withheld_ids(withheld_ids: frozenset[str]) -> frozenset[str]:
+    """`withheld_ids` without those that only a native MCP call in history names, for a capability load record."""
+    return frozenset(i for i in withheld_ids if _HISTORY_ONLY_ID_PREFIX + i not in withheld_ids)
 
 
 def unowned_part_capability_ids(
@@ -1886,7 +1911,8 @@ def open_model_request_span(
 
                 input_messages = list(prepared_request_context.messages)
                 owned = capabilities or {}
-                withheld_ids = frozenset(model_request_telemetry_url_ids(prepared_parameters)) | (
+                url_ids = model_request_telemetry_url_ids(with_restored_telemetry_ids(prepared_parameters))
+                withheld_ids = frozenset(url_ids) | (
                     unowned_part_capability_ids(
                         input_messages,
                         owned,

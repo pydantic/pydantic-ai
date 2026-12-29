@@ -57,7 +57,7 @@ from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai._framing import lookalike_note_announcement
-from pydantic_ai._instrumentation import model_request_parameters_attributes
+from pydantic_ai._instrumentation import model_request_parameters_attributes, restore_telemetry_ids
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai._run_context import get_current_run_context, with_tool_name_layer
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
@@ -73,6 +73,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
+from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.durable_exec._utils import (
     mark_resolved_output_mode,
     mark_streamed_before_failing,
@@ -120,6 +121,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import (
     CompletedStreamedResponse,
+    ModelRequestContext,
     ModelRequestParameters,
     infer_model,
     infer_model_profile,
@@ -5154,3 +5156,83 @@ async def test_response_duration_is_measured_in_the_activity_and_replayed(client
     assert recorded_sent is not None
     assert recorded_duration is not None and recorded_duration >= timedelta(seconds=0.05)
     assert replayed == (recorded_sent, recorded_duration)
+
+
+def _run_params(content_ids: bool, rebuilt: bool) -> ModelRequestParameters:
+    """The parameters a run builds, or what a request hook that returns fresh ones leaves of them."""
+    built = ModelRequestParameters(
+        deferred_capability_ids={'docs'},
+        _telemetry_mcp_url_ids=set(),
+        _telemetry_mcp_url_tool_names=set(),
+        _telemetry_content_capability_ids={'docs'} if content_ids else set[str](),
+    )
+    return restore_telemetry_ids(ModelRequestParameters(), built) if rebuilt else built
+
+
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('content_ids', [False, True])
+def test_temporal_model_request_payload_matches_the_one_main_records(content_ids: bool, rebuilt: bool, compact: bool):
+    """A run without content ids sends what `main` sends, so a history it recorded continues here.
+
+    Not a VCR test: it pins the activity input, which no run shows.
+    """
+    model = TestModel()
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(Agent(model, name='wire'))
+    assert isinstance(durability, TemporalDurability)
+    parameters = _run_params(content_ids, rebuilt)
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    if compact:
+        request = ModelRequestContext(
+            model=model, messages=messages, model_settings=None, model_request_parameters=parameters
+        )
+        compact_params, _ = _CompactMessagesTransport(durability).dump(
+            ModelCompactMessagesParams(request_context=request, instructions=None, run_context=ctx)
+        )
+        wire = TypeAdapter(_CompactMessagesParams).dump_python(compact_params, mode='json')
+    else:
+        request_params, _ = _ModelRequestTransport(durability, result_type=ModelResponse).dump(
+            ModelRequestParams(
+                messages=messages, model_settings=None, model_request_parameters=parameters, run_context=ctx
+            )
+        )
+        wire = TypeAdapter(_RequestParams).dump_python(request_params, mode='json')
+
+    # The wire keys and trace-only values `main` sends for the same run.
+    keys = (
+        {
+            'instructions',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'streaming',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+        if compact
+        else {
+            'attempt',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+    )
+    telemetry: dict[str, object] = {
+        'telemetry_mcp_url_ids': [],
+        'telemetry_mcp_url_toolset_ids': [],
+        'telemetry_mcp_url_tool_names': None if rebuilt else [],
+    }
+    if content_ids:
+        keys.add('telemetry_content_capability_ids')
+        telemetry['telemetry_content_capability_ids'] = ['docs']
+    assert set(wire) == keys
+    assert {key: value for key, value in wire.items() if key.startswith('telemetry_')} == telemetry

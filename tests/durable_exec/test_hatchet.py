@@ -43,7 +43,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai._instrumentation import model_request_parameters_attributes
+from pydantic_ai._instrumentation import restore_telemetry_ids
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai.capabilities import (
     Capability,
@@ -1800,37 +1800,39 @@ class _UnboundRuntime:
         return None
 
 
-@pytest.mark.parametrize('legacy_payload', [True, False])
-@pytest.mark.parametrize('compact', [True, False])
-def test_hatchet_transport_restores_content_capability_ids(compact: bool, legacy_payload: bool):
-    """The ids that come from content cross with a request, so telemetry in the task withholds them.
+def _run_params(content_ids: bool, rebuilt: bool) -> ModelRequestParameters:
+    """The parameters a run builds, or what a request hook that returns fresh ones leaves of them."""
+    built = ModelRequestParameters(
+        deferred_capability_ids={'docs'},
+        _telemetry_mcp_url_ids=set(),
+        _telemetry_mcp_url_tool_names=set(),
+        _telemetry_content_capability_ids={'docs'} if content_ids else set[str](),
+    )
+    return restore_telemetry_ids(ModelRequestParameters(), built) if rebuilt else built
 
-    A unit test: only an instrumented model inside the task reads them, and an old payload can't be produced by a run.
+
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('content_ids', [False, True])
+def test_model_request_input_is_the_one_main_records(content_ids: bool, rebuilt: bool, compact: bool):
+    """Hatchet compares a replayed child task's input with the recorded one, so it must not change.
+
+    A unit test: a run can't replay a history that another version of this code recorded.
     """
     model = TestModel()
     ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
     transports = HatchetParameterTransports(_UnboundRuntime(ctx))
-    parameters = ModelRequestParameters(
-        deferred_capability_ids={'SENTINEL-skill'}, _telemetry_content_capability_ids={'SENTINEL-skill'}
-    )
+    parameters = _run_params(content_ids, rebuilt)
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
-
     if compact:
+        request = ModelRequestContext(
+            model=model, messages=messages, model_settings=None, model_request_parameters=parameters
+        )
         compact_transport = transports.compact_messages()
         payload = compact_transport.dump(
-            ModelCompactMessagesParams(
-                request_context=ModelRequestContext(
-                    model=model, messages=messages, model_settings=None, model_request_parameters=parameters
-                ),
-                instructions=None,
-                run_context=ctx,
-            )
+            ModelCompactMessagesParams(request_context=request, instructions=None, run_context=ctx)
         )
-        assert isinstance(payload.params, dict)
-        if legacy_payload:
-            del payload.params['telemetry_content_capability_ids']
-        loaded = compact_transport.load(payload, runtime=object())
-        restored = loaded.request_context.model_request_parameters
+        loaded = compact_transport.load(payload, runtime=object()).request_context.model_request_parameters
     else:
         request_transport = transports.model_request(ModelResponse)
         payload = request_transport.dump(
@@ -1838,14 +1840,45 @@ def test_hatchet_transport_restores_content_capability_ids(compact: bool, legacy
                 messages=messages, model_settings=None, model_request_parameters=parameters, run_context=ctx
             )
         )
-        assert isinstance(payload.params, dict)
-        if legacy_payload:
-            del payload.params['telemetry_content_capability_ids']
-        restored = request_transport.load(payload, runtime=object()).model_request_parameters
+        loaded = request_transport.load(payload, runtime=object()).model_request_parameters
+    wire = payload.params
+    assert isinstance(wire, dict)
+    # Inside the child task, telemetry therefore records content ids, as on `main`.
+    assert loaded._telemetry_content_capability_ids == set()  # pyright: ignore[reportPrivateUsage]
 
-    attributes = str(model_request_parameters_attributes(restored, include_content=False))
-    # A payload from before the field says nothing about which ids come from content.
-    assert ('SENTINEL-skill' in attributes) == legacy_payload
+    # The wire keys and trace-only values `main` sends for the same run.
+    keys = (
+        {
+            'instructions',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'streaming',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+        if compact
+        else {
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+    )
+    telemetry: dict[str, object] = {
+        'telemetry_mcp_url_ids': [],
+        'telemetry_mcp_url_toolset_ids': [],
+        'telemetry_mcp_url_tool_names': None if rebuilt else [],
+    }
+    assert set(wire) == keys
+    assert {key: value for key, value in wire.items() if key.startswith('telemetry_')} == telemetry
 
 
 def test_engine_spec_names_hatchet_nondeterminism_error():

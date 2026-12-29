@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -11975,3 +11977,42 @@ async def test_dbos_replay_patch_hook_is_applied_outside_a_workflow(dbos: DBOS) 
     _asks_replay_patch.answers.clear()
     assert (await _replay_patch_agent.run('Ask.')).output == 'done'
     assert _asks_replay_patch.answers == [('run', True), ('unit', True)]
+
+
+# `pickle.dumps` on `main` of the parameters a run builds, with a deferred capability, and of default ones.
+_MAIN_PICKLED_RUN_PARAMS = (
+    'gAWVTwIAAAAAAACMEnB5ZGFudGljX2FpLm1vZGVsc5SMFk1vZGVsUmVxdWVzdFBhcmFtZXRlcnOUk5QpgZR9lCiMDmZ1bmN0aW9u'
+    'X3Rvb2xzlF2UjAxuYXRpdmVfdG9vbHOUXZSMFl90ZWxlbWV0cnlfbWNwX3VybF9pZHOUj5SMHl90ZWxlbWV0cnlfbWNwX3VybF90'
+    'b29sc2V0X2lkc5SPlIwdX3RlbGVtZXRyeV9tY3BfdXJsX3Rvb2xfbmFtZXOUj5SMFV9mcmFtaW5nX2Fubm91bmNlbWVudJROjBVf'
+    'dW5mb3JjZWRfdG9vbF9jaG9pY2WUiYwPdG9vbF92aXNpYmlsaXR5lE6ME3JldmVhbGVkX3Rvb2xfbmFtZXOUj5SMFWludHJvZHVj'
+    'ZWRfdG9vbF9uYW1lc5SPlIwXZGVmZXJyZWRfY2FwYWJpbGl0eV9pZHOUj5QojARkb2NzlJCMFWRlZmVycmVkX2NhcGFiaWxpdGll'
+    'c5RdlIwWbWF5X2FkZF9kZWZlcnJlZF90b29sc5SJjAtvdXRwdXRfbW9kZZSMBHRleHSUjA1vdXRwdXRfb2JqZWN0lE6MDG91dHB1'
+    'dF90b29sc5RdlIwYcHJvbXB0ZWRfb3V0cHV0X3RlbXBsYXRllE6MEWFsbG93X3RleHRfb3V0cHV0lIiMEmFsbG93X2ltYWdlX291'
+    'dHB1dJSJjBFpbnN0cnVjdGlvbl9wYXJ0c5ROjBZpbnN0cnVjdGlvbl92aXNpYmlsaXR5lE6MCHRoaW5raW5nlE6MBWNhY2hllE51'
+    'Yi4='
+)
+_MAIN_PICKLED_DEFAULT_PARAMS = (
+    'gAWVRAIAAAAAAACMEnB5ZGFudGljX2FpLm1vZGVsc5SMFk1vZGVsUmVxdWVzdFBhcmFtZXRlcnOUk5QpgZR9lCiMDmZ1bmN0aW9u'
+    'X3Rvb2xzlF2UjAxuYXRpdmVfdG9vbHOUXZSMFl90ZWxlbWV0cnlfbWNwX3VybF9pZHOUToweX3RlbGVtZXRyeV9tY3BfdXJsX3Rv'
+    'b2xzZXRfaWRzlI+UjB1fdGVsZW1ldHJ5X21jcF91cmxfdG9vbF9uYW1lc5ROjBVfZnJhbWluZ19hbm5vdW5jZW1lbnSUTowVX3Vu'
+    'Zm9yY2VkX3Rvb2xfY2hvaWNllImMD3Rvb2xfdmlzaWJpbGl0eZROjBNyZXZlYWxlZF90b29sX25hbWVzlI+UjBVpbnRyb2R1Y2Vk'
+    'X3Rvb2xfbmFtZXOUj5SMF2RlZmVycmVkX2NhcGFiaWxpdHlfaWRzlI+UjBVkZWZlcnJlZF9jYXBhYmlsaXRpZXOUXZSMFm1heV9h'
+    'ZGRfZGVmZXJyZWRfdG9vbHOUiYwLb3V0cHV0X21vZGWUjAR0ZXh0lIwNb3V0cHV0X29iamVjdJROjAxvdXRwdXRfdG9vbHOUXZSM'
+    'GHByb21wdGVkX291dHB1dF90ZW1wbGF0ZZROjBFhbGxvd190ZXh0X291dHB1dJSIjBJhbGxvd19pbWFnZV9vdXRwdXSUiYwRaW5z'
+    'dHJ1Y3Rpb25fcGFydHOUTowWaW5zdHJ1Y3Rpb25fdmlzaWJpbGl0eZROjAh0aGlua2luZ5ROjAVjYWNoZZROdWIu'
+)
+
+
+@pytest.mark.parametrize(
+    'pickled, deferred_ids', [(_MAIN_PICKLED_RUN_PARAMS, {'docs'}), (_MAIN_PICKLED_DEFAULT_PARAMS, set[str]())]
+)
+def test_model_request_parameters_pickled_by_main_can_be_copied(pickled: str, deferred_ids: set[str]):
+    """DBOS unpickles the parameters a recorded hook step returned, and the run then copies them.
+
+    Not a VCR test: a run can't replay a step that another version of this code recorded.
+    """
+    loaded = pickle.loads(base64.b64decode(pickled))
+    assert isinstance(loaded, ModelRequestParameters)
+    copied = replace(loaded)
+    assert copied.deferred_capability_ids == deferred_ids
+    assert copied._telemetry_content_capability_ids == set()  # pyright: ignore[reportPrivateUsage]

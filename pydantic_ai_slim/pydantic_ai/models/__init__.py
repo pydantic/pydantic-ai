@@ -456,6 +456,9 @@ class DeferredCapabilityEntry:
 class ModelRequestParameters:
     """Configuration for an agent's request to a model, specifically related to tools and output handling."""
 
+    # Fills fields an older pickle, such as a recorded durable step result, lacks.
+    __setstate__ = _utils.dataclass_setstate
+
     function_tools: list[ToolDefinition] = field(default_factory=list[ToolDefinition])
     native_tools: list[AbstractNativeTool] = field(default_factory=list[AbstractNativeTool])
     _telemetry_mcp_url_ids: Annotated[set[str] | None, Field(exclude=True)] = field(
@@ -474,6 +477,14 @@ class ModelRequestParameters:
         default_factory=set[str], repr=False, compare=False
     )
     """IDs of capabilities whose ID comes from run content, which telemetry records only with content."""
+    _telemetry_hook_restored_ids: Annotated[tuple[set[str], set[str], set[str] | None] | None, Field(exclude=True)] = (
+        field(default=None, repr=False, compare=False)
+    )
+    """URL-derived MCP ids, toolset ids and tool names restored after a request hook rebuilt the parameters.
+
+    Kept apart from the `_telemetry_mcp_url_*` fields, which durable engines send and hash: only telemetry reads it,
+    through `with_restored_telemetry_ids`.
+    """
     _framing_announcement: Annotated[FramingAnnouncement | None, Field(exclude=True)] = field(
         default=None, repr=False, compare=False
     )

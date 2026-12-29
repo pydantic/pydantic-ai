@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Annotated, Any, Generic, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import Field, TypeAdapter
 
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec import DurabilityEngineSpec, ParameterTransports
@@ -107,7 +107,7 @@ class _ModelRequestPayload:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
-    telemetry_content_capability_ids: set[str] | None = None
+    telemetry_content_capability_ids: Annotated[set[str] | None, Field(exclude_if=lambda ids: not ids)] = None
     run_context: JSONObject
     model_id: str | None = None
     attempt: int = 1
@@ -128,7 +128,7 @@ class _CompactMessagesPayload:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
-    telemetry_content_capability_ids: set[str] | None = None
+    telemetry_content_capability_ids: Annotated[set[str] | None, Field(exclude_if=lambda ids: not ids)] = None
     streaming: bool
     instructions: str | None
     run_context: JSONObject

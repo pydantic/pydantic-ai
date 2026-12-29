@@ -19,7 +19,7 @@ from pydantic_ai import (
     Choices,
     RunContext,
 )
-from pydantic_ai._instrumentation import model_request_parameters_attributes
+from pydantic_ai._instrumentation import model_request_parameters_attributes, restore_telemetry_ids
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.messages import (
@@ -908,3 +908,75 @@ async def test_capability_operation_activity_input_from_2_82_decodes_without_the
     assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
     assert not hasattr(params.run_context, '_history_processed')
     assert not params.history_processed
+
+
+def _run_params(content_ids: bool, rebuilt: bool) -> ModelRequestParameters:
+    """The parameters a run builds, or what a request hook that returns fresh ones leaves of them."""
+    built = ModelRequestParameters(
+        deferred_capability_ids={'docs'},
+        _telemetry_mcp_url_ids=set(),
+        _telemetry_mcp_url_tool_names=set(),
+        _telemetry_content_capability_ids={'docs'} if content_ids else set[str](),
+    )
+    return restore_telemetry_ids(ModelRequestParameters(), built) if rebuilt else built
+
+
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('content_ids', [False, True])
+async def test_azure_model_request_payload_matches_the_one_main_records(
+    content_ids: bool, rebuilt: bool, compact: bool
+):
+    """A run without content ids sends what `main` sends, so a payload it dumped means the same here.
+
+    Not a VCR test: it pins the task input, which no run shows.
+    """
+    model = TestModel()
+    ctx = RunContext(deps=None, model=model, usage=RunUsage(), run_id='run', run_step=1)
+    parameters = _run_params(content_ids, rebuilt)
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
+    agent = Agent(model, name='wire', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        if compact:
+            request = ModelRequestContext(
+                model=model, messages=messages, model_settings=None, model_request_parameters=parameters
+            )
+            payload = transports.compact_messages().dump(
+                ModelCompactMessagesParams(request_context=request, instructions=None, run_context=ctx)
+            )
+        else:
+            payload = transports.model_request(ModelResponse).dump(
+                ModelRequestParams(
+                    messages=messages, model_settings=None, model_request_parameters=parameters, run_context=ctx
+                )
+            )
+    adapter = TypeAdapter(dict[str, JsonValue])
+    wire = adapter.validate_python(adapter.validate_python(payload)['parameters'])
+
+    # The wire keys and trace-only values `main` sends for the same run.
+    keys = {
+        'attempt',
+        'context',
+        'instructions',
+        'messages',
+        'model_id',
+        'model_request_parameters',
+        'model_settings',
+        'streaming',
+        'telemetry_mcp_url_ids',
+        'telemetry_mcp_url_tool_names',
+        'telemetry_mcp_url_toolset_ids',
+    }
+    telemetry: dict[str, object] = {
+        'telemetry_mcp_url_ids': [],
+        'telemetry_mcp_url_toolset_ids': [],
+        'telemetry_mcp_url_tool_names': None if rebuilt else [],
+    }
+    if content_ids:
+        keys.add('telemetry_content_capability_ids')
+        telemetry['telemetry_content_capability_ids'] = ['docs']
+    assert set(wire) == keys
+    assert {key: value for key, value in wire.items() if key.startswith('telemetry_')} == telemetry

@@ -391,8 +391,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         # Only `move` and `copy` set it.
         unset.add('destination')
     if isinstance(obj, ModelRequestParameters):
-        # Only telemetry reads it.
-        unset.add('_telemetry_content_capability_ids')
+        # Only telemetry reads them.
+        unset |= {'_telemetry_content_capability_ids', '_telemetry_hook_restored_ids'}
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition):

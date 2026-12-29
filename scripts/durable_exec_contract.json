@@ -8212,7 +8212,6 @@
     "ModelRequestParameters._telemetry_content_capability_ids": {
       "engines": [
         "azure_durable_task",
-        "hatchet",
         "render",
         "temporal"
       ],
@@ -8220,9 +8219,6 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_CompactMessagesTransport.to_wire",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_ModelRequestTransport.to_wire",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_transports.py::_restore_telemetry",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.request",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::TemporalModel.request_stream",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_CompactMessagesTransport.dump",

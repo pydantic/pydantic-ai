@@ -23,12 +23,14 @@ from pydantic_ai._instrumentation import (
     CachedMessageJson,
     MessageJsonCache,
     get_instruction_parts,
+    load_record_withheld_ids,
     mcp_telemetry_history_ids,
     message_json_fragment,
     model_request_telemetry_url_ids,
     open_model_request_span,
     response_cost,
     safe_to_json,
+    with_restored_telemetry_ids,
 )
 
 from .. import _otel_messages
@@ -304,6 +306,7 @@ class InstrumentationSettings:
         self, message: ModelRequest, mcp_url_ids: frozenset[str]
     ) -> list[_otel_messages.ChatMessage]:
         otel_messages: list[_otel_messages.ChatMessage] = []
+        load_ids = load_record_withheld_ids(mcp_url_ids)
         for role, group in self._request_part_groups(message):
             message_parts: list[_otel_messages.MessagePart] = []
             for part in group:
@@ -311,8 +314,8 @@ class InstrumentationSettings:
                     # Its ids are in its text, so they're masked before it's rendered.
                     part = replace(
                         part,
-                        loaded=['[REDACTED]' if i in mcp_url_ids else i for i in part.loaded],
-                        unloaded=['[REDACTED]' if i in mcp_url_ids else i for i in part.unloaded],
+                        loaded=['[REDACTED]' if i in load_ids else i for i in part.loaded],
+                        unloaded=['[REDACTED]' if i in load_ids else i for i in part.unloaded],
                     )
                 if hasattr(part, 'otel_message_parts'):
                     message_parts.extend(part.otel_message_parts(self))
@@ -472,6 +475,8 @@ class InstrumentationSettings:
         message_json_cache: MessageJsonCache | None = None,
         withheld_ids: frozenset[str] = frozenset(),
     ):
+        if parameters is not None:
+            parameters = with_restored_telemetry_ids(parameters)
         mcp_url_ids: frozenset[str] = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
         )

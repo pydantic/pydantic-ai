@@ -450,8 +450,8 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
     assert isinstance(serialized, str)
     inferred = serialize_any(parameters)
     assert isinstance(inferred, dict)
-    # Inference ignores the field's exclusion, so it's the one key dropped by hand.
-    del inferred['_telemetry_content_capability_ids']
+    # Inference ignores the fields' exclusion, so these keys are dropped by hand.
+    del inferred['_telemetry_content_capability_ids'], inferred['_telemetry_hook_restored_ids']
     assert json.loads(serialized) == inferred
 
 
@@ -2942,3 +2942,31 @@ def test_a_span_inside_a_request_needs_the_request_still_open() -> None:
 
     include_content_ctx.set(None)
     assert open_request_policy() is None
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_a_native_mcp_name_in_history_does_not_mask_a_load_record(include_content: bool) -> None:
+    """A capability may be named like the server an older native MCP call in history names."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart('mcp_server:docs', {}, tool_call_id='1', provider_name='test'),
+                NativeToolReturnPart('mcp_server:docs', 'found', tool_call_id='1', provider_name='test'),
+            ]
+        ),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['docs'])]),
+        ModelResponse(parts=[TextPart('done')]),
+    ]
+    settings, exporter = redacted_setup(include_content)
+    capability = Capability[None](id='docs', description='Docs.', defer_loading=True)
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[capability, Instrumentation(settings=settings)])
+    await agent.run('again', message_history=history)
+
+    recorded = ''.join(
+        str(value) for span in exporter.get_finished_spans() for value in (span.attributes or {}).values()
+    )
+    # An id the user chose is recorded with content off too.
+    assert 'Loaded capabilities changed: +docs' in recorded
+    # The native call's name stays masked, as its server's id may be derived from a URL.
+    assert 'mcp_server:docs' not in recorded
