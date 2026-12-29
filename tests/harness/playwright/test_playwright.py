@@ -5073,6 +5073,7 @@ class TestEnforcedPolicyPageApis:
             'Reflect.apply',
             'Element.prototype.matches',
             'Element.prototype.querySelectorAll',
+            'DocumentFragment.prototype.querySelectorAll',
             'Element.prototype.remove',
             'Element.prototype.setAttribute',
             'MutationObserver.prototype.observe',
