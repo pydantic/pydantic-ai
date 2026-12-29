@@ -319,7 +319,10 @@ async def test_cancelling_after_the_output_arrived_still_settles() -> None:
 async def test_cancelling_after_a_none_output_arrived_still_settles(
     consumer: Literal['get_output', 'stream_output'],
 ) -> None:
-    """A stream whose validated output is `None` still settles when cancelled after either consumer read the output."""
+    """A stream whose validated output is `None` still settles when cancelled after either consumer read the output.
+
+    Not a VCR test: settling after `cancel()` is local `StreamedRunResult` state, reached with no provider exchange.
+    """
 
     def to_none(text: str) -> None:
         return None
@@ -339,7 +342,10 @@ async def test_cancelling_after_a_none_output_arrived_still_settles(
 
 
 async def test_cancelling_after_a_none_output_tool_commit_still_settles() -> None:
-    """A `None` output committed through a `final_result_None` tool call still settles after a later cancel."""
+    """A `None` output committed through a `final_result_None` tool call still settles after a later cancel.
+
+    Not a VCR test: settling after `cancel()` is local `StreamedRunResult` state, reached with no provider exchange.
+    """
 
     async def stream_final_result_none(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
         yield {0: DeltaToolCall(name='final_result_None', json_args='{"response": null}', tool_call_id='call_1')}
