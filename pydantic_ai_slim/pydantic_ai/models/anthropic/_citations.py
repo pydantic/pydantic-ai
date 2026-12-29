@@ -156,24 +156,34 @@ def fetched_pages_from_history(messages: Sequence[ModelMessage]) -> list[tuple[s
     return pages
 
 
-def fetched_page_url(citation: BetaCitationCharLocation, fetched_pages: Sequence[tuple[str, str]]) -> str | None:
+def fetched_page_url(
+    citation: BetaCitationCharLocation,
+    fetched_pages: Sequence[tuple[str, str]],
+    fallback_pages: Sequence[tuple[str, str]] = (),
+) -> str | None:
     """Return the URL of the fetched page a character citation quotes, if exactly one page matches.
 
     Anthropic cites a fetched page like a document, by index and character range, without its URL. When pages with
     different URLs hold the same text at that range, the citation stays a document source rather than guess.
+    `fallback_pages` are matched by the same rule, only when none of `fetched_pages` matches.
     """
     if not citation.cited_text:
         return None
     start, end = citation.start_char_index, citation.end_char_index
-    urls = {url for url, page in fetched_pages if page[start:end] == citation.cited_text}
-    return next(iter(urls)) if len(urls) == 1 else None
+    for pages in (fetched_pages, fallback_pages):
+        if urls := {url for url, page in pages if page[start:end] == citation.cited_text}:
+            return next(iter(urls)) if len(urls) == 1 else None
+    return None
 
 
 _CITATION_TYPES = frozenset({'web_search_result_location', 'char_location', 'page_location', 'content_block_location'})
 
 
 def map_citations(
-    citations: Sequence[BetaTextCitation], text: str, fetched_pages: Sequence[tuple[str, str]] = ()
+    citations: Sequence[BetaTextCitation],
+    text: str,
+    fetched_pages: Sequence[tuple[str, str]] = (),
+    fallback_pages: Sequence[tuple[str, str]] = (),
 ) -> list[Citation] | None:
     sources: list[CitationSource] = []
     for citation in citations:
@@ -186,7 +196,7 @@ def map_citations(
         elif (
             isinstance(citation, BetaCitationCharLocation)
             and not citation.file_id
-            and (url := fetched_page_url(citation, fetched_pages))
+            and (url := fetched_page_url(citation, fetched_pages, fallback_pages))
         ):
             sources.append(WebCitationSource(url=url, title=citation.document_title, excerpts=excerpts))
         elif isinstance(

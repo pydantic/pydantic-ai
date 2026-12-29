@@ -181,8 +181,9 @@ def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchReque
             message,
             model_request_parameters,
             cast('AnthropicModelSettings', prepared_settings or {}),
-            fetched_pages_from_history(request.messages),
             code_execution_in_open_turn=open_turn_has_code_execution(request.messages, model.system),
+            # This result's own pages are matched first, so an earlier page with the same quote doesn't hide them.
+            fallback_fetched_pages=fetched_pages_from_history(request.messages),
         )
         return batch_priced(response)
     if result.status == 'errored':

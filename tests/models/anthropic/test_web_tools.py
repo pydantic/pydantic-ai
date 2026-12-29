@@ -1177,7 +1177,7 @@ def test_anthropic_citations_batch_decode_follows_the_open_turn(history: list[Mo
 async def test_anthropic_citations_batch_decode_reads_pages_fetched_earlier(allow_model_requests: None):
     """A batch result cites a page fetched in an earlier response by its URL, as `request()` does.
 
-    Unit test: a batch decodes a stored result without a request, so no recording exercises the decode on its own.
+    Not a VCR test: it compares `request()` and `batch_decode()` on one response, which separate recordings wouldn't share.
     """
     page = 'Pydantic AI is a Python agent framework.'
     history: list[ModelMessage] = [
@@ -1238,11 +1238,76 @@ async def test_anthropic_citations_batch_decode_reads_pages_fetched_earlier(allo
         ]
 
 
+@pytest.mark.parametrize(
+    ('result_urls', 'expected_url'),
+    [
+        pytest.param(['https://b.example/'], 'https://b.example/', id='one-page'),
+        pytest.param(['https://b.example/', 'https://c.example/'], None, id='two-pages'),
+    ],
+)
+def test_anthropic_citations_batch_decode_matches_this_results_pages_first(
+    result_urls: list[str], expected_url: str | None
+):
+    """A quote on pages in this result and on an earlier page names this result's page, or no URL if two hold it.
+
+    Not a VCR test: it needs different URLs serving the same text at one position, which a recording can't reliably get.
+    """
+    quote = 'Pydantic AI is a Python agent framework.'
+    page: dict[str, Any] = {
+        'type': 'web_fetch_result',
+        'content': {'type': 'document', 'source': {'type': 'text', 'media_type': 'text/plain', 'data': quote}},
+    }
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Fetch https://a.example/.')]),
+        ModelResponse(
+            parts=[
+                NativeToolReturnPart(
+                    tool_name='web_fetch',
+                    tool_call_id='srvtoolu_0',
+                    provider_name='anthropic',
+                    content={**page, 'url': 'https://a.example/'},
+                )
+            ],
+            provider_name='anthropic',
+        ),
+        ModelRequest(parts=[UserPromptPart(content='Fetch more and cite them.')]),
+    ]
+    citation = {
+        'type': 'char_location',
+        'cited_text': quote,
+        'document_index': 0,
+        'document_title': 'Example',
+        'start_char_index': 0,
+        'end_char_index': len(quote),
+    }
+    blocks: list[dict[str, Any]] = [
+        {'type': 'web_fetch_tool_result', 'tool_use_id': f'srvtoolu_{index}', 'content': {**page, 'url': url}}
+        for index, url in enumerate(result_urls, start=1)
+    ]
+    blocks.append({'type': 'text', 'text': 'A framework.', 'citations': [citation]})
+    message = _anthropic_response('msg_1', blocks, 'end_turn', container=None, stream=False).json()
+
+    model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key='x'))
+    response = model.batch_decode(
+        BatchResult(custom_id='item', status='succeeded', body=json.dumps({'type': 'succeeded', 'message': message})),
+        BatchRequest(custom_id='item', messages=history, model_request_parameters=ModelRequestParameters()),
+    )
+
+    text = response.parts[-1]
+    assert isinstance(text, TextPart)
+    assert text.citations is not None
+    [source] = text.citations[0].sources
+    if expected_url is None:
+        assert source == DocumentCitationSource(title='Example', excerpts=[quote])
+    else:
+        assert source == WebCitationSource(url=expected_url, title='Example', excerpts=[quote])
+
+
 async def test_anthropic_citations_of_an_uploaded_file_keep_their_file_id(allow_model_requests: None):
     """A citation of an uploaded file stays a document source when an earlier fetched page has the same text there.
 
-    Unit test: it takes an uploaded file that quotes a fetched page at the same position, and a batch decodes a stored
-    result without a request.
+    Not a VCR test: it needs an uploaded file and a fetched page with the same text at one position, and one response
+    for `request()`, the stream and `batch_decode()` to read.
     """
     quote = 'Pydantic AI is a Python agent framework.'
     history: list[ModelMessage] = [

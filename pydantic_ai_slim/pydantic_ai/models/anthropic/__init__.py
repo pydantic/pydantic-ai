@@ -2821,6 +2821,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         history_fetched_pages: Sequence[tuple[str, str]] = (),
         *,
         code_execution_in_open_turn: bool = False,
+        fallback_fetched_pages: Sequence[tuple[str, str]] = (),
     ) -> ModelResponse:
         """Process a non-streamed response, and prepare a message to return."""
         items: list[ModelResponsePart] = []
@@ -2865,7 +2866,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                         UserWarning,
                     )
                 case BetaTextBlock():
-                    items.append(self._map_text_block(item, fetched_pages))
+                    items.append(self._map_text_block(item, fetched_pages, fallback_fetched_pages))
                 case BetaServerToolUseBlock():
                     if item.name not in enabled_server_tool_names and item.id not in server_tool_result_ids:
                         continue
@@ -2947,8 +2948,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             mark_context_input_tokens(model_response, context_input_tokens)
         return model_response
 
-    def _map_text_block(self, item: BetaTextBlock, fetched_pages: Sequence[tuple[str, str]]) -> TextPart:
-        if citations := map_citations(item.citations or [], item.text, fetched_pages):
+    def _map_text_block(
+        self,
+        item: BetaTextBlock,
+        fetched_pages: Sequence[tuple[str, str]],
+        fallback_pages: Sequence[tuple[str, str]],
+    ) -> TextPart:
+        if citations := map_citations(item.citations or [], item.text, fetched_pages, fallback_pages):
             return TextPart(
                 content=item.text,
                 provider_name=self.system,
