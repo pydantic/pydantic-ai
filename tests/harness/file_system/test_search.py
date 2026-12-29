@@ -418,13 +418,15 @@ async def test_unreadable_file_outside_the_working_directory_is_named_from_it(
     locked = tmp_path / 'locked.txt'
     locked.write_text('needle\n')
     locked.chmod(0)
-    tools = FileSystem[None](root_dir=root_dir).get_toolset()
+    tools = FileSystem[None](root_dir=root_dir, tools=['search_files', 'grep']).get_toolset()
     assert isinstance(tools, FileSystemToolset)
-    workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'project', env={'PATH': no_rg_path}))
+    expected = 'No matches found.\n[1 path could not be read (Permission denied): ../locked.txt]'
     try:
-        assert await tools.search_files('needle', path='..', workspace=workspace) == (
-            'No matches found.\n[1 path could not be read (Permission denied): ../locked.txt]'
-        )
+        # With `rg` where it is installed, and with the POSIX fallback.
+        for env in (None, {'PATH': no_rg_path}):
+            workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'project', env=env))
+            assert await tools.search_files('needle', path='..', workspace=workspace) == expected
+            assert await tools.grep('needle', path='..', workspace=workspace) == expected
     finally:
         locked.chmod(0o644)
 
