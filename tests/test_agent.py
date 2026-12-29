@@ -1465,6 +1465,141 @@ def test_output_tool_return_content_no_tool():
         result.all_messages(output_tool_return_content='foobar')
 
 
+async def test_output_tool_return_content_agent_run():
+    """Not a VCR test: it pins how `AgentRun` serializes its history; the model is a `TestModel`."""
+    agent = Agent(TestModel(), output_type=int)
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+
+    assert run.result is not None
+    data = run.all_messages_json(output_tool_return_content='foobar')
+    assert data == run.result.all_messages_json(output_tool_return_content='foobar')
+    assert ModelMessagesTypeAdapter.validate_json(data)[-1].parts == snapshot(
+        [
+            ToolReturnPart(
+                tool_name='final_result',
+                content='foobar',
+                tool_call_id=IsStr(),
+                tool_kind='output',
+                timestamp=IsDatetime(),
+            )
+        ]
+    )
+    # The history itself is left alone.
+    assert b'foobar' not in run.all_messages_json()
+
+
+@pytest.mark.parametrize(
+    'retries,end_strategy', [(1, 'early'), (0, 'exhaustive')], ids=['retried', 'exhaustive-without-retries']
+)
+async def test_output_tool_return_content_agent_run_after_rejected_call(retries: int, end_strategy: EndStrategy):
+    """Not a VCR test: it needs one response with a rejected output call before the accepted one."""
+
+    def two_calls(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        name = info.output_tools[0].name
+        return ModelResponse(
+            parts=[
+                ToolCallPart(name, {'response': 'x'}, tool_call_id='rejected'),
+                ToolCallPart(name, {'response': 1}, tool_call_id='accepted'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(two_calls), output_type=int, retries=retries, end_strategy=end_strategy)
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+
+    data = run.all_messages_json(output_tool_return_content='foobar')
+    rejected, accepted = ModelMessagesTypeAdapter.validate_json(data)[-1].parts
+    assert isinstance(rejected, ToolReturnPart) and isinstance(accepted, ToolReturnPart)
+    assert rejected == run.all_messages()[-1].parts[0]
+    assert (accepted.tool_call_id, accepted.content) == ('accepted', 'foobar')
+
+
+async def test_output_tool_return_content_agent_run_not_ended():
+    """Not a VCR test: it reads the history between graph nodes; the model is a `TestModel`."""
+    agent = Agent(TestModel(), output_type=int)
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            if run.result is None:
+                with pytest.warns(UserWarning, match='has no effect: the run has not ended with an output tool call'):
+                    data = run.all_messages_json(output_tool_return_content='foobar')
+                assert data == run.all_messages_json()
+
+
+async def test_output_tool_return_content_agent_run_str_output():
+    """Not a VCR test: it pins how `AgentRun` serializes its history; the model is a `TestModel`."""
+    agent = Agent(TestModel())
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+
+    with pytest.warns(UserWarning, match='has no effect: the run has not ended with an output tool call'):
+        data = run.all_messages_json(output_tool_return_content='foobar')
+    assert data == run.all_messages_json()
+
+
+async def test_output_tool_return_content_agent_run_wrap_run_short_circuit():
+    """Not a VCR test: `wrap_run` returns a result without running the graph, so no model is called."""
+
+    class ShortCircuit(AbstractCapability[Any]):
+        async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+            return AgentRunResult('short-circuited')
+
+    agent = Agent(TestModel(), output_type=int, capabilities=[ShortCircuit()])
+
+    async with agent.iter('Hello') as run:
+        with pytest.warns(UserWarning, match='has no effect: the run has not ended with an output tool call'):
+            assert run.all_messages_json(output_tool_return_content='foobar') == b'[]'
+
+
+@pytest.mark.parametrize('keep_state', [True, False])
+async def test_output_tool_return_content_agent_run_after_run_replaced_result(keep_state: bool):
+    """Not a VCR test: it pins which history is serialized when `after_run` replaces the result."""
+
+    other = AgentRunResult('replaced')
+
+    async def replace_result(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        return replace(result, output=99) if keep_state else other
+
+    agent = Agent(TestModel(), output_type=int, capabilities=[Hooks(after_run=replace_result)])
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+
+    messages = ModelMessagesTypeAdapter.validate_json(run.all_messages_json(output_tool_return_content='foobar'))
+    assert len(messages) == len(run.all_messages())
+    last_part = messages[-1].parts[-1]
+    assert isinstance(last_part, ToolReturnPart)
+    assert last_part.content == 'foobar'
+    # Serializing doesn't hand this run's workspace to a result the hook kept.
+    assert other.workspace is not run.workspace
+
+
+async def test_output_tool_return_content_agent_run_return_not_in_history():
+    """Not a VCR test: an `after_run` hook removes the output tool's return from the history."""
+
+    async def drop_last_message(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        result.all_messages().pop()
+        return result
+
+    agent = Agent(TestModel(), output_type=int, capabilities=[Hooks(after_run=drop_last_message)])
+
+    async with agent.iter('Hello') as run:
+        async for _ in run:
+            pass
+
+    with pytest.warns(UserWarning, match="the last message has no return from output tool 'final_result'"):
+        data = run.all_messages_json(output_tool_return_content='foobar')
+    assert data == run.all_messages_json()
+
+
 def test_response_tuple():
     m = TestModel()
 

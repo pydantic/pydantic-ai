@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import dataclasses
+import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -379,9 +380,32 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     def all_messages_json(self, *, output_tool_return_content: str | None = None) -> bytes:
         """Return all messages from [`all_messages`][pydantic_ai.agent.AgentRun.all_messages] as JSON bytes.
 
+        Args:
+            output_tool_return_content: The return content of the tool call to set in the last message.
+                This provides a convenient way to modify the content of the output tool call if you want to continue
+                the conversation and want to set the response to the output tool call. It applies once the run has
+                ended with an output tool call; otherwise the messages are returned unmodified and a `UserWarning`
+                is emitted. If `None`, the last message will not be modified.
+
         Returns:
             JSON bytes representing the messages.
         """
+        if output_tool_return_content is not None:
+            # This run's output names the tool in this history; a result an `after_run` hook returned may not.
+            graph_output = self._graph_run.output
+            if graph_output is None or graph_output.tool_name is None or graph_output.tool_call_id is None:
+                reason = 'the run has not ended with an output tool call'
+            else:
+                try:
+                    run_result = AgentRunResult(graph_output.output, graph_output.tool_name, self.ctx.state)
+                    # One response can call the output tool more than once, so pick the call that produced the output.
+                    messages = run_result._set_output_tool_return(  # pyright: ignore[reportPrivateUsage]
+                        output_tool_return_content, graph_output.tool_call_id
+                    )
+                    return _messages.ModelMessagesTypeAdapter.dump_json(messages)
+                except LookupError:
+                    reason = f'the last message has no return from output tool {graph_output.tool_name!r}'
+            warnings.warn(f'`output_tool_return_content` has no effect: {reason}.', UserWarning, stacklevel=2)
         return _messages.ModelMessagesTypeAdapter.dump_json(self.all_messages())
 
     def new_messages(self) -> list[_messages.ModelMessage]:
@@ -1372,7 +1396,9 @@ class AgentRunResult(Generic[OutputDataT]):
             raise AttributeError('No span was created for this agent run')
         return self._traceparent_value
 
-    def _set_output_tool_return(self, return_content: str) -> list[_messages.ModelMessage]:
+    def _set_output_tool_return(
+        self, return_content: str, tool_call_id: str | None = None
+    ) -> list[_messages.ModelMessage]:
         """Set return content for the output tool.
 
         Useful if you want to continue the conversation and want to set the response to the output tool call.
@@ -1383,7 +1409,11 @@ class AgentRunResult(Generic[OutputDataT]):
         messages = self._state.message_history
         last_message = messages[-1]
         for idx, part in enumerate(last_message.parts):
-            if isinstance(part, _messages.ToolReturnPart) and part.tool_name == self._output_tool_name:
+            if (
+                isinstance(part, _messages.ToolReturnPart)
+                and part.tool_name == self._output_tool_name
+                and (tool_call_id is None or part.tool_call_id == tool_call_id)
+            ):
                 # Only do deepcopy when we have to modify
                 copied_messages = list(messages)
                 copied_last = deepcopy(last_message)
