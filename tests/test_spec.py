@@ -665,7 +665,7 @@ class TestBuildSchemaTypes:
         with pytest.raises(ValueError, match="unexpected keyword argument 'a'"):
             Agent.from_spec(short_form_object, custom_capability_types=[WeightsWithFlag])
 
-    # needs jsonschema skipif
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_app_types_named_like_agent_spec_definitions_capability_schema(self):
         """App types named `ModelSettings` or `CapabilitySpec` leave the agent spec's own definitions intact.
 
@@ -695,7 +695,7 @@ class TestBuildSchemaTypes:
             Agent.from_spec(spec, custom_capability_types=[UsesSettings])
             assert list(validator.iter_errors(spec)) == []
 
-    # needs jsonschema skipif
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_app_type_named_like_model_spec_capability_schema(self):
         """An app type named `ModelSpec` leaves the agent spec's own definition intact.
 
@@ -717,7 +717,7 @@ class TestBuildSchemaTypes:
         AgentSpec.model_validate(spec)
         assert list(validator_for(schema)(schema).iter_errors(spec)) == []
 
-    # needs jsonschema skipif
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_app_capability_spec_type_without_nested_capabilities_capability_schema(self):
         """An app type named `CapabilitySpec` keeps its own schema when no capability nests the agent spec's one.
 
