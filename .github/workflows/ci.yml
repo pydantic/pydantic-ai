@@ -1619,10 +1619,10 @@ jobs:
       # (temporalio sets the per-activation budget to `None` instead of 2s). That budget is
       # wall-clock, so it measures runner contention as readily as a blocking call, and a
       # descheduled workflow thread trips it as `TMPRL1101`. The cost: a genuine in-workflow
-      # blocking call now hangs to the job timeout instead of failing in 2s. Since `temporalio`
-      # 1.29, debug mode also runs every workflow activation inline on the worker's event loop
-      # instead of in the executor thread a production worker uses, so on the `locked` legs only a
-      # test that unsets this variable runs workflow code on that thread.
+      # blocking call now hangs to the job timeout instead of failing in 2s. Debug mode also runs
+      # every workflow activation inline on the worker's event loop instead of in the executor
+      # thread a production worker uses, so only a test that unsets this variable runs workflow
+      # code on that thread.
       TEMPORAL_DEBUG: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
