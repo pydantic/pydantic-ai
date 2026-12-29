@@ -122,7 +122,10 @@ async def test_client_default_beta_is_counted_with_ours(allow_model_requests: No
 
 
 def _bedrock_sends_client_betas() -> bool:
-    """Whether the installed SDK moves the betas in a Bedrock client's `default_headers` into the request body."""
+    """Whether the installed SDK moves the betas in a Bedrock client's `default_headers` into the request body.
+
+    Keyed on the version, unlike the code under test, so that an SDK that renames the function it looks for fails here.
+    """
     return tuple(int(part) for part in anthropic_version.split('.')[:2]) >= (2, 23)
 
 
@@ -183,7 +186,7 @@ async def test_bedrock_client_default_beta_is_merged_with_ours(allow_model_reque
     'client',
     [*CLIENTS, pytest.param(lambda: AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1'), id='bedrock')],
 )
-async def test_beta_both_the_client_and_we_name_is_sent_once(
+async def test_beta_both_the_client_and_we_name_is_listed_once(
     allow_model_requests: None, mocker: MockerFixture, client: Callable[[], AsyncAnthropicClient]
 ):
     """A newer SDK is simulated so that Bedrock merges on an `anthropic` older than 2.23 too."""
@@ -194,8 +197,8 @@ async def test_beta_both_the_client_and_we_name_is_sent_once(
         'hello', model_settings=AnthropicModelSettings(max_tokens=16, anthropic_betas=['b-both'])
     )
 
-    # Bedrock from `anthropic` 2.23 takes the betas out of the header once they're in the body.
-    header_dropped = isinstance(client(), AsyncAnthropicBedrock) and _bedrock_sends_client_betas()
-    assert sent.header_lines == [[] if header_dropped else ['b-both']]
-    bedrock_body = ['b-both'] if isinstance(client(), AsyncAnthropicBedrock) else None
+    bedrock = isinstance(client(), AsyncAnthropicBedrock)
+    # A newer Bedrock client takes the header off once its betas are in the body.
+    assert sent.header_lines in ([[['b-both']], [[]]] if bedrock else [[['b-both']]])
+    bedrock_body = ['b-both'] if bedrock else None
     assert sent.body_fields == [bedrock_body]

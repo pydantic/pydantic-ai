@@ -1,6 +1,7 @@
 """A response that Anthropic's server timeout ended is an error finish, which keeps the raw stop reason.
 
-Unit test with a mock client: only a Resumable Messages request that reaches its server timeout gets `server_timeout`.
+Unit test with a mock client: only a Resumable Messages request that reaches its server timeout gets `server_timeout`, so a
+recording would have to run that long.
 """
 
 from __future__ import annotations as _annotations
