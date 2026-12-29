@@ -17,6 +17,7 @@ from __future__ import annotations as _annotations
 
 import os
 from collections.abc import Callable
+from functools import partial
 from typing import Any, cast
 
 import pytest
@@ -852,10 +853,12 @@ def test_barge_in_on_a_held_create_response_raises_no_violation() -> None:
 
 
 @known('SIM-32')
-def test_known_barge_in_drops_a_held_turn_vad_will_not_answer() -> None:
+@pytest.mark.parametrize('turn', ['text', 'image'])
+def test_known_barge_in_drops_a_held_turn_vad_will_not_answer(turn: str) -> None:
     def scenario(sim: OpenAISimulation) -> None:
-        sim.send_text()
-        sim.send_text()
+        send = sim.send_text if turn == 'text' else partial(sim.send_image, respond=True)
+        send()
+        send()
         sim.send_audio()
         sim.speech_start()
 
