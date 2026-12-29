@@ -290,7 +290,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     """System prompt forwarded to the Exa agent run; `None` uses the API default."""
 
     poll_interval: int = 1000
-    """Milliseconds between polls while resolving a run inline. Must be positive."""
+    """Milliseconds between polls while resolving a run inline. Must be positive and finite."""
 
     guidance: str | None = None
     """Custom delegation guidance for the system prompt.
@@ -307,7 +307,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     """
 
     timeout: float = _DEFAULT_TIMEOUT
-    """Seconds to wait for each run to finish when resolving inline. Must be positive.
+    """Seconds to wait for each run to finish when resolving inline. Must be positive and finite.
 
     Calls are polled one after another, each with its own timeout, so a model
     response that starts several runs can wait up to this long per run.

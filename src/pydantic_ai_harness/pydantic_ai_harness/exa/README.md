@@ -305,8 +305,8 @@ ExaAgent(
     execution='inline',     # 'inline' polls to completion; 'external' bubbles DeferredToolRequests
     output_schema=None,     # BaseModel class or dict schema for structured output
     system_prompt=None,     # forwarded to the Exa agent run
-    poll_interval=1000,     # ms between polls when resolving inline (positive)
-    timeout=3600,           # seconds to wait for each run when resolving inline (positive)
+    poll_interval=1000,     # ms between polls when resolving inline (positive, finite)
+    timeout=3600,           # seconds to wait for each run when resolving inline (positive, finite)
     guidance=None,          # None = default instructions, '' = none, str = custom
     runs=None,              # ExaAgentRuns; None wraps exa_py.AsyncExa from EXA_API_KEY
 )
