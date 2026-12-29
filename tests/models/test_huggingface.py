@@ -1718,6 +1718,7 @@ async def test_image_url_force_download(
     sent_url: str,
     downloads: int,
 ):
+    """Not a VCR test: it asserts the request body handed to the SDK, which cassette matching ignores."""
     mock_client = MockHuggingFace.create_mock(
         completion_message(ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'ok', 'role': 'assistant'}))  # pyright: ignore[reportUnknownMemberType]
     )
@@ -1734,6 +1735,7 @@ async def test_image_url_force_download(
 
 
 async def test_tool_return_image_url_force_download(allow_model_requests: None):
+    """Not a VCR test: it asserts the request body handed to the SDK, which cassette matching ignores."""
     responses = [
         completion_message(
             ChatCompletionOutputMessage.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
