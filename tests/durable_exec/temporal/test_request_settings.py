@@ -21,13 +21,13 @@ from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 
 try:
     from temporalio import workflow
-    from temporalio.client import Client, WorkflowHistory
+    from temporalio.client import Client, WorkflowHandle, WorkflowHistory
     from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 
@@ -337,3 +337,133 @@ async def test_a_sub_agent_a_tool_activity_runs_does_not_get_the_outer_credentia
         assert await handle.result() == 'done'
 
     assert _sub_sent == [None]
+
+
+# `ToolOrOutput` across the activity boundary, at every kind of model call.
+
+_TOOL_CHOICE: ModelSettings = {'tool_choice': ToolOrOutput(function_tools=[])}
+_RECORDED_TOOL_CHOICE = '"tool_choice":{"function_tools":[]}'
+_tool_choice_sent: list[tuple[str, ModelSettings | None]] = []
+
+
+def _record_request(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _tool_choice_sent.append(('request', info.model_settings))
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def _record_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    _tool_choice_sent.append(('stream', info.model_settings))
+    yield 'done'
+
+
+async def _drain_any(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in events:
+        pass
+
+
+_tool_choice_counting_agent = Agent(
+    CountingCompactingModel(_tool_choice_sent),
+    name='tool_choice_count_and_compact',
+    model_settings=_TOOL_CHOICE,
+    capabilities=[NativeCompaction(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+_tool_choice_streaming_agent = Agent(
+    FunctionModel(_record_request, stream_function=_record_stream),
+    name='tool_choice_stream',
+    model_settings=_TOOL_CHOICE,
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class ToolChoiceWorkflow:
+    @workflow.run
+    async def run(self) -> None:
+        await _tool_choice_counting_agent.run(
+            'go', message_history=compactable_history(), compact=True, usage_limits=COUNTED
+        )
+        await _tool_choice_streaming_agent.run('go', event_stream_handler=_drain_any)
+
+
+def _tool_choice_legacy_agent(name: str, *, streamed: bool) -> TemporalAgent[object, str]:  # pyright: ignore[reportDeprecated]
+    return TemporalAgent(  # pyright: ignore[reportDeprecated]
+        Agent(FunctionModel(_record_request, stream_function=_record_stream), name=name, model_settings=_TOOL_CHOICE),
+        activity_config=BASE_ACTIVITY_CONFIG,
+        event_stream_handler=_drain_any if streamed else None,
+    )
+
+
+_tool_choice_legacy_agents = [
+    _tool_choice_legacy_agent('legacy_tool_choice', streamed=False),
+    _tool_choice_legacy_agent('legacy_streamed_tool_choice', streamed=True),
+]
+
+
+@workflow.defn
+class LegacyToolChoiceWorkflow:
+    @workflow.run
+    async def run(self) -> None:
+        for agent in _tool_choice_legacy_agents:
+            await agent.run('go')
+
+
+async def _run_tool_choice(client: Client, workflow_type: type, worker: Worker) -> WorkflowHistory:
+    _tool_choice_sent.clear()
+    async with worker:
+        handle: WorkflowHandle[Any, Any] = await client.start_workflow(
+            workflow_type.__name__, id=f'{workflow_type.__name__}-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        await handle.result()
+        return await handle.fetch_history()
+
+
+async def test_every_model_call_reads_tool_choice_back(client: Client):
+    """Each activity hands the model a `ToolOrOutput`, the history records the mapping, and it replays.
+
+    Not a VCR test: what's under test is the type that crosses the activity boundary, which no provider sees.
+    """
+    plugins = [AgentPlugin(_tool_choice_counting_agent), AgentPlugin(_tool_choice_streaming_agent)]
+    history = await _run_tool_choice(
+        client,
+        ToolChoiceWorkflow,
+        Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[ToolChoiceWorkflow],
+            plugins=plugins,
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
+    )
+
+    assert _tool_choice_sent == [
+        (kind, _TOOL_CHOICE) for kind in ('compact_messages', 'count_tokens', 'request', 'stream')
+    ]
+    assert _recorded_payloads(history).count(_RECORDED_TOOL_CHOICE) == 4
+    replay = await Replayer(
+        workflows=[ToolChoiceWorkflow],
+        plugins=plugins,
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_legacy_temporal_agent_reads_tool_choice_back(client: Client):
+    """The deprecated `TemporalAgent`'s request and streamed request activities do too.
+
+    Not a VCR test: what's under test is the type that crosses the activity boundary, which no provider sees.
+    """
+    history = await _run_tool_choice(
+        client,
+        LegacyToolChoiceWorkflow,
+        Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[LegacyToolChoiceWorkflow],
+            activities=[activity for agent in _tool_choice_legacy_agents for activity in agent.temporal_activities],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
+    )
+
+    assert _tool_choice_sent == [('request', _TOOL_CHOICE), ('stream', _TOOL_CHOICE)]
+    assert _RECORDED_TOOL_CHOICE in _recorded_payloads(history)

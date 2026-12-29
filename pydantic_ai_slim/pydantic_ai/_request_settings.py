@@ -8,8 +8,9 @@ from __future__ import annotations as _annotations
 import warnings
 from typing import TYPE_CHECKING, Any
 
+from ._utils import is_list, is_str_dict
 from ._warnings import PydanticAIDeprecationWarning
-from .settings import ModelSettings, merge_model_settings
+from .settings import ModelSettings, ToolOrOutput, merge_model_settings
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
@@ -19,12 +20,47 @@ __all__ = (
     'credential_header_names',
     'merge_request_settings',
     'resolve_request_settings',
+    'restore_tool_choice',
     'sent_request_settings',
     'warn_recorded_credential_headers',
 )
 
 _CREDENTIAL_HEADER_NAMES = frozenset({'authorization', 'proxy-authorization', 'cookie'})
 _CREDENTIAL_HEADER_SUFFIXES = ('-key', '-token', '-secret')
+
+
+def restore_tool_choice(model_settings: ModelSettings | None, *, strict: bool = False) -> ModelSettings | None:
+    """`model_settings` with a `tool_choice` mapping read back as the `ToolOrOutput` it stands for.
+
+    `ToolOrOutput` is the only dataclass among the settings, so JSON, such as a durable engine's payload or a spec,
+    holds it as a mapping. The settings are copied rather than changed, and returned as given when there's nothing to
+    read back.
+
+    Args:
+        model_settings: The settings to read.
+        strict: Whether to raise a `ValueError` for a mapping that isn't a `ToolOrOutput`, rather than leave it.
+    """
+    if model_settings is None:
+        return None
+    tool_choice: object = model_settings.get('tool_choice')
+    if not is_str_dict(tool_choice):
+        return model_settings
+    unknown = ', '.join(f'`{key}`' for key in tool_choice if key != 'function_tools')
+    names = tool_choice.get('function_tools')
+    if unknown:
+        problem = f'unknown key {unknown}'
+    elif 'function_tools' not in tool_choice:
+        problem = 'missing key `function_tools`'
+    elif is_list(names) and all(isinstance(name, str) for name in names):
+        return {**model_settings, 'tool_choice': ToolOrOutput(function_tools=[str(name) for name in names])}
+    else:
+        problem = '`function_tools` is not a list of tool names'
+    if strict:
+        raise ValueError(
+            f'Invalid `tool_choice` mapping in `model_settings`: {problem}. '
+            "A mapping stands for `ToolOrOutput` and takes the form `{'function_tools': ['tool_name']}`."
+        )
+    return model_settings
 
 
 def merge_request_settings(base: ModelSettings | None, overrides: ModelSettings | None) -> ModelSettings | None:

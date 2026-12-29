@@ -20,6 +20,7 @@ from pydantic_ai._function_schema import (
     function_schema,
     validate_schema_signature,
 )
+from pydantic_ai._request_settings import restore_tool_choice
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._utils import get_signature, is_call_ctx
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -170,7 +171,7 @@ class ModelRequestContextProjection:
         context = ModelRequestContext(
             model=model,
             messages=self.messages,
-            model_settings=cast(ModelSettings | None, self.model_settings),
+            model_settings=restore_tool_choice(cast(ModelSettings | None, self.model_settings)),
             model_request_parameters=self.model_request_parameters,
         )
         context.model_id = self.model_id
@@ -182,7 +183,7 @@ class ModelRequestContextProjection:
         if model is not None:
             context.model = model
         context.messages = self.messages
-        context.model_settings = cast(ModelSettings | None, self.model_settings)
+        context.model_settings = restore_tool_choice(cast(ModelSettings | None, self.model_settings))
         context.model_request_parameters = self.model_request_parameters
         context.model_id = self.model_id
         context.streaming = self.streaming

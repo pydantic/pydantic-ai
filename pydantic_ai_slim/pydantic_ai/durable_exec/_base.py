@@ -39,7 +39,7 @@ from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
 from pydantic_ai._enqueue import UnitSideEffects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
-from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings, restore_tool_choice
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
@@ -3150,7 +3150,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             ):
                 # Added here, where the request is sent, so they're never part of the unit's recorded input.
                 model_settings = merge_request_settings(
-                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
+                    restore_tool_choice(params.model_settings), await self._unit_request_settings(durable_ctx, model)
                 )
                 response = await model.request(params.messages, model_settings, params.model_request_parameters)
                 mark_context_window(response, model.model_name, model.context_window)
@@ -3197,7 +3197,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 durable_ctx,
             ):
                 model_settings = merge_request_settings(
-                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
+                    restore_tool_choice(params.model_settings), await self._unit_request_settings(durable_ctx, model)
                 )
                 async with open_durable_unit_stream(
                     model, params.messages, model_settings, params.model_request_parameters, durable_ctx
@@ -3300,7 +3300,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _compact_messages_operation(self, params: ModelCompactMessagesParams) -> ModelResponse:
         async with self._durable_model_scope(params.model_id, params.run_context) as (model, durable_ctx):
             model_settings = merge_request_settings(
-                params.request_context.model_settings, await self._unit_request_settings(durable_ctx, model)
+                restore_tool_choice(params.request_context.model_settings),
+                await self._unit_request_settings(durable_ctx, model),
             )
             request_context = replace(params.request_context, model=model, model_settings=model_settings)
             return await model.compact_messages(request_context, instructions=params.instructions)
@@ -3310,7 +3311,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         before = dict(_framework_metadata(request))
         async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, durable_ctx):
             model_settings = merge_request_settings(
-                params.model_settings, await self._unit_request_settings(durable_ctx, model)
+                restore_tool_choice(params.model_settings), await self._unit_request_settings(durable_ctx, model)
             )
             try:
                 usage = await model.count_tokens(params.messages, model_settings, params.model_request_parameters)

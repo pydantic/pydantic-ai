@@ -22,11 +22,13 @@ import pytest
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.conformance import SCENARIO_RUNS, Calls, ScenarioRun
+from pydantic_ai.durable_exec.conformance import DurableEngine
 from pydantic_ai_harness.conformance import HarnessDurableEngineSuite
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from ..append_only import skip_unless_installed
 from ..capability_cases import TEST_SCENARIO_RUNS, Contract, refusing_file_downloads
+from ..tool_choice_read_back import TOOL_CHOICE_SITES, tool_choice_agent
 from ._contracts import CASES, PUBLIC, case_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
 from .computer_use.display_fakes import ScreenBackend
@@ -122,6 +124,16 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
     """What the `runs_background_in_foreground` fixture returns, which `marks` reads too."""
     scenarios: ClassVar[Mapping[str, ScenarioRun]] = {**SCENARIO_RUNS, **TEST_SCENARIO_RUNS}
     """The public scenarios, and the ones that check this repository's own tool-result handling."""
+
+    async def test_tool_choice_is_read_back(self, engine: DurableEngine):
+        """A `ToolOrOutput` in the settings reaches a durable hook and the model as one.
+
+        Not a VCR test: what's under test is the type that crosses the engine's boundary, which no provider sees.
+        """
+        seen: list[tuple[str, object]] = []
+        run = await engine.run(tool_choice_agent('tool_choice_read_back', engine.durability(), seen), 'go')
+        assert run.output == 'done'
+        assert seen == TOOL_CHOICE_SITES
 
     @pytest.fixture
     def runs_background_in_foreground(self) -> bool:

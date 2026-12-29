@@ -35,6 +35,7 @@ with try_import() as imports_successful:
     from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
     from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.models.test import TestModel
+    from pydantic_ai.settings import ToolOrOutput
     from pydantic_evals import Case, Dataset
     from pydantic_evals.dataset import increment_eval_metric, set_eval_attribute
     from pydantic_evals.evaluators import (
@@ -44,6 +45,7 @@ with try_import() as imports_successful:
         EvaluatorFailure,
         EvaluatorOutput,
         EvaluatorSpec,
+        GEval,
         HasMatchingSpan,
         LLMJudge,
         MaxDuration,
@@ -3427,3 +3429,33 @@ def test_to_file_roundtrip_duration_evaluators(capfire: CaptureLogfire, tmp_path
     assert {name: result.value for name, result in case.assertions.items()} == snapshot(
         {'MaxDuration': True, 'MaxDuration_2': True, 'bounded': True, 'nested_too_slow': False}
     )
+
+
+@pytest.mark.parametrize(
+    ('name', 'arguments'),
+    [
+        ('LLMJudge', {'rubric': 'r'}),
+        ('StructuredJudge', {'questions': 'Is it polite?'}),
+        ('GEval', {'criteria': 'c', 'evaluation_steps': ['s']}),
+    ],
+)
+def test_judge_tool_choice_is_read_from_a_dataset(name: str, arguments: dict[str, Any]):
+    """A judge's `tool_choice` mapping in a dataset is read as the `ToolOrOutput` it stands for.
+
+    Not a VCR test: what's under test is how a dataset is loaded, before any request is made.
+    """
+
+    def load(tool_choice: dict[str, Any]) -> Dataset[str, str, None]:
+        evaluator = {name: {**arguments, 'model_settings': {'tool_choice': tool_choice}}}
+        text = json.dumps({'name': 'judged', 'cases': [{'inputs': 'x'}], 'evaluators': [evaluator]})
+        return Dataset[str, str, None].from_text(text, fmt='json')
+
+    (judge,) = load({'function_tools': []}).evaluators
+    assert isinstance(judge, LLMJudge | StructuredJudge | GEval)
+    assert judge.model_settings == {'tool_choice': ToolOrOutput(function_tools=[])}
+
+    with pytest.raises(ExceptionGroup) as error:
+        load({'function_tool': []})
+    (cause,) = error.value.exceptions
+    assert f'evaluator {name!r}' in str(cause)
+    assert 'unknown key `function_tool`' in str(cause)
