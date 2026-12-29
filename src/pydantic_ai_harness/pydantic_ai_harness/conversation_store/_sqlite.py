@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from pathlib import Path
 
 import anyio
@@ -34,7 +34,6 @@ from pydantic_ai_harness._conversation_search_index import (
     register_search_backend,
     resolve_matching_state_rows,
 )
-from pydantic_ai_harness.conversation_search._fts import fts5_available
 from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
     dump_metadata,
@@ -46,7 +45,12 @@ from pydantic_ai_harness.conversation_store._codec import (
     redact_entries_for_indexing,
     serialize_entry_messages,
 )
-from pydantic_ai_harness.conversation_store._search_index import IndexedEntryRow, index_entries, search_index_version
+from pydantic_ai_harness.conversation_store._search_index import (
+    IndexedEntryRow,
+    IndexedStateRow,
+    index_entries,
+    search_index_version,
+)
 from pydantic_ai_harness.media import MediaStore, SqliteMediaStore
 from pydantic_ai_harness.step_persistence._store import (
     _BUSY_TIMEOUT_SECONDS,  # pyright: ignore[reportPrivateUsage]
@@ -54,6 +58,11 @@ from pydantic_ai_harness.step_persistence._store import (
     _atomically,  # pyright: ignore[reportPrivateUsage]
     _AutoMedia,  # pyright: ignore[reportPrivateUsage]
 )
+
+with closing(sqlite3.connect(':memory:')) as _conn:
+    _FTS5_AVAILABLE = bool(_conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
+"""Read once at import, so building a store inside a running event loop does no SQLite work."""
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -241,7 +250,7 @@ class SqliteConversationStore(ConversationStore):
             raise ValueError(
                 "`database=':memory:'` is not supported; pass `connection=sqlite3.connect(':memory:', ...)`"
             )
-        if search_index and not fts5_available():  # pragma: no cover
+        if search_index and not _FTS5_AVAILABLE:  # pragma: no cover
             raise UserError('`SqliteConversationStore(search_index=True)` requires SQLite with FTS5 enabled.')
         self._database = Path(database) if database is not None else None
         self._connection = connection
@@ -729,6 +738,25 @@ class _SqliteSearchBackend:
         return owners
 
 
+def _state_row_params(
+    statements: Sequence[IndexedStateRow],
+) -> list[tuple[str, int, str, str, str, str, int, int, str]]:
+    return [
+        (
+            stmt.entry_id,
+            stmt.ordinal,
+            stmt.record_id,
+            stmt.state_kind,
+            stmt.state_key,
+            stmt.on_change,
+            int(stmt.withdrawn),
+            stmt.doc_len,
+            stmt.tokens,
+        )
+        for stmt in statements
+    ]
+
+
 def _sqlite_upsert_search_rows(conn: sqlite3.Connection, indexed: Sequence[IndexedEntryRow]) -> None:
     conn.executemany(
         _UPSERT_SEARCH_ROW,
@@ -744,21 +772,7 @@ def _sqlite_upsert_search_rows(conn: sqlite3.Connection, indexed: Sequence[Index
             for item in indexed
         ],
     )
-    state_params = [
-        (
-            stmt.entry_id,
-            stmt.ordinal,
-            stmt.record_id,
-            stmt.state_kind,
-            stmt.state_key,
-            stmt.on_change,
-            int(stmt.withdrawn),
-            stmt.doc_len,
-            stmt.tokens,
-        )
-        for item in indexed
-        for stmt in item.statements
-    ]
+    state_params = _state_row_params([stmt for item in indexed for stmt in item.statements])
     if state_params:
         conn.executemany(_UPSERT_STATE_ROW, state_params)
 
@@ -766,23 +780,7 @@ def _sqlite_upsert_search_rows(conn: sqlite3.Connection, indexed: Sequence[Index
 def _sqlite_replace_state_rows(conn: sqlite3.Connection, item: IndexedEntryRow) -> None:
     conn.execute('DELETE FROM conversation_entry_search_state WHERE entry_id = ?', (item.entry_id,))
     if item.statements:
-        conn.executemany(
-            _UPSERT_STATE_ROW,
-            [
-                (
-                    stmt.entry_id,
-                    stmt.ordinal,
-                    stmt.record_id,
-                    stmt.state_kind,
-                    stmt.state_key,
-                    stmt.on_change,
-                    int(stmt.withdrawn),
-                    stmt.doc_len,
-                    stmt.tokens,
-                )
-                for stmt in item.statements
-            ],
-        )
+        conn.executemany(_UPSERT_STATE_ROW, _state_row_params(item.statements))
 
 
 def _sqlite_record_filters(scope: str | None, conversation_id: str | None) -> tuple[str, list[object]]:

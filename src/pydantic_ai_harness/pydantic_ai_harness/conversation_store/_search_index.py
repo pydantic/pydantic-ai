@@ -6,22 +6,24 @@ import functools
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from pydantic_ai._state_parts import statement_record
 from pydantic_ai.conversation_store import ConversationEntry
 from pydantic_ai.messages import (
     BinaryContent,
     ModelRequest,
-    ModelRequestPart,
     StatePart,
     ToolReturnPart,
     UserSource,
 )
-from pydantic_ai_harness._conversation_search_index import SEARCH_INDEX_SCHEMA_VERSION, rendered_index_tokens
-from pydantic_ai_harness.conversation_search._fts import index_probe_messages
+from pydantic_ai_harness._conversation_search_index import (
+    SEARCH_INDEX_SCHEMA_VERSION,
+    index_probe_messages,
+    index_texts,
+    rendered_index_tokens,
+)
 from pydantic_ai_harness.conversation_search._source import without_compaction_artifacts
 from pydantic_ai_harness.conversation_search._toolset import format_message
 
@@ -71,35 +73,24 @@ def index_entry(entry: ConversationEntry) -> IndexedEntryRow:
             tokens='',
             unique_tokens=[],
         )
-    message = cleaned[0]
-    statements: list[IndexedStateRow] = []
-    if isinstance(message, ModelRequest):
-        non_state: list[ModelRequestPart] = []
-        for part in message.parts:
-            record = statement_record(part)
-            if record is None:
-                non_state.append(part)
-            else:
-                stmt_tokens = (
-                    () if record.withdrawn else rendered_index_tokens(format_message(ModelRequest(parts=[part])))
-                )
-                statements.append(
-                    IndexedStateRow(
-                        entry_id=entry.id,
-                        ordinal=len(statements),
-                        record_id=record.record_id,
-                        state_kind=record.key[0],
-                        state_key=record.key[1],
-                        on_change=record.on_change,
-                        withdrawn=record.withdrawn,
-                        doc_len=len(stmt_tokens),
-                        tokens=' '.join(stmt_tokens),
-                        unique_tokens=list(dict.fromkeys(stmt_tokens)),
-                    )
-                )
-        base_tokens = rendered_index_tokens(format_message(replace(message, parts=non_state))) if non_state else ()
-    else:
-        base_tokens = rendered_index_tokens(format_message(message))
+    base_text, state_texts = index_texts(cleaned[0], format_message)
+    statements = tuple(
+        IndexedStateRow(
+            entry_id=entry.id,
+            ordinal=ordinal,
+            record_id=record.record_id,
+            state_kind=record.key[0],
+            state_key=record.key[1],
+            on_change=record.on_change,
+            withdrawn=record.withdrawn,
+            doc_len=len(stmt_tokens),
+            tokens=' '.join(stmt_tokens),
+            unique_tokens=list(dict.fromkeys(stmt_tokens)),
+        )
+        for ordinal, (record, text) in enumerate(state_texts)
+        for stmt_tokens in (rendered_index_tokens(text) if text else (),)
+    )
+    base_tokens = rendered_index_tokens(base_text) if base_text else ()
     return IndexedEntryRow(
         entry_id=entry.id,
         created_at=entry.message.timestamp,
@@ -107,7 +98,7 @@ def index_entry(entry: ConversationEntry) -> IndexedEntryRow:
         doc_len=len(base_tokens),
         tokens=' '.join(base_tokens),
         unique_tokens=list(dict.fromkeys(base_tokens)),
-        statements=tuple(statements),
+        statements=statements,
     )
 
 

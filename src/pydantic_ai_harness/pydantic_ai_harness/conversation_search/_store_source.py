@@ -11,19 +11,20 @@ import copy
 import inspect
 import logging
 import warnings
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Generic, TypeAlias
 
 import anyio.to_thread
 
-from pydantic_ai._state_parts import drop_rewritten_state, statement_record
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai.conversation_store import ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._conversation_search_index import (
     IndexedSearchBackend,
+    index_texts,
     query_tokens,
     rank_indexed_candidates,
     rendered_index_tokens,
@@ -112,17 +113,32 @@ def _prepare_conversation(entries: list[ConversationEntry], run_id: str | None) 
 
 
 def _message_matches_terms(message: ModelMessage, terms: frozenset[str]) -> bool:
-    if isinstance(message, ModelRequest):
-        non_state: list[ModelRequestPart] = []
-        for part in message.parts:
-            if statement_record(part) is None:
-                non_state.append(part)
-            elif any(token in terms for token in rendered_index_tokens(format_message(ModelRequest(parts=[part])))):
-                return True
-        if not non_state:
-            return False
-        message = replace(message, parts=non_state)
-    return any(token in terms for token in rendered_index_tokens(format_message(message)))
+    base_text, state_texts = index_texts(message, format_message)
+    if base_text and any(token in terms for token in rendered_index_tokens(base_text)):
+        return True
+    return any(text and any(token in terms for token in rendered_index_tokens(text)) for _, text in state_texts)
+
+
+def _unclaimed_window_start(
+    prepared: _PreparedConversation,
+    entry_id: str,
+    conv_id: str,
+    owners: Mapping[str, str],
+    *,
+    conversation_id: str | None,
+    context_lines: int,
+) -> int:
+    """Match the scan path's fork-context rule: clip context to entries owned by `conv_id`."""
+    pos = prepared.positions.get(entry_id)
+    if conversation_id is not None or context_lines == 0 or pos is None or pos == 0:
+        return 0
+    base = max(0, pos - context_lines)
+    start = base
+    for offset, prefix_id in enumerate(prepared.entry_ids[base:pos]):
+        newest = owners.get(prefix_id)
+        if newest is not None and newest != conv_id:
+            start = base + offset + 1
+    return start
 
 
 def _match_from_owner(
@@ -349,87 +365,93 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         loaded_cache: dict[str, _PreparedConversation | None],
         max_stage2: int,
     ) -> None:
-        for entry_id in batch:
-            if entry_id in shown_entries:
-                continue
-            match = await self._match_entry_from_owner(
-                backend,
-                entry_id,
-                owners.get(entry_id),
-                terms=terms,
+        index = 0
+        while index < len(batch) and len(matches) < limit:
+            slice_entries, index = await self._load_slice(
+                batch,
+                index,
+                limit - len(matches),
+                owners,
                 scope=scope,
-                conversation_id=conversation_id,
                 run_id=run_id,
-                context_lines=context_lines,
                 shown_entries=shown_entries,
                 loaded_cache=loaded_cache,
                 max_stage2=max_stage2,
             )
-            if match is None:
-                continue
-            matches.append(match)
-            if len(matches) == limit:
+            if not slice_entries:
                 return
+            if conversation_id is None and context_lines > 0:
+                await self._resolve_prefix_owners(
+                    backend, slice_entries, owners, scope=scope, context_lines=context_lines
+                )
+            for entry_id, conv_id, prepared in slice_entries:
+                if entry_id in shown_entries:
+                    continue
+                min_start = _unclaimed_window_start(
+                    prepared,
+                    entry_id,
+                    conv_id,
+                    owners,
+                    conversation_id=conversation_id,
+                    context_lines=context_lines,
+                )
+                match = await anyio.to_thread.run_sync(
+                    _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines, min_start
+                )
+                if match is not None:
+                    matches.append(match)
 
-    async def _match_entry_from_owner(
+    async def _load_slice(
         self,
-        backend: IndexedSearchBackend,
-        entry_id: str,
-        conv_id: str | None,
+        batch: Sequence[str],
+        start: int,
+        need: int,
+        owners: Mapping[str, str],
         *,
-        terms: frozenset[str],
         scope: str | None,
-        conversation_id: str | None,
         run_id: str | None,
-        context_lines: int,
         shown_entries: set[str],
         loaded_cache: dict[str, _PreparedConversation | None],
         max_stage2: int,
-    ) -> HistoryMatch | None:
-        # Match the scan path's Forks rule: each shared entry belongs only to the newest in-scope conversation holding it.
-        if conv_id is None:
-            return None
-        if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
-            return None
-        prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
-        if prepared is None:
-            return None
-        min_start = await self._unclaimed_window_start(
-            backend,
-            prepared,
-            entry_id,
-            conv_id,
-            scope=scope,
-            conversation_id=conversation_id,
-            context_lines=context_lines,
-        )
-        return await anyio.to_thread.run_sync(
-            _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines, min_start
-        )
+    ) -> tuple[list[tuple[str, str, _PreparedConversation]], int]:
+        loaded: list[tuple[str, str, _PreparedConversation]] = []
+        index = start
+        while index < len(batch) and len(loaded) < need:
+            entry_id = batch[index]
+            index += 1
+            if entry_id in shown_entries:
+                continue
+            conv_id = owners.get(entry_id)
+            if conv_id is None:
+                continue
+            if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
+                continue
+            prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
+            if prepared is not None:
+                loaded.append((entry_id, conv_id, prepared))
+        return loaded, index
 
-    async def _unclaimed_window_start(
+    async def _resolve_prefix_owners(
         self,
         backend: IndexedSearchBackend,
-        prepared: _PreparedConversation,
-        entry_id: str,
-        conv_id: str,
+        slice_entries: Sequence[tuple[str, str, _PreparedConversation]],
+        owners: dict[str, str],
         *,
         scope: str | None,
-        conversation_id: str | None,
         context_lines: int,
-    ) -> int:
-        """Match the scan path's fork-context rule: clip context to entries owned by `conv_id`."""
-        pos = prepared.positions.get(entry_id)
-        if conversation_id is not None or context_lines == 0 or pos is None or pos == 0:
-            return 0
-        start = max(0, pos - context_lines)
-        prefix_ids = prepared.entry_ids[start:pos]
-        prefix_owners = await backend.owning_conversations(prefix_ids, scope=scope)
-        for offset, prefix_id in enumerate(prefix_ids):
-            newest = prefix_owners.get(prefix_id)
-            if newest is not None and newest != conv_id:
-                start = max(start, max(0, pos - context_lines) + offset + 1)
-        return start
+    ) -> None:
+        missing: list[str] = []
+        seen_missing: set[str] = set()
+        for entry_id, _, prepared in slice_entries:
+            pos = prepared.positions.get(entry_id)
+            if pos is None or pos == 0:
+                continue
+            for prefix_id in prepared.entry_ids[max(0, pos - context_lines) : pos]:
+                if prefix_id not in owners and prefix_id not in seen_missing:
+                    seen_missing.add(prefix_id)
+                    missing.append(prefix_id)
+        if missing:
+            owners.update(await backend.owning_conversations(missing, scope=scope))
 
     async def _load_prepared(
         self,

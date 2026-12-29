@@ -8,13 +8,62 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Literal, Protocol
 from weakref import WeakKeyDictionary
 
-from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids
+from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids, statement_record
+from pydantic_ai.messages import (
+    AgentInstructionSource,
+    AudioUrl,
+    BinaryContent,
+    CachePoint,
+    CapabilityLoadDeltaPart,
+    CompactionPart,
+    DocumentUrl,
+    FilePart,
+    ImageUrl,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionId,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    ModelSettingsDeltaPart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
+    OperatorSource,
+    OperatorText,
+    RetryFeedbackPart,
+    RetryInfo,
+    SpeechPart,
+    StatePart,
+    StructuredContent,
+    SystemPromptPart,
+    TextContent,
+    TextPart,
+    ThinkingPart,
+    ToolAvailabilityDeltaPart,
+    ToolCallPart,
+    ToolReturnPart,
+    ToolSearchCallPart,
+    ToolSearchReturnPart,
+    UnknownCapabilityPart,
+    UploadedFile,
+    UserPromptPart,
+    VideoUrl,
+)
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
+from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
+from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, ResetNoticePart
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_PREFIX
 
 SEARCH_INDEX_SCHEMA_VERSION = 1
 """Manual index row/schema version. Bump when the index table columns or row layout change;
@@ -140,6 +189,124 @@ def rendered_index_tokens(text: str) -> tuple[str, ...]:
 def query_tokens(query: str) -> list[str]:
     """Deduplicated query terms, NUL-cleaned, tokenized, and length-capped identically to indexed entries."""
     return list(dict.fromkeys(filter_index_tokens(tokenize(query.replace('\x00', ' ')))))
+
+
+def index_texts(
+    message: ModelMessage,
+    render: Callable[[ModelMessage], str],
+) -> tuple[str, list[tuple[StatementRecord, str]]]:
+    """Split `message` into base rendered text and `(record, rendered_text)` per `StatePart` statement.
+
+    Withdrawn statements render as empty so Stage 1 indexing and Stage 2 verification stay aligned.
+    """
+    if not isinstance(message, ModelRequest):
+        return render(message), []
+    non_state: list[ModelRequestPart] = []
+    statements: list[tuple[StatementRecord, str]] = []
+    for part in message.parts:
+        record = statement_record(part)
+        if record is None:
+            non_state.append(part)
+        else:
+            statements.append((record, '' if record.withdrawn else render(ModelRequest(parts=[part]))))
+    base_text = render(replace(message, parts=non_state)) if non_state else ''
+    return base_text, statements
+
+
+def index_probe_messages() -> list[ModelMessage]:
+    """Fixed probe messages covering every current request and response part kind for search-index fingerprinting."""
+    at = datetime(2000, 1, 1, tzinfo=UTC)
+    data = BinaryContent(data=b'probe', media_type='image/png')
+    return [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content='probe', timestamp=at),
+                SystemPromptPart(content='probe', timestamp=at, scope='request'),
+                UserPromptPart(
+                    content=[
+                        'probe',
+                        data,
+                        TextContent(content='probe'),
+                        StructuredContent(value=1),
+                        ImageUrl(url='https://example.com/probe.png'),
+                        DocumentUrl(url='https://example.com/probe.pdf'),
+                        AudioUrl(url='https://example.com/probe.wav'),
+                        VideoUrl(url='https://example.com/probe.mp4'),
+                        UploadedFile(file_id='probe.pdf', provider_name='openai'),
+                        CachePoint(),
+                    ],
+                    timestamp=at,
+                ),
+                SpeechPart(speaker='user', transcript='probe'),
+                ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='probe', timestamp=at),
+                LoadCapabilityReturnPart(content={'message': 'probe'}, tool_call_id='probe', timestamp=at),
+                ToolAvailabilityDeltaPart(tools_added=['probe']),
+                CapabilityLoadDeltaPart(loaded=['probe']),
+                ModelSettingsDeltaPart(settings={}),
+                InstructionBaselinePart(instructions=[]),
+                CompactionPart(content='probe'),
+                # With a payload, so a release that dumps an unknown kind's fields in another order rebuilds the index.
+                UnknownCapabilityPart(
+                    kind='probe.event',
+                    source=OperatorSource(),
+                    content='probe',
+                    timestamp=at,
+                    record_id='probe',
+                    data={'probe': 1},
+                ),
+                # Its words are kept apart from its message's, so a release that tells statements apart differently
+                # rebuilds the index.
+                StatePart(key='probe', content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
+                ToolReturnPart(tool_name='probe', content={'probe': 1}, tool_call_id='probe', timestamp=at),
+                RetryFeedbackPart(content='probe', retry=RetryInfo('model_retry'), timestamp=at),
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='probe'), content='probe'),
+            ]
+        ),
+        ModelResponse(
+            parts=[
+                TextPart(content='probe'),
+                SpeechPart(speaker='assistant', transcript='probe'),
+                CompactionPart(content='probe'),
+                ToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe'),
+                LoadCapabilityCallPart(args={'id': 'probe'}, tool_call_id='probe'),
+                NativeToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe', provider_name='probe'),
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': []}, tool_call_id='probe', provider_name='probe', timestamp=at
+                ),
+                ThinkingPart(content='probe', signature='probe'),
+                ToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe'),
+                NativeToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe', provider_name='probe'),
+                NativeToolReturnPart(
+                    tool_name='probe', content={'probe': 1}, tool_call_id='probe', provider_name='probe', timestamp=at
+                ),
+                FilePart(content=data),
+            ],
+            model_name='probe',
+            timestamp=at,
+        ),
+        # What compaction writes, each alone, so a release that tells its parts apart differently rebuilds the index.
+        *(
+            ModelRequest(parts=[part])
+            for part in [
+                CompactionPart(content='probe', metadata={SUMMARY_METADATA_KEY: True}),
+                CompactionPart(content='probe', kind='truncation'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}probe', timestamp=at),
+                CompactionReceiptPart(
+                    content=OperatorText('probe'), source=OperatorSource(), timestamp=at, record_id='probe'
+                ),
+                ResetNoticePart(
+                    content=OperatorText('probe'),
+                    source=OperatorSource(),
+                    number=1,
+                    work_log=None,
+                    kept_responses=0,
+                    timestamp=at,
+                    record_id='probe',
+                ),
+                CurrentStatePart(content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
+            ]
+        ),
+    ]
 
 
 def fts5_or_query(query_terms: Sequence[str]) -> str:

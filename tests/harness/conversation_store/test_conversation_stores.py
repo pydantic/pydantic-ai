@@ -785,8 +785,9 @@ async def test_opt_in_default_creates_no_search_tables_and_refuses_reindex(tmp_p
     await _save_entries(sqlite_store, 'c1', _search_turn('hello', 'world'))
     with closing(sqlite3.connect(tmp_path / 'plain.db')) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert 'conversation_entry_search' not in tables
-    assert 'conversation_entry_search_fts' not in tables
+        triggers = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+    assert not any('search' in name for name in tables)
+    assert not any('search' in name for name in triggers)
     with pytest.raises(UserError, match=r'reindex_search\(\)` requires'):
         await sqlite_store.reindex_search()
 
@@ -795,6 +796,7 @@ async def test_opt_in_default_creates_no_search_tables_and_refuses_reindex(tmp_p
     await _save_entries(pg_store, 'c1', _search_turn('hello', 'world'))
     pg_tables = {row[0] for row in pool.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert 'plain_conv_entry_search' not in pg_tables
+    assert 'plain_conv_entry_state' not in pg_tables
     with pytest.raises(UserError, match=r'reindex_search\(\)` requires'):
         await pg_store.reindex_search()
     pool.close()
