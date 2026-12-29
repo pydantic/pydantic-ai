@@ -2126,6 +2126,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
         """Dispatch, in call order, each tool call of a response that runs alongside the response's other calls."""
+        self._apply_held_merges(ctx)
         self._undispatched_runs.discard(self._run_scope(ctx))
         if not isinstance(node, CallToolsNode) or not self.in_durable_context:
             return node
@@ -2148,6 +2149,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if len(concurrent) > 1:
             await self._dispatch_response_calls(ctx, concurrent)
         return node
+
+    def _apply_held_merges(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Make the state writes a recovery held until the calls that made them were over.
+
+        An engine that holds any overrides this: see `CapabilityStateValues.hold_merges`.
+        """
 
     async def _dispatch_response_calls(
         self, ctx: RunContext[AgentDepsT], concurrent: list[tuple[ToolCallPart, ToolDefinition]]

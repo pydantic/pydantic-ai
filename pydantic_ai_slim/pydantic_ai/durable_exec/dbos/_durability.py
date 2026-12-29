@@ -37,8 +37,6 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
-    AgentNode,
-    NodeResult,
     ValidatedToolArgs,
     WrapRunHandler,
     WrapToolExecuteHandler,
@@ -58,8 +56,6 @@ from pydantic_ai.durable_exec._run_context import DurableRunContext
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
-    carry_merged_state,
-    failed_unit_merged_state,
     failed_unit_side_effects,
     guarding_run_context,
     holds_tool_instance_defaults,
@@ -712,11 +708,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'),
                 run_state.logging_merges() as merged,
             ):
-                try:
-                    result = await record_tool_call_result(body())
-                except Exception as error:
-                    carry_merged_state(error, merged)
-                    raise
+                result = await record_tool_call_result(body())
             return with_merged_state(result, merged)
 
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
@@ -724,12 +716,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         with unit_bodies_run_here() as run_here:
             # Queued and emitted as the tool's own call would have, not as this capability.
             async with self._delivering_failed_unit_side_effects(replace(ctx, _capability=None), run_here):
-                try:
-                    payload = await run(record)
-                except Exception as error:
-                    if not ran:
-                        run_state.hold_merges(failed_unit_merged_state(error))
-                    raise
+                payload = await run(record)
         if not ran and is_tool_return(payload):
             # The body counts a successful call as it returns; a replay skipped it.
             record_tool_call(ctx.usage)
@@ -752,12 +739,6 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if tool_def.sequential:
             self._apply_held_merges(ctx)
         return await super().wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
-
-    async def after_node_run(
-        self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT], result: NodeResult[AgentDepsT]
-    ) -> NodeResult[AgentDepsT]:
-        self._apply_held_merges(ctx)
-        return await super().after_node_run(ctx, node=node, result=result)
 
     def _apply_held_merges(self, ctx: RunContext[AgentDepsT]) -> None:
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]

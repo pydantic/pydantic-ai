@@ -9,11 +9,15 @@ adds what only DBOS has.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -60,6 +64,8 @@ try:
         _durability as dbos_durability,  # pyright: ignore[reportPrivateUsage]
     )
     from tests.dbos_utils import launch_dbos
+
+    from . import copy_state_scenarios as copy_state
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
 
@@ -1008,3 +1014,113 @@ async def test_dbos_workflow_recorded_before_the_token_patch_replays_without_the
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     assert await handle.get_result() == output
     assert named_provider.log == ['create:env-1']
+
+
+# --- Capability state that parallel calls changed -----------------------------------------------
+
+
+async def _recovered_copy_state(
+    kind: copy_state.Kind, prompt: str, crash_at: Literal['model', 'b']
+) -> tuple[tuple[list[str], list[str]], list[str]]:
+    """The states the model request after the tool calls sees once the workflow that crashed recovers."""
+    copy_state.seen.clear()
+    copy_state.finished.clear()
+    copy_state.crashes.at = crash_at
+    workflow_id = f'copy-state-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await copy_state.copy_state_workflow(kind, prompt)
+    copy_state.seen.clear()
+    copy_state.finished.clear()
+    # A restarted process recovers every pending workflow, the calls' own included: resuming the run's alone would
+    # leave it waiting for a call's workflow that nothing runs.
+    for unit in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-unit-'):
+        if unit.status == 'PENDING':
+            await DBOS.resume_workflow_async(unit.workflow_id)
+    handle: WorkflowHandleAsync[list[str]] = await DBOS.resume_workflow_async(workflow_id)
+    read_alone = await handle.get_result()
+    return copy_state.seen[-1], read_alone
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+@pytest.mark.parametrize(
+    'prompt,expected',
+    [
+        pytest.param('same a', (['a', 'b'], list[str]()), id='same-state'),
+        pytest.param('same b', (['b', 'a'], list[str]()), id='same-state-other-order'),
+        pytest.param('different a', (['a'], ['b']), id='different-states'),
+        pytest.param('nested a', (['a', 'inner', 'b'], list[str]()), id='nested-call'),
+        pytest.param('nested b', (['b', 'a', 'inner'], list[str]()), id='nested-call-second'),
+    ],
+)
+async def test_dbos_recovery_keeps_what_parallel_calls_changed(
+    dbos: DBOS, kind: copy_state.Kind, prompt: str, expected: tuple[list[str], list[str]]
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, prompt, 'model')
+    assert state == expected
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_a_call_that_runs_alone_reads_what_recovered_calls_changed(
+    dbos: DBOS, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, read_alone = await _recovered_copy_state(kind, 'alone a', 'model')
+    assert state == (['a', 'b'], [])
+    assert read_alone == ["['a', 'b']"]
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+@pytest.mark.parametrize(
+    'prompt,expected',
+    [
+        # The finished call's change to the state the other one changes again isn't there, and nothing raises.
+        pytest.param('same a', (['b'], list[str]()), id='same-state'),
+        pytest.param('different a', (['a'], ['b']), id='different-states'),
+    ],
+)
+async def test_dbos_recovery_of_a_crash_while_a_parallel_call_runs(
+    dbos: DBOS, kind: copy_state.Kind, prompt: str, expected: tuple[list[str], list[str]]
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, prompt, 'b')
+    assert state == expected
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+@pytest.mark.parametrize(
+    'prompt,expected',
+    [
+        # The retried call's change isn't there, nor is one the other call made on top of it.
+        pytest.param('retry a', (list[str](), list[str]()), id='retried-call-first'),
+        pytest.param('retry b', (['b'], list[str]()), id='retried-call-second'),
+    ],
+)
+async def test_dbos_recovery_of_a_parallel_call_that_raised_model_retry(
+    dbos: DBOS, kind: copy_state.Kind, prompt: str, expected: tuple[list[str], list[str]]
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, prompt, 'model')
+    assert state == expected
+
+
+@pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+def test_dbos_recovery_of_a_killed_process_keeps_what_parallel_calls_changed(tmp_path: Path, kind: str) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
+
+    def run(phase: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(tmp_path), phase, kind],
+            cwd=Path(__file__).parents[2],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=READINESS_WAIT_TIMEOUT,
+        )
+
+    killed = run('first')
+    assert killed.returncode == 9, killed.stderr
+    recovered = run('recover')
+    assert "SEEN ['a', 'b']" in recovered.stdout, recovered.stderr
