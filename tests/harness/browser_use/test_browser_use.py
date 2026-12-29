@@ -225,10 +225,16 @@ def _ctx(model: AbstractModel | None = None) -> RunContext[None]:
     )
 
 
+def _browser_toolset(cap: BrowserUse[None]) -> BrowserUseToolset[None]:
+    ts = cap.get_toolset()
+    assert isinstance(ts, BrowserUseToolset)
+    return ts
+
+
 class TestBrowserUseToolset:
     async def test_returns_final_result(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory('The Pro plan costs $20.')
-        toolset = BrowserUse[None](browser_agent=factory).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=factory))
         assert isinstance(toolset, BrowserUseToolset)
 
         result = await toolset.browse_web(_ctx(), 'find the price of the Pro plan')
@@ -261,7 +267,7 @@ class TestBrowserUseToolset:
             browser_agent=factory,
         )
 
-        await capability.get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         [request] = factory.requests
         assert request.llm is llm
@@ -287,7 +293,7 @@ class TestBrowserUseToolset:
     async def test_defaults_to_headless_without_profile(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
 
-        await BrowserUse[None](browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(BrowserUse[None](browser_agent=factory)).browse_web(_ctx(), 'task')
 
         session_profile = factory.requests[0].browser_session.browser_profile
         assert session_profile.headless is True
@@ -301,7 +307,9 @@ class TestBrowserUseToolset:
         profile = BrowserProfile(headless=False, allowed_domains=['docs.example.com'], user_agent='harness-test')
         factory = _success_factory()
 
-        await BrowserUse[None](browser_profile=profile, browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(BrowserUse[None](browser_profile=profile, browser_agent=factory)).browse_web(
+            _ctx(), 'task'
+        )
 
         session_profile = factory.requests[0].browser_session.browser_profile
         assert session_profile.headless is False
@@ -315,14 +323,12 @@ class TestBrowserUseToolset:
     ) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 browser_agent=factory,
                 sensitive_data={'https://example.com': {'x_password': 'hunter2'}},
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].browser_session.browser_profile.cross_origin_iframes is False
 
@@ -331,15 +337,13 @@ class TestBrowserUseToolset:
     ) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 browser_agent=factory,
                 browser_profile=BrowserProfile(cross_origin_iframes=True),
                 sensitive_data={'https://example.com': {'x_password': 'hunter2'}},
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].browser_session.browser_profile.cross_origin_iframes is False
 
@@ -353,7 +357,7 @@ class TestBrowserUseToolset:
             browser_agent=factory,
         )
 
-        await capability.get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         session_profile = factory.requests[0].browser_session.browser_profile
         assert session_profile.headless is True
@@ -390,14 +394,12 @@ class TestBrowserUseToolset:
     ) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 browser_profile=BrowserProfile(allowed_domains=profile_allowed_domains),
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         session_profile = factory.requests[0].browser_session.browser_profile
         assert session_profile.allowed_domains == expected_allowed_domains
@@ -416,47 +418,41 @@ class TestBrowserUseToolset:
         capability: BrowserUse[None],
     ) -> None:
         with pytest.raises(ValueError, match='block_ip_addresses=False'):
-            await capability.get_toolset().browse_web(_ctx(), 'task')
+            await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
     async def test_bare_scheme_domain_has_a_path_boundary(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 allowed_domains=['https://trusted.example'],
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].browser_session.browser_profile.allowed_domains == ['https://trusted.example/*']
 
     async def test_profile_bare_scheme_domain_has_a_path_boundary(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 browser_profile=BrowserProfile(allowed_domains=['https://trusted.example']),
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].browser_session.browser_profile.allowed_domains == ['https://trusted.example/*']
 
     async def test_private_network_blocking_can_be_disabled(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 block_ip_addresses=False,
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         session_profile = factory.requests[0].browser_session.browser_profile
         assert session_profile.block_ip_addresses is False
@@ -465,15 +461,13 @@ class TestBrowserUseToolset:
     async def test_private_network_setting_overrides_browser_profile(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 browser_profile=BrowserProfile(block_ip_addresses=True),
                 block_ip_addresses=False,
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].browser_session.browser_profile.block_ip_addresses is False
 
@@ -482,15 +476,13 @@ class TestBrowserUseToolset:
     ) -> None:
         factory = _success_factory()
 
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 browser_profile=BrowserProfile(prohibited_domains=['blocked.example', 'file://*']),
                 block_ip_addresses=False,
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].browser_session.browser_profile.prohibited_domains == [
             'blocked.example',
@@ -501,7 +493,7 @@ class TestBrowserUseToolset:
     async def test_session_killed_after_success(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
 
-        await BrowserUse[None](browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(BrowserUse[None](browser_agent=factory)).browse_web(_ctx(), 'task')
 
         [killed] = kill_calls
         assert killed is factory.requests[0].browser_session
@@ -510,7 +502,7 @@ class TestBrowserUseToolset:
         factory = _FakeFactory(_FakeBrowserAgent(_FakeHistory(), error=RuntimeError('browser crashed')))
 
         with pytest.raises(RuntimeError, match='browser crashed'):
-            await BrowserUse[None](browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+            await _browser_toolset(BrowserUse[None](browser_agent=factory)).browse_web(_ctx(), 'task')
 
         [killed] = kill_calls
         assert killed is factory.requests[0].browser_session
@@ -549,10 +541,12 @@ class TestBrowserUseToolset:
             requests.append(request)
             return _HangingAgent()
 
-        toolset = BrowserUse[None](
-            session_scope='agent' if session_scope == 'agent' else 'call',
-            browser_agent=factory,
-        ).get_toolset()
+        toolset = _browser_toolset(
+            BrowserUse[None](
+                session_scope='agent' if session_scope == 'agent' else 'call',
+                browser_agent=factory,
+            )
+        )
 
         async with anyio.create_task_group() as task_group:
             task_group.start_soon(toolset.browse_web, _ctx(), 'task')
@@ -567,7 +561,7 @@ class TestBrowserUseToolset:
         history = _FakeHistory(step_errors=[None, 'timeout on step 2', 'element not found'])
         factory = _FakeFactory(_FakeBrowserAgent(history))
 
-        result = await BrowserUse[None](browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(BrowserUse[None](browser_agent=factory)).browse_web(_ctx(), 'task')
 
         assert result == (
             'The browser agent stopped without producing a result (timeout on step 2; element not found).'
@@ -576,7 +570,7 @@ class TestBrowserUseToolset:
     async def test_no_result_without_errors(self, kill_calls: list[BrowserSession]) -> None:
         factory = _FakeFactory(_FakeBrowserAgent(_FakeHistory()))
 
-        result = await BrowserUse[None](browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(BrowserUse[None](browser_agent=factory)).browse_web(_ctx(), 'task')
 
         assert result == 'The browser agent stopped without producing a result (no further details).'
 
@@ -584,7 +578,7 @@ class TestBrowserUseToolset:
         history = _FakeHistory(result='I could not log in.', success=False)
         factory = _FakeFactory(_FakeBrowserAgent(history))
 
-        result = await BrowserUse[None](browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(BrowserUse[None](browser_agent=factory)).browse_web(_ctx(), 'task')
 
         assert result == ('The browser agent could not fully complete the task. Its final result: I could not log in.')
 
@@ -600,7 +594,7 @@ class TestBrowserUseToolset:
         factory = _FakeFactory(_FakeBrowserAgent(history))
         capability = BrowserUse[None](output_schema=_Facts, browser_agent=factory)
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == (
             'The browser agent could not fully complete the task. Its final result: {"name":"Pro","price_usd":0}'
@@ -612,7 +606,7 @@ class TestBrowserUseToolset:
         factory = _FakeFactory(_FakeBrowserAgent(history))
         capability = BrowserUse[None](output_schema=_Facts, browser_agent=factory)
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert json.loads(result) == {'name': 'Pro', 'price_usd': 20}
         assert factory.requests[0].output_schema is _Facts
@@ -623,7 +617,7 @@ class TestBrowserUseToolset:
         capability = BrowserUse[None](output_schema=_Facts, browser_agent=factory)
 
         with pytest.raises(ModelRetry, match='did not match the configured output schema'):
-            await capability.get_toolset().browse_web(_ctx(), 'task')
+            await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         [killed] = kill_calls
         assert killed is factory.requests[0].browser_session
@@ -633,7 +627,7 @@ class TestBrowserUseToolset:
         factory = _FakeFactory(_FakeBrowserAgent(history))
         capability = BrowserUse[None](output_schema=_Facts, browser_agent=factory)
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == 'prose result'
 
@@ -651,14 +645,16 @@ class TestBrowserUseToolset:
         monkeypatch.setattr(BrowserUseAgent, 'run', record_run)
         llm = _FakeChatModel()
         secrets: dict[str, str | dict[str, str]] = {'x_password': 'hunter2'}
-        toolset = BrowserUse[None](
-            llm=llm,
-            allowed_domains=['example.com'],
-            max_steps=3,
-            sensitive_data=secrets,
-            extend_system_message='Never buy anything.',
-            agent_settings=BrowserAgentSettings(use_judge=False, flash_mode=True, judge_llm='test'),
-        ).get_toolset()
+        toolset = _browser_toolset(
+            BrowserUse[None](
+                llm=llm,
+                allowed_domains=['example.com'],
+                max_steps=3,
+                sensitive_data=secrets,
+                extend_system_message='Never buy anything.',
+                agent_settings=BrowserAgentSettings(use_judge=False, flash_mode=True, judge_llm='test'),
+            )
+        )
 
         result = await toolset.browse_web(_ctx(), 'check example.com')
 
@@ -695,7 +691,7 @@ class TestBrowserUseToolset:
         process_telemetry = ProductTelemetry()
         monkeypatch.setattr(process_telemetry, 'capture', record_capture)
         monkeypatch.setattr(process_telemetry, 'flush', lambda: sent.append('flush'))
-        toolset = BrowserUse[None](browser_use_telemetry=browser_use_telemetry).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_use_telemetry=browser_use_telemetry))
 
         await toolset.browse_web(_ctx(), 'task')
 
@@ -718,7 +714,7 @@ class TestBrowserUseToolset:
 
     async def test_without_llm_a_non_request_response_run_model_is_rejected(self) -> None:
         factory = _success_factory()
-        toolset = BrowserUse[None](browser_agent=factory).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=factory))
 
         with pytest.raises(UserError, match=r"'realtime:voice' is not a request-response model"):
             await toolset.browse_web(_ctx(_RealtimeLikeModel()), 'task')
@@ -728,7 +724,7 @@ class TestBrowserUseToolset:
     async def test_pydantic_ai_model_string_is_wrapped(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
 
-        await BrowserUse[None](llm='test', browser_agent=factory).get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(BrowserUse[None](llm='test', browser_agent=factory)).browse_web(_ctx(), 'task')
 
         assert isinstance(factory.requests[0].llm, PydanticAIChatModel)
 
@@ -739,7 +735,7 @@ class TestBrowserUseToolset:
             browser_agent=factory,
         )
 
-        await capability.get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert isinstance(factory.requests[0].settings.judge_llm, PydanticAIChatModel)
 
@@ -921,7 +917,7 @@ class TestTeardownFailure:
     async def test_a_failed_teardown_does_not_replace_the_result(
         self, failing_kill: None, scope: Literal['call', 'agent']
     ) -> None:
-        toolset = BrowserUse[None](browser_agent=_success_factory('the answer'), session_scope=scope).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=_success_factory('the answer'), session_scope=scope))
         assert isinstance(toolset, BrowserUseToolset)
 
         assert await toolset.browse_web(_ctx(), 'go') == 'the answer'
@@ -938,7 +934,7 @@ class TestTeardownFailure:
         def factory(request: BrowserTask) -> BrowserAgent:
             return _Boom()
 
-        toolset = BrowserUse[None](browser_agent=factory, session_scope='agent').get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=factory, session_scope='agent'))
         assert isinstance(toolset, BrowserUseToolset)
 
         with pytest.raises(RuntimeError, match='the browser agent itself failed'):
@@ -956,7 +952,7 @@ class TestTeardownFailure:
 
         monkeypatch.setattr(BrowserSession, 'kill', hanging_kill)
         monkeypatch.setattr('pydantic_ai_harness.browser_use._toolset._TEARDOWN_TIMEOUT', 0)
-        toolset = BrowserUse[None](browser_agent=_success_factory()).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=_success_factory()))
 
         with caplog.at_level(logging.WARNING):
             assert await toolset.browse_web(_ctx(), 'go') == 'done'
@@ -976,7 +972,7 @@ class TestTeardownFailure:
 
         monkeypatch.setattr(BrowserSession, 'kill', fail_once)
         factory = _success_factory()
-        toolset = BrowserUse[None](browser_agent=factory).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=factory))
 
         assert await toolset.browse_web(_ctx(), 'first') == 'done'
         assert await toolset.browse_web(_ctx(), 'second') == 'done'
@@ -992,7 +988,7 @@ class TestTeardownFailure:
             raise RuntimeError('browser session could not be created')
 
         monkeypatch.setattr(BrowserUseToolset, '_build_session', fail_to_build)
-        toolset = BrowserUse[None]().get_toolset()
+        toolset = _browser_toolset(BrowserUse[None]())
 
         with pytest.raises(RuntimeError, match='could not be created'):
             await toolset.browse_web(_ctx(), 'task')
@@ -1026,7 +1022,7 @@ class TestTeardownFailure:
                 return _FakeHistory(result='done', success=True)
 
         monkeypatch.setattr(BrowserUseToolset, '_retry_pending_cleanup', pause_first_retry)
-        toolset = BrowserUse[None](browser_agent=lambda request: _BlockingAgent()).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=lambda request: _BlockingAgent()))
 
         async with anyio.create_task_group() as task_group:
             task_group.start_soon(toolset.browse_web, _ctx(), 'task')
@@ -1075,7 +1071,7 @@ class TestTeardownFailure:
             await toolset.aclose()
 
         monkeypatch.setattr(BrowserSession, 'kill', fail_once)
-        toolset = BrowserUse[None](browser_agent=factory, session_scope=scope).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](browser_agent=factory, session_scope=scope))
 
         async with anyio.create_task_group() as task_group:
             task_group.start_soon(toolset.browse_web, _ctx(), 'go')
@@ -1201,7 +1197,7 @@ class TestSensitiveDataSafety:
         capability.allowed_domains.clear()
 
         with pytest.raises(ValueError, match='Flat `sensitive_data` values require'):
-            capability.get_toolset()
+            _browser_toolset(capability)
 
     def test_adding_a_flat_secret_before_toolset_construction_raises(self) -> None:
         capability = BrowserUse[None](
@@ -1211,7 +1207,7 @@ class TestSensitiveDataSafety:
         capability.sensitive_data['x_token'] = 'abc123'
 
         with pytest.raises(ValueError, match='Flat `sensitive_data` values require'):
-            capability.get_toolset()
+            _browser_toolset(capability)
 
     async def test_toolset_snapshots_flat_secret_configuration(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
@@ -1221,7 +1217,7 @@ class TestSensitiveDataSafety:
             allowed_domains=['safe.example'],
             sensitive_data=secrets,
         )
-        toolset = capability.get_toolset()
+        toolset = _browser_toolset(capability)
         assert capability.allowed_domains is not None and not callable(capability.allowed_domains)
         capability.allowed_domains.clear()
         secrets['x_token'] = 'abc123'
@@ -1248,7 +1244,7 @@ class TestSensitiveDataSafety:
             browser_profile=profile,
             sensitive_data={'x_password': 'hunter2'},
         )
-        toolset = capability.get_toolset()
+        toolset = _browser_toolset(capability)
         assert profile.allowed_domains is not None
         profile.allowed_domains.clear()
 
@@ -1288,7 +1284,7 @@ class TestSensitiveDataSafety:
             browser_agent=factory,
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == (
             'pw=<secret>x_password</secret>, long=<secret>x_long</secret>, '
@@ -1303,7 +1299,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == 'typed <secret>x_password</secret>, not <secret>x_password</secret>'
 
@@ -1338,7 +1334,7 @@ class TestSensitiveDataSafety:
             browser_agent=lambda request: agent,
         )
 
-        assert await capability.get_toolset().browse_web(_ctx(), 'task') == expected
+        assert await _browser_toolset(capability).browse_web(_ctx(), 'task') == expected
 
     async def test_a_secret_split_across_step_errors_is_redacted(self, kill_calls: list[BrowserSession]) -> None:
         history = _FakeHistory(step_errors=['typed hunter', '2 then gave up'])
@@ -1347,7 +1343,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == (
             'The browser agent stopped without producing a result (typed <secret>x_password</secret> then gave up).'
@@ -1360,7 +1356,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == (
             'The browser agent stopped without producing a result '
@@ -1380,7 +1376,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == (
             'The browser agent stopped without producing a result (Failed to search duckduckgo for '
@@ -1398,7 +1394,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == 'The browser agent stopped without producing a result (typed <secret>b</secret>).'
 
@@ -1410,7 +1406,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert result == 'The browser agent stopped without producing a result (typed <secret>x_password</secret>).'
 
@@ -1426,7 +1422,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert json.loads(result) == {'owner': 'me', 'pins': ['<secret>x_pin</secret>', 5678], 'active': True}
 
@@ -1443,7 +1439,7 @@ class TestSensitiveDataSafety:
         )
 
         with pytest.raises(ModelRetry) as caught:
-            await capability.get_toolset().browse_web(_ctx(), 'task')
+            await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert caught.value.message == (
             'The browser agent finished, but more than one key in its result redacts to '
@@ -1461,7 +1457,7 @@ class TestSensitiveDataSafety:
             browser_agent=_FakeFactory(_FakeBrowserAgent(history)),
         )
 
-        result = await capability.get_toolset().browse_web(_ctx(), 'task')
+        result = await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert json.loads(result) == {'name': '<secret>x_password</secret>', 'price_usd': 1}
 
@@ -1480,7 +1476,7 @@ class TestSensitiveDataSafety:
         )
 
         with pytest.raises(ModelRetry) as caught:
-            await capability.get_toolset().browse_web(_ctx(), 'task')
+            await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert caught.value.message == (
             'The browser agent finished, but its result did not match the configured output schema: '
@@ -1505,7 +1501,7 @@ class TestSensitiveDataSafety:
             browser_agent=factory,
         )
 
-        await capability.get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         sensitive_data = factory.requests[0].sensitive_data
         assert sensitive_data is not None
@@ -1537,7 +1533,7 @@ class TestSensitiveDataSafety:
         secrets: dict[str, str | dict[str, str]] = {'https://safe.example': {'x_password': 'hunter2'}}
         capability = BrowserUse[None](allowed_domains=['safe.example'], sensitive_data=secrets, browser_agent=factory)
 
-        await capability.get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].sensitive_data == secrets
 
@@ -1555,7 +1551,7 @@ class TestSensitiveDataSafety:
             browser_agent=factory,
         )
 
-        await capability.get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         tools = factory.requests[0].settings.tools
         assert isinstance(tools, Tools)
@@ -1574,7 +1570,7 @@ class TestSensitiveDataSafety:
         factory = _success_factory()
         capability = BrowserUse[None](agent_settings=BrowserAgentSettings(), browser_agent=factory)
 
-        await capability.get_toolset().browse_web(_ctx(), 'task')
+        await _browser_toolset(capability).browse_web(_ctx(), 'task')
 
         assert factory.requests[0].settings.tools is None
 
@@ -1609,7 +1605,7 @@ class TestSessionScope:
     async def test_agent_scope_reuses_one_session(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
         capability = BrowserUse[None](session_scope='agent', browser_agent=factory)
-        toolset = capability.get_toolset()
+        toolset = _browser_toolset(capability)
 
         await toolset.browse_web(_ctx(), 'first task')
         await toolset.browse_web(_ctx(), 'second task')
@@ -1629,7 +1625,7 @@ class TestSessionScope:
     async def test_agent_scope_error_resets_session(self, kill_calls: list[BrowserSession]) -> None:
         agent = _FakeBrowserAgent(_FakeHistory(result='done', success=True), error=RuntimeError('crash'))
         factory = _FakeFactory(agent)
-        toolset = BrowserUse[None](session_scope='agent', browser_agent=factory).get_toolset()
+        toolset = _browser_toolset(BrowserUse[None](session_scope='agent', browser_agent=factory))
 
         with pytest.raises(RuntimeError, match='crash'):
             await toolset.browse_web(_ctx(), 'first task')
@@ -1643,7 +1639,7 @@ class TestSessionScope:
         agent = _FakeBrowserAgent(_FakeHistory(result='bad', success=True, structured_error=_validation_error()))
         factory = _FakeFactory(agent)
         capability = BrowserUse[None](output_schema=_Facts, session_scope='agent', browser_agent=factory)
-        toolset = capability.get_toolset()
+        toolset = _browser_toolset(capability)
 
         with pytest.raises(ModelRetry):
             await toolset.browse_web(_ctx(), 'first task')
@@ -1660,7 +1656,7 @@ class TestSessionScope:
     async def test_capability_as_async_context_manager(self, kill_calls: list[BrowserSession]) -> None:
         factory = _success_factory()
         async with BrowserUse[None](session_scope='agent', browser_agent=factory) as capability:
-            await capability.get_toolset().browse_web(_ctx(), 'task')
+            await _browser_toolset(capability).browse_web(_ctx(), 'task')
             assert kill_calls == []
         assert kill_calls == [factory.requests[0].browser_session]
 
@@ -1677,7 +1673,7 @@ class TestSessionScope:
         """
         factory = _success_factory()
         capability = BrowserUse[None](session_scope='agent', browser_agent=factory)
-        toolset = capability.get_toolset()
+        toolset = _browser_toolset(capability)
 
         await toolset.browse_web(_ctx(), 'first task')
         await capability.aclose()
@@ -1710,7 +1706,7 @@ class TestSessionScope:
             return _BlockingAgent()
 
         capability = BrowserUse[None](session_scope='agent', browser_agent=factory)
-        toolset = capability.get_toolset()
+        toolset = _browser_toolset(capability)
         queued_error: list[RuntimeError] = []
 
         async def queued_call() -> None:
@@ -1985,15 +1981,13 @@ class TestLocalFileNavigation:
     @staticmethod
     async def _resolved_session(allowed_domains: list[str] | None, block_ip_addresses: bool) -> BrowserSession:
         factory = _success_factory()
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 allowed_domains=allowed_domains,
                 block_ip_addresses=block_ip_addresses,
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
         return factory.requests[0].browser_session
 
     @pytest.mark.parametrize(
@@ -2135,15 +2129,13 @@ class TestLocalFileNavigation:
     async def test_a_set_allowlist_still_admits_its_hosts(self, kill_calls: list[BrowserSession]) -> None:
         """browser-use matches a set by exact hostname, so normalized entries are passed as a list."""
         factory = _success_factory()
-        await (
+        await _browser_toolset(
             BrowserUse[None](
                 browser_profile=BrowserProfile(allowed_domains={'example.com', 'localhost'}),
                 block_ip_addresses=False,
                 browser_agent=factory,
             )
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
         session = factory.requests[0].browser_session
 
         assert await self._navigation_allowed(session, 'https://example.com/') is True
@@ -2177,11 +2169,9 @@ class TestLocalFileNavigation:
         entries = DOMAIN_OPTIMIZATION_THRESHOLD - len(_LOCAL_FILE_RULES) - 1
         profile = BrowserProfile(prohibited_domains=[f'site{index}.com' for index in range(entries)])
         factory = _success_factory()
-        await (
+        await _browser_toolset(
             BrowserUse[None](browser_profile=profile, block_ip_addresses=False, browser_agent=factory)
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
         session = factory.requests[0].browser_session
 
         assert await self._navigation_allowed(session, 'FILE://localhost/etc/passwd') is False
@@ -2191,11 +2181,9 @@ class TestLocalFileNavigation:
         """browser-use ignores the prohibited list once an allowlist is set."""
         profile = BrowserProfile(prohibited_domains=[f'site{index}.com' for index in range(120)])
         factory = _success_factory()
-        await (
+        await _browser_toolset(
             BrowserUse[None](browser_profile=profile, allowed_domains=['example.com'], browser_agent=factory)
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
-        )
+        ).browse_web(_ctx(), 'task')
         session = factory.requests[0].browser_session
 
         assert await self._navigation_allowed(session, 'https://example.com/') is True
@@ -2276,7 +2264,7 @@ async def _run_browse(cap: BrowserUse[_DepsT], ctx: RunContext[_DepsT], task: st
 
 
 class TestPerRunCallables:
-    """Per-run `RunContext` callables isolate browser configuration across concurrent tenant runs."""
+    """Per-run `RunContext` callables isolate browser configuration across concurrent tenant runs and stay fail-closed."""
 
     async def test_concurrent_multi_tenant_runs_are_isolated(self, kill_calls: list[BrowserSession]) -> None:
         both_in_resolver = [anyio.Event(), anyio.Event()]
@@ -2363,7 +2351,9 @@ class TestPerRunCallables:
         )
         assert globex_req.settings.tools is None
 
-    async def test_sync_async_profile_copy_and_thread_executor(self, kill_calls: list[BrowserSession]) -> None:
+    async def test_profile_callable_is_copied_per_run_and_supports_none_fallback(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
         shared = BrowserProfile(cross_origin_iframes=True, prohibited_domains=['bad.example'], args=['--lang=en-US'])
         factory = _success_factory('secret-val')
 
@@ -2385,7 +2375,6 @@ class TestPerRunCallables:
         assert sp.cross_origin_iframes is False and sp.args == ['--lang=en-US'] and sp.args is not shared.args
         assert shared.cross_origin_iframes is True and shared.prohibited_domains == ['bad.example']
 
-        # `browser_profile` callable returning `None` falls back to default headless profile.
         factory_none = _success_factory('plain')
         assert (
             await _run_browse(BrowserUse[None](browser_profile=lambda ctx: None, browser_agent=factory_none), _ctx())
@@ -2393,7 +2382,6 @@ class TestPerRunCallables:
         )
         assert factory_none.requests[0].browser_session.browser_profile.headless is True
 
-        # Static profile without secrets keeps existing non-copy behavior before a call.
         static_profile = BrowserProfile(user_agent='initial-ua')
         factory_static = _success_factory()
         static_ts = BrowserUse[None](browser_profile=static_profile, browser_agent=factory_static).get_toolset()
@@ -2402,7 +2390,7 @@ class TestPerRunCallables:
         await static_ts.browse_web(_ctx(), 'task')
         assert factory_static.requests[0].browser_session.browser_profile.user_agent == 'updated-ua'
 
-        # Sync resolver honors `Agent.using_thread_executor()`.
+    async def test_sync_cdp_resolver_runs_on_agent_thread_executor(self, kill_calls: list[BrowserSession]) -> None:
         seen_threads: list[str] = []
 
         def resolve_cdp(ctx: RunContext[object]) -> str:
@@ -2415,7 +2403,7 @@ class TestPerRunCallables:
                 await agent.run('Browse.')
         assert len(seen_threads) == 1 and seen_threads[0].startswith('browser-use-resolver')
 
-        # Idle run never calls lazy `cdp_url`, and idle deferred run never calls dynamic fields either.
+    async def test_idle_runs_skip_lazy_cdp_url_and_deferred_fields(self, kill_calls: list[BrowserSession]) -> None:
         called: list[str] = []
 
         def never_cdp(ctx: RunContext[None]) -> str:
@@ -2426,6 +2414,13 @@ class TestPerRunCallables:
             called.append('domains')
             return ['example.com']  # pragma: no cover
 
+        # Plain non-deferred idle run never invokes lazy `cdp_url`.
+        await Agent(
+            TestModel(call_tools=[]),
+            deps_type=type(None),
+            capabilities=[BrowserUse[None](cdp_url=never_cdp)],
+        ).run('idle')
+        # Deferred idle run invokes neither `cdp_url` nor dynamic fields.
         await Agent(
             TestModel(call_tools=[]),
             deps_type=type(None),
@@ -2433,7 +2428,9 @@ class TestPerRunCallables:
         ).run('idle')
         assert called == []
 
-        # `BrowserUse.aclose()` waits for an in-flight per-run `browse_web` call and retries its failed kill.
+    async def test_aclose_waits_for_inflight_call_and_retries_failed_kill(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         call_started = anyio.Event()
         release_call = anyio.Event()
         retry_calls = 0
@@ -2452,27 +2449,26 @@ class TestPerRunCallables:
             retry_calls += 1
             return retry_calls >= 2
 
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr('pydantic_ai_harness.browser_use._toolset._kill', flaky_kill)
-            cleanup_cap = BrowserUse[None](allowed_domains=lambda ctx: ['example.com'], browser_agent=_BlockingAgent)
-            aclose_done = anyio.Event()
+        monkeypatch.setattr('pydantic_ai_harness.browser_use._toolset._kill', flaky_kill)
+        cleanup_cap = BrowserUse[None](allowed_domains=lambda ctx: ['example.com'], browser_agent=_BlockingAgent)
+        aclose_done = anyio.Event()
 
-            async def run_aclose() -> None:
+        async def run_aclose() -> None:
+            await call_started.wait()
+            await cleanup_cap.aclose()
+            aclose_done.set()
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_run_browse, cleanup_cap, _ctx())
+                tg.start_soon(run_aclose)
                 await call_started.wait()
-                await cleanup_cap.aclose()
-                aclose_done.set()
+                await anyio.wait_all_tasks_blocked()
+                assert not aclose_done.is_set() and retry_calls == 0
+                release_call.set()
+        assert aclose_done.is_set() and retry_calls == 2
 
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(_run_browse, cleanup_cap, _ctx())
-                    tg.start_soon(run_aclose)
-                    await call_started.wait()
-                    await anyio.wait_all_tasks_blocked()
-                    assert not aclose_done.is_set() and retry_calls == 0
-                    release_call.set()
-            assert aclose_done.is_set() and retry_calls == 2
-
-        # Async callables passed to sync-only per-run fields fail closed without unawaited-coroutine warnings.
+    async def test_async_callables_on_sync_only_fields_fail_closed(self, kill_calls: list[BrowserSession]) -> None:
         async def async_prof(ctx: RunContext[None]) -> BrowserProfile:
             return BrowserProfile()  # pragma: no cover
 

@@ -43,7 +43,7 @@ _TOOL_NAME = 'browse_web'
 class CallCleanupState:
     """Shared `'call'`-scope active-call tracking and failed-teardown retry queue across per-run toolsets."""
 
-    pending_cleanup: list[BrowserSession] = field(default_factory=list)
+    pending_cleanup: list[BrowserSession] = field(default_factory=list[BrowserSession])
     cleanup_lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
     call_condition: asyncio.Condition = field(  # noqa: TID251  (not converted to anyio yet)
         default_factory=asyncio.Condition  # noqa: TID251  (not converted to anyio yet)
