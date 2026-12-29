@@ -251,6 +251,7 @@ To serve multiple tenants from one shared `Agent`, pass sync or async callables 
 when the run starts (or when the capability is loaded with `defer_loading=True`), so concurrent runs stay isolated:
 
 ```python {title="cdp_browser_multi_tenant.py"}
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -269,12 +270,10 @@ PROFILES_BASE = Path('/var/lib/my-agent/profiles')
 
 def tenant_profile(ctx: RunContext[TenantDeps]) -> Path:
     tenant_id = ctx.deps.tenant_id
-    if tenant_id in ('', '.', '..') or '/' in tenant_id or '\\' in tenant_id:
-        raise ValueError(f'Invalid tenant_id: {tenant_id!r}')
-    path = PROFILES_BASE / tenant_id
-    if path.parent != PROFILES_BASE:
-        raise ValueError(f'Invalid tenant_id: {tenant_id!r}')
-    return path
+    if not tenant_id:
+        raise ValueError('tenant_id must be non-empty')
+    digest = hashlib.sha256(tenant_id.encode('utf-8')).hexdigest()
+    return PROFILES_BASE / digest
 
 
 async def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
@@ -291,9 +290,9 @@ agent = Agent(
 Callables fail closed with `UserError` without launching Chrome if a lookup returns an invalid value:
 
 - `user_data_dir` must return a non-empty `str` or `Path` (`None`, empty or whitespace strings, and `Path('')` /
-  `Path('.')` raise `UserError`). Ensure any tenant identifier interpolated into a profile path comes from authenticated
-  application state and is validated as a single path component (never from model or unvalidated request input) so a
-  value such as `../other` cannot select another tenant's profile.
+  `Path('.')` raise `UserError`). Ensure any tenant identifier used to derive a profile path comes from authenticated
+  application state and hash it (as above) or validate it as a single case-normalized path component so values such as
+  `../other` (or `Acme` vs `acme` on case-insensitive filesystems) cannot select another tenant's profile.
 - `allowed_domains` must return a sequence of `str` (`[]` denies all hosts; `None`, bare `str`/`bytes`, and entries
   that are blank or contain whitespace or control characters raise `UserError`; surrounding whitespace is stripped).
 - `policy` must return an `EgressPolicy` (`None` and other types raise `UserError`). With a kept `user_data_dir`,
