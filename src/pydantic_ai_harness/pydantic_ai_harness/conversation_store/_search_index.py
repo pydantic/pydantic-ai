@@ -14,7 +14,6 @@ from pydantic_ai._state_parts import statement_record
 from pydantic_ai.conversation_store import ConversationEntry
 from pydantic_ai.messages import (
     BinaryContent,
-    ModelMessage,
     ModelRequest,
     ModelRequestPart,
     StatePart,
@@ -56,16 +55,6 @@ class IndexedEntryRow:
     statements: tuple[IndexedStateRow, ...] = ()
 
 
-def _message_timestamp(message: ModelMessage) -> datetime | None:
-    if message.timestamp is not None:
-        return message.timestamp
-    for part in message.parts:
-        timestamp = getattr(part, 'timestamp', None)
-        if isinstance(timestamp, datetime):
-            return timestamp
-    return None
-
-
 def index_entry(entry: ConversationEntry) -> IndexedEntryRow:
     """Build the search-index row (and any `StatePart` statement rows) for one `ConversationEntry`.
 
@@ -76,7 +65,7 @@ def index_entry(entry: ConversationEntry) -> IndexedEntryRow:
     if not cleaned:
         return IndexedEntryRow(
             entry_id=entry.id,
-            created_at=_message_timestamp(entry.message),
+            created_at=entry.message.timestamp,
             run_id=entry.message.run_id,
             doc_len=0,
             tokens='',
@@ -113,7 +102,7 @@ def index_entry(entry: ConversationEntry) -> IndexedEntryRow:
         base_tokens = rendered_index_tokens(format_message(message))
     return IndexedEntryRow(
         entry_id=entry.id,
-        created_at=_message_timestamp(entry.message),
+        created_at=entry.message.timestamp,
         run_id=entry.message.run_id,
         doc_len=len(base_tokens),
         tokens=' '.join(base_tokens),

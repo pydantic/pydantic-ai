@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
+from weakref import WeakKeyDictionary
 
 from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
@@ -102,10 +103,17 @@ class IndexedSearchBackend(Protocol):
         ...  # pragma: no cover
 
 
+_SEARCH_BACKENDS: WeakKeyDictionary[object, IndexedSearchBackend] = WeakKeyDictionary()
+
+
+def register_search_backend(store: object, backend: IndexedSearchBackend) -> None:
+    """Register `backend` as the internal search-index backend for `store`."""
+    _SEARCH_BACKENDS[store] = backend
+
+
 def search_backend(store: object) -> IndexedSearchBackend | None:
-    """Return `store`'s active `IndexedSearchBackend`, if it has an enabled search index."""
-    backend: IndexedSearchBackend | None = getattr(store, '_search_backend', None)
-    return backend
+    """Return `store`'s registered `IndexedSearchBackend`, if it has an enabled search index."""
+    return _SEARCH_BACKENDS.get(store)
 
 
 def filter_index_tokens(tokens: Sequence[str]) -> list[str]:

@@ -260,7 +260,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             total_desc = 'all' if result.total_live is None else str(result.total_live)
             warning_msg = (
                 f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
-                'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries.'
+                'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries '
+                '(ensure every writer to this database sets `search_index=True`).'
             )
             _logger.warning('%s', warning_msg)
             warnings.warn(warning_msg, UserWarning, stacklevel=2)

@@ -24,13 +24,13 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._conversation_search_index import (
     MAX_INDEX_CANDIDATES,
     IndexedEntryCandidate,
-    IndexedSearchBackend,
     IndexedSearchResult,
     MatchingStateRow,
     StateMetadataRow,
     fts5_or_query,
     idf_weights,
     merge_state_into_search_result,
+    register_search_backend,
     resolve_matching_state_rows,
 )
 from pydantic_ai_harness.conversation_search._fts import fts5_available
@@ -247,11 +247,10 @@ class SqliteConversationStore(ConversationStore):
         self._search_index = search_index
         self._schema_ready = False
         self._lock = threading.Lock()
-        self._search_backend: IndexedSearchBackend | None = (
-            _SqliteSearchBackend(connected=self._connected, store_owned=self._connection is None)
-            if search_index
-            else None
-        )
+        if search_index:
+            register_search_backend(
+                self, _SqliteSearchBackend(connected=self._connected, store_owned=self._connection is None)
+            )
         if media_store == 'auto':
             media_store = (
                 SqliteMediaStore(database=self._database)

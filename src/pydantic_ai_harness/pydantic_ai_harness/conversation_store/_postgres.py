@@ -20,13 +20,13 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._conversation_search_index import (
     MAX_INDEX_CANDIDATES,
     IndexedEntryCandidate,
-    IndexedSearchBackend,
     IndexedSearchResult,
     MatchingStateRow,
     StateMetadataRow,
     idf_weights,
     merge_state_into_search_result,
     postgres_or_tsquery,
+    register_search_backend,
     resolve_matching_state_rows,
 )
 from pydantic_ai_harness.conversation_store._codec import (
@@ -139,19 +139,19 @@ class PostgresConversationStore(ConversationStore):
         self._media_threshold_bytes = media_threshold_bytes
         self._schema_ready = False
         self._schema_lock = anyio.Lock()
-        self._search_backend: IndexedSearchBackend | None = (
-            _PostgresSearchBackend(
-                ensure_schema=self._ensure_schema,
-                read_snapshot=self._read_snapshot,
-                pool=self._pool,
-                records=self._records,
-                entries=self._entries,
-                search_entries=self._search_entries,
-                search_state=self._search_state,
+        if search_index:
+            register_search_backend(
+                self,
+                _PostgresSearchBackend(
+                    ensure_schema=self._ensure_schema,
+                    read_snapshot=self._read_snapshot,
+                    pool=self._pool,
+                    records=self._records,
+                    entries=self._entries,
+                    search_entries=self._search_entries,
+                    search_state=self._search_state,
+                ),
             )
-            if search_index
-            else None
-        )
 
     async def _ensure_schema(self) -> None:
         """Create the tables once, unless they all exist, so a role without `CREATE` on the schema can use them."""
