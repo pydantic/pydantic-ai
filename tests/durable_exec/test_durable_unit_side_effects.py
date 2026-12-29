@@ -1437,6 +1437,19 @@ async def test_applying_a_compaction_request_from_outside_the_response_tool_call
     assert requests.requested == RequestedCompaction(reason='manual', focus='keep')
 
 
+def test_requests_merge_in_call_order_after_the_pending_request_was_read() -> None:
+    """An earlier call that finishes after the pending request was read still merges ahead of the later ones.
+
+    Not a VCR test: the requests are made directly, with no model exchange.
+    """
+    requests = CompactionRequests()
+    for focus, position in (('c', 2), ('b', 1)):
+        requests.request_in_call_order(RequestedCompaction(reason='manual', focus=focus), (1, position))
+    assert requests.requested == RequestedCompaction(reason='manual', focus='b\n\nc')
+    requests.request_in_call_order(RequestedCompaction(reason='manual', focus='a'), (1, 0))
+    assert requests.requested == RequestedCompaction(reason='manual', focus='a\n\nb\n\nc')
+
+
 def test_a_unit_that_raises_carries_its_compaction_requests_on_the_error() -> None:
     """The error of a failed unit holds the requests the unit made.
 
