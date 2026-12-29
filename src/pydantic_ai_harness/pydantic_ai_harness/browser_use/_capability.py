@@ -567,10 +567,11 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         Call it when the capability is no longer needed, or use the capability
         as an async context manager. In `'agent'` scope it closes for good: a
         later `browse_web` raises rather than starting a browser that nothing
-        would close. A no-op in `'call'` scope, where no session is retained
-        between calls, and before the first `browse_web` call. It waits for an
-        in-flight `browse_web` call to finish rather than closing the browser
-        under it, so cancel the run first if you need to close sooner.
+        would close. In `'call'` scope it waits for in-flight calls and retries
+        any session whose earlier cleanup failed; later calls can still open
+        new sessions. It waits for an in-flight `browse_web` call to finish
+        rather than closing the browser under it, so cancel the run first if
+        you need to close sooner.
         """
         if self._toolset is not None:
             await self._toolset.aclose()

@@ -692,7 +692,6 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         self._cdp_url = cdp_url
         self._shared_session: BrowserSession | None = None
         self._call_cleanup = _call_cleanup if _call_cleanup is not None else CallCleanupState()
-        self._pending_cleanup = self._call_cleanup.pending_cleanup
         self._session_closed = False
         self._session_lock = anyio.Lock(fast_acquire=True)
         # Shared `'agent'`-scoped sessions serialize on `_session_lock`; marking the

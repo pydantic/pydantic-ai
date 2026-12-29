@@ -358,15 +358,18 @@ agent = Agent(
 resolve per run (or when the capability is loaded with `defer_loading=True`),
 building an isolated per-run toolset and secret redactor. Under durable
 execution they may run more than once (for example on replay or per Temporal
-activity), so keep them deterministic given `ctx.deps` with no I/O (load
-secrets into `deps` before starting the run). `cdp_url` resolves lazily on each
-`browse_web` call so non-browsing runs never provision a remote browser. Calling
-a provisioning function per call creates one browser per `browse_web` call;
-returning a fixed tenant endpoint disconnects rather than kills that browser
-between calls, keeping cookies, tabs, and logins on that remote browser across
-calls. Tenant separation depends on what your callables return (distinct
-endpoints, profiles, and credentials); a shared static `browser_profile`,
-`user_data_dir`, or `cdp_url` is still shared across calls.
+activity), so keep them deterministic given `ctx.deps` with no I/O. Engines
+such as Temporal serialize `ctx.deps` into workflow history, so put only a
+tenant identifier in `deps` and look up secrets from a worker-side store loaded
+at startup (or configure payload encryption if secrets must travel in `deps`).
+`cdp_url` resolves lazily on each `browse_web` call so non-browsing runs never
+provision a remote browser. Calling a provisioning function per call creates
+one browser per `browse_web` call; returning a fixed tenant endpoint
+disconnects rather than kills that browser between calls, keeping cookies,
+tabs, and logins on that remote browser across calls. Tenant separation depends
+on what your callables return (distinct endpoints, profiles, and credentials);
+a shared static `browser_profile`, `user_data_dir`, or `cdp_url` is still
+shared across calls.
 
 - Requires `session_scope='call'` (combining per-run callables with
   `session_scope='agent'` raises `UserError`).
@@ -436,11 +439,13 @@ engine in that scope with a `UserError` when the agent is built. If composing
 this capability with durable execution, use the default `'call'` scope so each
 tool invocation owns its browser. Under an engine that runs tools in another process, such as
 Temporal or Hatchet, also set `llm`: the tool's unit has no run's model for the
-browser agent, so the capability refuses it otherwise. Under DBOS with static
-configuration, `browse_web` runs outside a recorded step, so recovering a
-workflow runs the browser agent again
-([#14885](https://github.com/pydantic/pydantic-ai/issues/14885)): keep its
-tasks read-only or idempotent.
+browser agent, so the capability refuses it otherwise. Under DBOS,
+`browse_web` runs outside a recorded step unless `browser_profile`,
+`allowed_domains`, or `sensitive_data` is a callable, so recovering a workflow
+runs the browser agent again
+([#14885](https://github.com/pydantic/pydantic-ai/issues/14885)). Even as a
+step, a call interrupted before it is recorded runs again. Keep its tasks
+read-only or idempotent in either case.
 
 The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
 engine such as Temporal names the toolset's activities after it.
