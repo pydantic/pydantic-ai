@@ -1321,6 +1321,45 @@ async def test_dbos_compact_context_beside_another_tool_compacts(dbos: DBOS) -> 
     assert compact_returns == [{'first': SCHEDULED}] * 2
 
 
+@dataclass
+class _AnsweredAfterAnother(AbstractCapability[None]):
+    """Holds the call `first` in its unit until the run has another call's answer, so that one is decided before it."""
+
+    other_answered: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        result = await handler(args)
+        if call.tool_call_id != 'first':
+            self.other_answered.set()
+        return result
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if call.tool_call_id == 'first':
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await self.other_answered.wait()
+        return result
+
+
+def _compact_call(call_id: str, focus: object = None) -> ToolCallPart:
+    return ToolCallPart('compact_context', {'focus': focus or call_id}, tool_call_id=call_id)
+
+
 def _pair_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returns = _returns(messages)
     if 'third' in returns:
@@ -1329,13 +1368,11 @@ def _pair_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     # After the compaction the history holds only the response the calls came from and their returns.
     if returns:
         compact_returns.append(returns)
-        return ModelResponse(parts=[ToolCallPart('compact_context', {}, tool_call_id='third')])
-    return ModelResponse(
-        parts=[ToolCallPart('compact_context', {}, tool_call_id=call_id) for call_id in ('first', 'second')]
-    )
+        return ModelResponse(parts=[_compact_call('third')])
+    return ModelResponse(parts=[_compact_call('first'), _compact_call('second')])
 
 
-second_held_back = _HeldBack('second')
+pair_hold = _AnsweredAfterAnother()
 
 pair_agent = Agent(
     FunctionModel(_pair_model),
@@ -1344,8 +1381,8 @@ pair_agent = Agent(
     capabilities=[
         provider.capability(),
         _Compactor(),
+        pair_hold,
         CompactOnRequest[None](max_per_run=1),
-        second_held_back,
         DBOSDurability[None](),
     ],
 )
@@ -1356,7 +1393,6 @@ async def pair_workflow() -> str:
     return (await pair_agent.run('go')).output
 
 
-@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize(
     'function_name,occurrence',
     [
@@ -1364,11 +1400,15 @@ async def pair_workflow() -> str:
         pytest.param('dbos_compaction_pair__model.request', 1, id='both units recorded'),
     ],
 )
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_dbos_parallel_compact_context_calls_are_decided_once_each(
     dbos: DBOS, function_name: str, occurrence: int
 ) -> None:
-    """One of two parallel calls is accepted and the next call is refused, live and on a fork."""
-    second_held_back.other_done.clear()
+    """The first of two parallel calls is accepted and the others are refused, in the order the model made them.
+
+    The second call finishes first here. Checked live and on a fork.
+    """
+    pair_hold.other_answered.clear()
     compactions.clear()
     compact_returns.clear()
     provider.reset()
@@ -1379,10 +1419,100 @@ async def test_dbos_parallel_compact_context_calls_are_decided_once_each(
     fork_from = [step for step in steps if step['function_name'] == function_name][occurrence]
     handle = await DBOS.fork_workflow_async(workflow_id, fork_from['function_id'])
     assert await handle.get_result() == 'done'
-    assert len(compactions) == 2
+    assert compactions == [('model_requested', 'first')] * 2
     pairs = [returns for returns in compact_returns if 'third' not in returns]
-    assert [sorted(returns.values()) for returns in pairs] == [sorted([SCHEDULED, LIMIT_REACHED])] * 2
+    assert pairs == [{'first': SCHEDULED, 'second': LIMIT_REACHED}] * 2
     assert [returns['third'] for returns in compact_returns if 'third' in returns] == [LIMIT_REACHED] * 2
+
+
+def _three_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if returns := _returns(messages):
+        compact_returns.append(returns)
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[_compact_call(call_id) for call_id in ('first', 'second', 'third')])
+
+
+three_hold = _AnsweredAfterAnother()
+
+three_agent = Agent(
+    FunctionModel(_three_model),
+    name='dbos_compaction_three',
+    deps_type=type(None),
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        three_hold,
+        CompactOnRequest[None](max_per_run=2),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def three_workflow() -> str:
+    return (await three_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_parallel_compact_context_calls_of_one_response_count_once(dbos: DBOS) -> None:
+    """Calls that share a compaction are all accepted while one is left to share, and merge in the model's order."""
+    three_hold.other_answered.clear()
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await three_workflow() == 'done'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_compaction_three__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    assert compactions == [('model_requested', 'first\n\nsecond\n\nthird')] * 2
+    assert compact_returns == [dict.fromkeys(('first', 'second', 'third'), SCHEDULED)] * 2
+
+
+def _invalid_first_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _returns(messages)
+    if 'retried' in returns:
+        compact_returns.append(returns)
+        return ModelResponse(parts=[TextPart('done')])
+    if returns:
+        compact_returns.append(returns)
+        return ModelResponse(parts=[_compact_call('retried')])
+    return ModelResponse(
+        parts=[
+            _compact_call('first', focus=123),
+            _compact_call('second'),
+            ToolCallPart('echo', {'label': 'x'}, tool_call_id='x'),
+        ]
+    )
+
+
+invalid_first_agent = Agent(
+    FunctionModel(_invalid_first_model),
+    name='dbos_compaction_invalid_first',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[provider.capability(), _Compactor(), CompactOnRequest[None](max_per_run=1), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def invalid_first_workflow() -> str:
+    return (await invalid_first_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_compact_context_retried_after_invalid_arguments_gets_its_turn(dbos: DBOS) -> None:
+    """A first call with invalid arguments keeps its place, and its retry is accepted."""
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await invalid_first_workflow() == 'done'
+    assert compact_returns[0]['second'] == LIMIT_REACHED
+    assert compact_returns[-1]['retried'] == SCHEDULED
+    assert compactions == [('model_requested', 'retried')]
 
 
 refused_agent = Agent(

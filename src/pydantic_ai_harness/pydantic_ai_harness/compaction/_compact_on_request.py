@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from pydantic_ai import ToolKind
+from pydantic_ai._compaction_requests import RequestedCompaction
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelResponse, ToolCallPart
@@ -210,7 +211,7 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             or key in self._requests(ctx).decided
         ):
             return result
-        return self._decide(ctx, args, result)
+        return self._decide(ctx, args, result, order=ctx._tool_call_order())  # pyright: ignore[reportPrivateUsage]
 
     async def after_tool_execute(
         self,
@@ -235,11 +236,29 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         self._requests(ctx).decided.add((ctx.run_step, call.tool_call_id))
         return self._decide(ctx, args, result)
 
-    def _decide(self, ctx: RunContext[AgentDepsT], args: ValidatedToolArgs, result: Any) -> Any:
-        """Request compaction and return `result`, or return why not. Run code only."""
+    def _decide(
+        self,
+        ctx: RunContext[AgentDepsT],
+        args: ValidatedToolArgs,
+        result: Any,
+        *,
+        order: tuple[int, int] | None = None,
+    ) -> Any:
+        """Request compaction and return `result`, or return why not. Run code only.
+
+        `order` is given for calls run in units of their own, which are decided and merged by the order the model made
+        them. The calls of one response share a compaction, so they count once: when only one request is left, the
+        first of them gets it, and otherwise all are accepted. The first keeps that place even if it never completes,
+        such as with invalid arguments, so the model's retry of it gets its turn.
+        """
         requests = self._requests(ctx)
         _settle(ctx, requests)
-        if self.max_per_run is not None and requests.accepted + (requests.pending is not None) >= self.max_per_run:
+        if order is None:
+            used = requests.accepted + (requests.pending is not None)
+        else:
+            # The calls of one response share a compaction, so the last one left goes to the first of them.
+            used = requests.accepted + (not _is_first_of_its_tool(ctx, order[1]))
+        if self.max_per_run is not None and used >= self.max_per_run:
             return f'Not compacted: the limit of {self.max_per_run} compaction requests for this run has been reached.'
         if self.min_tokens is not None:
             tokens = estimate_context_tokens(ctx.messages, self.tokenizer)
@@ -249,7 +268,13 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
                     f'{self.min_tokens}, so compacting would save little.'
                 )
         focus = args.get('focus')
-        ctx.request_compaction(reason='model_requested', focus=focus if isinstance(focus, str) and focus else None)
+        focus = focus if isinstance(focus, str) and focus else None
+        if order is None:
+            ctx.request_compaction(reason='model_requested', focus=focus)
+        else:
+            compaction_requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
+            assert compaction_requests is not None
+            compaction_requests.request_in_call_order(RequestedCompaction(reason='model_requested', focus=focus), order)
         if requests.pending is None:
             requests.pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
         return result
@@ -277,6 +302,12 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if pending is not None and pending.requests_before is not None and pending.billed is None:
             requests.pending = replace(pending, billed=ctx.usage.requests > pending.requests_before)
         return response
+
+
+def _is_first_of_its_tool(ctx: RunContext[Any], position: int) -> bool:
+    """Whether the call at `position` in the latest response is the first it makes to that tool."""
+    response = next(message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
+    return all(call.tool_name != response.tool_calls[position].tool_name for call in response.tool_calls[:position])
 
 
 def _settle(ctx: RunContext[Any], requests: _Requests) -> None:
