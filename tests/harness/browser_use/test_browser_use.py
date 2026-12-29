@@ -2404,15 +2404,11 @@ class TestPerRunCallables:
         assert len(seen_threads) == 1 and seen_threads[0].startswith('browser-use-resolver')
 
     async def test_idle_runs_skip_lazy_cdp_url_and_deferred_fields(self, kill_calls: list[BrowserSession]) -> None:
-        called: list[str] = []
+        def never_cdp(ctx: RunContext[None]) -> str:  # pragma: no cover
+            raise AssertionError('cdp_url must not run on an idle turn')
 
-        def never_cdp(ctx: RunContext[None]) -> str:
-            called.append('cdp')
-            return 'ws://unused:9222'  # pragma: no cover
-
-        def never_domains(ctx: RunContext[None]) -> list[str]:
-            called.append('domains')
-            return ['example.com']  # pragma: no cover
+        def never_domains(ctx: RunContext[None]) -> list[str]:  # pragma: no cover
+            raise AssertionError('allowed_domains must not run when deferred capability is not loaded')
 
         # Plain non-deferred idle run never invokes lazy `cdp_url`.
         await Agent(
@@ -2426,7 +2422,6 @@ class TestPerRunCallables:
             deps_type=type(None),
             capabilities=[BrowserUse[None](cdp_url=never_cdp, allowed_domains=never_domains, defer_loading=True)],
         ).run('idle')
-        assert called == []
 
     async def test_aclose_waits_for_inflight_call_and_retries_failed_kill(
         self, monkeypatch: pytest.MonkeyPatch
