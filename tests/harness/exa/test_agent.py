@@ -412,6 +412,9 @@ class TestExaAgent:
         ('poll_interval', 'timeout', 'message'),
         [
             (0, 1, 'poll_interval must be positive, got 0'),
+            (float('nan'), 1, 'poll_interval must be positive, got nan'),
+            (float('inf'), 1, 'poll_interval must be positive, got inf'),
+            (float('-inf'), 1, 'poll_interval must be positive, got -inf'),
             (1000, -1, 'timeout must be positive, got -1'),
             (1000, float('inf'), 'timeout must be positive, got inf'),
             (1000, float('nan'), 'timeout must be positive, got nan'),
@@ -799,3 +802,14 @@ class TestAgentSpec:
         spec.write_text('model: test\ncapabilities:\n  - ExaAgent:\n      effort: low\n')
         agent = Agent.from_file(spec, custom_capability_types=[ExaAgent])
         assert isinstance(agent, Agent)
+
+
+def test_poll_interval_non_finite_rejected() -> None:
+    """Non-finite intervals are rejected through the public import, and the default and a finite one are kept."""
+    from pydantic_ai_harness import ExaAgent as PublicExaAgent
+
+    assert PublicExaAgent[None]().poll_interval == 1000
+    assert PublicExaAgent[None](poll_interval=250).poll_interval == 250
+    for value in (float('nan'), float('inf'), float('-inf')):
+        with pytest.raises(ValueError, match='poll_interval must be positive, got'):
+            PublicExaAgent[None](poll_interval=value)  # pyright: ignore[reportArgumentType]
