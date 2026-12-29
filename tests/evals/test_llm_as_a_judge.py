@@ -3,7 +3,7 @@ from __future__ import annotations as _annotations
 import re
 from array import array
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 from pytest_mock import MockerFixture
@@ -1414,3 +1414,16 @@ async def test_judge_g_eval_rejects_out_of_range_score(mocker: MockerFixture):
 
     with pytest.raises(ValueError, match='outside the requested `score_range`'):
         await judge_g_eval('out', 'coherence', ['Check.'], score_range=(1, 5))
+
+
+async def test_capitalized_json_file_numbers_section_tags_like_lowercase():
+    """Not a VCR test: it checks the outgoing request."""
+
+    async def prompt_text(media_type: str) -> list[str]:
+        model, prompts = _prompt_capture()
+        await judge_output(BinaryContent(b'<Output>', media_type=media_type), 'R', model)
+        [prompt] = prompts
+        assert isinstance(prompt, list)
+        return [item for item in cast('list[object]', prompt) if isinstance(item, str)]
+
+    assert await prompt_text('application/JSON') == await prompt_text('application/json')

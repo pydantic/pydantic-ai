@@ -3,8 +3,9 @@
 The request tests are recorded, and assert the request the SDK sent through `request_capture`. The refusal tests
 use a mocked client: they assert a `UserError` raised before any request, so a recording would add nothing. The
 tool-return note test does too, as it needs the model to call a tool on cue, and so does the `+yaml` document test,
-which adds the type to Pydantic AI's media type table so the type is a document on every platform. The tests for
-media types with capital letters are unit tests: no recording exists for these inputs.
+which adds the type to Pydantic AI's media type table so the type is a document on every platform. The tests of
+what adapters send for media types with capital letters are unit tests: they check only the outgoing request, so a
+recorded response would add nothing.
 """
 
 from __future__ import annotations as _annotations

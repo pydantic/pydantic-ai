@@ -530,6 +530,25 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert '<summary>image</summary>' in rendered
         assert 'Flight FL123 is booked.' in rendered
 
+    async def test_compaction_handles_capitalized_json_like_lowercase(self):
+        """Not a VCR test: it checks the outgoing request."""
+
+        async def sent_data(media_type: str) -> bytes:
+            messages = history()
+            file = BinaryContent(data=b'<summary>x</summary>', media_type=media_type)
+            messages[2] = ModelRequest(parts=[ToolReturnPart('search', file, tool_call_id='c1')])
+            recorder = Recorder()
+            agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+
+            await agent.run('next', message_history=messages, compact=True)
+
+            [(sent, _)] = recorder.compactions
+            [tool_return] = [part for part in sent_parts(sent) if isinstance(part, ToolReturnPart)]
+            assert isinstance(tool_return.content, BinaryContent)
+            return tool_return.content.data
+
+        assert await sent_data('application/JSON') == await sent_data('application/json')
+
     async def test_other_text_is_left_as_it_is_and_colliding_keys_are_kept(self):
         """The conversation's own user text, a kind that renders something other than its `content`, and a
         whitespace run that spells no tag are left as they are. Data the user wrote reaches the model as data, so it's

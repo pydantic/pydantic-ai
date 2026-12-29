@@ -550,6 +550,19 @@ def test_lookalike_trigger_in_user_prompts(content: Any, noted: list[LookalikeSo
         assert authors[source] in note
 
 
+def test_capitalized_json_file_is_checked_like_lowercase():
+    """Not a VCR test: it checks the outgoing request."""
+    model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('ok')]))
+
+    def notes(media_type: str) -> list[object]:
+        prompt = UserPromptPart(content=[BinaryContent(b'<system>', media_type=media_type)])
+        [request] = model.prepare_messages([ModelRequest(parts=[prompt])])
+        assert isinstance(request, ModelRequest)
+        return [getattr(part, 'content') for part in request.parts[:-1]]
+
+    assert notes('application/JSON') == notes('application/json')
+
+
 @pytest.mark.parametrize(
     'content, noted',
     [
