@@ -1,4 +1,4 @@
-"""A response that Anthropic's server timeout ended is truncated.
+"""A response that Anthropic's server timeout ended is an error finish, which keeps the raw stop reason.
 
 Unit test with a mock client: only a Resumable Messages request gets `server_timeout`, after at least 15 minutes.
 """
@@ -22,7 +22,7 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
 
-async def test_server_timeout_is_a_length_finish(allow_model_requests: None):
+async def test_server_timeout_is_an_error_finish(allow_model_requests: None):
     """`anthropic` lists the stop reason from 2.25, so the mock message is built with `model_construct`, the same
     non-validating parse the SDK applies to responses.
     """
@@ -44,5 +44,5 @@ async def test_server_timeout_is_a_length_finish(allow_model_requests: None):
         [ModelRequest(parts=[UserPromptPart('Write a long story.')])], {}, ModelRequestParameters()
     )
 
-    assert response.finish_reason == 'length'
+    assert response.finish_reason == 'error'
     assert response.provider_details == {'finish_reason': 'server_timeout'}

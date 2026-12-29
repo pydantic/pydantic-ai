@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import base64
+import inspect
 import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -157,7 +158,6 @@ try:
         AsyncAnthropicVertex,  # pyright: ignore[reportPrivateImportUsage]
         AsyncStream,
         Omit,
-        __version__ as _anthropic_version,
         omit as OMIT,
     )
     from anthropic.types.anthropic_beta_param import AnthropicBetaParam
@@ -422,9 +422,12 @@ _BATCH_UNSUPPORTED_CLIENTS = (
 # on Google Cloud (Google managed, Vertex AI's `AsyncAnthropicVertex`) set their own:
 # https://platform.claude.com/docs/en/about-claude/model-deprecations#overview
 _OWN_DEPRECATION_SCHEDULE_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle, AsyncAnthropicVertex)
-_BEDROCK_SENDS_CLIENT_BETAS = tuple(int(part) for part in _anthropic_version.split('.')[:2]) >= (2, 23)
-"""Whether `AsyncAnthropicBedrock` moves the betas in its `default_headers` into the request body, as it does from
-`anthropic` 2.23.0: https://github.com/anthropics/anthropic-sdk-python/blob/main/CHANGELOG.md"""
+_BEDROCK_SENDS_CLIENT_BETAS = hasattr(inspect.getmodule(AsyncAnthropicBedrock), '_prepare_betas')
+"""Whether `AsyncAnthropicBedrock` moves the betas in its `default_headers` into the request body.
+
+`anthropic` 2.23.0 started to, in the `_prepare_betas` function it added beside the client:
+https://github.com/anthropics/anthropic-sdk-python/blob/main/CHANGELOG.md
+"""
 _SAMPLING_REJECTED_API_VERSION = '2026-10-21'
 """The first Messages API version that rejects `temperature`, `top_p` and `top_k` on every model:
 https://platform.claude.com/docs/en/api/migration-2026-10-21"""

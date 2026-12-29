@@ -31,9 +31,10 @@ FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'end_turn': 'stop',
     'max_tokens': 'length',
     'model_context_window_exceeded': 'length',
-    # Sent only with Resumable Messages, when a request reaches the server timeout. Anthropic says to treat the
-    # response as truncated: https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#server-timeout
-    'server_timeout': 'length',
+    # Sent only with Resumable Messages, when a request reaches the server timeout, and the response is truncated:
+    # https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#server-timeout. `'error'`, as for
+    # Cohere's `TIMEOUT`: `'length'` means the token limit, and its errors say to raise `max_tokens`.
+    'server_timeout': 'error',
     'schema_enforcement_failed': 'error',
     'stop_sequence': 'stop',
     'tool_use': 'tool_call',
