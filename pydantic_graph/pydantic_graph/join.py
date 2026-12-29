@@ -171,7 +171,8 @@ class Join(Generic[StateT, DepsT, InputT, OutputT]):
     """Whether the reducer is called with a [`ReducerContext`][pydantic_graph.join.ReducerContext] first.
 
     `None` infers it from the reducer's signature: exactly two parameters is a plain reducer, any other count a
-    context reducer.
+    context reducer. A reducer whose signature can't be read, such as the built-ins `max` and `min`, is called as a
+    plain reducer, so one that wants the context needs `takes_ctx=True`.
     """
 
     def __init__(
@@ -202,7 +203,10 @@ class Join(Generic[StateT, DepsT, InputT, OutputT]):
     def reduce(self, ctx: ReducerContext[StateT, DepsT], current: OutputT, inputs: InputT) -> OutputT:
         takes_ctx = self.takes_ctx
         if takes_ctx is None:
-            takes_ctx = len(inspect.signature(self.reducer).parameters) != 2
+            try:
+                takes_ctx = len(inspect.signature(self.reducer).parameters) != 2
+            except ValueError:
+                takes_ctx = False
         if takes_ctx:
             return cast(ContextReducerFunction[StateT, DepsT, InputT, OutputT], self.reducer)(ctx, current, inputs)
         return cast(PlainReducerFunction[InputT, OutputT], self.reducer)(current, inputs)
