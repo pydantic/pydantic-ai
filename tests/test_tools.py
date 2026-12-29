@@ -8599,9 +8599,7 @@ async def test_retried_call_with_an_empty_tool_call_id_is_answered_under_it(args
 
     @agent.tool_plain
     def add(a: int) -> int:
-        if a == 0:
-            raise ModelRetry('a must not be zero')
-        return a  # pragma: no cover
+        raise ModelRetry('a must not be zero')
 
     result = await agent.run('go')
 
