@@ -887,6 +887,27 @@ SPEC_PROVIDERS: tuple[SpecProvider, ...] = (
         ),
     ),
     SpecProvider(
+        class_key='NanoGPT',
+        names=('nanogpt',),
+        module='pydantic_ai.providers.nanogpt',
+        attribute='NanoGPTProvider',
+        packages=('openai',),
+        arguments=(
+            SpecProviderArgument(
+                name='api_key',
+                json_schema={'anyOf': [{'$ref': '#/$defs/EnvVar'}, {'type': 'null'}]},
+                required=False,
+                secret=True,
+            ),
+            SpecProviderArgument(
+                name='base_url',
+                json_schema={'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Base Url'},
+                required=False,
+                secret=False,
+            ),
+        ),
+    ),
+    SpecProvider(
         class_key='Nebius',
         names=('nebius',),
         module='pydantic_ai.providers.nebius',

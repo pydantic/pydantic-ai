@@ -20,6 +20,7 @@ _SpecialTokenRoute = Literal[
     'groq',
     'heroku',
     'huggingface',
+    'nanogpt',
     'nebius',
     'ollama',
     'openai',

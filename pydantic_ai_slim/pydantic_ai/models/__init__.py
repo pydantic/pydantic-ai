@@ -370,6 +370,7 @@ OpenAIChatCompatibleProvider = TypeAliasType(
         'litellm',
         'meta',
         'moonshotai',
+        'nanogpt',
         'nebius',
         'ollama',
         'openrouter',

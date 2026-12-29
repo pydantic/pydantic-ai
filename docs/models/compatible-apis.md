@@ -168,6 +168,40 @@ print(result.output)
     [Models that accept only one leading system message](#models-that-accept-only-one-leading-system-message)
     for details.
 
+## NanoGPT
+
+[NanoGPT](https://nano-gpt.com) is an OpenAI-compatible gateway providing pay-per-prompt and subscription access to models from many labs with a single API key. Create an API key on the [NanoGPT API page](https://nano-gpt.com/api).
+
+You can set the `NANOGPT_API_KEY` environment variable and use [`NanoGPTProvider`][pydantic_ai.providers.nanogpt.NanoGPTProvider] by name:
+
+```python
+from pydantic_ai import Agent
+
+agent = Agent('nanogpt:openai/gpt-6.1-sol')
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+#> The capital of France is Paris.
+```
+
+Or initialise the model and provider directly:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.nanogpt import NanoGPTProvider
+
+model = OpenAIChatModel(
+    'openai/gpt-6.1-sol',
+    provider=NanoGPTProvider(api_key='your-nanogpt-api-key'),
+)
+agent = Agent(model)
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+#> The capital of France is Paris.
+```
+
+`NanoGPTProvider` uses `https://api.nano-gpt.com/api/v1` by default. Pass `base_url` to override the endpoint, for example `https://nano-gpt.com/api/v1` or `https://api.nano-gpt.com/api/v1legacy`.
+
 ## Nebius AI Studio
 
 Go to [Nebius AI Studio](https://studio.nebius.com/) and create an API key.

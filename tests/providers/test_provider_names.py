@@ -39,6 +39,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.meta import MetaProvider
     from pydantic_ai.providers.mistral import MistralProvider
     from pydantic_ai.providers.moonshotai import MoonshotAIProvider
+    from pydantic_ai.providers.nanogpt import NanoGPTProvider
     from pydantic_ai.providers.nebius import NebiusProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -83,6 +84,7 @@ with try_import() as imports_successful:
         ('litellm', LiteLLMProvider, None),
         ('vllm', VLLMProvider, 'VLLM_BASE_URL'),
         ('crusoe', CrusoeProvider, 'CRUSOE_API_KEY'),
+        ('nanogpt', NanoGPTProvider, 'NANOGPT_API_KEY'),
         ('nebius', NebiusProvider, 'NEBIUS_API_KEY'),
         ('otari', OtariProvider, 'OTARI_API_KEY'),
         ('ovhcloud', OVHcloudProvider, 'OVHCLOUD_API_KEY'),
@@ -102,6 +104,7 @@ with try_import() as imports_successful:
         FireworksProvider,
         GitHubProvider,  # pyright: ignore[reportDeprecated]
         MetaProvider,
+        NanoGPTProvider,
         NebiusProvider,
         OpenRouterProvider,
         OtariProvider,
@@ -170,6 +173,7 @@ def test_provider_base_url_replaces_the_default(
         | FireworksProvider
         | GitHubProvider  # pyright: ignore[reportDeprecated]
         | MetaProvider
+        | NanoGPTProvider
         | NebiusProvider
         | OpenRouterProvider
         | OtariProvider

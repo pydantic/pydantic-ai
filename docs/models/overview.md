@@ -55,6 +55,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Meta](meta.md) | Model developer | `meta:` |
 | [Mistral](mistral.md) | Model developer | `mistral:` |
 | [Moonshot AI / Kimi](moonshotai.md) | Model developer | `moonshotai:` |
+| [NanoGPT](compatible-apis.md#nanogpt) | Gateway | `nanogpt:` |
 | [Nebius AI Studio](compatible-apis.md#nebius-ai-studio) | Inference platform | `nebius:` |
 | [Nebius Serverless AI](compatible-apis.md#nebius-serverless-ai) | Cloud platform running your own vLLM server | `vllm:` |
 | [Ollama](ollama.md) | Local inference; cloud inference | `ollama:` |

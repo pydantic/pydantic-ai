@@ -94,6 +94,8 @@
 
 ::: pydantic_ai.providers.vllm.VLLMProvider
 
+::: pydantic_ai.providers.nanogpt.NanoGPTProvider
+
 ::: pydantic_ai.providers.nebius.NebiusProvider
 
 ::: pydantic_ai.providers.otari.OtariProvider

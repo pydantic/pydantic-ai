@@ -32,6 +32,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.litellm import LiteLLMProvider
     from pydantic_ai.providers.meta import MetaProvider
     from pydantic_ai.providers.moonshotai import MoonshotAIProvider
+    from pydantic_ai.providers.nanogpt import NanoGPTProvider
     from pydantic_ai.providers.nebius import NebiusProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -131,6 +132,11 @@ CASES = [
         lambda http_client: MoonshotAIProvider(api_key='test', http_client=http_client),
     ),
     Case(
+        'nanogpt',
+        lambda: NanoGPTProvider(api_key='test'),
+        lambda http_client: NanoGPTProvider(api_key='test', http_client=http_client),
+    ),
+    Case(
         'nebius',
         lambda: NebiusProvider(api_key='test'),
         lambda http_client: NebiusProvider(api_key='test', http_client=http_client),
@@ -212,6 +218,7 @@ IMPORT_GUARD_CASES = [
     ('litellm', 'use the LiteLLM provider'),
     ('meta', 'use the Meta provider'),
     ('moonshotai', 'use the MoonshotAI provider'),
+    ('nanogpt', 'use the NanoGPT provider'),
     ('nebius', 'use the Nebius provider'),
     ('ollama', 'use the Ollama provider'),
     ('openai', 'use the OpenAI provider'),

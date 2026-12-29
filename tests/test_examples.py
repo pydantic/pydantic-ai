@@ -966,6 +966,7 @@ def test_docs_examples(
     env.set('AWS_DEFAULT_REGION', 'us-east-1')
     env.set('VERCEL_AI_GATEWAY_API_KEY', 'testing')
     env.set('CEREBRAS_API_KEY', 'testing')
+    env.set('NANOGPT_API_KEY', 'testing')
     env.set('NEBIUS_API_KEY', 'testing')
     env.set('STAV_API_KEY', 'testing')
     env.set('CRUSOE_API_KEY', 'testing')

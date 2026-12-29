@@ -71,6 +71,7 @@ PROVIDER_NAMES = (
     'github-copilot',
     'litellm',
     'vllm',
+    'nanogpt',
     'nebius',
     'ovhcloud',
     'alibaba',
