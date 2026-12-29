@@ -80,7 +80,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 ### Deferred tools and approvals
 
-- With a `conversation_store`, refuse a new turn while an approval waits, so the run can't close the call (#20794; #13439 tracks holding the message instead). Don't refuse a client that can't answer the approval (`sdk_version=5`, AG-UI without interrupts), since its chat could never go on, nor server-held `message_history`, which doesn't say what a call waits for. An edit or regenerate that cuts the call off doesn't add to the conversation.
+- With a `conversation_store`, refuse a new turn while an approval waits, so the run can't close the call (#20794; #13439 tracks holding the message instead). Don't refuse a client that can't answer the approval (`sdk_version=5`, AG-UI without interrupts), since its chat could never go on, nor `manage_message_history='server'` without a `conversation_store`, where the messages don't say what a call waits for. An edit or regenerate that cuts the call off doesn't add to the conversation.
 - An answer is either clearly yes or it is not an approval. `approved` is a strict boolean in both protocols, and an AG-UI payload that fails its advertised schema fails the whole run (#7038).
 - Two different answers for one call reject the request, and no tool runs. Repeating the same answer is accepted (#15820, #15861).
 - With server-held history, an approval or denial for a call that isn't pending rejects the request (#12313). With client-held history the adapter can't check that the server issued the call. Approval guards against the model acting alone. It does not authorize the client, and the docs say so.
