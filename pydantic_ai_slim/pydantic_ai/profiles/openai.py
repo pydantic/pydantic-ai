@@ -1127,13 +1127,27 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         # An inlining transformer has already written the root definition out when no `$ref` is left at the root,
         # and the raw definition would bring back `$ref`s to the `$defs` that inlining dropped.
         if self.root_ref is not None and (not self.prefer_inlined_defs or '$ref' in result):
-            result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
-            root_key = _definition_key(self.root_ref, self.defs)
-            root_schema = self.defs.get(root_key)
-            assert not isinstance(root_schema, bool)
-            result.update(root_schema or {})
+            self._merge_root_definition(result, self.root_ref)
 
         return result
+
+    def _merge_root_definition(self, result: JsonSchema, root_ref: str) -> None:
+        """Replace the root `$ref` of the walked schema `result` with the content of the definition it names."""
+        result.pop('$ref', None)  # We replace references to the root_ref with just '#' in the transform method
+        if root_ref.startswith('#/definitions/'):
+            # `_definition_key()` only strips the `$defs` prefix, so the name is looked up as if it were there.
+            entries: dict[str, JsonSchema | bool] = result.get('definitions') or {}
+            token = root_ref.removeprefix('#/definitions/')
+            root_schema = entries.get(_definition_key(f'#/$defs/{token}', entries))
+        else:
+            root_schema = self.defs.get(_definition_key(root_ref, self.defs))
+            assert not isinstance(root_schema, bool)
+        if isinstance(root_schema, dict) and root_schema:
+            # `transform()` moves a `$ref` that has keys next to it, `definitions` included, into `anyOf`. Beside
+            # the root's own content, that `anyOf` would only require the root to match itself.
+            if result.get('anyOf') == [{'$ref': '#'}]:
+                del result['anyOf']
+            result.update(root_schema)
 
     def transform(self, schema: JsonSchema) -> JsonSchema:
         # Remove unnecessary keys
