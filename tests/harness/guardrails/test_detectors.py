@@ -257,7 +257,13 @@ class TestSecretRedaction:
         assert redact_secrets(jwt).action == 'allow'
 
     @pytest.mark.parametrize(
-        ('detector', 'text'), [(redact_personal_data, '9' * 100_000), (redact_secrets, 'eyJ-' * 50_000)]
+        ('detector', 'text'),
+        [
+            (redact_personal_data, '9' * 100_000),
+            (redact_personal_data, '4111 ' * 20_000),
+            (redact_personal_data, 'BE68 ' * 20_000),
+            (redact_secrets, 'eyJ-' * 50_000),
+        ],
     )
     def test_scanning_a_large_paste_is_linear(self, detector: Callable[[str], GuardrailResult], text: str):
         """A failed match that restarts at every offset of a long run blocks the event loop."""
