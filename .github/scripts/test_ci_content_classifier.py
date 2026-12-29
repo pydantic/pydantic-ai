@@ -152,6 +152,8 @@ def test_only_the_hourly_run_skips_a_tested_commit():
         pytest.param([(2, 'failure'), (1, 'success')], True, True, id='failed-then-rerun-green'),
         pytest.param([(1, 'cancelled')], False, True, id='cancelled'),
         pytest.param([(2, 'success'), (1, 'cancelled')], True, True, id='cancelled-then-passed'),
+        # The oldest run is on the second page.
+        pytest.param([(3, 'failure'), (2, 'failure'), (1, 'success')], True, True, id='oldest-on-a-later-page'),
         # A re-run of this run must not read its own earlier attempt.
         pytest.param([(99, 'failure')], False, True, id='itself'),
         # A re-run of the oldest run tests again: the newer runs only repeated its result.
@@ -165,9 +167,9 @@ def test_hourly_run_repeats_the_result_of_a_tested_commit(
     gh = tmp_path / 'gh'
     gh.write_text(
         """#!/usr/bin/env bash
-[[ "$2" == *"event=schedule&branch=main&head_sha=head&status=completed"* && "$3" == --jq ]] || exit 2
+[[ "$2" == --paginate && "$3" == *"event=schedule&branch=main&head_sha=head&status=completed"* && "$4" == --jq ]] || exit 2
 [[ -n "$GH_RUNS" ]] || exit 1
-jq -r "$4" <<< "$GH_RUNS"
+jq -r "$5" <<< "$GH_RUNS"
 """,
         encoding='utf-8',
     )
@@ -177,6 +179,8 @@ jq -r "$4" <<< "$GH_RUNS"
     listed = [
         {'id': run_id, 'conclusion': result, 'html_url': f'https://runs/{run_id}'} for run_id, result in runs or []
     ]
+    # Like `gh api --paginate --jq`, the fake applies the filter to each page in turn. A page holds two runs.
+    pages = [json.dumps({'workflow_runs': listed[i : i + 2]}) for i in range(0, max(len(listed), 1), 2)]
     env = {
         **os.environ,
         'PATH': f'{tmp_path}:{os.environ["PATH"]}',
@@ -184,7 +188,7 @@ jq -r "$4" <<< "$GH_RUNS"
         'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
         'GITHUB_SHA': 'head',
         'GITHUB_RUN_ID': '99',
-        'GH_RUNS': '' if runs is None else json.dumps({'workflow_runs': listed}),
+        'GH_RUNS': '' if runs is None else '\n'.join(pages),
     }
     run = STRING_ADAPTER.validate_python(_already_tested_step()['run'])
     process = subprocess.run(['bash', '-e', '-c', run], env=env, text=True, capture_output=True, check=False)
