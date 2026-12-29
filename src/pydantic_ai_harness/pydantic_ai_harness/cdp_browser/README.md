@@ -251,8 +251,7 @@ events can carry cookies, so `wait_for_event` then takes only events of a domain
 
 To serve multiple tenants from one shared `Agent`, pass sync or async callables taking `RunContext[Deps]` to
 `user_data_dir`, `allowed_domains`, or `policy`. Each run resolves its own profile directory and egress policy once
-before Chrome launches (or, with `defer_loading=True`, on the first browser tool call), so concurrent runs stay
-isolated:
+when the run starts (or when the capability is loaded with `defer_loading=True`), so concurrent runs stay isolated:
 
 ```python
 from dataclasses import dataclass
@@ -305,11 +304,6 @@ Callables fail closed with `UserError` without launching Chrome if a lookup retu
 Sync callables run inline on the event loop and should not block; make a callable `async` if it performs I/O. Per-run
 callables cannot be combined with `session_scope='agent'` (which shares one Chrome across runs) and raise `UserError` at
 construction.
-
-With `defer_loading=True` and a callable `allowed_domains` or `policy`, the tool instructions keep a fixed generic
-egress notice for the whole run rather than listing the resolved allowed hosts (so resolving the policy on the first
-tool call does not invalidate the prompt cache). Use the default eager loading (`defer_loading=False`) when you want the
-model to see the allowlist upfront.
 
 ## Two of them
 
