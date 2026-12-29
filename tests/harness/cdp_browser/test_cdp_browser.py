@@ -2614,7 +2614,7 @@ class TestMultiTenantCallables:
         )
         assert res.output == 'done'
         assert (dir_calls, policy_calls, len(chrome.launches)) == (1, 1, 1)
-        assert any('example.com' in t for t in seen_context_parts)
+        assert any('example.com (and their subdomains)' in t for t in seen_context_parts)
 
     @pytest.mark.parametrize(
         ('field_name', 'bad_value', 'match'),
