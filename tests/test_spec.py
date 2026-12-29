@@ -830,7 +830,7 @@ class TestBuildSchemaTypes:
         for capability in ['LazyPriced', {'LazyPriced': {'label': 'x'}}]:
             assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
 
-    # needs jsonschema skipif
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     # needs py3.14 skipif
     @pytest.mark.parametrize(
         ('arguments', 'error'),
@@ -867,7 +867,7 @@ class TestBuildSchemaTypes:
                     custom_capability_types=[capability_type],
                 )
 
-    # needs jsonschema skipif
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     # needs py3.14 skipif
     def test_lazy_type_checking_only_hint_renders_a_template_as_a_quoted_hint_does(self):
         """A valid template is rendered for a capability with a lazily evaluated hint, as for a quoted one.
