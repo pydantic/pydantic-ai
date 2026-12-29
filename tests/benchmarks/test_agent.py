@@ -11,11 +11,13 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponseStreamEvent,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import UsageLimits
 
 pytestmark = [pytest.mark.benchmark]
 
@@ -81,3 +83,30 @@ async def test_replay_text_stream(captured_text_stream: tuple[ModelResponse, lis
     async for _ in stream:
         pass
     assert stream.get() == response
+
+
+@pytest.fixture(
+    params=[pytest.param(50, id='50-steps'), pytest.param(200, id='200-steps', marks=pytest.mark.codspeed_only)]
+)
+async def many_step_agent(request: pytest.FixtureRequest) -> tuple[Agent[None, str], int]:
+    def call_tool_until_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) < 2 * request.param:
+            return ModelResponse(parts=[ToolCallPart('double', {'x': len(messages)})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tool_until_done))
+
+    @agent.tool_plain
+    def double(x: int) -> str:
+        return f'{x} doubled is {2 * x}'
+
+    await agent.run('hello', usage_limits=UsageLimits(request_limit=None))
+    return agent, request.param
+
+
+@pytest.mark.benchmark(max_time=15)
+async def test_agent_run_with_many_steps(many_step_agent: tuple[Agent[None, str], int]) -> None:
+    agent, steps = many_step_agent
+    result = await agent.run('hello', usage_limits=UsageLimits(request_limit=None))
+    assert result.output == 'done'
+    assert result.usage.requests == steps + 1

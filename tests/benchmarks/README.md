@@ -17,6 +17,8 @@ The synthetic-history benchmark supplies 1,000 or 5,000 consecutive assistant-re
 
 The replay benchmark captures a `FunctionModel` stream of 1,000 or 5,000 chunks, each containing 256 characters. Capture happens outside measurement. The test measures `CompletedStreamedResponse` replay through completion and checks its final response, not live generation or network latency.
 
+The many-steps benchmark runs an agent that calls one tool 50 or 200 times in a row, one call per step. Every step sends the whole history so far, so work done per message on every request shows up here as the run grows.
+
 ## Evaluation curves
 
 ```sh
