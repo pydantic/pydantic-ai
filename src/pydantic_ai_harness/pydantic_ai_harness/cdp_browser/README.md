@@ -297,12 +297,13 @@ Callables fail closed with `UserError` without launching Chrome if a lookup retu
   `Path('.')` raise `UserError`). Ensure any tenant identifier interpolated into a profile path comes from authenticated
   application state and is validated as a single path component (never from model or unvalidated request input) so a
   value such as `../other` cannot select another tenant's profile.
-- `allowed_domains` must return a sequence of `str` (`[]` denies all hosts; `None` and bare `str`/`bytes` raise
-  `UserError`).
+- `allowed_domains` must return a sequence of `str` (`[]` denies all hosts; `None`, bare `str`/`bytes`, and entries
+  that are blank or contain whitespace or control characters raise `UserError`; surrounding whitespace is stripped).
 - `policy` must return an `EgressPolicy` (`None` and other types raise `UserError`). With a kept `user_data_dir`,
-  return the same `EgressPolicy` subclass instance for a tenant's overlapping runs, since a run attaches only to a
-  Chrome started with the same policy object. Values from `allowed_domains` and `policy` appear in the tool
-  description, so they must come from application-controlled data.
+  overlapping runs share a Chrome only when their egress settings match: a plain `EgressPolicy` matches by its field
+  values, whereas for a subclass you should return the same instance for a tenant's overlapping runs in the same
+  process. The domains in `allowed_domains` and `policy` are included in the model's instructions, so they must come
+  from application-controlled data.
 
 Sync callables run inline on the event loop and should not block; make a callable `async` if it performs I/O. Per-run
 callables cannot be combined with `session_scope='agent'` (which shares one Chrome across runs) and raise `UserError` at
