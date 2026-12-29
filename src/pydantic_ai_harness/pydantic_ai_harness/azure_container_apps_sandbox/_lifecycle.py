@@ -65,7 +65,7 @@ _AUTO_SUSPEND_MODES = ('Memory', 'Disk')
 DEFAULT_DISK = 'ubuntu'
 DEFAULT_CPU = '1000m'
 DEFAULT_MEMORY = '2048Mi'
-DEFAULT_AUTO_SUSPEND_SECONDS = 300
+DEFAULT_IDLE_TIMEOUT = 300
 DEFAULT_AUTO_SUSPEND_MODE: AutoSuspendMode = 'Memory'
 
 ENV_SUBSCRIPTION_ID = 'AZURE_SUBSCRIPTION_ID'
@@ -107,7 +107,7 @@ class CreateOptions:
     snapshot_id: str | None = None
     cpu: str | None = None
     memory: str | None = None
-    auto_suspend_seconds: int | None = None
+    idle_timeout: int | None = None
     auto_suspend_mode: AutoSuspendMode | None = None
 
     def __post_init__(self) -> None:
@@ -116,14 +116,10 @@ class CreateOptions:
             raise ValueError(
                 'Pass at most one of `disk`, `disk_id` and `snapshot_id`: a sandbox starts from one source.'
             )
-        if self.auto_suspend_seconds is not None and (
-            type(self.auto_suspend_seconds) is not int or self.auto_suspend_seconds < 1
-        ):
-            raise ValueError(
-                f'auto_suspend_seconds must be an integer of at least 1, got {self.auto_suspend_seconds!r}.'
-            )
+        if self.idle_timeout is not None and (type(self.idle_timeout) is not int or self.idle_timeout < 1):
+            raise ValueError(f'`idle_timeout` must be an integer of at least 1, got {self.idle_timeout!r}.')
         if self.auto_suspend_mode is not None and self.auto_suspend_mode not in _AUTO_SUSPEND_MODES:
-            raise ValueError(f"auto_suspend_mode must be 'Memory' or 'Disk', got {self.auto_suspend_mode!r}.")
+            raise ValueError(f"`auto_suspend_mode` must be 'Memory' or 'Disk', got {self.auto_suspend_mode!r}.")
         if self.snapshot_id is not None:
             self._check_snapshot_compatibility()
 
@@ -136,7 +132,7 @@ class CreateOptions:
             ('memory', self.memory),
         ):
             if value is not None and (not isinstance(value, str) or not value.strip()):
-                raise ValueError(f'{name} must be a non-empty string or None, got {value!r}.')
+                raise ValueError(f'`{name}` must be a non-empty string or None, got {value!r}.')
 
     def _check_snapshot_compatibility(self) -> None:
         incompatible = [
@@ -144,7 +140,7 @@ class CreateOptions:
             for name, value in (
                 ('cpu', self.cpu),
                 ('memory', self.memory),
-                ('auto_suspend_seconds', self.auto_suspend_seconds),
+                ('idle_timeout', self.idle_timeout),
                 ('auto_suspend_mode', self.auto_suspend_mode),
             )
             if value is not None
@@ -157,7 +153,7 @@ class CreateOptions:
 
     @property
     def idle_seconds(self) -> int:
-        return self.auto_suspend_seconds if self.auto_suspend_seconds is not None else DEFAULT_AUTO_SUSPEND_SECONDS
+        return self.idle_timeout if self.idle_timeout is not None else DEFAULT_IDLE_TIMEOUT
 
     def create_kwargs(self, create_name: str | None) -> dict[str, object]:
         resolved_disk = (
@@ -275,9 +271,9 @@ def _require_env(name: str) -> str:
 
 
 class _OwnedClient:
-    """A `SandboxGroupClient` opened from the environment, with the credential it closes alongside it."""
+    """A `SandboxGroupClient` owned by the session (from the environment or a per-run factory) and closed on teardown."""
 
-    def __init__(self, client: SandboxGroupClient, credential: DefaultAzureCredential) -> None:
+    def __init__(self, client: SandboxGroupClient, credential: DefaultAzureCredential | None = None) -> None:
         self.client = client
         self.credential = credential
 
@@ -303,8 +299,11 @@ class _OwnedClient:
         return cls(client, credential)
 
     async def close(self) -> None:
-        """Close the client and its credential, each with its own bounded shielded timeout."""
-        for name, close in (('client', self.client.close), ('credential', self.credential.close)):
+        """Close the client (and its credential when owned), each with its own bounded shielded timeout."""
+        targets: list[tuple[str, Callable[[], Awaitable[object]]]] = [('client', self.client.close)]
+        if self.credential is not None:
+            targets.append(('credential', self.credential.close))
+        for name, close in targets:
             with anyio.move_on_after(TEARDOWN_TIMEOUT, shield=True) as deadline:
                 try:
                     await close()
@@ -349,12 +348,14 @@ class SandboxSession:
         backend: WorkspaceBackend,
         *,
         client: SandboxGroupClient | None,
+        client_factory: Callable[[], SandboxGroupClient] | None = None,
         ref: WorkspaceRef | None,
         options: CreateOptions,
         working_dir: str | None,
     ) -> None:
         self._backend = backend
         self.client = client
+        self.client_factory = client_factory
         self._owned: _OwnedClient | None = None
         self.ref = ref
         self._options = options
@@ -437,7 +438,11 @@ class SandboxSession:
         group = self.client
         if group is None:
             if self._owned is None:
-                self._owned = await _OwnedClient.open()
+                self._owned = (
+                    _OwnedClient(self.client_factory())
+                    if self.client_factory is not None
+                    else await _OwnedClient.open()
+                )
             group = self._owned.client
         if (ref := self.ref) is None:
             ref = await run_to_completion(lambda: self._create(group))
@@ -505,12 +510,12 @@ class SandboxSession:
         if result.exit_code != 0 or not posixpath.isabs(printed):
             if create:
                 raise WorkspaceError(
-                    f'Could not create working_dir {directory!r} in Azure Container Apps sandbox '
-                    f'{sandbox.sandbox_id}: {result.stderr.strip() or result.stdout!r}'
+                    f'Could not create `working_dir` {directory!r} in Azure Container Apps sandbox '
+                    f'{sandbox.sandbox_id!r}: {result.stderr.strip() or result.stdout!r}'
                 )
             raise WorkspaceError(
                 f'Could not determine the working directory of Azure Container Apps sandbox '
-                f'{sandbox.sandbox_id}: {result.stderr.strip() or f"`pwd -P` exited {result.exit_code} ({result.stdout!r})"}'
+                f'{sandbox.sandbox_id!r}: {result.stderr.strip() or f"`pwd -P` exited {result.exit_code} ({result.stdout!r})"}'
             )
         self._resolved_working_dir = printed
         if create:

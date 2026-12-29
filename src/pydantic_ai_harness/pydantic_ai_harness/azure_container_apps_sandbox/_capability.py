@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import functools
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -36,9 +37,16 @@ if TYPE_CHECKING:
 class _SuppliedBackend(AzureContainerAppsSandboxBackend):
     """The backend `AzureContainerAppsSandbox` built for one run; the capability closes its client when that run ends."""
 
-    def __init__(self, *, run_id: str | None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        run_id: str | None,
+        client_factory: Callable[[], SandboxGroupClient] | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.run_id = run_id
+        self._session.client_factory = client_factory
         # Until a run claims it, nothing closes this backend: a durable engine can build one per activity and drop
         # it, so its own client closes after each operation instead.
         self._session.close_after_operation = True
@@ -58,18 +66,20 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
 
     A run with no reference creates a sandbox in your sandbox group on first use; pass a `WorkspaceRef` to attach to
     an existing one, which is resumed if it is suspended. Ending a run does not delete the sandbox: Azure suspends it
-    after `auto_suspend_seconds` without use and keeps it until `destroy(ref)` deletes it.
+    after `idle_timeout` seconds without use and keeps it until `destroy(ref)` deletes it.
 
     This capability supplies the workspace only. Compose it with capabilities that use it, such as `Coder`, `Shell`,
     and `FileSystem`. See [Workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/) for more.
     """
 
-    client: SandboxGroupClient | None = None
-    """A `SandboxGroupClient` (from `azure.containerapps.sandbox.aio`) for the sandbox group, to share across runs on
-    one event loop; you close it. When `None`, each run opens one for the group `AZURE_SUBSCRIPTION_ID`,
-    `AZURE_RESOURCE_GROUP` and `AZURE_CONTAINERAPPS_SANDBOX_GROUP` name, in the region
+    client: SandboxGroupClient | Callable[[RunContext[AgentDepsT]], SandboxGroupClient] | None = None
+    """A `SandboxGroupClient` (from `azure.containerapps.sandbox.aio`) to share across runs on one event loop (which
+    you close), or a sync callable `(ctx: RunContext[AgentDepsT]) -> SandboxGroupClient` that builds a per-tenant
+    client from `ctx.deps` without doing I/O (the capability closes each client returned by the callable when its run
+    ends; your credential's lifetime remains yours). When `None`, each run opens one for the group
+    `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP` and `AZURE_CONTAINERAPPS_SANDBOX_GROUP` name, in the region
     `AZURE_CONTAINERAPPS_SANDBOX_REGION` (or at `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT`), authenticated with
-    `DefaultAzureCredential`, and closes it when the run ends. A spec cannot set it."""
+    `DefaultAzureCredential`, and closes both when the run ends. A spec cannot set it."""
 
     disk: str | None = None
     """Public image a new sandbox starts from; `'ubuntu'` when no source is given. An unknown image raises
@@ -80,7 +90,7 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
 
     snapshot_id: str | None = None
     """Snapshot a new sandbox starts from, instead of `disk`. Cannot be combined with `cpu`, `memory`,
-    `auto_suspend_seconds`, or `auto_suspend_mode`: a restored sandbox keeps the snapshot's size and suspend policy."""
+    `idle_timeout`, or `auto_suspend_mode`: a restored sandbox keeps the snapshot's size and suspend policy."""
 
     cpu: str | None = None
     """CPU of a new sandbox, in Kubernetes quantity form such as `'1000m'` (one core, the default). Leave `None` when
@@ -90,7 +100,7 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
     """Memory of a new sandbox, in Kubernetes quantity form such as `'2048Mi'` (the default). Leave `None` when using
     `snapshot_id`."""
 
-    auto_suspend_seconds: int | None = None
+    idle_timeout: int | None = None
     """Seconds without use after which Azure suspends a new sandbox (`300` by default). Leave `None` when using
     `snapshot_id`. An operation after a sandbox has been unused this long resumes it first."""
 
@@ -132,7 +142,7 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
                 snapshot_id=self.snapshot_id,
                 cpu=self.cpu,
                 memory=self.memory,
-                auto_suspend_seconds=self.auto_suspend_seconds,
+                idle_timeout=self.idle_timeout,
                 auto_suspend_mode=self.auto_suspend_mode,
             )
             check_env(self.env)
@@ -151,7 +161,7 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         snapshot_id: str | None = None,
         cpu: str | None = None,
         memory: str | None = None,
-        auto_suspend_seconds: int | None = None,
+        idle_timeout: int | None = None,
         auto_suspend_mode: AutoSuspendMode | None = None,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
@@ -173,7 +183,7 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
             snapshot_id=snapshot_id,
             cpu=cpu,
             memory=memory,
-            auto_suspend_seconds=auto_suspend_seconds,
+            idle_timeout=idle_timeout,
             auto_suspend_mode=auto_suspend_mode,
             working_dir=working_dir,
             env=env,
@@ -181,20 +191,36 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
             path_authority=path_authority,
         )
 
+    def _fixed_client(self, method: str) -> SandboxGroupClient | None:
+        if callable(self.client):
+            raise UserError(
+                f'`{method}()` cannot call a per-run `client` callable because there is no `RunContext`; pass the '
+                "tenant's `SandboxGroupClient` directly, e.g. `AzureContainerAppsSandbox(client=tenant_client)."
+                f'{method}(ref)`.'
+            )
+        return self.client
+
     def backend(self, ref: WorkspaceRef) -> AzureContainerAppsSandboxBackend:
-        """A lazy backend attached to an existing sandbox; close it with `aclose()` when `client` is `None`."""
+        """A lazy backend attached to an existing sandbox; close it with `aclose()` when `client` is `None`.
+
+        When `client` is a per-run callable, pass the tenant's `SandboxGroupClient` directly instead.
+        """
         return AzureContainerAppsSandboxBackend(
-            client=self.client,
+            client=self._fixed_client('backend'),
             ref=ref,
-            auto_suspend_seconds=self.auto_suspend_seconds,
+            idle_timeout=self.idle_timeout,
             working_dir=self.working_dir,
             env=self.env,
         )
 
     async def destroy(self, ref: WorkspaceRef) -> None:
-        """Delete a sandbox by id without resuming it; one that is already gone returns quietly."""
+        """Delete a sandbox by id without resuming it; one that is already gone returns quietly.
+
+        Because `ref` holds only the sandbox id, when `client` is a per-run callable pass the tenant's
+        `SandboxGroupClient` directly instead.
+        """
         check_provider(ref, PROVIDER)
-        await destroy_sandbox(self.client, ref.id)
+        await destroy_sandbox(self._fixed_client('destroy'), ref.id)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
@@ -204,16 +230,23 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         """Build the backend for this run. No I/O here: it creates or attaches on first use."""
         if ref is not None and ref.provider != PROVIDER:
             return None
+        client_factory: Callable[[], SandboxGroupClient] | None = None
+        fixed_client: SandboxGroupClient | None = None
+        if callable(self.client):
+            client_factory = functools.partial(self.client, ctx)
+        else:
+            fixed_client = self.client
         return _SuppliedBackend(
             run_id=ctx.run_id,
-            client=self.client,
+            client=fixed_client,
+            client_factory=client_factory,
             ref=ref,
             disk=self.disk,
             disk_id=self.disk_id,
             snapshot_id=self.snapshot_id,
             cpu=self.cpu,
             memory=self.memory,
-            auto_suspend_seconds=self.auto_suspend_seconds,
+            idle_timeout=self.idle_timeout,
             auto_suspend_mode=self.auto_suspend_mode,
             working_dir=self.working_dir,
             env=self.env,

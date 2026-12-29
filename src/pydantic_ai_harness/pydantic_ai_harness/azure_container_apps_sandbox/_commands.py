@@ -162,7 +162,8 @@ async def _send_launch(session: SandboxSession, sandbox: SandboxClient, launch: 
     result = await session.exec(sandbox, launch)
     if result.exit_code != 0:
         raise WorkspaceError(
-            f'Could not start the command in Azure Container Apps sandbox {sandbox.sandbox_id}: {result.stderr.strip()}'
+            f'Could not start the command in Azure Container Apps sandbox {sandbox.sandbox_id!r}: '
+            f'{result.stderr.strip()}'
         )
     return sandbox
 
@@ -201,7 +202,7 @@ async def _wait_once(session: SandboxSession, sandbox: SandboxClient, directory:
     )
     if result.exit_code != 0:
         raise WorkspaceError(
-            f'Could not snapshot command output in Azure Container Apps sandbox {sandbox.sandbox_id}: '
+            f'Could not snapshot command output in Azure Container Apps sandbox {sandbox.sandbox_id!r}: '
             f'{result.stderr.strip()}'
         )
     line = result.stdout.strip()
@@ -209,12 +210,12 @@ async def _wait_once(session: SandboxSession, sandbox: SandboxClient, directory:
         return sandbox, line
     if line == 'gone':
         raise WorkspaceError(
-            f'The command in Azure Container Apps sandbox {sandbox.sandbox_id} removed {directory}, where its '
+            f'The command in Azure Container Apps sandbox {sandbox.sandbox_id!r} removed {directory!r}, where its '
             'output was being kept, so its result is lost.'
         )
     if line == 'dead':
         raise WorkspaceError(
-            f'The command in Azure Container Apps sandbox {sandbox.sandbox_id} ended without recording an exit '
+            f'The command in Azure Container Apps sandbox {sandbox.sandbox_id!r} ended without recording an exit '
             'status (the sandbox may have suspended to disk or the process was killed).'
         )
     if line.startswith(('done ', 'limit ')):
@@ -258,7 +259,7 @@ async def _read_capture(
     )
     if len(data) != expected_size:
         raise WorkspaceError(
-            f'Command output download was incomplete in Azure Container Apps sandbox {sandbox.sandbox_id}: '
+            f'Command output download was incomplete in Azure Container Apps sandbox {sandbox.sandbox_id!r}: '
             f'expected {expected_size} bytes, got {len(data)}.'
         )
     return sandbox, data
@@ -297,7 +298,7 @@ async def _poll_until_done(
         if state == 'starting':
             if time.monotonic() >= startup_deadline:
                 raise WorkspaceError(
-                    f'The command in Azure Container Apps sandbox {sandbox.sandbox_id} did not publish its process '
+                    f'The command in Azure Container Apps sandbox {sandbox.sandbox_id!r} did not publish its process '
                     'identity in time.'
                 )
             continue

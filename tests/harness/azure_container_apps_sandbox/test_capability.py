@@ -15,7 +15,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, WorkspaceRef, WorkspaceUnavailableError
 from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandbox, AzureContainerAppsSandboxBackend
 
-from .fake_azure import FakeAzure, authentication_error
+from .fake_azure import FakeAzure, FakeGroupClient, authentication_error
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='the fake runs commands on a POSIX host')
 
@@ -55,8 +55,8 @@ def test_repr_hides_the_command_environment() -> None:
         ({'memory': ' '}, 'memory'),
         ({'disk': 'ubuntu', 'disk_id': 'image-1'}, 'at most one'),
         ({'snapshot_id': 'snap-1', 'cpu': '2000m'}, 'Cannot combine `snapshot_id`'),
-        ({'snapshot_id': 'snap-1', 'auto_suspend_seconds': 600}, 'Cannot combine `snapshot_id`'),
-        ({'auto_suspend_seconds': 0}, 'auto_suspend_seconds'),
+        ({'snapshot_id': 'snap-1', 'idle_timeout': 600}, 'Cannot combine `snapshot_id`'),
+        ({'idle_timeout': 0}, 'idle_timeout'),
         ({'auto_suspend_mode': 'Hibernate'}, 'auto_suspend_mode'),
         ({'env': {'A=B': 'x'}}, 'env'),
         ({'authority': {'~/repo': 'none'}}, 'authority'),
@@ -86,7 +86,7 @@ def test_from_spec_builds_the_same_capability() -> None:
         'disk_id': 'image-1',
         'cpu': '2000m',
         'memory': '4096Mi',
-        'auto_suspend_seconds': 600,
+        'idle_timeout': 600,
         'auto_suspend_mode': 'Disk',
         'working_dir': '/work',
         'env': {'A': 'b'},
@@ -126,7 +126,7 @@ async def test_the_run_closes_the_client_it_opened_and_keeps_the_sandbox(fake_az
     # Calling get_sandbox() on a post-run backend with an owned client fails fast instead of returning a closed client.
     backend = result.workspace.backend
     assert isinstance(backend, AzureContainerAppsSandboxBackend)
-    with pytest.raises(UserError, match='Cannot return a live SandboxClient'):
+    with pytest.raises(UserError, match='Cannot return a live `SandboxClient`'):
         await backend.get_sandbox()
 
 
@@ -140,6 +140,40 @@ async def test_the_run_leaves_a_supplied_client_open(fake_azure: FakeAzure) -> N
     )
     await agent.run('go')
     assert not group.closed and fake_azure.groups == [group]
+
+
+async def test_per_run_client_callable_closes_its_client_and_refuses_contextless_methods(fake_azure: FakeAzure) -> None:
+    seen_deps: list[str] = []
+
+    def make_client(ctx: RunContext[str]) -> FakeGroupClient:
+        seen_deps.append(ctx.deps)
+        return fake_azure.group()
+
+    async def touch_for_tenant(ctx: RunContext[str]) -> str:
+        await ctx.workspace.write_bytes('note', ctx.deps.encode())
+        return 'ok'
+
+    capability = AzureContainerAppsSandbox[str](client=make_client)
+    agent = Agent(
+        TestModel(call_tools=['touch_for_tenant']),
+        deps_type=str,
+        tools=[touch_for_tenant],
+        capabilities=[capability],
+    )
+    result = await agent.run('go', deps='tenant-a')
+    assert seen_deps == ['tenant-a']
+    assert [group.close_calls for group in fake_azure.groups] == [1]
+    assert fake_azure.credentials == []
+    # Post-run workspace operations build and close a fresh per-operation client via the captured factory.
+    assert await result.workspace.read_bytes('note') == b'tenant-a'
+    assert len(fake_azure.groups) > 1 and all(group.close_calls == 1 for group in fake_azure.groups)
+
+    # `backend()` and `destroy()` have no RunContext, so they fail fast when `client` is a callable.
+    assert result.workspace.ref is not None
+    with pytest.raises(UserError, match='per-run `client` callable'):
+        capability.backend(result.workspace.ref)
+    with pytest.raises(UserError, match='per-run `client` callable'):
+        await capability.destroy(result.workspace.ref)
 
 
 async def test_the_run_leaves_a_backend_passed_as_workspace_open(fake_azure: FakeAzure) -> None:
@@ -181,7 +215,9 @@ async def test_backend_attaches_to_a_sandbox(fake_azure: FakeAzure) -> None:
 class TestDestroy:
     async def test_deletes_without_resuming_and_closes_its_client(self, fake_azure: FakeAzure) -> None:
         sandbox_id = fake_azure.add('Suspended')
+        state = fake_azure.sandboxes[sandbox_id]
         await AzureContainerAppsSandbox[None]().destroy(_ref(sandbox_id))
+        assert state.resumes == 0
         assert fake_azure.deleted == [sandbox_id] and fake_azure.sandboxes == {}
         assert [group.close_calls for group in fake_azure.groups] == [1]
 

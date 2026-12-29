@@ -57,7 +57,7 @@ result = agent.run_sync('Write a script that prints the first 20 prime numbers, 
 
 `Coder`'s shell and file tools now run in the sandbox, not on your machine. The first operation creates a sandbox from the public `ubuntu` image with one CPU and 2 GiB of memory. With `Coder`, `RepoContext` creates it when the run starts, even without a tool call; use `Coder(repo_context=False)` to create it on the first tool call instead.
 
-The sandbox outlives the run. After 5 minutes without use (`auto_suspend_seconds=300`) Azure suspends it, keeping its disk and memory (`auto_suspend_mode='Memory'`), and the next operation resumes it, which takes a few seconds. It stays until you delete it; see [Clean up](#clean-up).
+The sandbox outlives the run. After 5 minutes without use (`idle_timeout=300`) Azure suspends it, keeping its disk and memory (`auto_suspend_mode='Memory'`), and the next operation resumes it, which takes a few seconds. It stays until you delete it; see [Clean up](#clean-up).
 
 Commands run as `sh -c` in the image's default directory. Pass a project directory, such as `AzureContainerAppsSandbox(working_dir='/home/project')`, to keep the project apart from it; it is created for you in a new sandbox.
 
@@ -158,6 +158,45 @@ if __name__ == '__main__':
 
 Without `client=`, each run opens a client and a `DefaultAzureCredential` from the environment and closes both when the run ends (or after each operation when a backend is used outside an owning run, such as in a durable activity).
 
+## Use different credentials for each user
+
+When each tenant has their own Azure subscription, sandbox group, or credential, pass a sync callable `(ctx: RunContext[Deps]) -> SandboxGroupClient` as `client=`. Building a `SandboxGroupClient` does no I/O, and the capability closes each client returned by the callable when its run ends (your credential's lifetime remains yours):
+
+```python {names="defined"}
+from dataclasses import dataclass
+
+from azure.containerapps.sandbox import endpoint_for_region
+from azure.containerapps.sandbox.aio import SandboxGroupClient
+from azure.core.credentials_async import AsyncTokenCredential
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandbox
+from pydantic_ai_harness.coder import Coder
+
+
+@dataclass
+class Tenant:
+    region: str
+    subscription_id: str
+    resource_group: str
+    sandbox_group: str
+    credential: AsyncTokenCredential
+
+
+def tenant_client(ctx: RunContext[Tenant]) -> SandboxGroupClient:
+    return SandboxGroupClient(
+        endpoint_for_region(ctx.deps.region),
+        ctx.deps.credential,
+        subscription_id=ctx.deps.subscription_id,
+        resource_group=ctx.deps.resource_group,
+        sandbox_group=ctx.deps.sandbox_group,
+    )
+
+
+agent = Agent('{{ anthropic:large }}', deps_type=Tenant, capabilities=[AzureContainerAppsSandbox(client=tenant_client), Coder()])
+```
+
+Because `WorkspaceRef` stores only the sandbox id, call `destroy(ref)` and `backend(ref)` with that tenant's `SandboxGroupClient` directly (for example `AzureContainerAppsSandbox(client=client).destroy(ref)`).
+
 ## Clean up
 
 Ending a run doesn't delete the sandbox: a suspended sandbox keeps its disk until you delete it with `destroy(ref)`. If a run is cancelled while Azure creates the sandbox, the ref is still recorded once Azure answers; the id is also logged (see [Telemetry](#telemetry)). Delete a sandbox with the ref you stored:
@@ -177,20 +216,20 @@ async def delete_sandbox(ref: WorkspaceRef) -> None:
 
 | Option | What it does |
 | --- | --- |
-| `client` | A `SandboxGroupClient` for the sandbox group, which you close. Default: `None`, a client per run from the environment, authenticated with `DefaultAzureCredential`. Code only: an agent spec cannot set it. |
+| `client` | A `SandboxGroupClient` for the sandbox group (which you close), or a sync callable `(ctx: RunContext[Deps]) -> SandboxGroupClient` returning a per-tenant client (which the capability closes when the run ends). Default: `None`, a client per run from the environment, authenticated with `DefaultAzureCredential`. Code only: an agent spec cannot set it. |
 | `disk` | Public image a new sandbox starts from. Default: `None`, `'ubuntu'` unless `disk_id` or `snapshot_id` is given. |
 | `disk_id` | Private image a new sandbox starts from, instead of `disk`. Default: `None`. |
-| `snapshot_id` | Snapshot a new sandbox starts from, instead of `disk`. Cannot be combined with `cpu`, `memory`, `auto_suspend_seconds`, or `auto_suspend_mode`: a restored sandbox keeps the snapshot's size and suspend policy. Azure's SDK omits labels on snapshot restores, so durable-execution retries cannot reconcile an ambiguous create by label. Default: `None`. |
+| `snapshot_id` | Snapshot a new sandbox starts from, instead of `disk`. Cannot be combined with `cpu`, `memory`, `idle_timeout`, or `auto_suspend_mode`: a restored sandbox keeps the snapshot's size and suspend policy. Azure's SDK omits labels on snapshot restores, so durable-execution retries cannot reconcile an ambiguous create by label. Default: `None`. |
 | `cpu` | CPU of a new sandbox, in Kubernetes quantity form. Default: `None` (`'1000m'`, one core, when not restoring from a snapshot). |
 | `memory` | Memory of a new sandbox, in Kubernetes quantity form. Default: `None` (`'2048Mi'` when not restoring from a snapshot). |
-| `auto_suspend_seconds` | Seconds without use after which Azure suspends a new sandbox. Default: `None` (`300` when not restoring from a snapshot). An operation after this long resumes the sandbox first. |
+| `idle_timeout` | Seconds without use after which Azure suspends a new sandbox. Default: `None` (`300` when not restoring from a snapshot). An operation after this long resumes the sandbox first. |
 | `auto_suspend_mode` | What a suspended sandbox keeps: `'Memory'` (disk and memory, so background processes carry on) or `'Disk'`. Default: `None` (`'Memory'` when not restoring from a snapshot). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, the image's own. Created in a new sandbox; in an attached one it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine's environment reaches the sandbox. The agent's commands can read these values, so leave out secrets the agent should not see. |
 | `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. It can also map paths to levels, such as `{'vendor': 'none'}` (`'.'` is the working directory, the longest matching path wins, and `~` isn't expanded). |
 | `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 
-Pass at most one of `disk`, `disk_id` and `snapshot_id`. The image and size options only shape a new sandbox; `auto_suspend_seconds`, `working_dir` and `env` also apply when you reattach.
+Pass at most one of `disk`, `disk_id` and `snapshot_id`. The image and size options only shape a new sandbox; `idle_timeout`, `working_dir` and `env` also apply when you reattach.
 
 `AzureContainerAppsSandbox` needs asyncio: the Azure SDK runs every request on it, so under Trio every operation raises `UserError`.
 

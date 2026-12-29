@@ -11,6 +11,7 @@ process-group stops work identically to Linux.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
 import shutil
@@ -35,6 +36,8 @@ from azure.core.exceptions import (
 
 __all__ = (
     'FakeAzure',
+    'FakeCredential',
+    'FakeGroupClient',
     'authentication_error',
     'http_error',
 )
@@ -286,20 +289,37 @@ class FakeSandboxClient(SandboxClient):
             env['PATH'] = f'{shim_dir}:{env.get("PATH", "")}'
         with anyio.CancelScope() as scope:
             state.running.add(scope)
+            proc = await asyncio.create_subprocess_exec(
+                '/bin/sh',
+                '-c',
+                command,
+                cwd=working_directory or self._fake.root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
             try:
-                result = await anyio.run_process(
-                    ['/bin/sh', '-c', command],
-                    cwd=working_directory or self._fake.root,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    check=False,
-                )
+                stdout, stderr = await proc.communicate()
                 return ExecResult(
-                    exit_code=result.returncode,
-                    stdout=result.stdout.decode(errors='replace'),
-                    stderr=result.stderr.decode(errors='replace'),
+                    exit_code=proc.returncode or 0,
+                    stdout=stdout.decode(errors='replace'),
+                    stderr=stderr.decode(errors='replace'),
                     execution_time_ms=0,
                 )
+            except BaseException:
+                # Kill the whole fake-exec process group (e.g. a `sleep` holding stdout/stderr) and drain pipes so
+                # cancelled tests never leak `ResourceWarning: unclosed transport` on older anyio / Python 3.14.
+                with anyio.CancelScope(shield=True):
+                    if proc.returncode is None:  # pragma: no branch
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        # Process group may already have exited between the check and `killpg`.
+                        except ProcessLookupError:  # pragma: lax no cover
+                            pass
+                    await proc.communicate()
+                raise
             finally:
                 state.running.discard(scope)
         raise ResourceNotFoundError(message=f'sandbox {self._sandbox_id} not found')

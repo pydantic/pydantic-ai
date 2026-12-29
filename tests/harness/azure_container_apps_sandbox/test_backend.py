@@ -8,11 +8,11 @@ import shutil
 import types
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 import pytest
-from azure.containerapps.sandbox.aio import SandboxGroupClient
+from azure.containerapps.sandbox.aio import SandboxClient, SandboxGroupClient
 from azure.containerapps.sandbox.models import ExecResult
 from azure.core.credentials import AccessToken
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError, ServiceRequestError, ServiceResponseError
@@ -33,7 +33,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandbox, AzureContainerAppsSandboxBackend
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
-from .fake_azure import FakeAzure, authentication_error, http_error
+from .fake_azure import FakeAzure, FakeCredential, FakeGroupClient, authentication_error, http_error
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='the fake runs commands on a POSIX host')
 
@@ -175,7 +175,7 @@ def _real_group(handler: Callable[[HttpRequest], tuple[int, bytes]]) -> tuple[Sa
 class TestCreate:
     async def test_configured_options_and_image_sources(self, fake_azure: FakeAzure) -> None:
         backend = AzureContainerAppsSandboxBackend(
-            cpu='2000m', memory='4096Mi', auto_suspend_seconds=900, auto_suspend_mode='Disk'
+            cpu='2000m', memory='4096Mi', idle_timeout=900, auto_suspend_mode='Disk'
         )
         await backend.working_dir()
         assert backend.ref is not None
@@ -209,8 +209,8 @@ class TestCreate:
             ({'disk_id': ''}, 'disk_id'),
             ({'snapshot_id': 'snap-1', 'cpu': '2000m'}, 'Cannot combine `snapshot_id`'),
             ({'snapshot_id': 'snap-1', 'auto_suspend_mode': 'Disk'}, 'Cannot combine `snapshot_id`'),
-            ({'auto_suspend_seconds': 0}, 'auto_suspend_seconds'),
-            ({'auto_suspend_seconds': True}, 'auto_suspend_seconds'),
+            ({'idle_timeout': 0}, 'idle_timeout'),
+            ({'idle_timeout': True}, 'idle_timeout'),
             ({'auto_suspend_mode': 'Hibernate'}, 'auto_suspend_mode'),
         ],
     )
@@ -282,7 +282,7 @@ class TestCreate:
         blocker = fake_azure.root / 'blocker'
         blocker.write_bytes(b'')
         bad = AzureContainerAppsSandboxBackend(working_dir=str(blocker / 'work'))
-        with pytest.raises(WorkspaceError, match='Could not create working_dir'):
+        with pytest.raises(WorkspaceError, match='Could not create `working_dir`'):
             await bad.run(['true'])
         # Removing the blocker allows the next operation on the same backend to finish pending working_dir setup.
         blocker.unlink()
@@ -296,7 +296,7 @@ class TestCreate:
         group = fake_azure.group()
         real_create = group.create_sandbox
 
-        async def create_then_timeout(**kwargs: Any) -> Any:
+        async def create_then_timeout(**kwargs: object) -> NoReturn:
             await real_create(**kwargs)
             raise TimeoutError('lost reply')
 
@@ -324,9 +324,10 @@ class TestCreate:
         b_stalled = AzureContainerAppsSandboxBackend(client=group)
         before_count = len(fake_azure.sandboxes)
 
-        async def create_then_stall(**kwargs: Any) -> Any:
+        async def create_then_stall(**kwargs: object) -> NoReturn:
             await real_create(**kwargs)
             await anyio.sleep_forever()
+            assert False
 
         group.create_sandbox = create_then_stall
         with pytest.raises(TimeoutError):
@@ -420,7 +421,7 @@ class TestAttachAndLifecycle:
         now = [1000.0]
         monkeypatch.setattr(f'{_LIFECYCLE}.time', types.SimpleNamespace(monotonic=lambda: now[0]))
         sandbox_id = fake_azure.add('Suspended')
-        backend = AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id), auto_suspend_seconds=60)
+        backend = AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id), idle_timeout=60)
         assert await backend.exists('/')
         assert fake_azure.sandboxes[sandbox_id].resumes == 1
 
@@ -603,18 +604,18 @@ class TestClient:
         backend = AzureContainerAppsSandboxBackend()
         real_open = fake_azure.credential_factory
 
-        def gated_cred() -> Any:
+        def gated_cred() -> FakeCredential:
             opened.set()
             return real_open()
 
         monkeypatch.setattr(f'{_LIFECYCLE}.DefaultAzureCredential', gated_cred)
         orig_create_sandbox = fake_azure.group_factory
 
-        def slow_group(endpoint: str, credential: object, **kwargs: Any) -> Any:
+        def slow_group(endpoint: str, credential: object, **kwargs: object) -> FakeGroupClient:
             g = orig_create_sandbox(endpoint, credential, **kwargs)
             orig = g.create_sandbox
 
-            async def delayed(**kw: Any) -> Any:
+            async def delayed(**kw: object) -> SandboxClient:
                 await release.wait()
                 return await orig(**kw)
 
@@ -903,7 +904,7 @@ class TestCommands:
             await backend.run(['echo', 'err'])
 
         # Short download raises WorkspaceError instead of silently truncating stdout.
-        async def short_read(path: str, **kwargs: Any) -> bytes:
+        async def short_read(path: str, **kwargs: object) -> bytes:
             return b'a'
 
         monkeypatch.setattr(sandbox, 'read_file', short_read)
@@ -1073,7 +1074,7 @@ class TestFiles:
         sandbox = await backend.get_sandbox()
         real_exec = sandbox.exec
 
-        async def fail_readlink(command: str, **kwargs: Any) -> ExecResult:
+        async def fail_readlink(command: str, **kwargs: object) -> ExecResult:
             return ExecResult(exit_code=1, stdout='', stderr='readlink failed', execution_time_ms=0)
 
         monkeypatch.setattr(sandbox, 'exec', fail_readlink)

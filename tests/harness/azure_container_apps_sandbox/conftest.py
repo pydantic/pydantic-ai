@@ -9,7 +9,7 @@ import importlib.util
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
@@ -71,7 +71,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     pytest.skip(reason)
 
 
-def _reject_real_azure(*args: Any, **kwargs: Any) -> Any:
+def _reject_real_azure(*args: object, **kwargs: object) -> NoReturn:
     # Tripwire only hit if a unit test forgets `fake_azure` and tries to reach Azure.
     raise AssertionError(  # pragma: no cover
         'An azure_container_apps_sandbox unit test touched the real Azure SDK. '

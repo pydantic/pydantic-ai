@@ -100,7 +100,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
 
     Building one does no I/O. The first operation creates a sandbox, or attaches to the one `ref` names and resumes
     it if it is suspended; `get_sandbox()` returns its `SandboxClient`. The backend does not delete the sandbox:
-    `AzureContainerAppsSandbox.destroy(ref)` does. A sandbox suspends when it is not used for `auto_suspend_seconds`,
+    `AzureContainerAppsSandbox.destroy(ref)` does. A sandbox suspends when it is not used for `idle_timeout` seconds,
     and the backend resumes it before the next operation after that long (or if Azure reports it is not running).
 
     The service cannot cancel a command or bound its run time, so each command runs detached in its own session with
@@ -120,11 +120,11 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         disk: Public image a newly created sandbox starts from, `'ubuntu'` when no source is given.
         disk_id: Private image a newly created sandbox starts from, instead of `disk`.
         snapshot_id: Snapshot a newly created sandbox starts from, instead of `disk`. Cannot be combined with `cpu`,
-            `memory`, `auto_suspend_seconds`, or `auto_suspend_mode`.
+            `memory`, `idle_timeout`, or `auto_suspend_mode`.
         cpu: CPU of a newly created sandbox, in Kubernetes quantity form such as `'1000m'` (default).
         memory: Memory of a newly created sandbox, in Kubernetes quantity form such as `'2048Mi'` (default).
-        auto_suspend_seconds: Seconds without use after which Azure suspends a newly created sandbox (`300` by
-            default). The backend also resumes a sandbox after it has been unused this long.
+        idle_timeout: Seconds without use after which Azure suspends a newly created sandbox (`300` by default). The
+            backend also resumes a sandbox after it has been unused this long.
         auto_suspend_mode: What a suspended sandbox keeps: `'Memory'` (default, disk and memory) or `'Disk'` (disk
             only).
         working_dir: Absolute directory commands start in and relative paths resolve against. Created in a sandbox
@@ -143,7 +143,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         snapshot_id: str | None = None,
         cpu: str | None = None,
         memory: str | None = None,
-        auto_suspend_seconds: int | None = None,
+        idle_timeout: int | None = None,
         auto_suspend_mode: AutoSuspendMode | None = None,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
@@ -158,7 +158,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
             snapshot_id=snapshot_id,
             cpu=cpu,
             memory=memory,
-            auto_suspend_seconds=auto_suspend_seconds,
+            idle_timeout=idle_timeout,
             auto_suspend_mode=auto_suspend_mode,
         )
         check_env(env)
@@ -188,7 +188,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         """
         if self._session.client is None and self._session.close_after_operation:
             raise UserError(
-                'Cannot return a live SandboxClient when no run owns this connection (such as after a run ends or '
+                'Cannot return a live `SandboxClient` when no run owns this connection (such as after a run ends or '
                 'inside a durable activity); pass `client=` to `AzureContainerAppsSandbox`, or create an attached '
                 'backend with `capability.backend(ref)` and close it with `aclose()`.'
             )
@@ -327,7 +327,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
             'd=${p%/*}; [ -n "$d" ] || d=/; '
             'while [ "$d" != "$p" ] && [ "$d" != / ] && [ "$d" != . ]; do '
             '[ -e "$d" ] && { [ -d "$d" ] || exit 20; break; }; '
-            'nd=${d%/*}; [ "$nd" = "$d" ] && break; d=${nd:-/}; done; '
+            'up=${d%/*}; [ "$up" = "$d" ] && break; d=${up:-/}; done; '
             '[ -e "$p" ] && [ ! -f "$p" ] && exit 23; exit 0'
         )
         try:
