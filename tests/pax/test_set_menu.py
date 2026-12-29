@@ -10,6 +10,7 @@ from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -83,7 +84,10 @@ def test_every_flag_and_enum_offers_its_choices(tmp_path: Path) -> None:
         assert tuple(set_completions([key, ''])) == expected, key
         assert key == 'run.instructions' or rows[key].choices == expected, key
     models = rows['model'].choices
-    known = tuple(dict.fromkeys((*CODEX_MODELS, *CLAUDE_AGENT_MODELS, *known_chat_model_names())))
+    clairic = {'cloudflare-clairic:@cf/cloudflare/clairic', 'cloudflare-clairic:@cf/cloudflare/clairic-flash'}
+    chat_names = tuple(name for name in known_model_names() if name not in clairic)
+    assert known_chat_model_names() == chat_names
+    known = tuple(dict.fromkeys((*CODEX_MODELS, *CLAUDE_AGENT_MODELS, *chat_names)))
     assert models == (*known, 'acme:plugin-model', 'anthropic:saved-model', 'chain:fast')
     context.set_setting(['model', known[-1]])
     assert SettingsSource(context, keys=['model']).rows()[0].choices == models, 'saving a model keeps its place'
