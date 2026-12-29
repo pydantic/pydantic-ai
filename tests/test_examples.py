@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -103,7 +103,8 @@ from .realtime_connections import InferredConnection
 with try_import() as imports_successful:
     # We check whether pydantic_ai_examples is importable as a proxy for whether all extras are installed, as some docs examples require them
     import pydantic_ai_examples  # pyright: ignore[reportUnusedImport] # noqa: F401
-    from mcp.types import ElicitRequestFormParams, ElicitRequestURLParams
+    from fastmcp.client.elicitation import ElicitResult
+    from mcp.types import ElicitRequestFormParams, ElicitRequestParams, ElicitRequestURLParams
 
     from pydantic_evals.online import OnlineEvalConfig
     from pydantic_evals.reporting import EvaluationReport
@@ -792,7 +793,9 @@ def test_lint_examples_shares_worker_result(
     lint.assert_called_once_with([example], mocker.ANY)
 
 
-def _mcp_client_example_elicitation_handler(tmp_path: Path, env: TestEnv) -> Callable[..., Any]:
+def _mcp_client_example_elicitation_handler(
+    tmp_path: Path, env: TestEnv
+) -> Callable[[str, type | None, ElicitRequestParams, object], Awaitable[ElicitResult[dict[str, str]]]]:
     """The `handle_elicitation` of the client example in `docs/mcp/client.md`."""
     env.set('OPENAI_API_KEY', 'testing')
     file = tmp_path / 'client_example.py'
