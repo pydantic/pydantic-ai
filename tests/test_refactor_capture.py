@@ -5,6 +5,7 @@ They test the capture tooling rather than model behavior, so no recording applie
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import importlib.util
 import json
@@ -944,9 +945,9 @@ def test_tool_hooks():
         return n
 
     agent.run_sync('add')
-    # Outside a run, the call on `Rewrites` itself is the outermost.
-    call = ToolCallPart('add', tool_call_id='direct')
-    asyncio.run(Rewrites().before_tool_execute(None, call=call, tool_def=None, args={{'n': 0}}))
+    # Outside a run, the call on `Rewrites` itself is the outermost. `asyncio.run()` would orphan `run_sync`'s loop.
+    hook, call = Rewrites().before_tool_execute, ToolCallPart('add', tool_call_id='direct')
+    asyncio.get_event_loop().run_until_complete(hook(None, call=call, tool_def=None, args={{'n': 0}}))
 
 
 def call_once(tool_name):
@@ -1502,11 +1503,21 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunCaptur
             pytester.makepyfile(test_run_results=RUN_RESULTS.format(text=text))
         else:
             pytester.makepyfile(test_streams=STREAMS.format(text=text), test_requests=REQUESTS.format(text=text))
-        return pytester.runpytest_inprocess(
+        loops_before = _open_event_loops()
+        result = pytester.runpytest_inprocess(
             '-p', 'no:cacheprovider', '-p', 'tests.refactor_capture', f'{CAPTURE_OPTION}={capture_dir}', *args
         )
+        left_open = [loop for loop in _open_event_loops() if loop not in loops_before]
+        assert not left_open, f'the inner session left event loops open: {left_open}'
+        return result
 
     return run
+
+
+def _open_event_loops() -> weakref.WeakSet[asyncio.AbstractEventLoop]:
+    return weakref.WeakSet(
+        loop for loop in gc.get_objects() if isinstance(loop, asyncio.AbstractEventLoop) and not loop.is_closed()
+    )
 
 
 def test_capture_records_each_stream_per_test(run: RunCapture, tmp_path: Path):
