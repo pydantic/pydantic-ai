@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, Protocol
 
 import anyio
@@ -12,6 +13,7 @@ from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
+    LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     SupportsCommands,
     SupportsFilesystem,
@@ -477,3 +479,46 @@ class ProviderWorkspaces(AbstractCapability[Any]):
             return None
         backend = self.provider.backend(ref)
         return ReadOnlyWorkspace(Workspace(backend)) if self.read_only else backend
+
+
+class LoggedLocalWorkspace(AbstractCapability[Any]):
+    """Supplies a local workspace that logs each path lookup and read in `calls`, by method and path in `root`.
+
+    `on_call` runs in each of them first, so a test can order them, fail one or stop the process at one.
+    """
+
+    def __init__(self, root: Path, on_call: Callable[[tuple[str, str]], Awaitable[None]] | None = None) -> None:
+        self.root = root.resolve()
+        self.calls: list[tuple[str, str]] = []
+        self._on_call = on_call
+
+    async def log(self, method: str, path: str) -> None:
+        call = (method, posixpath.relpath(path, self.root.as_posix()))
+        self.calls.append(call)
+        if self._on_call is not None:
+            await self._on_call(call)
+
+    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return _LoggedLocalWorkspaceBackend(self)
+
+
+class _LoggedLocalWorkspaceBackend(LocalWorkspaceBackend):
+    def __init__(self, capability: LoggedLocalWorkspace) -> None:
+        super().__init__(working_dir=capability.root)
+        self._capability = capability
+
+    async def exists(self, path: str) -> bool:
+        await self._capability.log('exists', path)
+        return await super().exists(path)
+
+    async def realpath(self, path: str) -> str:
+        await self._capability.log('realpath', path)
+        return await super().realpath(path)
+
+    async def stat(self, path: str) -> FileEntry:
+        await self._capability.log('stat', path)
+        return await super().stat(path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        await self._capability.log('read_bytes', path)
+        return await super().read_bytes(path)

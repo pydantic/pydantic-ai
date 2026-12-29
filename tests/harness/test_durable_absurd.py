@@ -57,6 +57,9 @@ pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the
 _REPEAT = re.compile(r'#\d+$')
 """What Absurd appends to the name of a step that has run before in the task, to tell its repeats apart."""
 
+_UNIT_SCOPE = re.compile(r'\.unit-[0-9a-f]{16}$')
+"""The scope of a step in a concurrent unit, a digest of the unit's key, which names the run and so differs each time."""
+
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_failed_steps() -> Iterator[None]:
@@ -210,7 +213,7 @@ class AbsurdEngine:
         prefix = f'{run.agent.name}__'
 
         def unit(name: str) -> str:
-            return _REPEAT.sub('', name.removeprefix(prefix))
+            return _UNIT_SCOPE.sub('.unit', _REPEAT.sub('', name.removeprefix(prefix)))
 
         units = [
             unit(name) + (_RAN_AGAIN if ran_again and owner == latest else '')

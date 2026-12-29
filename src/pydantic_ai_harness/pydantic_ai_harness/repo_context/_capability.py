@@ -14,6 +14,7 @@ from typing import Any, ClassVar, Literal
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, DurableTraits, WrapperCapability, on_event
+from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -50,7 +51,7 @@ from pydantic_ai_harness._workspace import (
 )
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
-from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace, Question
+from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace, Question, ReserveUnit
 from pydantic_ai_harness.repo_context._loader import (
     ContextFile,
     ContextSource,
@@ -512,6 +513,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # attempt recorded, rather than asking them first in a later attempt, which takes the old path. A copy that's
         # always on asks them in `before_run`.
         return DurableTraits(
+            runs_concurrent_work=self.autoload_instructions or self.nested_traversal,
             deferred_replay_patches=(
                 _PREPARE_ON_ACTIVATE_PATCH,
                 _LOOK_AHEAD_PATCH,
@@ -519,7 +521,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 _NESTED_AUTHORITY_PATCH,
                 _GITMODULES_PATCH,
                 _STATE_PATCH,
-            )
+            ),
         )
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
@@ -578,22 +580,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         state.data_parts = []
         state.unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
-        workspace = ctx.workspace
-        ahead: LoadOnceWorkspace | None = None
-
-        def ends_run(error: Exception) -> bool:
-            durability = ctx.durability
-            return durability.is_suspension_error(error) or isinstance(error, durability.nondeterminism_error_types)
-
-        if self._needs_replay_patch(ctx, _LOOK_AHEAD_PATCH):
-            if await replay_patched(ctx, _LOOK_AHEAD_PATCH):
-                workspace = ahead = LoadOnceWorkspace(workspace, looks_ahead=True, ends_run=ends_run)
-            elif await replay_patched(ctx, _LOAD_ONCE_PATCH):
-                workspace = LoadOnceWorkspace(workspace, looks_ahead=False, ends_run=ends_run)
+        workspace = await self._load_once(ctx, ctx.workspace)
         reads_gitmodules = self.nested_traversal and await self._start_nested_traversal(ctx, state)
-        if ahead is not None:
+        if isinstance(workspace, LoadOnceWorkspace) and workspace.looks_ahead:
             # After the patches, which mustn't race another durable unit.
-            await self._look_ahead(state, ahead, reads_gitmodules=reads_gitmodules)
+            await self._look_ahead(state, workspace, reads_gitmodules=reads_gitmodules)
         if reads_gitmodules:
             state.recorded_submodules = await _read_gitmodules(workspace, await self._working_dir(state, workspace))
         if self.nested_traversal:
@@ -610,6 +601,23 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._loaded_file_labels = ()
         if state.stated_files:
             await self._reconcile_stated_files(state, workspace)
+
+    async def _load_once(self, ctx: RunContext[AgentDepsT], workspace: Workspace) -> Workspace:
+        """`workspace` with its answers kept for one load, or as it is in a run recorded before they were."""
+
+        def ends_run(error: Exception) -> bool:
+            durability = ctx.durability
+            return durability.is_suspension_error(error) or isinstance(error, durability.nondeterminism_error_types)
+
+        if not self._needs_replay_patch(ctx, _LOOK_AHEAD_PATCH):
+            return workspace
+        if await replay_patched(ctx, _LOOK_AHEAD_PATCH):
+            # Asked after the patch: the answer can be a recorded step too, which a run from before the patch lacks.
+            looks_ahead, reserve_unit = await _concurrent_calls(ctx)
+            return LoadOnceWorkspace(workspace, looks_ahead=looks_ahead, ends_run=ends_run, reserve_unit=reserve_unit)
+        if await replay_patched(ctx, _LOAD_ONCE_PATCH):
+            return LoadOnceWorkspace(workspace, looks_ahead=False, ends_run=ends_run)
+        return workspace
 
     async def _look_ahead(self, state: _RunState, workspace: LoadOnceWorkspace, *, reads_gitmodules: bool) -> None:
         """Ask side by side everything the load asks whatever the other answers are, in the order the load asks it.
@@ -1460,6 +1468,23 @@ async def _own_git_state(
     if marker is None:
         return 'clone' if recorded_submodules is None else None
     return 'clone' if marker.is_dir else 'submodule'
+
+
+async def _concurrent_calls(ctx: RunContext[AgentDepsT]) -> tuple[bool, ReserveUnit | None]:
+    """Whether a load may make calls side by side, and what reserves each such call's durable unit.
+
+    An engine that tells steps apart by the order they start in makes them one at a time unless it can scope them.
+    """
+    durability = BaseDurabilityCapability.from_run_context(ctx)
+    if durability is None or not durability.in_durable_context:
+        return True, None
+
+    async def reserve_unit() -> UnitRunner | None:
+        return await durability.dispatch_concurrent_unit(
+            ctx, durability.next_concurrent_unit_key(ctx, 'repo-context-call')
+        )
+
+    return await durability.can_scope_concurrent_units(ctx), reserve_unit
 
 
 async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset[Path] | None:
