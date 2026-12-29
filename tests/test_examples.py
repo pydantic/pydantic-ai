@@ -21,7 +21,7 @@ from importlib.util import find_spec
 from inspect import FrameInfo, currentframe, unwrap
 from pathlib import Path
 from textwrap import indent
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 import httpx
 import pytest
@@ -30,6 +30,7 @@ from devtools import debug
 from dirty_equals import IsStr
 from genai_prices import UpdatePrices
 from genai_prices.data_snapshot import get_snapshot
+from pydantic import TypeAdapter
 from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
 from pytest_examples.run_code import Arg, MockPrintFunction, PrintStatement, parent_frame_id
@@ -103,8 +104,6 @@ from .realtime_connections import InferredConnection
 with try_import() as imports_successful:
     # We check whether pydantic_ai_examples is importable as a proxy for whether all extras are installed, as some docs examples require them
     import pydantic_ai_examples  # pyright: ignore[reportUnusedImport] # noqa: F401
-    from fastmcp.client.elicitation import ElicitResult
-    from mcp.types import ElicitRequestFormParams, ElicitRequestParams, ElicitRequestURLParams
 
     from pydantic_evals.online import OnlineEvalConfig
     from pydantic_evals.reporting import EvaluationReport
@@ -793,14 +792,27 @@ def test_lint_examples_shares_worker_result(
     lint.assert_called_once_with([example], mocker.ANY)
 
 
+class _ElicitationResult(Protocol):
+    @property
+    def action(self) -> str: ...
+
+    @property
+    def content(self) -> object: ...
+
+
 def _mcp_client_example_elicitation_handler(
     tmp_path: Path, env: TestEnv
-) -> Callable[[str, type | None, ElicitRequestParams, object], Awaitable[ElicitResult[dict[str, str]]]]:
-    """The `handle_elicitation` of the client example in `docs/mcp/client.md`."""
+) -> tuple[Callable[[str, type | None, object, object], Awaitable[_ElicitationResult]], TypeAdapter[object]]:
+    """The `handle_elicitation` of the client example in `docs/mcp/client.md`, and an adapter for its params.
+
+    The params type comes from the example, so this module imports no MCP package: CI's FastMCP 3 job runs every test
+    module that does, and the docs examples are written for FastMCP 4.
+    """
     env.set('OPENAI_API_KEY', 'testing')
     file = tmp_path / 'client_example.py'
     file.write_text(resolve_model_aliases(code_examples['client_example.py'].source), encoding='utf-8')
-    return runpy.run_path(str(file))['handle_elicitation']
+    module = runpy.run_path(str(file))
+    return module['handle_elicitation'], TypeAdapter[object](module['ElicitRequestParams'])
 
 
 @pytest.mark.parametrize(('answer', 'action'), [('y', 'accept'), ('n', 'decline'), ('', 'decline')])
@@ -816,7 +828,7 @@ async def test_mcp_client_example_url_elicitation(
 
     The example calls `input()`, so `test_docs_examples` doesn't run it: this calls its handler with `input()` replaced.
     """
-    handle_elicitation = _mcp_client_example_elicitation_handler(tmp_path, env)
+    handle_elicitation, params_adapter = _mcp_client_example_elicitation_handler(tmp_path, env)
 
     url = 'https://example.com/authorize?state=42'
     shown_before_asking: list[str] = []
@@ -826,8 +838,10 @@ async def test_mcp_client_example_url_elicitation(
         return answer
 
     monkeypatch.setattr('builtins.input', answer_prompt)
-    params = ElicitRequestURLParams(message='Authorize the booking', url=url, elicitation_id='42')
-    result = await handle_elicitation(params.message, None, params, None)
+    params = params_adapter.validate_python(
+        {'mode': 'url', 'message': 'Authorize the booking', 'url': url, 'elicitationId': '42'}
+    )
+    result = await handle_elicitation('Authorize the booking', None, params, None)
 
     assert result.action == action
     assert result.content is None
@@ -836,15 +850,15 @@ async def test_mcp_client_example_url_elicitation(
 
 async def test_mcp_client_example_form_without_fields(tmp_path: Path, env: TestEnv, monkeypatch: pytest.MonkeyPatch):
     """A form request with an empty schema gets the typed text back."""
-    handle_elicitation = _mcp_client_example_elicitation_handler(tmp_path, env)
+    handle_elicitation, params_adapter = _mcp_client_example_elicitation_handler(tmp_path, env)
 
     def answer_prompt(prompt: str) -> str:
         return 'window seat'
 
     monkeypatch.setattr('builtins.input', answer_prompt)
-    params = ElicitRequestFormParams(message='Anything else?', requested_schema={})
+    params = params_adapter.validate_python({'mode': 'form', 'message': 'Anything else?', 'requestedSchema': {}})
 
-    result = await handle_elicitation(params.message, None, params, None)
+    result = await handle_elicitation('Anything else?', None, params, None)
 
     assert result.action == 'accept'
     assert result.content == {'response': 'window seat'}
