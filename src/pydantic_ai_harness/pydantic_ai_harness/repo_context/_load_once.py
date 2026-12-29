@@ -103,7 +103,8 @@ class LoadOnceWorkspace(WrapperWorkspace):
             try:
                 await gather(*(answers.ask(path) for answers, path in pending[start : start + _MOST_AT_ONCE]))
             except BaseExceptionGroup as signals:
-                # Only an engine's signals get here, and it doesn't look for one inside a group.
+                # What gets here ends the run, whichever call raised it: a failure is kept as an answer instead. An
+                # engine doesn't look for its signal inside a group, so one goes on alone.
                 raise signals.exceptions[0] from None
 
     def lacks_file(self, path: str) -> bool:
