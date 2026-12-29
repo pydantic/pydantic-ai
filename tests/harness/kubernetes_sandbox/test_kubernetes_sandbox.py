@@ -498,6 +498,17 @@ async def test_a_failed_sandbox_is_unavailable_before_its_claim_says_so(cluster:
     await probe.aclose()
 
 
+async def test_a_failed_claim_that_names_no_sandbox_is_unavailable(cluster: FakeCluster) -> None:
+    probe = KubernetesSandboxBackend(warm_pool='pool')
+    await probe.run(['true'])
+    sandbox_id = _sandboxd(cluster, probe.ref).sandbox_id
+    cluster.ready[sandbox_id] = 'PodFailed'
+    cluster.unbound_claims.add(sandbox_id)
+    with pytest.raises(WorkspaceUnavailableError, match='terminal reason PodFailed'):
+        await KubernetesSandboxBackend(ref=probe.ref).run(['true'])
+    await probe.aclose()
+
+
 async def test_an_expired_claim_needs_no_sandbox_lookup(cluster: FakeCluster) -> None:
     probe = KubernetesSandboxBackend(warm_pool='pool')
     await probe.run(['true'])
