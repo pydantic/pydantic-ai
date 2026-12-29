@@ -170,12 +170,15 @@ class IndexedConversationStore(ABC):
         """Return the active `IndexedSearchBackend`, or `None` when search indexing is disabled."""
         raise NotImplementedError  # pragma: no cover
 
+    @staticmethod
+    def search_backend_of(store: object) -> IndexedSearchBackend | None:
+        """Return `store`'s active `IndexedSearchBackend`, if it supports and enabled search indexing."""
+        if isinstance(store, IndexedConversationStore):
+            return store._indexed_search_backend()
+        return None
 
-def search_backend(store: object) -> IndexedSearchBackend | None:
-    """Return `store`'s active `IndexedSearchBackend`, if it supports and enabled search indexing."""
-    if isinstance(store, IndexedConversationStore):
-        return store._indexed_search_backend()  # pyright: ignore[reportPrivateUsage]
-    return None
+
+search_backend = IndexedConversationStore.search_backend_of
 
 
 def filter_index_tokens(tokens: Sequence[str]) -> list[str]:
