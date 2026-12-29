@@ -856,3 +856,47 @@ async def test_root_ref_path_picks_between_defs_and_definitions(
     # Only the `definitions` path drops the `anyOf` that a key beside the root `$ref` leaves.
     assert ('anyOf' in parameters) is (key == '$defs')
     assert parameters['properties'] == {f'from_{key.lstrip("$")}': {'type': 'string'}}
+
+
+async def test_root_ref_below_a_definition(allow_model_requests: None, request_capture: RequestCapture):
+    """A root `$ref` pointing below a definition picks that schema, not a definition named like the path."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/A/properties/x',
+        'definitions': {
+            'A': {
+                'type': 'object',
+                'properties': {'x': {'type': 'object', 'properties': {'right': {'type': 'string'}}}},
+            },
+            'A/properties/x': {'type': 'object', 'properties': {'wrong': {'type': 'string'}}},
+        },
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    parameters = function['parameters']
+    assert isinstance(parameters, dict)
+    assert parameters['properties'] == {'right': {'type': 'string'}}
+
+
+async def test_root_ref_keeps_the_document_definitions(allow_model_requests: None, request_capture: RequestCapture):
+    """A root definition's own `definitions` don't replace the document's, which its `$ref`s point into."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Node',
+        'definitions': {
+            'Node': {
+                'type': 'object',
+                'properties': {'inner': {'$ref': '#/definitions/Inner'}},
+                'definitions': {'Own': {'type': 'string'}},
+            },
+            'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+        },
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    parameters = function['parameters']
+    assert isinstance(parameters, dict)
+    assert parameters['properties'] == {'inner': {'$ref': '#/definitions/Inner'}}
+    definitions = parameters['definitions']
+    assert isinstance(definitions, dict)
+    assert set(definitions) == {'Node', 'Inner'}

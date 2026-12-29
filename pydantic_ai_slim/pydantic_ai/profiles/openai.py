@@ -10,7 +10,6 @@ from .._json_schema import (
     JsonSchema,
     JsonSchemaTransformer,
     definition_key as _definition_key,
-    definition_refs,
     inline_objects,
     resolve_json_pointer,
     split_definitions,
@@ -1126,61 +1125,25 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         # For recursive models, we need to tweak the schema to make it compatible with strict mode.
         # Because the following should never change the semantics of the schema we apply it unconditionally.
         if self.root_ref is not None:
-            walked = dict(result)
-            # A `definitions` root that inlining has written out stays as written out.
-            if not self.prefer_inlined_defs or '$ref' in result or not self.root_ref.startswith('#/definitions/'):
-                self._merge_root_definition(result, self.root_ref)
-            # The merge copies the root definition as written, so it can bring back a `$ref` to a definition that
-            # inlining dropped.
-            if self.prefer_inlined_defs and self._refers_to_dropped_definition(result):
-                self._merge_walked_root_definition(result, walked, self.root_ref)
+            self._merge_root_definition(result, self.root_ref)
 
         return result
-
-    def _refers_to_dropped_definition(self, schema: JsonSchema) -> bool:
-        """Whether a `$ref` in `schema` names a `$defs` entry of the input that `schema` no longer has."""
-        defs = schema.get('$defs', {})
-        # The third segment is the definition's name, also in a JSON pointer that goes on into the definition.
-        names = (ref.split('/')[2] for ref in definition_refs(schema))
-        return any(
-            _definition_key(f'#/$defs/{name}', defs) not in defs
-            and _definition_key(f'#/$defs/{name}', self.defs) in self.defs
-            for name in names
-        )
-
-    def _merge_walked_root_definition(self, result: JsonSchema, walked: JsonSchema, root_ref: str) -> None:
-        """Rebuild `result` from the inlined schema `walked`, with the walked root definition's keys over the root's."""
-        merged = dict(walked)
-        if ref := merged.pop('$ref', None):
-            # A recursive schema keeps the walked root under `$defs`.
-            merged.update(walked['$defs'][_definition_key(ref, walked['$defs'])])
-
-        # The walk merges the keys beside the root `$ref` over the definition's, so walk the definition without them.
-        if self.schema.keys() - {'$ref', '$defs'}:
-            alone = type(self)({'$ref': root_ref, '$defs': self.schema['$defs']}, strict=self.strict)
-            definition = alone.walk()
-            self.is_strict_compatible &= alone.is_strict_compatible
-            if defs := {**merged.get('$defs', {}), **definition.get('$defs', {})}:
-                definition['$defs'] = defs
-            merged.update(definition)
-
-        result.clear()
-        result.update(merged)
 
     def _merge_root_definition(self, result: JsonSchema, root_ref: str) -> None:
         """Replace the root `$ref` of the walked schema `result` with the content of the definition it names."""
         result.pop('$ref', None)  # We replace references to the root_ref with just '#' in the transform method
-        if root_ref.startswith('#/definitions/'):
-            # `_definition_key()` only strips the `$defs` prefix, so the name is looked up as if it were there.
-            entries: dict[str, JsonSchema | bool] = result.get('definitions') or {}
-            token = root_ref.removeprefix('#/definitions/')
-            definition = entries.get(_definition_key(f'#/$defs/{token}', entries))
-            if isinstance(definition, dict) and definition:
+        # A transformer that inlines definitions has already written a `definitions` root out.
+        if not self.prefer_inlined_defs and root_ref.startswith('#/definitions/'):
+            definition = resolve_json_pointer(result, root_ref)
+            # The root keeps the document's `definitions` map, which `$ref`s are resolved against.
+            if isinstance(definition, dict) and (
+                content := {k: v for k, v in definition.items() if k != 'definitions'}
+            ):
                 # `transform()` moves a `$ref` that has keys next to it, `definitions` included, into `anyOf`. Beside
                 # the root's own content, that `anyOf` would only require the root to match itself.
                 if result.get('anyOf') == [{'$ref': '#'}]:
                     del result['anyOf']
-                result.update(definition)
+                result.update(content)
         else:
             root_schema = self.defs.get(_definition_key(root_ref, self.defs))
             assert not isinstance(root_schema, bool)
