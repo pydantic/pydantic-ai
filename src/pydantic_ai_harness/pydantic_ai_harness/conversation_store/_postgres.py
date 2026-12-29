@@ -77,7 +77,9 @@ class PostgresConversationStore(ConversationStore):
     - `{table}_conv_messages(sha256 PK, message)`: each message's JSON once, however many entries hold it.
     - `{table}_conv_branches(conversation_id, entry_id)`: the last entry of each branch a record lists.
     - With `search_index=True`, `{table}_conv_entry_search(entry_id PK REFERENCES {table}_conv_entries ON DELETE CASCADE, ...)`
-      with a `GIN (tsv)` index, maintained on every `save()` and cleaned up by `ON DELETE CASCADE` on `delete()`.
+      and `{table}_conv_entry_state(entry_id REFERENCES {table}_conv_entries ON DELETE CASCADE, ordinal, ...)`,
+      each with a `GIN (tsv)` index (plus a `(state_kind, state_key)` index on `{table}_conv_entry_state`),
+      maintained on every `save()` and cleaned up automatically by `ON DELETE CASCADE` on `delete()`.
 
     Binary and text parts at or above `media_threshold_bytes` (default 64 KiB) are externalized to
     `media_store`, by default a `PostgresMediaStore` on the same pool or connection with the table

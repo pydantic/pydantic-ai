@@ -898,7 +898,7 @@ async def test_indexed_ranking_isolated_from_other_tenant_terms(
 
 
 async def test_indexed_state_part_survives_after_long_prompt(
-    indexed_pair: tuple[ConversationStore, ConversationStore], monkeypatch: pytest.MonkeyPatch
+    indexed_pair: tuple[ConversationStore, ConversationStore],
 ) -> None:
     """A surviving `StatePart` after a >32 KiB prompt is verified per-component in Stage 2 (not truncated away)."""
     indexed, _ = indexed_pair
@@ -924,7 +924,14 @@ async def test_indexed_state_part_survives_after_long_prompt(
     assert [m.conversation_id for m in await _find(source, 'padding surviving_tail_narwhal', limit=5)] == ['long-state']
     assert [m.conversation_id for m in await _find(source, 'user_match_fox', limit=5)] == ['long-state']
 
-    # Concurrent rewrite between Stage 1 and Stage 2: Stage 2 drops stale hit whose loaded message no longer matches.
+
+async def test_indexed_stage2_drops_a_hit_rewritten_between_stages(
+    indexed_pair: tuple[ConversationStore, ConversationStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage 2 drops a Stage-1 hit whose loaded message no longer matches the query after a concurrent rewrite."""
+    indexed, _ = indexed_pair
+    await _save(indexed, 'rewritten-chat', _turn('user_match_fox', 'ok'), scope='ada')
+    source = ConversationStoreHistorySource(indexed, conversation_scope='ada')
     real_load = indexed.load_entries
 
     async def stale_load(conversation_id: str, *, scope: str | None = None) -> list[ConversationEntry] | None:

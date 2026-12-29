@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 import anyio
@@ -34,6 +33,7 @@ from pydantic_ai_harness._conversation_search_index import (
     merge_state_into_search_result,
     resolve_matching_state_rows,
 )
+from pydantic_ai_harness.conversation_search._fts import fts5_available
 from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
     dump_metadata,
@@ -89,16 +89,6 @@ CREATE INDEX IF NOT EXISTS conversation_branches_entry ON conversation_branches 
 """
 
 _logger = logging.getLogger(__name__)
-
-
-@functools.cache
-def _fts5_available() -> bool:
-    try:
-        with closing(sqlite3.connect(':memory:')) as conn:
-            return bool(conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
-    except sqlite3.OperationalError:  # pragma: no cover
-        return False
-
 
 _SEARCH_SCHEMA = (
     'CREATE TABLE IF NOT EXISTS conversation_entry_search ('
@@ -226,8 +216,12 @@ class SqliteConversationStore(ConversationStore):
     - `conversation_entries(id PK, parent_id, kind, sha256)`
     - `conversation_messages(sha256 PK, message)`
     - `conversation_branches(conversation_id, entry_id)`: the last entry of each branch a record lists.
-    - With `search_index=True`, `conversation_entry_search` and its external-content FTS5 table
-      `conversation_entry_search_fts` (maintained on every `save()` and cleaned up by triggers on `delete()`).
+    - With `search_index=True`, `conversation_entry_search`, `conversation_entry_search_state`, their
+      external-content FTS5 virtual tables `conversation_entry_search_fts` and
+      `conversation_entry_search_state_fts`, their sync triggers, and the `conversation_entries_search_delete`
+      trigger on `conversation_entries` (maintained on every `save()` and fired on `delete()`). Once created,
+      that delete trigger outlives `search_index=False`, so deleting conversations from the database requires
+      SQLite compiled with FTS5 until the trigger and search tables are dropped.
     """
 
     def __init__(
@@ -246,7 +240,7 @@ class SqliteConversationStore(ConversationStore):
             raise ValueError(
                 "`database=':memory:'` is not supported; pass `connection=sqlite3.connect(':memory:', ...)`"
             )
-        if search_index and not _fts5_available():  # pragma: no cover
+        if search_index and not fts5_available():  # pragma: no cover
             raise UserError('`SqliteConversationStore(search_index=True)` requires SQLite with FTS5 enabled.')
         self._database = Path(database) if database is not None else None
         self._connection = connection

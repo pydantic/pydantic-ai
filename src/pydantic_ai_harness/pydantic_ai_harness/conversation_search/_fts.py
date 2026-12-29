@@ -118,15 +118,11 @@ _Args = TypeVarTuple('_Args')
 _logger = logging.getLogger(__name__)
 
 
-def _keys_fingerprint() -> str:
-    """Fingerprint fixed messages covering every current request and response part kind.
-
-    The keys hash each message's serialization, which a pydantic-ai release can change. Keys derived before and
-    after such a change would not match, so inherited history would count as new and be found twice.
-    """
+def index_probe_messages() -> list[ModelMessage]:
+    """Fixed probe messages covering every current request and response part kind for search-index fingerprinting."""
     at = datetime(2000, 1, 1, tzinfo=UTC)
     data = BinaryContent(data=b'probe', media_type='image/png')
-    probes: list[ModelMessage] = [
+    return [
         ModelRequest(
             parts=[
                 SystemPromptPart(content='probe', timestamp=at),
@@ -216,6 +212,15 @@ def _keys_fingerprint() -> str:
             ]
         ),
     ]
+
+
+def _keys_fingerprint() -> str:
+    """Fingerprint fixed messages covering every current request and response part kind.
+
+    The keys hash each message's serialization, which a pydantic-ai release can change. Keys derived before and
+    after such a change would not match, so inherited history would count as new and be found twice.
+    """
+    probes = index_probe_messages()
     keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
     # Which parts are bookkeeping and which compaction wrote, as the stored keys record them, and the keys the
     # bookkeeping parts' words are kept under.
@@ -437,6 +442,11 @@ _MEDIA_MARKER = '"__harness_external'
 with closing(sqlite3.connect(':memory:')) as _conn:
     _FTS5_AVAILABLE = bool(_conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
 """Read once at import, so building a source inside a running event loop does no SQLite work."""
+
+
+def fts5_available() -> bool:
+    """Whether Python's SQLite was compiled with FTS5 enabled (checked once at module import)."""
+    return _FTS5_AVAILABLE
 
 
 @dataclass(frozen=True, kw_only=True)
