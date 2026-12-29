@@ -50,10 +50,13 @@ from pydantic_ai._cancel import RunCancellation, claim_run_work, claim_run_work_
 from pydantic_ai._utils import BaseExceptionGroup, get_event_loop
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    AgentNode,
     CapabilityOrdering,
     Hooks,
+    NodeResult,
     RawToolArgs,
     WrapModelRequestHandler,
+    WrapNodeRunHandler,
     WrapRunHandler,
 )
 from pydantic_ai.messages import (
@@ -3732,7 +3735,9 @@ async def test_hook_advancing_again_after_its_own_timeout_raises(method: Literal
     attempts: list[object] = []
 
     @hooks.on.node_run
-    async def retry_after_timeout(ctx: RunContext, *, node: Any, handler: Any) -> Any:
+    async def retry_after_timeout(
+        ctx: RunContext[None], *, node: AgentNode[None], handler: WrapNodeRunHandler[None]
+    ) -> NodeResult[None]:
         if not Agent.is_call_tools_node(node):
             return await handler(node)
         attempts.append(node)
