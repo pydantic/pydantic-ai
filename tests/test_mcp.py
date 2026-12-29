@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 import gc
 import importlib.metadata
@@ -132,6 +133,7 @@ with try_import() as imports_successful:
 
     # `mcp.types` serves either SDK generation: v2 keeps it as an exact re-export of `mcp_types`.
     from mcp import ClientSession, types as mcp_types
+    from mcp.shared import exceptions as mcp_exceptions
     from starlette.responses import Response
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -207,6 +209,13 @@ def make_mcp_error(code: int, message: str) -> McpError:
         return McpError(code=code, message=message)
     # `cast` because the typecheck environment only knows the SDK v2 constructor signature.
     return cast(Any, McpError)(mcp_types.ErrorData(code=code, message=message))
+
+
+def lost_session_error(class_name: str, code: int) -> McpError:
+    """An error of the class `mcp` 2.4+ raises for a lost session, under its name on any SDK version."""
+    error = make_mcp_error(code, 'lost')
+    error.__class__ = type(class_name, (type(error),), {})
+    return error
 
 
 def wrap_server_notification(notification: Any) -> Any:
@@ -1486,10 +1495,71 @@ class TestMCPToolsetIntegration:
             # A reconnect that fails keeps raising what a call on the dropped session raises.
             with pytest.raises(ModelRetry, match=r'Session (not found|terminated)') as exc_info:
                 await toolset.direct_call_tool('ping', {})
-            assert exc_info.value.__cause__ is not None
             server.refuse_sessions = False
+            # `mcp` 2.0-2.3 reports a forgotten session as an ordinary error answer, so it's kept, as before.
+            replaced = not MCP_SDK_V2 or hasattr(mcp_exceptions, 'SessionNotFoundError')
+            # The connect error is chained below the dropped session's error only when a reconnect was tried.
+            assert isinstance(error := exc_info.value.__cause__, McpError)
+            assert (error.__cause__ is not None) is replaced
+            with contextlib.nullcontext() if replaced else pytest.raises(ModelRetry):
+                await toolset.direct_call_tool('ping', {})
+        assert server.tool_calls == (2 if replaced else 1)
+
+    @pytest.mark.parametrize(
+        ('make_error', 'lost'),
+        [
+            pytest.param(lambda: ConnectionError('gone'), True, id='not-an-mcp-error'),
+            pytest.param(lambda: lost_session_error('ConnectionClosedError', -32000), True, id='closed-class'),
+            pytest.param(lambda: lost_session_error('SessionNotFoundError', -32600), True, id='not-found-class'),
+            # Without the SDK's classes (`mcp` before 2.4), the code is all there is.
+            pytest.param(lambda: make_mcp_error(-32000, 'closed'), None, id='closed-code'),
+            pytest.param(lambda: make_mcp_error(32600, 'terminated'), None, id='v1-terminated-code'),
+            pytest.param(lambda: make_mcp_error(-32600, 'Invalid request'), False, id='invalid-request'),
+            pytest.param(lambda: make_mcp_error(-32601, 'Method not found'), False, id='no-ping'),
+            pytest.param(lambda: make_mcp_error(-32603, 'Server error'), False, id='internal-error'),
+        ],
+    )
+    async def test_only_a_lost_session_is_replaced(
+        self, monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception], lost: bool | None
+    ):
+        if lost is None:
+            lost = not hasattr(mcp_exceptions, 'ConnectionClosedError')
+        toolset = MCPToolset(FastMCP('healthy'))
+        async with toolset:
+            session = toolset.client.session
+            monkeypatch.setattr(toolset.client, 'ping', AsyncMock(side_effect=make_error()))
+            with pytest.raises(MCPError):
+                await toolset.get_prompt('missing')
+            await toolset.list_prompts()
+            assert (toolset.client.session is not session) is lost
+
+    async def test_disconnected_client_is_replaced_without_a_ping(self, monkeypatch: pytest.MonkeyPatch):
+        server: FastMCP[None] = FastMCP('healthy')
+
+        @server.tool
+        def ping() -> str:
+            return 'pong'
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            with pytest.raises(MCPError):
+                await toolset.get_prompt('missing')
+            monkeypatch.setattr(toolset.client, 'ping', anyio.sleep_forever)
+            monkeypatch.setattr(toolset.client, 'is_connected', lambda: False)
+            session = toolset.client.session
             assert await toolset.direct_call_tool('ping', {}) == 'pong'
-        assert server.tool_calls == 2
+            assert toolset.client.session is not session
+
+    async def test_invalid_uri_is_not_a_failed_request(self, monkeypatch: pytest.MonkeyPatch):
+        toolset = MCPToolset(FastMCP('healthy'))
+        async with toolset:
+            ping = AsyncMock()
+            monkeypatch.setattr(toolset.client, 'ping', ping)
+            for read in (toolset.read_resource, toolset.read_resource_for_app):
+                with pytest.raises(ValueError):
+                    await read('not a uri')
+            await toolset.list_prompts()
+            ping.assert_not_called()
 
     async def test_tool_error_is_not_followed_by_a_ping(self, monkeypatch: pytest.MonkeyPatch):
         server: FastMCP[None] = FastMCP('failing')
