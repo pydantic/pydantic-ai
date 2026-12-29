@@ -1190,6 +1190,25 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
 }
 
 
+STRUCTURED_OUTPUT_RESPONSE_FORMATS: dict[str, object] = {
+    'native': snapshot(
+        {
+            'mime_type': 'application/json',
+            'schema': {
+                'properties': {'name': {'type': 'string'}, 'country': {'type': 'string'}},
+                'required': ['name', 'country'],
+                'type': 'object',
+                'title': City.__qualname__,
+                'description': 'A city and its country.',
+            },
+            'type': 'text',
+        }
+    ),
+    'tool': snapshot(None),
+    'prompted': snapshot({'mime_type': 'application/json', 'type': 'text'}),
+}
+
+
 @pytest.mark.parametrize('mode', ['native', 'tool', 'prompted'])
 @pytest.mark.parametrize('stream', [False, True])
 async def test_structured_output(
@@ -1216,20 +1235,7 @@ async def test_structured_output(
         output, messages = result.output, result.all_messages()
     assert output == City(name='Paris', country='France')
     assert messages == STRUCTURED_OUTPUT_MESSAGES[mode, stream]
-    if mode == 'native':
-        assert request_capture.body()['response_format'] == snapshot(
-            {
-                'type': 'text',
-                'mime_type': 'application/json',
-                'schema': {
-                    'properties': {'name': {'type': 'string'}, 'country': {'type': 'string'}},
-                    'required': ['name', 'country'],
-                    'type': 'object',
-                    'title': 'City',
-                    'description': 'A city and its country.',
-                },
-            }
-        )
+    assert request_capture.body().get('response_format') == STRUCTURED_OUTPUT_RESPONSE_FORMATS[mode]
 
 
 @pytest.mark.parametrize('stream', [False, True])
