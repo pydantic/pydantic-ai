@@ -5255,7 +5255,12 @@ class TestLoadOnce:
         assert together.total() == len(together)
         assert once - together == Counter()
         assert sorted(together - once) == snapshot([('realpath', './packages/AGENTS.md')])
-        assert (once.total(), len(workspace.waits)) == ((41, 16) if commands else (36, 11))
+        # A symlink root is looked for from the filesystem root down. How many directories lie above `tmp_path` depends on
+        # the machine, so the calls for them aren't counted.
+        above = {('realpath', str(parent)) for parent in root.parent.parents}
+        calls = [call for call in once.elements() if call not in above]
+        waits = [wait for wait in workspace.waits if not above.issuperset(wait)]
+        assert (len(calls), len(waits)) == ((38, 13) if commands else (36, 11))
         assert max(len(wait) for wait in workspace.waits) == 8
 
     async def test_a_later_run_looks_again(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
