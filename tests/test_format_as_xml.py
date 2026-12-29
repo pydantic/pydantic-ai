@@ -767,3 +767,13 @@ def test_field_info_of_keys_containing_dots():
   </b>
 </a>\
 """)
+
+
+def test_field_info_of_str_enum_keys():
+    A = make_dataclass('Record', [('value', int, field(metadata={'description': 'first'}))])
+
+    assert format_as_xml({ExampleStrEnum.FOO: A(1)}, include_field_info=True) == snapshot("""\
+<foo>
+  <value description="first">1</value>
+</foo>\
+""")
