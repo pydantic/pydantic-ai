@@ -5255,7 +5255,7 @@ class TestLoadMCPToolsets:
         (`${VAR_NAME:-fallback}`) returns the fallback when unset; missing required vars raise. A reference that's
         never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding.
 
-        A default with braces of its own, however deeply nested, ends at the `}` that balances its reference, and a
+        A default with braces of its own ends at the `}` that balances its reference, and a
         reference inside it stays literal. With no such `}`, the default ends at its first one."""
         monkeypatch.setenv('MCP_TEST_TOKEN', 'secret-value')
         config = {
@@ -5274,6 +5274,8 @@ class TestLoadMCPToolsets:
                         'X-Set-Nested': '${MCP_TEST_TOKEN:-${MCP_TEST_UNSET}}',
                         'X-Unset-Braces': '${MCP_TEST_UNSET:-{"a":{"b":1}}} ${MCP_TEST_TOKEN}',
                         'X-Unset-Nested': '${MCP_TEST_UNSET:-a ${MCP_TEST_TOKEN} b}',
+                        'X-Set-Ref-After-Braces': '${MCP_TEST_TOKEN:-{x}${MCP_TEST_UNSET}}',
+                        'X-Unset-Ref-After-Braces': '${MCP_TEST_UNSET:-{x}${MCP_TEST_TOKEN}}',
                         'X-Unmatched-Brace': '${MCP_TEST_UNSET:-{}',
                     },
                 },
@@ -5301,6 +5303,8 @@ class TestLoadMCPToolsets:
             'X-Set-Nested': 'secret-value',
             'X-Unset-Braces': '{"a":{"b":1}} secret-value',
             'X-Unset-Nested': 'a ${MCP_TEST_TOKEN} b',
+            'X-Set-Ref-After-Braces': 'secret-value',
+            'X-Unset-Ref-After-Braces': '{x}${MCP_TEST_TOKEN}',
             'X-Unmatched-Brace': '{',
         }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
