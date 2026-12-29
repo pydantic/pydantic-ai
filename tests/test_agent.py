@@ -14412,6 +14412,7 @@ async def test_deferred_tool_results_resolving_nothing_record_empty_request():
 
     agent = Agent(FunctionModel(model_function))
 
+    # The tool never runs: the history already answers its only call.
     @agent.tool_plain
     def lookup() -> str:
         return 'found'  # pragma: no cover
