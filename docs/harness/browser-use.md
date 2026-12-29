@@ -354,11 +354,17 @@ agent = Agent(
 )
 ```
 
-Each `browse_web` call resolves its own `cdp_url`, profile, allowlist, and
-secrets, and redacts only the secrets it resolved. Tenant separation depends on
-what your callables return (distinct endpoints, profiles, and credentials); a
-shared static `browser_profile`, `user_data_dir`, or `cdp_url` is still shared
-across calls.
+`browser_profile`, `allowed_domains`, and `sensitive_data` resolve once per run
+(or when the capability is loaded with `defer_loading=True`), building an
+isolated per-run toolset and secret redactor. `cdp_url` resolves lazily on each
+`browse_web` call so non-browsing runs never provision a remote browser — note
+that calling a provisioning function per call creates one browser per
+`browse_web` call, whereas returning a fixed tenant endpoint disconnects rather
+than kills that browser between calls (keeping cookies, tabs, and logins on
+that remote browser across calls). Tenant separation depends on what your
+callables return (distinct endpoints, profiles, and credentials); a shared
+static `browser_profile`, `user_data_dir`, or `cdp_url` is still shared across
+calls.
 
 - Requires `session_scope='call'` (combining per-run callables with
   `session_scope='agent'` raises `UserError`).

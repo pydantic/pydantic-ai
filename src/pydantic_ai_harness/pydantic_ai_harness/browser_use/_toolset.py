@@ -10,7 +10,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
-from typing import Literal, Protocol, TypeAlias, TypeGuard
+from typing import Literal, Protocol
 from urllib.parse import quote_plus, urlsplit
 
 import anyio
@@ -21,7 +21,6 @@ from pydantic_ai._utils import is_async_callable, run_in_executor
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
 from pydantic_ai_harness.browser_use._model import RunChatModel, host_budget, host_budget_exhausted, resolve_chat_model
 from pydantic_ai_harness.browser_use._settings import BrowserAgentSettings
 
@@ -39,134 +38,24 @@ logger = logging.getLogger(__name__)
 
 _TOOL_NAME = 'browse_web'
 
-_SensitiveData: TypeAlias = dict[str, str | dict[str, str]]
-_BrowserProfileResolver: TypeAlias = Callable[
-    [RunContext[AgentDepsT]], BrowserProfile | None | Awaitable[BrowserProfile | None]
-]
-_AllowedDomainsResolver: TypeAlias = Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]]
-_SensitiveDataResolver: TypeAlias = Callable[
-    [RunContext[AgentDepsT]], _SensitiveData | None | Awaitable[_SensitiveData | None]
-]
-_CdpUrlResolver: TypeAlias = Callable[[RunContext[AgentDepsT]], str | Awaitable[str]]
 
-
-def has_wildcard_hostname(domain_pattern: str) -> bool:
-    """Whether a browser-use domain pattern can match more than one hostname."""
-    hostname_with_port = domain_pattern.split('://', maxsplit=1)[-1].split('/', maxsplit=1)[0]
-    hostname = hostname_with_port.split(':', maxsplit=1)[0]
-    return '*' in hostname
-
-
-def copy_sensitive_data(sensitive_data: _SensitiveData | None) -> _SensitiveData | None:
-    """Copy secret mappings so callers cannot mutate toolset or per-call state."""
-    if sensitive_data is None:
-        return None
-    return {key: value.copy() if isinstance(value, dict) else value for key, value in sensitive_data.items()}
-
-
-def validate_flat_secrets(
-    sensitive_data: _SensitiveData | None,
-    effective_allowed_domains: list[str] | set[str] | None,
-) -> None:
-    """Require an effective navigation allowlist with explicit hostnames when flat secrets are configured."""
-    has_restrictive_allowlist = bool(effective_allowed_domains) and not any(
-        has_wildcard_hostname(domain) for domain in effective_allowed_domains
-    )
-    has_flat_secrets = sensitive_data is not None and any(isinstance(value, str) for value in sensitive_data.values())
-    if has_flat_secrets and not has_restrictive_allowlist:
-        raise ValueError(
-            'Flat `sensitive_data` values require a non-empty `allowed_domains` allowlist with explicit '
-            'hostnames on the capability or `browser_profile`; use domain-scoped nested values otherwise.'
-        )
-
-
-def is_profile_resolver(
-    value: BrowserProfile | _BrowserProfileResolver[AgentDepsT] | None,
-) -> bool:
-    return value is not None and not isinstance(value, BrowserProfile) and callable(value)
-
-
-def has_per_run_callables(
-    *,
-    browser_profile: BrowserProfile | _BrowserProfileResolver[AgentDepsT] | None,
-    allowed_domains: list[str] | _AllowedDomainsResolver[AgentDepsT] | None,
-    sensitive_data: _SensitiveData | _SensitiveDataResolver[AgentDepsT] | None,
-    cdp_url: str | _CdpUrlResolver[AgentDepsT] | None,
-) -> bool:
-    return (
-        is_profile_resolver(browser_profile)
-        or callable(allowed_domains)
-        or callable(sensitive_data)
-        or callable(cdp_url)
-    )
-
-
-def reject_per_run_callables_in_agent_scope(
-    *,
-    owner: str,
-    session_scope: Literal['call', 'agent'],
-    has_callables: bool,
-) -> None:
-    if session_scope == 'agent' and has_callables:
-        raise UserError(
-            f"`{owner}(session_scope='agent')` shares one browser session across calls and cannot be combined "
-            'with per-run callable configuration (`cdp_url`, `browser_profile`, `allowed_domains`, '
-            "`sensitive_data`); use `session_scope='call'`."
-        )
-
-
-def _is_str_list(value: object) -> TypeGuard[list[str]]:
-    return is_object_list(value) and all(isinstance(item, str) for item in value)
-
-
-def _is_valid_sensitive_data(value: object) -> TypeGuard[_SensitiveData]:
-    if not is_object_dict(value):
-        return False
-    for key, item in value.items():
-        if not isinstance(key, str):
-            return False
-        if is_object_dict(item):
-            if not all(isinstance(k, str) and isinstance(v, str) for k, v in item.items()):
-                return False
-        elif not isinstance(item, str):
-            return False
-    return True
-
-
-async def _call_resolver(
+async def call_resolver(
     resolver: Callable[[RunContext[AgentDepsT]], object],
     ctx: RunContext[AgentDepsT],
 ) -> object:
     """Invoke a sync or async per-run resolver, running sync callables via `run_in_executor`."""
     outcome: object = resolver(ctx) if is_async_callable(resolver) else await run_in_executor(resolver, ctx)
-    if inspect.isawaitable(outcome):
-        result: object = await outcome
-        return result
-    return outcome
+    return await outcome if inspect.isawaitable(outcome) else outcome
 
 
-def _build_secret_redactor(
-    sensitive_data: _SensitiveData | None,
-) -> tuple[dict[str, str], re.Pattern[str] | None]:
-    placeholders = _secret_placeholders(sensitive_data)
-    pattern = (
-        re.compile('|'.join(re.escape(value) for value in sorted(placeholders, key=len, reverse=True)))
-        if placeholders
-        else None
-    )
-    return placeholders, pattern
-
-
-@dataclass(frozen=True)
-class _ResolvedCallConfig:
-    """Per-call resolved browser configuration and redactor, isolated across concurrent calls."""
-
-    browser_profile: BrowserProfile | None = field(repr=False)
-    allowed_domains: list[str] | None
-    sensitive_data: _SensitiveData | None = field(repr=False)
-    cdp_url: str | None = field(repr=False)
-    secret_placeholders: dict[str, str] = field(repr=False)
-    secret_pattern: re.Pattern[str] | None = field(repr=False)
+async def retry_pending_cleanup(pending_cleanup: list[BrowserSession], cleanup_lock: anyio.Lock) -> None:
+    """Retry sessions whose previous teardown failed or timed out, mutating `pending_cleanup` in place."""
+    async with cleanup_lock:
+        pending = list(pending_cleanup)
+        pending_cleanup.clear()
+        for session in pending:
+            if not await _kill(session):
+                pending_cleanup.append(session)
 
 
 # browser-use matches a prohibited URL pattern case-sensitively against the raw URL, while
@@ -723,33 +612,29 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         *,
         browser_agent: BrowserAgentFactory,
         llm: BaseChatModel | None,
-        browser_profile: BrowserProfile | _BrowserProfileResolver[AgentDepsT] | None,
-        allowed_domains: list[str] | _AllowedDomainsResolver[AgentDepsT] | None,
+        browser_profile: BrowserProfile | None,
+        allowed_domains: list[str] | None,
         block_ip_addresses: bool,
         headless: bool | None,
         max_steps: int,
         use_vision: bool | Literal['auto'],
         output_schema: type[BaseModel] | None,
-        sensitive_data: _SensitiveData | _SensitiveDataResolver[AgentDepsT] | None,
+        sensitive_data: dict[str, str | dict[str, str]] | None,
         extend_system_message: str | None,
         settings: BrowserAgentSettings,
         session_scope: Literal['call', 'agent'],
-        cdp_url: str | _CdpUrlResolver[AgentDepsT] | None,
+        cdp_url: str | Callable[[RunContext[AgentDepsT]], str | Awaitable[str]] | None,
         browser_use_telemetry: bool = False,
         id: str | None = None,
+        _pending_cleanup: list[BrowserSession] | None = None,
+        _cleanup_lock: anyio.Lock | None = None,
     ) -> None:
+        if session_scope == 'agent' and callable(cdp_url):
+            raise UserError(
+                "`BrowserUseToolset(session_scope='agent')` shares one browser session across calls and cannot be "
+                "combined with callable `cdp_url`; use `session_scope='call'`."
+            )
         super().__init__(id=id)
-        self._has_per_run_callables = has_per_run_callables(
-            browser_profile=browser_profile,
-            allowed_domains=allowed_domains,
-            sensitive_data=sensitive_data,
-            cdp_url=cdp_url,
-        )
-        reject_per_run_callables_in_agent_scope(
-            owner='BrowserUseToolset',
-            session_scope=session_scope,
-            has_callables=self._has_per_run_callables,
-        )
         self._browser_agent = browser_agent
         self._llm = llm
         self._browser_use_telemetry = browser_use_telemetry
@@ -761,124 +646,36 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         self._use_vision: bool | Literal['auto'] = use_vision
         self._output_schema = output_schema
         self._sensitive_data = sensitive_data
-        static_secrets = None if callable(sensitive_data) else sensitive_data
-        self._secret_placeholders, self._secret_pattern = _build_secret_redactor(static_secrets)
+        self._secret_placeholders = _secret_placeholders(sensitive_data)
+        self._secret_pattern = (
+            re.compile('|'.join(re.escape(value) for value in sorted(self._secret_placeholders, key=len, reverse=True)))
+            if self._secret_placeholders
+            else None
+        )
         self._extend_system_message = extend_system_message
         # Resolve the settings' chat models once, so every factory (custom
         # ones included) receives a `BrowserTask` with ready-to-use models.
-        resolved_settings = replace(
+        self._settings = replace(
             settings,
             page_extraction_llm=resolve_chat_model(settings.page_extraction_llm),
             fallback_llm=resolve_chat_model(settings.fallback_llm),
             judge_llm=resolve_chat_model(settings.judge_llm),
         )
-        # `browser_use.Tools` cannot be shallow-copied safely, so when a shared custom
-        # `settings.tools` is paired with a callable `sensitive_data`, exclude `evaluate`
-        # upfront so tenant call order cannot change another tenant's toolset.
-        if callable(sensitive_data) and resolved_settings.tools is not None:
-            resolved_settings = _without_evaluate(resolved_settings)
-        self._settings = resolved_settings
         self._session_scope: Literal['call', 'agent'] = session_scope
         self._cdp_url = cdp_url
         self._shared_session: BrowserSession | None = None
-        self._pending_cleanup: list[BrowserSession] = []
+        self._pending_cleanup: list[BrowserSession] = _pending_cleanup if _pending_cleanup is not None else []
         self._session_closed = False
         self._active_call_sessions = 0
         self._call_cleanup_in_progress = False
         self._call_condition = asyncio.Condition()  # noqa: TID251  (not converted to anyio yet)
-        self._cleanup_lock = anyio.Lock(fast_acquire=True)
+        self._cleanup_lock = _cleanup_lock if _cleanup_lock is not None else anyio.Lock(fast_acquire=True)
         self._session_lock = anyio.Lock(fast_acquire=True)
         # Shared `'agent'`-scoped sessions serialize on `_session_lock`; marking the
         # tool sequential preserves model emission order across calls in one response.
         self.add_function(self.browse_web, name=_TOOL_NAME, sequential=session_scope == 'agent')
 
-    async def _resolve_browser_profile(self, ctx: RunContext[AgentDepsT]) -> BrowserProfile | None:
-        profile = self._browser_profile
-        if profile is None or isinstance(profile, BrowserProfile):
-            return profile
-        resolved = await _call_resolver(profile, ctx)
-        if resolved is None:
-            return None
-        if not isinstance(resolved, BrowserProfile):
-            raise UserError('The `browser_profile` callable must return a `BrowserProfile` or `None`.')
-        if self._allowed_domains is None and resolved.allowed_domains is not None and not resolved.allowed_domains:
-            raise UserError(
-                'The `browser_profile` callable returned a profile with an empty `allowed_domains`; '
-                'browser-use treats an empty list as unrestricted. Use `None` to leave navigation unrestricted.'
-            )
-        return resolved.model_copy(deep=True)
-
-    async def _resolve_allowed_domains(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
-        if not callable(self._allowed_domains):
-            return self._allowed_domains
-        resolved = await _call_resolver(self._allowed_domains, ctx)
-        if not _is_str_list(resolved):
-            raise UserError('The `allowed_domains` callable must return a list of domain strings.')
-        if not resolved:
-            raise UserError(
-                'The `allowed_domains` callable must return a non-empty list of domain strings; '
-                'browser-use treats an empty list as unrestricted.'
-            )
-        return normalize_allowed_domains(resolved)
-
-    async def _resolve_sensitive_data(
-        self, ctx: RunContext[AgentDepsT]
-    ) -> tuple[_SensitiveData | None, dict[str, str], re.Pattern[str] | None]:
-        if not callable(self._sensitive_data):
-            return self._sensitive_data, self._secret_placeholders, self._secret_pattern
-        resolved = await _call_resolver(self._sensitive_data, ctx)
-        if resolved is not None and not _is_valid_sensitive_data(resolved):
-            raise UserError(
-                'The `sensitive_data` callable must return a mapping of strings or domain-scoped string '
-                'mappings, or `None`.'
-            )
-        sensitive_data = copy_sensitive_data(resolved)
-        secret_placeholders, secret_pattern = _build_secret_redactor(sensitive_data)
-        return sensitive_data, secret_placeholders, secret_pattern
-
-    async def _resolve_cdp_url(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        if not callable(self._cdp_url):
-            return self._cdp_url
-        resolved = await _call_resolver(self._cdp_url, ctx)
-        if not isinstance(resolved, str) or not resolved.strip():
-            raise UserError('The `cdp_url` callable must return a non-empty URL string.')
-        return resolved
-
-    async def _resolve_config(self, ctx: RunContext[AgentDepsT]) -> _ResolvedCallConfig:
-        """Resolve any per-run callables into a frozen per-call configuration."""
-        browser_profile = await self._resolve_browser_profile(ctx)
-        allowed_domains = await self._resolve_allowed_domains(ctx)
-        sensitive_data, secret_placeholders, secret_pattern = await self._resolve_sensitive_data(ctx)
-        cdp_url = await self._resolve_cdp_url(ctx)
-
-        if self._has_per_run_callables:
-            effective_domains = (
-                allowed_domains
-                if allowed_domains is not None
-                else (
-                    normalize_allowed_domains(browser_profile.allowed_domains)
-                    if browser_profile is not None and browser_profile.allowed_domains is not None
-                    else None
-                )
-            )
-            validate_flat_secrets(sensitive_data, effective_domains)
-            if browser_profile is not None:
-                session_prohibited_domains(
-                    browser_profile.prohibited_domains,
-                    block_ip_addresses=self._block_ip_addresses,
-                    allowed_domains=effective_domains,
-                )
-
-        return _ResolvedCallConfig(
-            browser_profile=browser_profile,
-            allowed_domains=allowed_domains,
-            sensitive_data=sensitive_data,
-            cdp_url=cdp_url,
-            secret_placeholders=secret_placeholders,
-            secret_pattern=secret_pattern,
-        )
-
-    def _build_session(self, config: _ResolvedCallConfig) -> BrowserSession:
+    def _build_session(self, cdp_url: str | None = None) -> BrowserSession:
         """A fresh session, merging the profile with the capability's overrides.
 
         `BrowserSession` itself merges a provided `browser_profile` with directly
@@ -895,16 +692,16 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         the browser regardless.
         """
         headless = self._headless
-        if headless is None and config.browser_profile is None:
+        if headless is None and self._browser_profile is None:
             headless = True
-        browser_profile = config.browser_profile if config.browser_profile is not None else BrowserProfile()
+        browser_profile = self._browser_profile if self._browser_profile is not None else BrowserProfile()
         # `BrowserSession` lets a non-`None` `allowed_domains` replace the profile's own
         # list, so the profile allowlist only reaches the navigation guard when the
         # direct one is absent. Normalization also runs in `BrowserUse.__post_init__`,
         # which reports a bad allowlist at construction; repeating it here covers a
         # `BrowserUseToolset` built directly. The transform is idempotent.
         allowed_domains = (
-            config.allowed_domains if config.allowed_domains is not None else browser_profile.allowed_domains
+            self._allowed_domains if self._allowed_domains is not None else browser_profile.allowed_domains
         )
         if allowed_domains is not None:
             allowed_domains = normalize_allowed_domains(allowed_domains)
@@ -918,20 +715,20 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
                 allowed_domains=allowed_domains,
             ),
         }
-        if config.sensitive_data is not None:
+        if self._sensitive_data is not None:
             update['cross_origin_iframes'] = False
         browser_profile = browser_profile.model_copy(update=update)
+        resolved_cdp_url = cdp_url if cdp_url is not None else self._cdp_url
+        assert not callable(resolved_cdp_url)
         return BrowserSession(
-            cdp_url=config.cdp_url,
+            cdp_url=resolved_cdp_url,
             browser_profile=browser_profile,
             headless=headless,
             allowed_domains=allowed_domains,
             keep_alive=True if self._session_scope == 'agent' else None,
         )
 
-    async def _run_agent(
-        self, task: str, llm: BaseChatModel, session: BrowserSession, config: _ResolvedCallConfig
-    ) -> BrowserAgentHistory:
+    async def _run_agent(self, task: str, llm: BaseChatModel, session: BrowserSession) -> BrowserAgentHistory:
         """Build the sub-agent for `task` against `session` and run its loop."""
         agent = self._browser_agent(
             BrowserTask(
@@ -940,11 +737,11 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
                 browser_session=session,
                 use_vision=self._use_vision,
                 output_schema=self._output_schema,
-                sensitive_data=_scope_flat_secrets(config.sensitive_data, session.browser_profile.allowed_domains),
+                sensitive_data=_scope_flat_secrets(self._sensitive_data, session.browser_profile.allowed_domains),
                 extend_system_message=self._extend_system_message,
                 # Here rather than only in `default_browser_agent`, so a custom factory that
                 # forwards `settings.tools` drops `evaluate` too.
-                settings=self._settings if config.sensitive_data is None else _without_evaluate(self._settings),
+                settings=self._settings if self._sensitive_data is None else _without_evaluate(self._settings),
             )
         )
         if not self._browser_use_telemetry:
@@ -954,14 +751,14 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         _stop_on_exhausted_budget(agent)
         return await agent.run(max_steps=self._max_steps)
 
-    def _render_result(self, history: BrowserAgentHistory, config: _ResolvedCallConfig) -> str:
+    def _render_result(self, history: BrowserAgentHistory) -> str:
         """The tool result for a finished run: text, schema JSON, or a failure report."""
         result = history.final_result()
         if result is None:
             step_errors = [error for error in history.errors() if error]
-            detail = self._redact('; '.join(step_errors), config) if step_errors else 'no further details'
+            detail = self._redact('; '.join(step_errors)) if step_errors else 'no further details'
             return f'The browser agent stopped without producing a result ({detail}).'
-        answer = self._render_answer(result, history, config)
+        answer = self._render_answer(result, history)
         # The verdict is applied to whatever the answer turned out to be, schema JSON included:
         # `structured_output` parses the final result whether or not the sub-agent called `done`
         # with `success=False`, so reading it alone would present a run it gave up on as a clean
@@ -970,10 +767,10 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             return f'The browser agent could not fully complete the task. Its final result: {answer}'
         return answer
 
-    def _render_answer(self, result: str, history: BrowserAgentHistory, config: _ResolvedCallConfig) -> str:
+    def _render_answer(self, result: str, history: BrowserAgentHistory) -> str:
         """The answer itself, redacted: schema JSON when one is configured, otherwise the agent's own text."""
         if self._output_schema is None:
-            return self._redact(result, config)
+            return self._redact(result)
         try:
             structured = history.structured_output
         except ValidationError as error:
@@ -981,7 +778,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             # cannot match, so with secrets configured only each failing location and message is kept.
             detail = (
                 str(error)
-                if config.secret_pattern is None
+                if self._secret_pattern is None
                 else '; '.join(
                     f'{".".join(str(part) for part in item["loc"])}: {item["msg"]}'
                     for item in error.errors(include_input=False, include_url=False)
@@ -989,20 +786,19 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             )
             raise ModelRetry(
                 self._redact(
-                    f'The browser agent finished, but its result did not match the configured output schema: {detail}',
-                    config,
+                    f'The browser agent finished, but its result did not match the configured output schema: {detail}'
                 )
             ) from error
         # A `None` here is unreachable with browser-use's own history, which parses whenever there
         # is a final result and a schema -- both already true. Only a custom factory's history can
         # land here, and its prose is a better answer than an invented failure.
         if structured is None:
-            return self._redact(result, config)
-        if config.secret_pattern is None:
+            return self._redact(result)
+        if self._secret_pattern is None:
             return structured.model_dump_json()
         # Redacted value by value rather than as text, so the result stays valid JSON.
         return json.dumps(
-            self._redact_json(structured.model_dump(mode='json'), config), ensure_ascii=False, separators=(',', ':')
+            self._redact_json(structured.model_dump(mode='json')), ensure_ascii=False, separators=(',', ':')
         )
 
     async def browse_web(self, ctx: RunContext[AgentDepsT], task: str) -> str:
@@ -1017,22 +813,27 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             The browser agent's final text result, or JSON conforming to the
             configured output schema when one is set.
         """
-        # Resolved per call rather than cached: the run's model and per-run browser
-        # config can differ between concurrent runs while the toolset is shared.
+        # Resolved per call rather than cached: the run's model can differ between runs
+        # (`agent.run(model=...)`, `agent.override(model=...)`) while the toolset is shared.
         llm = self._llm if self._llm is not None else RunChatModel(ctx)
-        config = await self._resolve_config(ctx)
+        cdp_url: str | None = None
+        if callable(self._cdp_url):
+            raw_cdp_url = await call_resolver(self._cdp_url, ctx)
+            if not isinstance(raw_cdp_url, str) or not raw_cdp_url.strip():
+                raise UserError('`cdp_url` callable must return a non-empty string.')
+            cdp_url = raw_cdp_url
         with host_budget(ctx) as budget:
             if self._session_scope == 'call':
-                history = await self._run_in_fresh_session(task, llm, config)
+                history = await self._run_in_fresh_session(task, llm, cdp_url=cdp_url)
             else:
                 await self._retry_pending_cleanup()
-                history = await self._run_in_shared_session(task, llm, config)
+                history = await self._run_in_shared_session(task, llm)
         if budget.exceeded is not None:
             # browser-use swallows the error and carries on to a result; the host run must stop instead.
             raise budget.exceeded
-        return self._render_result(history, config)
+        return self._render_result(history)
 
-    def _redact_json(self, value: JsonValue, config: _ResolvedCallConfig) -> JsonValue:
+    def _redact_json(self, value: JsonValue) -> JsonValue:
         """`value` with every secret in its strings replaced; any other leaf holding one becomes a redacted string.
 
         Raises `ModelRetry` when two keys of one object redact to the same text, which a
@@ -1041,32 +842,32 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         if isinstance(value, dict):
             redacted_object: dict[str, JsonValue] = {}
             for key, item in value.items():
-                redacted_key = self._redact(key, config)
+                redacted_key = self._redact(key)
                 if redacted_key in redacted_object:
                     raise ModelRetry(
                         'The browser agent finished, but more than one key in its result redacts to '
                         f'`{redacted_key}`, so redacting it would drop an entry. '
                         'Ask for a result that is not keyed by secret values.'
                     )
-                redacted_object[redacted_key] = self._redact_json(item, config)
+                redacted_object[redacted_key] = self._redact_json(item)
             return redacted_object
         if isinstance(value, list):
-            return [self._redact_json(item, config) for item in value]
+            return [self._redact_json(item) for item in value]
         if isinstance(value, str):
-            return self._redact(value, config)
+            return self._redact(value)
         text = json.dumps(value)
-        redacted = self._redact(text, config)
+        redacted = self._redact(text)
         return value if redacted == text else redacted
 
-    def _redact(self, text: str, config: _ResolvedCallConfig) -> str:
+    def _redact(self, text: str) -> str:
         """Replace each configured secret value in tool output with its placeholder.
 
         One pass, longest match first, so a value that contains another is replaced whole,
         and a placeholder already in the text is left as it is.
         """
-        if config.secret_pattern is None:
+        if self._secret_pattern is None:
             return text
-        return config.secret_pattern.sub(lambda match: config.secret_placeholders[match.group()], text)
+        return self._secret_pattern.sub(lambda match: self._secret_placeholders[match.group()], text)
 
     async def _close_session(self, session: BrowserSession) -> None:
         """Close `session`, retaining its identity when cleanup needs another attempt."""
@@ -1077,14 +878,10 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
 
     async def _retry_pending_cleanup(self) -> None:
         """Retry sessions whose previous teardown failed or timed out."""
-        async with self._cleanup_lock:
-            pending, self._pending_cleanup = self._pending_cleanup, []
-            for session in pending:
-                if not await _kill(session):
-                    self._pending_cleanup.append(session)
+        await retry_pending_cleanup(self._pending_cleanup, self._cleanup_lock)
 
     async def _run_in_fresh_session(
-        self, task: str, llm: BaseChatModel, config: _ResolvedCallConfig
+        self, task: str, llm: BaseChatModel, *, cdp_url: str | None = None
     ) -> BrowserAgentHistory:
         """One disposable session for one call, killed when the call ends, on success or failure."""
         async with self._call_condition:
@@ -1093,8 +890,8 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             self._active_call_sessions += 1
         session: BrowserSession | None = None
         try:
-            session = await anyio.to_thread.run_sync(self._build_session, config)
-            return await self._run_agent(task, llm, session, config)
+            session = await anyio.to_thread.run_sync(self._build_session, cdp_url)
+            return await self._run_agent(task, llm, session)
         finally:
             with anyio.CancelScope(shield=True):
                 if session is not None:
@@ -1103,9 +900,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
                     self._active_call_sessions -= 1
                     self._call_condition.notify_all()
 
-    async def _run_in_shared_session(
-        self, task: str, llm: BaseChatModel, config: _ResolvedCallConfig
-    ) -> BrowserAgentHistory:
+    async def _run_in_shared_session(self, task: str, llm: BaseChatModel) -> BrowserAgentHistory:
         """The `'agent'`-scoped shared session; the lock serializes calls -- one browser, one driver at a time."""
         async with self._session_lock:
             if self._session_closed:
@@ -1117,9 +912,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
                     'cannot open another one. Build a new capability to browse again.'
                 )
             if self._shared_session is None:
-                self._shared_session = await anyio.to_thread.run_sync(self._build_session, config)
+                self._shared_session = await anyio.to_thread.run_sync(self._build_session)
             try:
-                return await self._run_agent(task, llm, self._shared_session, config)
+                return await self._run_agent(task, llm, self._shared_session)
             except BaseException:
                 # A failed or cancelled run can leave the shared browser in an
                 # unknown state; kill it so the next call starts fresh.

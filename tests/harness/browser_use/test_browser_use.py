@@ -2265,6 +2265,16 @@ class _TenantDeps:
     user_agent: str | None = None
 
 
+_DepsT = TypeVar('_DepsT')
+
+
+async def _run_browse(cap: BrowserUse[_DepsT], ctx: RunContext[_DepsT], task: str = 'task') -> str:
+    ts = await cap.get_toolset().for_run(ctx)
+    async with ts:
+        tools = await ts.get_tools(ctx)
+        return str(await ts.call_tool('browse_web', {'task': task}, ctx, tools['browse_web']))
+
+
 class TestPerRunCallables:
     """Per-run `RunContext` callables isolate browser configuration across concurrent tenant runs."""
 
@@ -2364,14 +2374,14 @@ class TestPerRunCallables:
         async def async_secrets(ctx: RunContext[None]) -> dict[str, str | dict[str, str]]:
             return {'https://example.com': {'x_secret': 'secret-val'}}
 
-        toolset = BrowserUse[None](
+        cap = BrowserUse[None](
             cdp_url=lambda ctx: 'ws://sync.example:9222',
             browser_profile=async_profile,
             allowed_domains=lambda ctx: ['example.com'],
             sensitive_data=async_secrets,
             browser_agent=factory,
-        ).get_toolset()
-        assert await toolset.browse_web(_ctx(), 'task') == '<secret>x_secret</secret>'
+        )
+        assert await _run_browse(cap, _ctx()) == '<secret>x_secret</secret>'
         sp = factory.requests[0].browser_session.browser_profile
         assert sp.cross_origin_iframes is False and sp.args == ['--lang=en-US'] and sp.args is not shared.args
         assert shared.cross_origin_iframes is True and shared.prohibited_domains == ['bad.example']
@@ -2379,9 +2389,7 @@ class TestPerRunCallables:
         # `browser_profile` callable returning `None` falls back to default headless profile.
         factory_none = _success_factory('plain')
         assert (
-            await BrowserUse[None](browser_profile=lambda ctx: None, browser_agent=factory_none)
-            .get_toolset()
-            .browse_web(_ctx(), 'task')
+            await _run_browse(BrowserUse[None](browser_profile=lambda ctx: None, browser_agent=factory_none), _ctx())
             == 'plain'
         )
         assert factory_none.requests[0].browser_session.browser_profile.headless is True
@@ -2390,6 +2398,7 @@ class TestPerRunCallables:
         static_profile = BrowserProfile(user_agent='initial-ua')
         factory_static = _success_factory()
         static_ts = BrowserUse[None](browser_profile=static_profile, browser_agent=factory_static).get_toolset()
+        assert isinstance(static_ts, BrowserUseToolset)
         static_profile.user_agent = 'updated-ua'
         await static_ts.browse_web(_ctx(), 'task')
         assert factory_static.requests[0].browser_session.browser_profile.user_agent == 'updated-ua'
@@ -2407,12 +2416,48 @@ class TestPerRunCallables:
                 await agent.run('Browse.')
         assert len(seen_threads) == 1 and seen_threads[0].startswith('browser-use-resolver')
 
+        # Idle run never calls lazy `cdp_url`, and idle deferred run never calls dynamic fields either.
+        called: list[str] = []
+
+        def never_cdp(ctx: RunContext[None]) -> str:
+            called.append('cdp')
+            return 'ws://unused:9222'  # pragma: no cover
+
+        def never_domains(ctx: RunContext[None]) -> list[str]:
+            called.append('domains')
+            return ['example.com']  # pragma: no cover
+
+        await Agent(
+            TestModel(call_tools=[]),
+            deps_type=type(None),
+            capabilities=[BrowserUse[None](cdp_url=never_cdp, allowed_domains=never_domains, defer_loading=True)],
+        ).run('idle')
+        assert called == []
+
+        # Pending cleanup from a failed session teardown in a DynamicToolset run is retried by `BrowserUse.aclose()`.
+        retry_calls = 0
+
+        async def flaky_kill(session: BrowserSession) -> bool:
+            nonlocal retry_calls
+            retry_calls += 1
+            return retry_calls >= 2
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr('pydantic_ai_harness.browser_use._toolset._kill', flaky_kill)
+            cleanup_cap = BrowserUse[None](
+                allowed_domains=lambda ctx: ['example.com'], browser_agent=_success_factory()
+            )
+            await _run_browse(cleanup_cap, _ctx())
+            assert retry_calls == 1
+            await cleanup_cap.aclose()
+            assert retry_calls == 2
+
     @pytest.mark.parametrize(
         ('field_name', 'bad_value', 'match'),
         [
-            ('cdp_url', None, r'The `cdp_url` callable must return a non-empty URL string'),
-            ('cdp_url', '   ', r'The `cdp_url` callable must return a non-empty URL string'),
-            ('cdp_url', 123, r'The `cdp_url` callable must return a non-empty URL string'),
+            ('cdp_url', None, r'`cdp_url` callable must return a non-empty string'),
+            ('cdp_url', '   ', r'`cdp_url` callable must return a non-empty string'),
+            ('cdp_url', 123, r'`cdp_url` callable must return a non-empty string'),
             ('allowed_domains', None, r'The `allowed_domains` callable must return'),
             ('allowed_domains', [], r'The `allowed_domains` callable must return'),
             ('allowed_domains', 'example.com', r'The `allowed_domains` callable must return'),
@@ -2434,9 +2479,9 @@ class TestPerRunCallables:
 
         factory = _success_factory()
         kwargs: dict[str, object] = {field_name: bad_fn, 'browser_agent': factory}
-        toolset = BrowserUse[None](**kwargs).get_toolset()  # type: ignore[arg-type]
+        cap = BrowserUse[None](**kwargs)  # type: ignore[arg-type]
         with pytest.raises(UserError, match=match):
-            await toolset.browse_web(_ctx(), 'task')
+            await _run_browse(cap, _ctx())
         assert factory.requests == [] and kill_calls == []
 
     async def test_flat_secrets_profile_override_and_prohibited_threshold(
@@ -2469,43 +2514,53 @@ class TestPerRunCallables:
             ),
         ):
             with pytest.raises(ValueError, match='Flat `sensitive_data` values require'):
-                await cap.get_toolset().browse_web(_ctx(), 'task')
+                await _run_browse(cap, _ctx())
         assert factory.requests == []
 
         # Prohibited-domains threshold enforced on callable profile.
-        ts_thresh = BrowserUse[None](
+        cap_thresh = BrowserUse[None](
             browser_profile=lambda ctx: BrowserProfile(
                 prohibited_domains=[f'site{i}.com' for i in range(DOMAIN_OPTIMIZATION_THRESHOLD)]
             ),
             block_ip_addresses=False,
             browser_agent=factory,
-        ).get_toolset()
+        )
         with pytest.raises(ValueError, match='by exact hostname only'):
-            await ts_thresh.browse_web(_ctx(), 'task')
+            await _run_browse(cap_thresh, _ctx())
         assert factory.requests == []
 
         # Callable profile with explicit hostname allowlist satisfies static & callable flat secrets; capability allowlist overrides empty profile allowlist.
-        ts_ok = BrowserUse[None](
+        cap_ok = BrowserUse[None](
             browser_profile=lambda ctx: BrowserProfile(allowed_domains=['safe.example']),
             sensitive_data={'x_password': 'hunter2'},
             browser_agent=factory,
-        ).get_toolset()
-        await ts_ok.browse_web(_ctx(), 'task')
+        )
+        await _run_browse(cap_ok, _ctx())
         assert factory.requests[0].sensitive_data == {
             'http*://safe.example': {'x_password': 'hunter2'},
             'http*://www.safe.example': {'x_password': 'hunter2'},
         }
 
-        ts_override = BrowserUse[None](
+        cap_override = BrowserUse[None](
             browser_profile=lambda ctx: BrowserProfile(allowed_domains=[]),
             allowed_domains=['safe.example'],
             browser_agent=factory,
-        ).get_toolset()
-        await ts_override.browse_web(_ctx(), 'task')
+        )
+        await _run_browse(cap_override, _ctx())
         assert factory.requests[1].browser_session.browser_profile.allowed_domains == [
             'http*://safe.example',
             'http*://www.safe.example',
         ]
+
+        # Static profile with dynamic `sensitive_data` deep-copies the profile per run.
+        static_p = BrowserProfile(allowed_domains=['https://safe.example'])
+        cap_static_p = BrowserUse[None](
+            browser_profile=static_p,
+            sensitive_data=lambda ctx: {'https://safe.example': {'k': 'v'}},
+            browser_agent=factory,
+        )
+        await _run_browse(cap_static_p, _ctx())
+        assert factory.requests[2].browser_session.browser_profile.allowed_domains == ['https://safe.example/*']
 
     @pytest.mark.parametrize('field_name', ['cdp_url', 'browser_profile', 'allowed_domains', 'sensitive_data'])
     def test_agent_scope_rejects_per_run_callables(self, field_name: str) -> None:
@@ -2517,38 +2572,40 @@ class TestPerRunCallables:
             UserError, match=r"`BrowserUse\(session_scope='agent'\)`.*cannot be combined with per-run callable"
         ):
             BrowserUse[None](session_scope='agent', **kwargs)  # type: ignore[arg-type]
-        with pytest.raises(
-            UserError, match=r"`BrowserUseToolset\(session_scope='agent'\)`.*cannot be combined with per-run callable"
-        ):
-            BrowserUseToolset[None](
-                browser_agent=_success_factory(),
-                llm=None,
-                browser_profile=kwargs.get('browser_profile'),  # type: ignore[arg-type]
-                allowed_domains=kwargs.get('allowed_domains'),  # type: ignore[arg-type]
-                block_ip_addresses=True,
-                headless=None,
-                max_steps=10,
-                use_vision=True,
-                output_schema=None,
-                sensitive_data=kwargs.get('sensitive_data'),  # type: ignore[arg-type]
-                extend_system_message=None,
-                settings=BrowserAgentSettings(),
-                session_scope='agent',
-                cdp_url=kwargs.get('cdp_url'),  # type: ignore[arg-type]
-            )
+        if field_name == 'cdp_url':
+            with pytest.raises(
+                UserError,
+                match=r"`BrowserUseToolset\(session_scope='agent'\)`.*cannot be combined with callable `cdp_url`",
+            ):
+                BrowserUseToolset[None](
+                    browser_agent=_success_factory(),
+                    llm=None,
+                    browser_profile=None,
+                    allowed_domains=None,
+                    block_ip_addresses=True,
+                    headless=None,
+                    max_steps=10,
+                    use_vision=True,
+                    output_schema=None,
+                    sensitive_data=None,
+                    extend_system_message=None,
+                    settings=BrowserAgentSettings(),
+                    session_scope='agent',
+                    cdp_url=noop,  # type: ignore[arg-type]
+                )
 
     async def test_callable_sensitive_data_excludes_evaluate_upfront_on_custom_tools(
         self, kill_calls: list[BrowserSession]
     ) -> None:
         custom_tools = Tools[None]()
         factory = _success_factory()
-        toolset = BrowserUse[bool](
+        cap = BrowserUse[bool](
             sensitive_data=lambda ctx: {'https://example.com': {'x': 'v'}} if ctx.deps else None,
             agent_settings=BrowserAgentSettings(tools=custom_tools),
             browser_agent=factory,
-        ).get_toolset()
+        )
         assert 'evaluate' not in custom_tools.registry.registry.actions
         for flag in (False, True):
             ctx = RunContext[bool](deps=flag, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1)
-            await toolset.browse_web(ctx, 'go')
+            await _run_browse(cap, ctx, 'go')
         assert all(req.settings.tools is custom_tools for req in factory.requests)

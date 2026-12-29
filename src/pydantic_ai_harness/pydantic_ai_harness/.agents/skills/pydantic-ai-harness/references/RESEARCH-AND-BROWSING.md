@@ -330,10 +330,11 @@ Key fields: `llm=None`, `allowed_domains=None`, `block_ip_addresses=True`, `head
 `extend_system_message=None` (steers the sub-agent), `guidance=None` (steers the host),
 `session_scope='call'` or `'agent'`, `cdp_url=None`, `browser_profile=None`, `browser_agent=None`
 (factory, for tests or custom setup), `browser_use_telemetry=False`. For multi-tenant agents,
-`cdp_url`, `browser_profile`, `allowed_domains`, and `sensitive_data` also take a sync or async
-`RunContext` callable (requires `session_scope='call'`; `from_spec` stays static-only): `cdp_url`
-(`None`/blank) and `allowed_domains` (`None`/`[]`/non-list) fail closed with `UserError`, and the
-caller must return tenant-isolated browser endpoints or profiles.
+`browser_profile`, `allowed_domains`, and `sensitive_data` accept a sync or async `RunContext`
+callable resolved once per run (or on load with `defer_loading=True`) via `DynamicToolset`, and
+`cdp_url` accepts one resolved lazily on each `browse_web` call (requires `session_scope='call'`;
+`from_spec` stays static-only). `cdp_url` (`None`/blank) and `allowed_domains` (`None`/`[]`/non-list)
+fail closed with `UserError`; ending a call disconnects rather than kills a remote `cdp_url` browser.
 
 Gotchas:
 
