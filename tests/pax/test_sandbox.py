@@ -2685,9 +2685,8 @@ _AGENT37_BODY = TypeAdapter(dict[str, object])
 _AGENT37_LAUNCH = TypeAdapter(tuple[str, dict[str, str], list[str]])
 
 AGENT37_REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
-# Holds letters outside 0-9a-f, so no generated UUID or hex id in the exported spans can contain it,
-# and matches no Logfire scrubbing pattern, so a leaked key is not redacted before the test looks for it.
-AGENT37_KEY = 'zq-xyzzy-key'
+# No UUID or hex id can contain it, and Logfire's default patterns don't match it, so a leak still shows.
+AGENT37_KEY = 'zq-fake-key'
 
 
 def _agent37_exec_result(stdout: str = '', *, exit_code: int = 0) -> httpx2.Response:
