@@ -251,6 +251,7 @@ class _Request:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
+    telemetry_content_capability_ids: set[str] | None = None
     context: ContextSnapshot
     streaming: bool = False
     instructions: str | None = None
@@ -261,10 +262,11 @@ _REQUEST = TypeAdapter(_Request)
 
 
 def _restore_telemetry(parameters: ModelRequestParameters, wire: _Request) -> None:
-    """Restore the MCP URL provenance the provider request payload omits; telemetry reads it worker-side."""
+    """Restore the trace-only ID provenance the provider request payload omits; telemetry reads it worker-side."""
     parameters._telemetry_mcp_url_ids = wire.telemetry_mcp_url_ids or set()  # pyright: ignore[reportPrivateUsage]
     parameters._telemetry_mcp_url_toolset_ids = wire.telemetry_mcp_url_toolset_ids or set()  # pyright: ignore[reportPrivateUsage]
     parameters._telemetry_mcp_url_tool_names = wire.telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_content_capability_ids = wire.telemetry_content_capability_ids or set()  # pyright: ignore[reportPrivateUsage]
 
 
 def request_transport(restore: RestoreContext) -> _Transport[ModelRequestParams, _Request]:
@@ -278,6 +280,7 @@ def request_transport(restore: RestoreContext) -> _Transport[ModelRequestParams,
             telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
             telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
             telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+            telemetry_content_capability_ids=parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
             context=ContextSnapshot.capture(params.run_context),
             attempt=params.attempt,
         )
@@ -326,6 +329,7 @@ def compact_transport(restore: RestoreContext) -> _Transport[ModelCompactMessage
             telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
             telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
             telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+            telemetry_content_capability_ids=parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
             streaming=params.request_context.streaming,
             instructions=params.instructions,
             context=ContextSnapshot.capture(params.run_context),

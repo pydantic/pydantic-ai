@@ -891,13 +891,18 @@ def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> Non
             _telemetry_mcp_url_ids={identity},
             _telemetry_mcp_url_toolset_ids={identity},
             _telemetry_mcp_url_tool_names={'ping'},
+            deferred_capability_ids={'SENTINEL-skill'},
+            _telemetry_content_capability_ids={'SENTINEL-skill'},
         )
 
     def assert_restored(restored: ModelRequestParameters) -> None:
         assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
         assert restored._telemetry_mcp_url_toolset_ids == {identity}  # pyright: ignore[reportPrivateUsage]
         assert restored._telemetry_mcp_url_tool_names == {'ping'}  # pyright: ignore[reportPrivateUsage]
-        assert identity not in str(model_request_parameters_attributes(restored))
+        assert restored._telemetry_content_capability_ids == {'SENTINEL-skill'}  # pyright: ignore[reportPrivateUsage]
+        attributes = str(model_request_parameters_attributes(restored, include_content=False))
+        assert identity not in attributes
+        assert 'SENTINEL-skill' not in attributes
 
     request_transport = transports.model_request(ModelResponse)
     params = ModelRequestParams(
@@ -909,6 +914,13 @@ def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> Non
         attempt=1,
     )
     assert_restored(request_transport.load(request_transport.dump(params), runtime=None).model_request_parameters)
+
+    # A payload from before the content id set existed still loads.
+    old_payload = request_transport.dump(params)
+    assert isinstance(old_payload, dict)
+    del old_payload['telemetry_content_capability_ids']
+    old = request_transport.load(old_payload, runtime=None).model_request_parameters
+    assert old._telemetry_content_capability_ids == set()  # pyright: ignore[reportPrivateUsage]
 
     compact_transport = transports.compact_messages()
     compact = ModelCompactMessagesParams(
