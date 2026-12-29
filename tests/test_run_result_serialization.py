@@ -315,8 +315,11 @@ async def test_cancelling_after_the_output_arrived_still_settles() -> None:
         assert streamed.result.output == 'settled'
 
 
-async def test_cancelling_after_a_none_output_arrived_still_settles() -> None:
-    """A stream whose validated output is `None` still settles when cancelled after the output arrived."""
+@pytest.mark.parametrize('consumer', ['get_output', 'stream_output'])
+async def test_cancelling_after_a_none_output_arrived_still_settles(
+    consumer: Literal['get_output', 'stream_output'],
+) -> None:
+    """A stream whose validated output is `None` still settles when cancelled after either consumer read the output."""
 
     def to_none(text: str) -> None:
         return None
@@ -324,7 +327,11 @@ async def test_cancelling_after_a_none_output_arrived_still_settles() -> None:
     agent = Agent(TestModel(custom_output_text='None'), output_type=TextOutput(to_none), instructions='Be helpful.')
 
     async with agent.run_stream('Stream this') as streamed:
-        output = await streamed.get_output()
+        if consumer == 'get_output':
+            output = await streamed.get_output()
+        else:
+            outputs = [output async for output in streamed.stream_output()]
+            output = outputs[-1]
         assert output is None
         await streamed.cancel()
 
