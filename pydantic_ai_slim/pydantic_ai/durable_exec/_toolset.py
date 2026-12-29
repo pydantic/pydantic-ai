@@ -481,6 +481,11 @@ class _CarriesUsage:
     usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
         default=None, compare=False
     )
+    # What the body of a tool call's step, activity or task added to the run's usage. Apart from `usage_delta`, which
+    # releases before this field existed also add for a unit that isn't a child workflow. Left out of the payload too.
+    unit_usage: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
+        default=None, compare=False
+    )
 
 
 @dataclass(kw_only=True)
@@ -812,13 +817,19 @@ async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[Call
     result = await coro
     usage_delta = usage - usage_before
     if has_usage(usage_delta):
-        return replace(result, usage_delta=usage_delta)
+        # The body can run in the engine's tool call unit too, which records the same usage as its own.
+        return replace(result, usage_delta=usage_delta, unit_usage=None)
     return result
 
 
 def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:
     """What a tool call's child workflow added to its usage, or `None` for a result that carries none."""
     return result.usage_delta if isinstance(result, _CarriesUsage) else None
+
+
+def tool_call_unit_usage(result: CallToolResult) -> RunUsage | None:
+    """What a tool call's unit recorded as added by its body, or `None` for a result that carries none."""
+    return result.unit_usage if isinstance(result, _CarriesUsage) else None
 
 
 def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:

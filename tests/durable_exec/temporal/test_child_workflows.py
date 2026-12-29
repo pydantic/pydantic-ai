@@ -5,7 +5,7 @@ import re
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
-from typing import Protocol
+from typing import Any, Protocol
 
 import anyio
 import pytest
@@ -1267,3 +1267,33 @@ async def test_child_workflow_usage_history_recorded_before_the_roll_up_replays(
         workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+async def test_child_workflow_usage_history_recorded_without_unit_usage_counts_it_once(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child workflow tool history recorded by an earlier release carries the usage once, and replays so."""
+    workflow_id = 'test_child_workflow_usage_history_without_unit_usage'
+    outcomes: list[str] = []
+    lead = run_lead
+
+    async def recording_run_lead(*args: Any) -> str:
+        outcomes.append(await lead(*args))
+        return outcomes[-1]
+
+    monkeypatch.setitem(globals(), 'run_lead', recording_run_lead)
+    with monkeypatch.context() as before:
+        before.setattr(TemporalDurability, '_records_unit_usage', False)
+        async with Worker(
+            client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+        ):
+            result = await client.execute_workflow(
+                ChildUsageWorkflow.run, args=['delegate once', None], id=workflow_id, task_queue=TASK_QUEUE
+            )
+
+    assert result == snapshot('usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1')
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    await Replayer(
+        workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert outcomes == [result, result]

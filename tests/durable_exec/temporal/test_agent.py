@@ -6073,31 +6073,63 @@ class UsageDelegationWorkflow:
         return result.usage
 
 
-async def test_delegate_agent_usage_is_not_merged_back_from_activity(client: Client):
-    """Pins the documented Temporal limitation: `ctx.usage` mutations inside an activity are lost.
+async def test_delegate_agent_usage_is_counted_from_activity(client_with_logfire: Client, capfire: CaptureLogfire):
+    """A delegate's usage added inside a tool activity reaches the run, as it does in process.
 
-    A tool running inside an activity gets a deserialized copy of the run's `RunUsage`, so the
-    usage a delegate agent accrues through `usage=ctx.usage` never reaches the workflow-side run:
-    the delegate's 100 input tokens, 10 output tokens, and its request are missing from the
-    workflow result, while the same agent run in-process (below) counts them.
-
-    See https://github.com/pydantic/pydantic-ai/issues/16262.
+    As in process, the lead's own run span reports only the lead's requests, and the delegate's span its own.
     """
     async with Worker(
-        client,
+        client_with_logfire,
         task_queue=TASK_QUEUE,
         workflows=[UsageDelegationWorkflow],
         plugins=[AgentPlugin(usage_delegation_agent)],
     ):
-        workflow_usage = await client.execute_workflow(
+        workflow_usage = await client_with_logfire.execute_workflow(
             UsageDelegationWorkflow.run,
             id=UsageDelegationWorkflow.__name__,
             task_queue=TASK_QUEUE,
         )
-    assert workflow_usage == snapshot(RunUsage(input_tokens=10, output_tokens=2, requests=2, tool_calls=1))
+    assert workflow_usage == snapshot(RunUsage(requests=3, input_tokens=110, output_tokens=12, tool_calls=1))
+
+    def run_span_usage() -> list[tuple[str, dict[str, Any]]]:
+        return [
+            (
+                span['name'],
+                {key: value for key, value in span['attributes'].items() if '_usage.' in key or '.usage.' in key},
+            )
+            for span in capfire.exporter.exported_spans_as_dict()
+            if span['name'].startswith(('invoke_agent', 'agent run', 'RunWorkflow'))
+        ]
+
+    assert run_span_usage() == snapshot(
+        [
+            ('RunWorkflow:UsageDelegationWorkflow', {}),
+            (
+                'invoke_agent usage_delegate_agent',
+                {'gen_ai.aggregated_usage.input_tokens': 100, 'gen_ai.aggregated_usage.output_tokens': 10},
+            ),
+            (
+                'invoke_agent usage_delegation_agent',
+                {'gen_ai.aggregated_usage.input_tokens': 10, 'gen_ai.aggregated_usage.output_tokens': 2},
+            ),
+        ]
+    )
+    capfire.exporter.clear()
 
     in_process_result = await usage_delegation_agent.run('delegate please')
-    assert in_process_result.usage == snapshot(RunUsage(requests=3, input_tokens=110, output_tokens=12, tool_calls=1))
+    assert in_process_result.usage == workflow_usage
+    assert run_span_usage() == snapshot(
+        [
+            (
+                'invoke_agent usage_delegate_agent',
+                {'gen_ai.aggregated_usage.input_tokens': 100, 'gen_ai.aggregated_usage.output_tokens': 10},
+            ),
+            (
+                'invoke_agent usage_delegation_agent',
+                {'gen_ai.aggregated_usage.input_tokens': 10, 'gen_ai.aggregated_usage.output_tokens': 2},
+            ),
+        ]
+    )
 
 
 _instruction_values: list[str | None] = []

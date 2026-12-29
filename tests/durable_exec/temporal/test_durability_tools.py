@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import sys
+import threading
 import uuid
 import warnings
 from collections.abc import (
@@ -69,11 +70,13 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     CapabilityOrdering,
     ValidatedToolArgs,
+    WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelSchemaTooComplexError,
     SkipModelRequest,
+    UsageLimitExceeded,
     UserError,
 )
 from pydantic_ai.models import (
@@ -92,6 +95,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
+from pydantic_ai.usage import UsageLimits
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
@@ -99,6 +103,8 @@ from ...batch_utils import FAST_BATCH_SETTINGS, FailingBatchTestModel, SlowBatch
 from ...schema_too_complex_utils import CompilingModel
 
 try:
+    from fastmcp import Client as MCPClient, Context as MCPContext, FastMCP
+    from mcp.types import SamplingMessage, TextContent
     from temporalio import activity, workflow
     from temporalio.activity import _Definition as ActivityDefinition  # pyright: ignore[reportPrivateUsage]
     from temporalio.api.enums.v1 import EventType
@@ -132,6 +138,7 @@ try:
     from pydantic_ai.durable_exec.temporal._function_toolset import temporalize_function_toolset
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
+    from pydantic_ai.mcp import CallToolFunc, MCPToolset, ToolResult
 
 
 except ImportError:  # pragma: lax no cover
@@ -3534,3 +3541,313 @@ async def test_durability_tool_that_enqueues_then_raises_delivers_its_message_wh
         workflows=[EnqueueThenRaiseWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
     ).replay_workflow(await handle.fetch_history())
     assert replay.replay_failure is None
+
+
+# --- The usage a tool call's body adds inside its activity ---
+
+
+def _tool_usage_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    parts = [part for message in messages for part in message.parts]
+    prompt = next(part.content for part in parts if isinstance(part, UserPromptPart))
+    assert isinstance(prompt, str)
+    if any(isinstance(part, ToolReturnPart) for part in parts):
+        response = [TextPart('done')]
+    elif prompt == 'every kind':
+        response = [ToolCallPart('spend_function'), ToolCallPart('spend_dynamic'), ToolCallPart('spend_mcp')]
+    else:
+        response = [ToolCallPart(prompt)]
+    return ModelResponse(parts=response, usage=RequestUsage(input_tokens=1, output_tokens=1))
+
+
+def _spend(ctx: RunContext[None], input_tokens: int) -> str:
+    ctx.usage.incr(RunUsage(requests=1, input_tokens=input_tokens))
+    return 'spent'
+
+
+_tool_usage_function_toolset = FunctionToolset[None](id='usage_function')
+
+
+@_tool_usage_function_toolset.tool
+async def spend_function(ctx: RunContext[None]) -> str:
+    return _spend(ctx, 100)
+
+
+@_tool_usage_function_toolset.tool(
+    metadata={
+        'temporal': ActivityConfig(
+            retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(milliseconds=1))
+        )
+    }
+)
+async def spend_then_fail_once(ctx: RunContext[None]) -> str:
+    result = _spend(ctx, 100)
+    if activity.info().attempt == 1:
+        raise RuntimeError('failed after spending')
+    return result
+
+
+def _dynamic_usage_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool
+    async def spend_dynamic(ctx: RunContext[None]) -> str:
+        return _spend(ctx, 1000)
+
+    return toolset
+
+
+_usage_mcp_server = FastMCP('usage')
+
+
+@_usage_mcp_server.tool
+async def spend_mcp(ctx: MCPContext) -> str:
+    message = SamplingMessage(role='user', content=TextContent(type='text', text='spend'))
+    await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+    return 'spent'
+
+
+def _sampled_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('sampled')], usage=RequestUsage(input_tokens=100_000, output_tokens=1))
+
+
+async def _spend_around_mcp_call(
+    ctx: RunContext[Any], call_tool: CallToolFunc, name: str, tool_args: dict[str, Any]
+) -> ToolResult:
+    _spend(ctx, 10000)
+    return await call_tool(name, tool_args)
+
+
+# Only a legacy session has the channel a server needs to send a sampling request.
+_usage_mcp_toolset = MCPToolset(
+    MCPClient(_usage_mcp_server, mode='legacy'), id='usage_mcp', process_tool_call=_spend_around_mcp_call
+)
+_usage_mcp_toolset.set_sampling_model(FunctionModel(_sampled_model_fn))
+
+
+_tool_usage_agent = Agent(
+    FunctionModel(_tool_usage_model_fn),
+    name='tool_usage',
+    deps_type=type(None),
+    toolsets=[
+        _tool_usage_function_toolset,
+        DynamicToolset(_dynamic_usage_toolset, id='usage_dynamic'),
+        _usage_mcp_toolset,
+    ],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+_tool_usage_seen: list[str] = []
+"""The outcome each execution of `ToolUsageWorkflow` ended with, replays included."""
+
+
+@workflow.defn
+class ToolUsageWorkflow:
+    @workflow.run
+    async def run(self, prompt: str, input_tokens_limit: int | None) -> str:
+        try:
+            limits = UsageLimits(input_tokens_limit=input_tokens_limit)
+            usage = (await _tool_usage_agent.run(prompt, usage_limits=limits)).usage
+            outcome = f'{usage.requests=} {usage.input_tokens=} {usage.tool_calls=}'
+        except UsageLimitExceeded as e:
+            outcome = str(e)
+        _tool_usage_seen.append(outcome)
+        return outcome
+
+
+async def _run_tool_usage(
+    client: Client, prompt: str, input_tokens_limit: int | None = None
+) -> tuple[str, WorkflowHistory]:
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ToolUsageWorkflow],
+        plugins=[AgentPlugin(_tool_usage_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            ToolUsageWorkflow.run,
+            args=[prompt, input_tokens_limit],
+            id=f'{ToolUsageWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        return await handle.result(), await handle.fetch_history()
+
+
+async def _replay_tool_usage(history: WorkflowHistory) -> str:
+    _tool_usage_seen.clear()
+    await Replayer(
+        workflows=[ToolUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    [outcome] = _tool_usage_seen
+    return outcome
+
+
+# The MCP tool samples, which the protocol deprecates from 2026-07-28 and a legacy session still serves.
+@pytest.mark.filterwarnings('ignore:The sampling capability is deprecated:mcp.shared.exceptions.MCPDeprecationWarning')
+@pytest.mark.parametrize(
+    ('prompt', 'expected', 'expected_without_patch'),
+    [
+        pytest.param(
+            'every kind',
+            'usage.requests=6 usage.input_tokens=111102 usage.tool_calls=3',
+            'usage.requests=2 usage.input_tokens=2 usage.tool_calls=3',
+            id='function, dynamic and MCP tools',
+        ),
+        pytest.param(
+            'spend_then_fail_once',
+            'usage.requests=3 usage.input_tokens=102 usage.tool_calls=1',
+            'usage.requests=2 usage.input_tokens=2 usage.tool_calls=1',
+            id='only the attempt that succeeded',
+        ),
+    ],
+)
+async def test_durability_counts_the_usage_a_tool_adds_in_its_activity(
+    client: Client, monkeypatch: pytest.MonkeyPatch, prompt: str, expected: str, expected_without_patch: str
+) -> None:
+    """Also replayed by a worker without the patch, which drops the usage but doesn't fail.
+
+    Not a VCR test: a FunctionModel isolates Temporal markers and activities.
+    """
+    result, history = await _run_tool_usage(client, prompt)
+
+    assert result == expected
+    assert {'id': 'pydantic_ai:unit_usage', 'deprecated': True} in _patch_markers(history)
+    assert await _replay_tool_usage(history) == expected
+
+    monkeypatch.setattr(TemporalDurability, '_counts_unit_usage', _never_counts)
+    assert await _replay_tool_usage(history) == expected_without_patch
+
+
+async def test_durability_usage_limit_reached_by_a_tool_stops_before_the_next_model_request(client: Client) -> None:
+    result, history = await _run_tool_usage(client, 'spend_function', 50)
+
+    assert result == snapshot(
+        'The next request would exceed the input_tokens_limit of 50 (input_tokens=101). Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
+    )
+    assert scheduled_activity_types(history) == [
+        'agent__tool_usage__dynamic_toolset__usage_dynamic__get_tools',
+        'agent__tool_usage__mcp_server__usage_mcp__get_tools',
+        'agent__tool_usage__model_request',
+        'agent__tool_usage__toolset__usage_function__call_tool',
+        # The next step lists the dynamic toolset's tools before the limit stops its model request.
+        'agent__tool_usage__dynamic_toolset__usage_dynamic__get_tools',
+    ]
+    assert await _replay_tool_usage(history) == result
+
+
+@pytest.mark.parametrize(
+    ('hook', 'earlier'),
+    [
+        pytest.param('_records_unit_usage', False, id='recorded by an earlier release'),
+        pytest.param('_counts_unit_usage', _never_counts, id='got past the result without the marker'),
+    ],
+)
+async def test_durability_tool_usage_history_recorded_before_the_patch_replays_with_its_totals(
+    client: Client, monkeypatch: pytest.MonkeyPatch, hook: str, earlier: object
+) -> None:
+    """The limit is one the tool's usage would have reached, had it counted."""
+    with monkeypatch.context() as before:
+        before.setattr(TemporalDurability, hook, earlier)
+        result, history = await _run_tool_usage(client, 'spend_function', 50)
+
+    assert result == 'usage.requests=2 usage.input_tokens=2 usage.tool_calls=1'
+    assert 'pydantic_ai:unit_usage' not in [marker['id'] for marker in _patch_markers(history)]
+    assert await _replay_tool_usage(history) == result
+
+
+# A tool call whose activity finishes while a capability operation's activity is still in flight.
+
+_quick_call_finished = threading.Event()
+
+
+def _operation_beside_tool_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    parts = [part for message in messages for part in message.parts]
+    prompt = next(part.content for part in parts if isinstance(part, UserPromptPart))
+    if any(isinstance(part, ToolReturnPart) for part in parts):
+        response = [TextPart('done')]
+    else:
+        response = [ToolCallPart('spend'), ToolCallPart('quick', {'retry': prompt == 'tool retries'})]
+    return ModelResponse(parts=response, usage=RequestUsage(input_tokens=1, output_tokens=1))
+
+
+class _OperationBesideTool(AbstractCapability[None]):
+    id = 'operation_beside_tool'
+
+    @durable_operation('spend')
+    async def spend_operation(self, ctx: RunContext[None]) -> str:
+        await anyio.to_thread.run_sync(_quick_call_finished.wait)
+        return _spend(ctx, 100)
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        try:
+            return await handler(args)
+        finally:
+            if call.tool_name == 'quick':
+                _quick_call_finished.set()
+
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id=self.id)
+
+        @toolset.tool(metadata={'temporal': False})
+        async def spend(ctx: RunContext[None]) -> str:
+            return await self.spend_operation(ctx)
+
+        @toolset.tool
+        async def quick(ctx: RunContext[None], retry: bool) -> str:
+            _spend(ctx, 10)
+            if retry:
+                raise ModelRetry('try again')
+            return 'ok'
+
+        return toolset
+
+
+_operation_beside_tool_agent = Agent(
+    FunctionModel(_operation_beside_tool_model_fn),
+    name='operation_beside_tool',
+    deps_type=type(None),
+    capabilities=[_OperationBesideTool(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class OperationBesideToolWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        usage = (await _operation_beside_tool_agent.run(prompt)).usage
+        return f'{usage.requests=} {usage.input_tokens=} {usage.tool_calls=}'
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'expected'),
+    [
+        ('tool succeeds', 'usage.requests=4 usage.input_tokens=112 usage.tool_calls=2'),
+        ('tool retries', 'usage.requests=4 usage.input_tokens=112 usage.tool_calls=1'),
+    ],
+)
+async def test_durability_counts_both_an_operation_and_the_tool_call_that_finished_first(
+    client: Client, prompt: str, expected: str
+) -> None:
+    _quick_call_finished.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[OperationBesideToolWorkflow],
+        plugins=[AgentPlugin(_operation_beside_tool_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        result = await client.execute_workflow(
+            OperationBesideToolWorkflow.run,
+            args=[prompt],
+            id=f'{OperationBesideToolWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+    assert result == expected
