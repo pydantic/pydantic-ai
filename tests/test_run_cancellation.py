@@ -3743,8 +3743,8 @@ async def test_hook_advancing_again_after_its_own_timeout_raises(method: Literal
         if not Agent.is_call_tools_node(node):
             return await handler(node)
         attempts.append(node)
-        # Bounds the run, which never ends when `handler` hands the node back.
-        assert len(attempts) < 3
+        # The second `handler` call below must raise: a run that gets the node back calls this hook again, forever.
+        assert len(attempts) == 1
         with anyio.CancelScope() as scope:
             scope.cancel()
             return await handler(node)
@@ -3772,7 +3772,7 @@ async def test_advancing_after_a_normal_end_keeps_working(drive: Literal['next',
             # `next()` runs a node again after the end.
             assert await agent_run.next(last_node) == node  # pyright: ignore[reportArgumentType]
             assert Agent.is_model_request_node(await agent_run.next(first_node))  # pyright: ignore[reportArgumentType]
-            assert isinstance(await agent_run.next(last_node), End)  # pyright: ignore[reportArgumentType]
+            assert await agent_run.next(last_node) == node  # pyright: ignore[reportArgumentType]
         else:
             async for _ in agent_run:
                 pass
@@ -3785,7 +3785,7 @@ async def test_advancing_after_a_normal_end_keeps_working(drive: Literal['next',
         await anext(agent_run)
 
 
-async def test_next_after_a_caught_node_error_runs_the_node_again():
+async def test_next_after_a_caught_node_error_raises_that_error_again():
     agent = Agent(TestModel())
 
     @agent.tool_plain
