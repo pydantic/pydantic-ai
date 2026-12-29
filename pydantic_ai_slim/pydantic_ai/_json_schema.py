@@ -596,6 +596,7 @@ class JsonSchemaTransformer(ABC):
         """A name for each as-written definition in `kept` that can't share the transformed one's in `defs`.
 
         That is one `transform()` changed, or whose transformed copy `$ref`s, directly or through others, one it changed.
+        The name is `<name>_as_written`, numbered from `_2` where it's taken.
         """
         differing = {name for name in defs if self._walked_defs[name][2]}
         # A transformed copy that `$ref`s a changed definition instead of inlining it counts none of its changes.
@@ -610,12 +611,16 @@ class JsonSchemaTransformer(ABC):
             pending.extend(leading)
         aliases: dict[str, str] = {}
         taken: set[str] = set()
+        suffixes: dict[str, int] = {}
         for name in kept:
             if name in differing:
                 # A `%` would let the `$ref` to the alias decode to the name of another definition.
-                alias = f'{name.replace("%", "_")}_as_written'
+                alias = base = f'{name.replace("%", "_")}_as_written'
+                suffix = suffixes.get(base, 2)
                 while alias in self.defs or alias in taken:
-                    alias = f'{alias}_as_written'
+                    alias = f'{base}_{suffix}'
+                    suffix += 1
+                suffixes[base] = suffix
                 aliases[name] = alias
                 taken.add(alias)
         return aliases
@@ -970,7 +975,8 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
 
     When they all resolve, they stay. If a subclass's `transform()` changes the keywords or direct subschemas of a
     definition one of them points at, or of one it leads to through `$ref`s, that `$ref` points at a second copy of the
-    definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`.
+    definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`, and `_2`, `_3` and so
+    on added where that is taken.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):

@@ -7,6 +7,7 @@ import re
 import sys
 from collections.abc import Container
 from copy import deepcopy
+from itertools import islice, product
 from typing import Any
 
 import pytest
@@ -2114,7 +2115,7 @@ def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transforme
     """A definition `transform()` left alone is kept as written too when it `$ref`s one `transform()` changed.
 
     `Outer` reads the same transformed, but its `$ref` to `Inner` must lead to `Inner` as written under `not`. A name
-    the schema already uses is skipped, and `Plain`, which nothing changes, keeps its one copy. Unit test: a cassette
+    the schema already uses gets a number, and `Plain`, which nothing changes, keeps its one copy. Unit test: a cassette
     matches on method and URI, not on the schema in the request body.
     """
 
@@ -2141,7 +2142,7 @@ def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transforme
 
     assert set(walked['$defs']) == {
         'Inner',
-        'Inner_as_written_as_written',
+        'Inner_as_written_2',
         'Outer',
         'Outer_as_written',
         'Plain',
@@ -2220,6 +2221,44 @@ def test_inline_defs_as_written_name_does_not_decode_to_another_definition():
 
     assert walked['$defs']['root']['properties']['guard'] == {'not': {'$ref': '#/$defs/N_20_as_written'}}
     assert walked['$defs']['N_20_as_written']['properties']['n'] == {'type': 'integer', 'minimum': 0}
+
+
+def test_inline_defs_numbers_clashing_as_written_names_without_restarting_the_count():
+    """Each name that clashes on the same base continues the count, past a numbered name the schema already uses.
+
+    Not a VCR test: how often the walk looks a name up isn't visible in a request.
+    """
+    lookups: list[int] = []
+
+    class Definitions(dict[str, 'JsonSchema | bool']):
+        def __contains__(self, name: object) -> bool:
+            lookups.append(1)
+            return super().__contains__(name)
+
+    def walk(count: int) -> JsonSchema:
+        # Names that differ only in `%` and `_` share the base of their as-written name.
+        names = [''.join(chars) for chars in islice(product('_%', repeat=8), count)]
+        defs: dict[str, JsonSchema] = {
+            name: {'type': 'object', 'properties': {'s': {'$ref': f'#/$defs/{name}'}, 'n': {'minimum': 0}}}
+            for name in names
+        }
+        props: JsonSchema = {f'p{index}': {'$ref': f'#/$defs/{name}'} for index, name in enumerate(names)}
+        props['guard'] = {'not': {'anyOf': [{'$ref': f'#/$defs/{name}'} for name in names]}}
+        defs['_' * 8 + '_as_written_2'] = {'type': 'string'}
+        transformer = _DropMinimumTransformer({'type': 'object', 'properties': props, '$defs': defs})
+        transformer.defs = Definitions(transformer.defs)
+        lookups.clear()
+        return transformer.walk()
+
+    walked = walk(3)
+    base = '#/$defs/' + '_' * 8 + '_as_written'
+    refs = [ref['$ref'] for ref in walked['$defs']['root']['properties']['guard']['not']['anyOf']]
+    assert refs == [base, f'{base}_3', f'{base}_4']
+
+    walk(40)
+    few = len(lookups)
+    walk(160)
+    assert len(lookups) < 6 * few
 
 
 def test_inline_defs_second_pass_copies_do_not_grow_with_the_nesting_depth():
