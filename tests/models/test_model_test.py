@@ -1097,6 +1097,8 @@ def test_int_multiple_of_unique_set_output(bounds: FieldInfo, expected: set[int]
 def test_int_unsatisfiable_range(bounds: dict[str, int], expected: list[int]) -> None:
     """No integer satisfies these schemas, so no value is valid, but generating must not crash.
 
+    The pinned values are arbitrary. Pinning them shows any change to what such a schema generates.
+
     Calls the generator directly because argument validation would reject every value.
     """
     assert [_JsonSchemaTestData({'type': 'integer', **bounds}, seed=seed).generate() for seed in range(3)] == expected
