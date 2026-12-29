@@ -2159,7 +2159,11 @@ def test_unencodable_output_function_args_span_attributes(
     args: str | dict[str, object],
     recorded: str,
 ) -> None:
-    """Arguments that can't be written as JSON are recorded as base64 or their `str()`, not raised."""
+    """Arguments that can't be written as JSON are recorded as base64 or their `str()`, not raised.
+
+    This is not a VCR test: the change is in how span attributes encode arguments, and several of these
+    values, such as a circular list, can't be carried by a provider response.
+    """
 
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         # Explicit usage: estimating it fails on some of these arguments (#20418).
