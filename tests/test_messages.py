@@ -796,6 +796,8 @@ def test_media_type_inference_treats_compression_suffix_as_encoding():
         ('data:charset=utf-8,hello', 'text/plain'),
         ('data:image/png', None),
         (r'C:\files\a.png', 'image/png'),
+        # Windows path rules, which apply since Python 3.13, read this name as a dotfile without an extension.
+        (r'C:\files\.png', None if sys.platform == 'win32' and sys.version_info >= (3, 13) else 'image/png'),
         (Path('files/a.png'), 'image/png'),
     ],
 )
