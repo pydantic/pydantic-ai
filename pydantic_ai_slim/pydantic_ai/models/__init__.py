@@ -483,7 +483,8 @@ class ModelRequestParameters:
     """URL-derived MCP ids, toolset ids and tool names restored after a request hook rebuilt the parameters.
 
     Kept apart from the `_telemetry_mcp_url_*` fields, which durable engines send and hash: only telemetry reads it,
-    through `with_restored_telemetry_ids`.
+    through `with_restored_telemetry_ids`. `exclude=True` keeps it out of what a `TypeAdapter` dumps, but Temporal's
+    payload converter ignores that, so Temporal sends it to activities and records it in history.
     """
     _framing_announcement: Annotated[FramingAnnouncement | None, Field(exclude=True)] = field(
         default=None, repr=False, compare=False
