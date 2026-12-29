@@ -3707,7 +3707,7 @@ async def test_advancing_after_a_caught_timeout_raises(advance: Literal['next', 
 
         with pytest.raises(UserError, match="This `AgentRun` can't be advanced"):
             # Bounded, as `while not isinstance(node, End)` never ends when `next()` hands the node back.
-            for _ in range(3):
+            for _ in range(3):  # pragma: no branch
                 if advance == 'next':
                     node = await agent_run.next(node)  # pyright: ignore[reportArgumentType]
                 else:
@@ -3739,8 +3739,7 @@ async def test_hook_advancing_again_after_its_own_timeout_raises(method: Literal
         # Bounds the run, which never ends when `handler` hands the node back.
         assert len(attempts) < 3
         with anyio.CancelScope() as scope:
-            if len(attempts) == 1:
-                scope.cancel()
+            scope.cancel()
             return await handler(node)
         return await handler(node)
 
