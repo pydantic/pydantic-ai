@@ -17,10 +17,7 @@ the `get_weather` tool to get the weather for those locations.
 
 ## Running the Example
 
-To run this example properly, you might want to add two extra API keys **(Note if either key is missing, the code will fall back to dummy data, so they're not required)**:
-
-- A weather API key from [tomorrow.io](https://www.tomorrow.io/weather-api/) set via `WEATHER_API_KEY`
-- A geocoding API key from [geocode.maps.co](https://geocode.maps.co/) set via `GEO_API_KEY`
+The `get_lat_lng` and `get_weather` tools call public demo endpoints that return random sample data, so no external weather or geocoding API keys are required.
 
 With [dependencies installed and environment variables set](./setup.md#usage), run:
 
