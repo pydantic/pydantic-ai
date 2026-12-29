@@ -990,7 +990,13 @@ class BinaryContent:
         """
         if self.media_type in _document_format_lookup:
             return True
-        if self.is_audio or self.is_image or self.is_video or _utils.is_text_like_media_type(self.media_type):
+        # Matches case: some models accept a file whose type has capital letters as a document.
+        if (
+            self.is_audio
+            or self.is_image
+            or self.is_video
+            or _utils.is_text_like_media_type(self.media_type, match_case=True)
+        ):
             return False
         return _document_format(self.media_type) is not None
 
@@ -1711,7 +1717,8 @@ def _document_format(media_type: str) -> str | None:
     if extension := MEDIA_TYPE_EXTENSIONS.get(media_type):
         return extension.removeprefix('.')
     # A `+yaml` type is left out: the adapters that can, inline it as text instead.
-    if media_type.startswith('application/') and not _utils.has_yaml_structured_suffix(media_type):
+    # Matches case, as `BinaryContent.is_document` does.
+    if media_type.startswith('application/') and not _utils.has_yaml_structured_suffix(media_type, match_case=True):
         return 'bin'
     return None
 

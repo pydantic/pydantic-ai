@@ -307,8 +307,9 @@ def _unaccepted_file(item: object, profile: ModelProfile) -> SendableFile | None
 def _text_media_type(item: SendableFile) -> str | None:
     """The media type of a text-like file, or `None`; a URL whose media type can't be inferred counts as not text."""
     media_type = inferred_media_type(item)
-    return media_type if media_type is not None and is_text_like_media_type(media_type) else None
+    # Matches case, here and in `_is_text_bytes`, as `is_document` does: such a file is described, not inlined.
+    return media_type if media_type is not None and is_text_like_media_type(media_type, match_case=True) else None
 
 
 def _is_text_bytes(item: SendableFile) -> TypeGuard[BinaryContent]:
-    return isinstance(item, BinaryContent) and is_text_like_media_type(item.media_type)
+    return isinstance(item, BinaryContent) and is_text_like_media_type(item.media_type, match_case=True)
