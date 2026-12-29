@@ -29,6 +29,7 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 from pydantic import JsonValue
+from websockets.asyncio.client import ClientConnection, connect
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability
@@ -2693,3 +2694,43 @@ class TestMultiTenantCallables:
         assert tool_returns(res.all_messages()) == [
             "'https://elsewhere.org/' is refused by the egress policy: domain not in allowed_domains"
         ]
+
+    async def test_fake_chrome_announces_a_tab_only_within_its_browser(self, chrome: FakeChrome, tmp_path: Path):
+        """The tenants above share one `FakeChrome`: a tab announced to the other tenant's browser fails only when that
+        browser has already closed, so the isolation is asserted here, with both browsers open.
+        """
+        urls: list[str] = []
+        for profile in (tmp_path / 'a', tmp_path / 'b'):
+            profile.mkdir()
+            process = await chrome.start([f'--user-data-dir={profile}'])
+            urls.append(f'ws://127.0.0.1:{chrome.port}/devtools/browser/fake-{process.pid}')
+
+        async def send(ws: ClientConnection, method: str) -> None:
+            await ws.send(json.dumps({'id': 1, 'method': method}))
+
+        async def next_message(ws: ClientConnection) -> str:
+            message: dict[str, object] = json.loads(await ws.recv())
+            return str(message.get('method', 'reply'))
+
+        async def auto_attach(ws: ClientConnection) -> None:
+            await send(ws, 'Target.setAutoAttach')
+            assert [await next_message(ws), await next_message(ws)] == ['reply', 'Target.attachedToTarget']
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # `b` turns on auto-attach first, so an announcement to it would be sent before the one to `a`.
+            async with connect(urls[1]) as b, connect(urls[0]) as a:
+                await auto_attach(b)
+                await auto_attach(a)
+                await send(a, 'Target.createTarget')
+                assert [await next_message(a), await next_message(a)] == ['reply', 'Target.attachedToTarget']
+                await send(b, 'Page.getFrameTree')
+                assert await next_message(b) == 'reply'
+
+            # A later connection is told of the tab only when it is to the browser that made it.
+            async with connect(urls[1]) as b:
+                await auto_attach(b)
+                await send(b, 'Page.getFrameTree')
+                assert await next_message(b) == 'reply'
+            async with connect(urls[0]) as a:
+                await auto_attach(a)
+                assert await next_message(a) == 'Target.attachedToTarget'
