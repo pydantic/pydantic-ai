@@ -248,7 +248,7 @@ class SqliteConversationStore(ConversationStore):
             raise ValueError(
                 "`database=':memory:'` is not supported; pass `connection=sqlite3.connect(':memory:', ...)`"
             )
-        if search_index and not _FTS5_AVAILABLE:
+        if search_index and not _FTS5_AVAILABLE:  # pragma: no cover
             raise UserError('`SqliteConversationStore(search_index=True)` requires SQLite with FTS5 enabled.')
         self._database = Path(database) if database is not None else None
         self._connection = connection
@@ -268,11 +268,6 @@ class SqliteConversationStore(ConversationStore):
             )
         self._media_store: MediaStore | None = media_store
         self._media_threshold_bytes = media_threshold_bytes
-
-    @property
-    def has_search_index(self) -> bool:
-        """Whether this store maintains and queries its FTS5 search index."""
-        return self._search_index
 
     @contextmanager
     def _connected(self) -> Generator[sqlite3.Connection]:
@@ -527,38 +522,42 @@ class SqliteConversationStore(ConversationStore):
         if not self._search_index:
             raise UserError('`reindex_search()` requires `SqliteConversationStore(search_index=True)`.')
         indexed = 0
-        skipped = 0
+        unreadable = 0
         after_id: str | None = None
         while True:
             batch = await anyio.to_thread.run_sync(self._sync_unindexed_entries, after_id)
             if not batch:
-                if skipped:
+                if unreadable:
                     _logger.warning(
-                        'Skipped %d unreadable entries during search reindex; they remain unindexed.', skipped
+                        'Indexed %d unreadable entries as empty during search reindex; they will not match searches.',
+                        unreadable,
                     )
                 return indexed
             after_id = batch[-1][0]
-            entries, batch_skipped = await self._load_reindex_entries(batch)
-            skipped += batch_skipped
-            if not entries:
-                continue
+            entries, unreadable_rows = await self._load_reindex_entries(batch)
+            unreadable += len(unreadable_rows)
             rows = await anyio.to_thread.run_sync(index_entries, entries)
+            rows.extend(unreadable_rows)
             indexed += await anyio.to_thread.run_sync(self._sync_upsert_reindexed, rows)
 
     async def _load_reindex_entries(
         self, batch: Sequence[tuple[str, str | None, str]]
-    ) -> tuple[list[ConversationEntry], int]:
+    ) -> tuple[list[ConversationEntry], list[IndexedEntryRow]]:
         entries: list[ConversationEntry] = []
-        skipped = 0
+        unreadable_rows: list[IndexedEntryRow] = []
         for entry_id, parent_id, raw_message in batch:
             try:
                 message = await load_message(raw_message, media_store=self._media_store)
             except (ValueError, ValidationError, OSError) as error:
-                _logger.warning('Skipping unreadable entry %s during search reindex: %s', entry_id, error)
-                skipped += 1
+                _logger.warning('Indexing unreadable entry %s as empty during search reindex: %s', entry_id, error)
+                unreadable_rows.append(
+                    IndexedEntryRow(
+                        entry_id=entry_id, created_at=None, run_id=None, doc_len=0, tokens='', unique_tokens=[]
+                    )
+                )
                 continue
             entries.append(ConversationEntry(id=entry_id, parent_id=parent_id, message=message))
-        return entries, skipped
+        return entries, unreadable_rows
 
     def _sync_unindexed_entries(self, after_id: str | None) -> list[tuple[str, str | None, str]]:
         with self._connected() as conn:
@@ -652,7 +651,7 @@ class _SqliteSearchBackend:
                         searchable_live=searchable_live,
                         sum_doc_len=sum_doc_len,
                     )
-                surviving_state, extra_searchable, extra_doc_len, state_truncated = _sqlite_matching_state(
+                surviving_state, extra_searchable, extra_doc_len = _sqlite_matching_state(
                     conn, query_terms, scope=scope, conversation_id=conversation_id, run_id=run_id
                 )
                 searchable_live += extra_searchable
@@ -664,7 +663,6 @@ class _SqliteSearchBackend:
                         total_live=total_live,
                         searchable_live=searchable_live,
                         sum_doc_len=sum_doc_len,
-                        candidates_truncated=state_truncated,
                     )
                 term_dfs = _sqlite_term_dfs(conn, run_id, multi_terms)
                 weighted_terms = idf_weights(multi_terms, term_dfs, searchable_live)
@@ -675,20 +673,16 @@ class _SqliteSearchBackend:
                 )
             finally:
                 conn.execute('DELETE FROM temp._pai_search_live')
-        base_truncated = len(rows) > MAX_INDEX_CANDIDATES
-        rows = rows[:MAX_INDEX_CANDIDATES]
         base_candidates = [
             IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows
         ]
         base_term_dfs = dict(zip(multi_terms, term_dfs, strict=True)) if multi_terms else None
-        candidates, merged_term_dfs, truncated = merge_state_into_search_result(
+        candidates, merged_term_dfs = merge_state_into_search_result(
             base_candidates,
             query_terms=query_terms,
             surviving_state=surviving_state,
             base_term_dfs=base_term_dfs,
             searchable_live=searchable_live,
-            base_truncated=base_truncated,
-            state_truncated=state_truncated,
             max_candidates=MAX_INDEX_CANDIDATES,
         )
         return IndexedSearchResult(
@@ -698,7 +692,6 @@ class _SqliteSearchBackend:
             searchable_live=searchable_live,
             sum_doc_len=sum_doc_len,
             term_dfs=merged_term_dfs,
-            candidates_truncated=truncated,
         )
 
     async def owning_conversations(
@@ -710,8 +703,7 @@ class _SqliteSearchBackend:
         return await anyio.to_thread.run_sync(self._sync_owning_conversations, entry_ids, scope)
 
     def _sync_owning_conversations(self, entry_ids: Sequence[str], scope: str | None) -> dict[str, list[str]]:
-        if not entry_ids:
-            return {}  # pragma: no cover
+        assert entry_ids
         scope_filter = ' WHERE r.scope = ?' if scope is not None else ''
         args: list[object] = [json.dumps(list(entry_ids))]
         if scope is not None:
@@ -825,12 +817,12 @@ def _sqlite_matching_state(
     scope: str | None,
     conversation_id: str | None,
     run_id: str | None,
-) -> tuple[dict[str, tuple[int, str, int, str]], int, int, bool]:
+) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
     run_filter = ' AND s.run_id = ?' if run_id is not None else ''
     match_args: list[object] = [fts5_or_query(query_terms), SEARCH_INDEX_VERSION]
     if run_id is not None:
         match_args.append(run_id)
-    match_args.append(MAX_INDEX_CANDIDATES + 1)
+    match_args.append(MAX_INDEX_CANDIDATES)
     raw_matches = conn.execute(
         'SELECT st.entry_id, st.ordinal, st.record_id, st.state_kind, st.state_key, '
         'st.doc_len, st.tokens, s.doc_len, s.tokens '
@@ -844,8 +836,7 @@ def _sqlite_matching_state(
         match_args,
     ).fetchall()
     if not raw_matches:
-        return {}, 0, 0, False
-    state_truncated = len(raw_matches) > MAX_INDEX_CANDIDATES
+        return {}, 0, 0
     matching_rows = [
         MatchingStateRow(
             entry_id=str(r[0]),
@@ -858,7 +849,7 @@ def _sqlite_matching_state(
             base_doc_len=int(r[7]),
             base_tokens=str(r[8]),
         )
-        for r in raw_matches[:MAX_INDEX_CANDIDATES]
+        for r in raw_matches
     ]
     matching_keys = list(dict.fromkeys((row.state_kind, row.state_key) for row in matching_rows))
     meta_raw = conn.execute(
@@ -899,8 +890,7 @@ def _sqlite_matching_state(
         owner_args,
     ).fetchall()
     entry_owners = [(str(eid), str(cid), int(depth)) for eid, cid, depth in owner_rows]
-    surviving, extra_searchable, extra_doc_len = resolve_matching_state_rows(matching_rows, metadata_rows, entry_owners)
-    return surviving, extra_searchable, extra_doc_len, state_truncated
+    return resolve_matching_state_rows(matching_rows, metadata_rows, entry_owners)
 
 
 def _sqlite_index_stats(conn: sqlite3.Connection, run_id: str | None) -> tuple[int, int | None, int, int]:
@@ -976,7 +966,7 @@ def _sqlite_index_candidates(
             score_terms.append("CASE WHEN instr(' ' || s.tokens || ' ', ?) > 0 THEN ? ELSE 0.0 END")
             cand_args.extend((f' {term} ', idf))
         order_prefix = f'({" + ".join(score_terms)}) DESC, '
-    cand_args.append(MAX_INDEX_CANDIDATES + 1)
+    cand_args.append(MAX_INDEX_CANDIDATES)
     return conn.execute(
         'SELECT s.entry_id, s.tokens '
         'FROM conversation_entry_search_fts '

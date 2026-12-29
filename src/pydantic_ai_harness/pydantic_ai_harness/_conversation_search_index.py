@@ -74,7 +74,6 @@ class IndexedSearchResult:
     searchable_live: int
     sum_doc_len: int
     term_dfs: Mapping[str, int] | None = None
-    candidates_truncated: bool = False
 
 
 class IndexedSearchBackend(Protocol):
@@ -202,7 +201,10 @@ def resolve_matching_state_rows(
     extra_searchable = 0
     extra_doc_len = 0
     for entry_id, rows in matched_by_entry.items():
-        replaced = replaced_by_conv[canonical_owner[entry_id]]
+        owner = canonical_owner.get(entry_id)
+        if owner is None:
+            continue
+        replaced = replaced_by_conv[owner]
         kept = [row for row in sorted(rows, key=lambda r: r.ordinal) if row.record_id not in replaced]
         if not kept:
             continue
@@ -255,17 +257,11 @@ def merge_state_into_search_result(
     surviving_state: Mapping[str, tuple[int, str, int, str]],
     base_term_dfs: Mapping[str, int] | None,
     searchable_live: int,
-    base_truncated: bool = False,
-    state_truncated: bool = False,
     max_candidates: int = MAX_INDEX_CANDIDATES,
-) -> tuple[list[IndexedEntryCandidate], dict[str, int] | None, bool]:
+) -> tuple[list[IndexedEntryCandidate], dict[str, int] | None]:
     """Merge surviving `StatePart` tokens into Stage-1 candidates and full-corpus `term_dfs`, enforcing `max_candidates`."""
     if not surviving_state:
-        return (
-            candidates,
-            dict(base_term_dfs) if base_term_dfs is not None else None,
-            base_truncated or state_truncated,
-        )
+        return candidates, dict(base_term_dfs) if base_term_dfs is not None else None
     term_set = set(query_terms)
     merged_dfs = _merge_state_term_dfs(base_term_dfs, surviving_state, term_set)
     seen_ids = {cand.entry_id for cand in candidates}
@@ -283,7 +279,6 @@ def merge_state_into_search_result(
             merged_candidates.append(
                 IndexedEntryCandidate(entry_id=entry_id, tokens=f'{base_tokens} {state_tokens}'.strip())
             )
-    truncated = base_truncated or state_truncated or len(merged_candidates) > max_candidates
     capped = _cap_merged_candidates(
         merged_candidates,
         query_terms=query_terms,
@@ -291,7 +286,7 @@ def merge_state_into_search_result(
         searchable_live=searchable_live,
         max_candidates=max_candidates,
     )
-    return capped, merged_dfs, truncated
+    return capped, merged_dfs
 
 
 def rank_indexed_candidates(

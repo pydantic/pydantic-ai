@@ -147,11 +147,6 @@ class PostgresConversationStore(ConversationStore):
             else None
         )
 
-    @property
-    def has_search_index(self) -> bool:
-        """Whether this store maintains and queries its PostgreSQL full-text search index."""
-        return self._search_index
-
     async def _ensure_schema(self) -> None:
         """Create the tables once, unless they all exist, so a role without `CREATE` on the schema can use them."""
         if self._schema_ready:
@@ -675,22 +670,22 @@ class PostgresConversationStore(ConversationStore):
             raise UserError('`reindex_search()` requires `PostgresConversationStore(search_index=True)`.')
         await self._ensure_schema()
         indexed = 0
-        skipped = 0
+        unreadable = 0
         after_id: str | None = None
         while True:
             batch = await self._fetch_unindexed_batch(after_id)
             if not batch:
-                if skipped:
+                if unreadable:
                     _logger.warning(
-                        'Skipped %d unreadable entries during search reindex; they remain unindexed.', skipped
+                        'Indexed %d unreadable entries as empty during search reindex; they will not match searches.',
+                        unreadable,
                     )
                 return indexed
             after_id = str(batch[-1][0])
-            entries, batch_skipped = await self._load_reindex_entries(batch)
-            skipped += batch_skipped
-            if not entries:
-                continue
+            entries, unreadable_rows = await self._load_reindex_entries(batch)
+            unreadable += len(unreadable_rows)
             rows = await anyio.to_thread.run_sync(index_entries, entries)
+            rows.extend(unreadable_rows)
             indexed += await self._upsert_reindexed_rows(rows)
 
     async def _fetch_unindexed_batch(self, after_id: str | None) -> Sequence[Sequence[object]]:
@@ -716,15 +711,21 @@ class PostgresConversationStore(ConversationStore):
                 _REINDEX_BATCH,
             )
 
-    async def _load_reindex_entries(self, batch: Sequence[Sequence[object]]) -> tuple[list[ConversationEntry], int]:
+    async def _load_reindex_entries(
+        self, batch: Sequence[Sequence[object]]
+    ) -> tuple[list[ConversationEntry], list[IndexedEntryRow]]:
         entries: list[ConversationEntry] = []
-        skipped = 0
+        unreadable_rows: list[IndexedEntryRow] = []
         for entry_id, parent_id, raw_message in batch:
             try:
                 message = await load_message(str(raw_message), media_store=self._media_store)
             except (ValueError, ValidationError, OSError) as error:
-                _logger.warning('Skipping unreadable entry %s during search reindex: %s', entry_id, error)
-                skipped += 1
+                _logger.warning('Indexing unreadable entry %s as empty during search reindex: %s', entry_id, error)
+                unreadable_rows.append(
+                    IndexedEntryRow(
+                        entry_id=str(entry_id), created_at=None, run_id=None, doc_len=0, tokens='', unique_tokens=[]
+                    )
+                )
                 continue
             entries.append(
                 ConversationEntry(
@@ -733,7 +734,7 @@ class PostgresConversationStore(ConversationStore):
                     message=message,
                 )
             )
-        return entries, skipped
+        return entries, unreadable_rows
 
     async def _upsert_reindexed_rows(self, rows: Sequence[IndexedEntryRow]) -> int:
         written = 0
@@ -846,7 +847,7 @@ class _PostgresSearchBackend:
                 term_dfs,
             ) = await self._fetch_stats_and_dfs(connection, cte_sql, cte_args, run_id, or_tsquery, term_tsqueries)
             if has_state_match:
-                surviving_state, extra_searchable, extra_doc_len, state_truncated = await self._fetch_matching_state(
+                surviving_state, extra_searchable, extra_doc_len = await self._fetch_matching_state(
                     connection,
                     cte_sql,
                     cte_args,
@@ -856,7 +857,7 @@ class _PostgresSearchBackend:
                     run_id=run_id,
                 )
             else:
-                surviving_state, extra_searchable, extra_doc_len, state_truncated = {}, 0, 0, False
+                surviving_state, extra_searchable, extra_doc_len = {}, 0, 0
             searchable_live += extra_searchable
             sum_doc_len += extra_doc_len
             if searchable_live == 0:
@@ -866,7 +867,6 @@ class _PostgresSearchBackend:
                     total_live=total_live,
                     searchable_live=searchable_live,
                     sum_doc_len=sum_doc_len,
-                    candidates_truncated=state_truncated,
                 )
             weighted_terms = idf_weights(term_tsqueries, term_dfs, searchable_live)
             rows: Sequence[Sequence[object]] = (
@@ -876,20 +876,16 @@ class _PostgresSearchBackend:
                     connection, cte_sql, cte_args, or_tsquery, run_id, weighted_terms
                 )
             )
-        base_truncated = len(rows) > MAX_INDEX_CANDIDATES
-        rows = rows[:MAX_INDEX_CANDIDATES]
         base_candidates = [
             IndexedEntryCandidate(entry_id=str(entry_id), tokens=str(tokens)) for entry_id, tokens in rows
         ]
         base_term_dfs = dict(zip(query_terms, term_dfs, strict=True)) if term_tsqueries else None
-        candidates, merged_term_dfs, truncated = merge_state_into_search_result(
+        candidates, merged_term_dfs = merge_state_into_search_result(
             base_candidates,
             query_terms=query_terms,
             surviving_state=surviving_state,
             base_term_dfs=base_term_dfs,
             searchable_live=searchable_live,
-            base_truncated=base_truncated,
-            state_truncated=state_truncated,
             max_candidates=MAX_INDEX_CANDIDATES,
         )
         return IndexedSearchResult(
@@ -899,7 +895,6 @@ class _PostgresSearchBackend:
             searchable_live=searchable_live,
             sum_doc_len=sum_doc_len,
             term_dfs=merged_term_dfs,
-            candidates_truncated=truncated,
         )
 
     async def _fetch_index_stats(
@@ -989,7 +984,7 @@ class _PostgresSearchBackend:
         scope: str | None,
         conversation_id: str | None,
         run_id: str | None,
-    ) -> tuple[dict[str, tuple[int, str, int, str]], int, int, bool]:
+    ) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
         match_args: list[object] = [*cte_args, or_tsquery, SEARCH_INDEX_VERSION]
         q_pos = len(cte_args) + 1
         v_pos = len(cte_args) + 2
@@ -997,7 +992,7 @@ class _PostgresSearchBackend:
         if run_id is not None:
             match_args.append(run_id)
             run_filter = f' AND s.run_id = ${len(match_args)}'
-        match_args.append(MAX_INDEX_CANDIDATES + 1)
+        match_args.append(MAX_INDEX_CANDIDATES)
         lim_pos = len(match_args)
         raw_matches = await connection.fetch(
             f'{cte_sql} '
@@ -1011,7 +1006,6 @@ class _PostgresSearchBackend:
             f'LIMIT ${lim_pos}',
             *match_args,
         )
-        state_truncated = len(raw_matches) > MAX_INDEX_CANDIDATES
         matching_rows = [
             MatchingStateRow(
                 entry_id=str(r[0]),
@@ -1024,7 +1018,7 @@ class _PostgresSearchBackend:
                 base_doc_len=_as_int(r[7]),
                 base_tokens=str(r[8]),
             )
-            for r in raw_matches[:MAX_INDEX_CANDIDATES]
+            for r in raw_matches
         ]
         matching_keys = {(row.state_kind, row.state_key) for row in matching_rows}
         kinds = sorted({k for k, _ in matching_keys})
@@ -1072,10 +1066,7 @@ class _PostgresSearchBackend:
             *owner_args,
         )
         entry_owners = [(str(eid), str(cid), _as_int(depth)) for eid, cid, depth in owner_rows]
-        surviving, extra_searchable, extra_doc_len = resolve_matching_state_rows(
-            matching_rows, metadata_rows, entry_owners
-        )
-        return surviving, extra_searchable, extra_doc_len, state_truncated
+        return resolve_matching_state_rows(matching_rows, metadata_rows, entry_owners)
 
     async def _fetch_index_candidates(
         self,
@@ -1103,7 +1094,7 @@ class _PostgresSearchBackend:
                 w_pos = len(cand_args)
                 score_terms.append(f'CASE WHEN s.tsv @@ ${t_pos}::tsquery THEN ${w_pos}::double precision ELSE 0.0 END')
             order_prefix = f'({" + ".join(score_terms)}) DESC, '
-        cand_args.append(MAX_INDEX_CANDIDATES + 1)
+        cand_args.append(MAX_INDEX_CANDIDATES)
         lim_pos = len(cand_args)
         return await connection.fetch(
             f'{cte_sql} '
@@ -1121,8 +1112,7 @@ class _PostgresSearchBackend:
         *,
         scope: str | None,
     ) -> dict[str, list[str]]:
-        if not entry_ids:
-            return {}  # pragma: no cover
+        assert entry_ids
         await self._ensure_schema()
         args: list[object] = [list(entry_ids)]
         scope_filter = ''

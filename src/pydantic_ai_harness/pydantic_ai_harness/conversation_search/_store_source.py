@@ -260,19 +260,17 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             total_desc = 'all' if result.total_live is None else str(result.total_live)
             warning_msg = (
                 f'Search index covers {result.indexed_live} of {total_desc} in-scope messages; '
-                'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries '
-                '(entries with corrupt or missing media cannot be backfilled).'
+                'falling back to the scan path until `await store.reindex_search()` backfills unindexed entries.'
             )
             _logger.warning('%s', warning_msg)
             warnings.warn(warning_msg, UserWarning, stacklevel=2)
             loaded, stopped_early = await self._load(scope, conversation_id, run_id)
             return await anyio.to_thread.run_sync(self._rank, query, loaded, stopped_early, limit, context_lines)
-        total_messages = None if result.candidates_truncated else result.total_live
         if limit == 0 or not result.candidates:
-            return HistoryMatches((), searched_messages=result.indexed_live, total_messages=total_messages)
+            return HistoryMatches((), searched_messages=result.indexed_live, total_messages=result.total_live)
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
         ranked_ids = await anyio.to_thread.run_sync(rank_indexed_candidates, q_terms, result, params)
-        matches, stage2_capped = await self._materialize_matches(
+        matches = await self._materialize_matches(
             backend,
             ranked_ids,
             frozenset(q_terms),
@@ -282,9 +280,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             limit=limit,
             context_lines=context_lines,
         )
-        if stage2_capped:
-            total_messages = None
-        return HistoryMatches(matches, searched_messages=result.indexed_live, total_messages=total_messages)
+        return HistoryMatches(matches, searched_messages=result.indexed_live, total_messages=result.total_live)
 
     async def _materialize_matches(
         self,
@@ -297,12 +293,11 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         run_id: str | None,
         limit: int,
         context_lines: int,
-    ) -> tuple[list[HistoryMatch], bool]:
+    ) -> list[HistoryMatch]:
         matches: list[HistoryMatch] = []
         shown_entries: set[str] = set()
         loaded_cache: dict[str, _PreparedConversation | None] = {}
         max_stage2 = max(_MAX_STAGE2_CONVERSATIONS, limit)
-        stage2_capped = False
         batch_size = max(limit, 10)
         for offset in range(0, len(ranked_ids), batch_size):
             batch = ranked_ids[offset : offset + batch_size]
@@ -311,7 +306,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 if conversation_id is not None
                 else await backend.owning_conversations(batch, scope=scope)
             )
-            hit_cap = await self._materialize_batch(
+            await self._materialize_batch(
                 backend,
                 batch,
                 owners,
@@ -326,10 +321,9 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 loaded_cache=loaded_cache,
                 max_stage2=max_stage2,
             )
-            stage2_capped = stage2_capped or hit_cap
             if len(matches) == limit:
-                return matches, stage2_capped
-        return matches, stage2_capped
+                return matches
+        return matches
 
     async def _materialize_batch(
         self,
@@ -347,12 +341,11 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         shown_entries: set[str],
         loaded_cache: dict[str, _PreparedConversation | None],
         max_stage2: int,
-    ) -> bool:
-        stage2_capped = False
+    ) -> None:
         for entry_id in batch:
             if entry_id in shown_entries:
                 continue
-            match, hit_cap = await self._match_entry_from_owners(
+            match = await self._match_entry_from_owners(
                 backend,
                 entry_id,
                 owners.get(entry_id, ()),
@@ -365,13 +358,11 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 loaded_cache=loaded_cache,
                 max_stage2=max_stage2,
             )
-            stage2_capped = stage2_capped or hit_cap
             if match is None:
                 continue
             matches.append(match)
             if len(matches) == limit:
-                return stage2_capped
-        return stage2_capped
+                return
 
     async def _match_entry_from_owners(
         self,
@@ -387,12 +378,10 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         shown_entries: set[str],
         loaded_cache: dict[str, _PreparedConversation | None],
         max_stage2: int,
-    ) -> tuple[HistoryMatch | None, bool]:
-        hit_cap = False
+    ) -> HistoryMatch | None:
         # Match the scan path's Forks rule: each shared entry belongs only to the newest in-scope conversation holding it.
         for conv_id in owner_ids[:1]:
             if conv_id not in loaded_cache and len(loaded_cache) >= max_stage2:
-                hit_cap = True
                 continue
             prepared = await self._load_prepared(conv_id, scope=scope, run_id=run_id, cache=loaded_cache)
             if prepared is None:
@@ -410,8 +399,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 _match_from_owner, prepared, entry_id, conv_id, terms, shown_entries, context_lines, min_start
             )
             if match is not None:
-                return match, hit_cap
-        return None, hit_cap
+                return match
+        return None
 
     async def _unclaimed_window_start(
         self,
