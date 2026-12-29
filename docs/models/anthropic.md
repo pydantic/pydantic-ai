@@ -858,7 +858,7 @@ On Claude Opus 5.6 and Sonnet 5.6, a structured-output or strict-tool response c
 
 ## Server timeouts
 
-A response that Anthropic cuts off with the [`server_timeout` stop reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#server-timeout) surfaces as `finish_reason='error'`, with the raw reason in `provider_details`. With a text output, the truncated text comes back like a complete answer, so check `finish_reason` if a partial answer matters. A response with no content is retried as an empty response. Pydantic AI doesn't support Anthropic's Resumable Messages, so it can't resume the turn.
+A response that Anthropic cuts off with the [`server_timeout` stop reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#server-timeout) surfaces as `finish_reason='error'`, with the raw reason in `provider_details`. With a text output, the truncated text comes back like a complete answer, so check `finish_reason` if a partial answer matters. For a response with no content, a non-streaming run retries it, unless the output type allows `None`, which ends the run with `None`; `run_stream()` raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] instead, since it cannot retry. Pydantic AI doesn't support Anthropic's Resumable Messages, so it can't resume the turn.
 
 ## Thinking block binding
 
