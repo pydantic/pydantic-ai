@@ -1681,6 +1681,14 @@ def test_int_hand_written_bounds_tool_args() -> None:
             'minItems': 3,
             'items': {'type': 'integer', 'minimum': 1, 'maximum': 9, 'multipleOf': 1.5},
         },
+        'fractional_step_lower_only': {'type': 'integer', 'minimum': 4, 'multipleOf': 1.5},
+        # Every integer is a multiple of `0.1`, though the float `0.1` is not exactly a tenth.
+        'decimal_step': {
+            'type': 'array',
+            'uniqueItems': True,
+            'minItems': 5,
+            'items': {'type': 'integer', 'minimum': 0, 'maximum': 10, 'multipleOf': 0.1},
+        },
     }
     schema = {'type': 'object', 'properties': properties, 'required': list(properties)}
     tool = Tool.from_schema(
@@ -1700,6 +1708,8 @@ def test_int_hand_written_bounds_tool_args() -> None:
                 'draft4_exclusive': -5,
                 'huge': 0,
                 'fractional_step': [3, 6, 9],
+                'fractional_step_lower_only': 6,
+                'decimal_step': [3, 4, 5, 6, 7],
             }
         ]
     )

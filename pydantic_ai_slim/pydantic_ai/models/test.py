@@ -644,7 +644,7 @@ class _JsonSchemaTestData:
             case 'string':
                 return self._str_gen(schema)
             case 'integer':
-                return self._multiple_of(self._int_gen(schema), schema)
+                return self._int_gen(schema)
             case 'number':
                 return self._multiple_of(self._number_gen(schema), schema)
             case 'boolean':
@@ -1114,11 +1114,17 @@ class _JsonSchemaTestData:
         if (exc_max := self._finite_bound(schema, 'exclusiveMaximum')) is not None:
             maximum = self._tightest_bound(maximum, math.ceil(exc_max) - 1, min)
 
+        if minimum is not None and maximum is not None and minimum != maximum:
+            # Already a multiple, so it skips `_multiple_of`, whose float division loses multiples of a step like `0.1`.
+            if (multiple := self._seeded_multiple(schema, minimum, maximum)) is not None:
+                return multiple
+        return self._multiple_of(self._seeded_int(minimum, maximum), schema)
+
+    def _seeded_int(self, minimum: int | None, maximum: int | None) -> int:
+        """The seed's pick from an integer range, before any `multipleOf`."""
         if minimum is not None and maximum is not None:
             if minimum == maximum:
                 return minimum
-            if (multiple := self._seeded_multiple(schema, minimum, maximum)) is not None:
-                return multiple
             span = maximum - minimum
             # Both bounds are values the schema allows, so count the maximum too. A span below zero means no integer
             # satisfies the bounds.
@@ -1140,8 +1146,9 @@ class _JsonSchemaTestData:
         step = self._finite_bound(schema, 'multipleOf')
         if step is None or step <= 0:
             return None
-        # The integer multiples of a fractional step p/q in lowest terms are the multiples of p.
-        unit = step if isinstance(step, int) else Fraction(step).numerator
+        # The integer multiples of a step p/q in lowest terms are the multiples of p. A float is read as its shortest
+        # decimal spelling: `0.1` means a tenth, not the binary fraction nearest it.
+        unit = step if isinstance(step, int) else Fraction(str(step)).numerator
         first, last = -(-minimum // unit), maximum // unit
         return (first + self.seed % (last - first + 1)) * unit if first <= last else None
 
