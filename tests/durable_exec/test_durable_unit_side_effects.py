@@ -1263,6 +1263,16 @@ _EVERY_USAGE_FIELD = RunUsage(
 )
 
 
+async def test_child_workflow_that_adds_no_usage_records_no_delta() -> None:
+    """Its result records as it did before results could carry usage.
+
+    Not a workflow test: a run shows the same totals whether or not an empty delta was recorded.
+    """
+    result = await _child_result_adding(RunUsage(), None)
+
+    assert 'usage_delta' not in JSON_CODEC.dump(CallToolResult, result)
+
+
 @pytest.mark.parametrize('error', [None, ModelRetry('Try again.')], ids=['returned', 'retry'])
 async def test_child_workflow_usage_delta_round_trips_through_the_recorded_result(error: ModelRetry | None) -> None:
     """Every `RunUsage` field survives the JSON an engine records the child's result as.

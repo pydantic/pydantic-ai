@@ -244,6 +244,46 @@ async def test_dataset_init(
     assert len(dataset.evaluators) == 1
 
 
+@pytest.mark.parametrize(
+    ('names', 'expected'),
+    [
+        pytest.param([None, 'Case 1'], ['Case 1 (2)', 'Case 1'], id='generated-name-is-explicit'),
+        pytest.param([None, 'Case 1', 'Case 1 (2)'], ['Case 1 (3)', 'Case 1', 'Case 1 (2)'], id='suffix-is-explicit'),
+        pytest.param([None, None, 'Case 2'], ['Case 1', 'Case 2 (2)', 'Case 2'], id='later-position'),
+        pytest.param([None, 'Case 1 [1/2]'], ['Case 1', 'Case 1 [1/2]'], id='repeat-label-lookalike'),
+        pytest.param(['a', None, 'Case 9', None], ['a', 'Case 2', 'Case 9', 'Case 4'], id='no-collision'),
+    ],
+)
+async def test_generated_case_names_skip_explicit_names(names: list[str | None], expected: list[str]):
+    dataset = Dataset(name='names', cases=[Case(name=name, inputs=i) for i, name in enumerate(names)])
+
+    report = await dataset.evaluate(lambda x: x, name='run', progress=False)
+
+    assert [case.name for case in report.cases] == expected
+
+
+@pytest.mark.parametrize('repeat', [1, 2])
+async def test_generated_case_name_collision_keeps_cases_apart_in_reports(repeat: int):
+    """Both cases keep their own group and their own rows in a diff against a baseline."""
+    dataset = Dataset(name='names', cases=[Case(inputs=1), Case(name='Case 1', inputs=2)])
+
+    baseline = await dataset.evaluate(lambda x: x, name='baseline', progress=False, repeat=repeat)
+    report = await dataset.evaluate(lambda x: x, name='run', progress=False, repeat=repeat)
+
+    groups = report.case_groups()
+    if repeat == 1:
+        assert groups is None
+    else:
+        assert groups is not None
+        assert [(group.name, [run.inputs for run in group.runs]) for group in groups] == [
+            ('Case 1 (2)', [1, 1]),
+            ('Case 1', [2, 2]),
+        ]
+    table = render_table(report.console_table(baseline=baseline, include_durations=False, include_averages=False))
+    assert table.count('Case 1 (2)') == repeat
+    assert table.count('Case 1 ') == 2 * repeat
+
+
 async def test_add_evaluator(
     example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata],
     simple_evaluator: type[Evaluator[TaskInput, TaskOutput, TaskMetadata]],

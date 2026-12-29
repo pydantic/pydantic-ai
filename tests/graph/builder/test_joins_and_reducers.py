@@ -299,8 +299,10 @@ async def test_reducer_with_deps_access():
     assert result == 60
 
 
-async def _run_two_parallel_values_through(reducer: Any, *, takes_ctx: bool | None = None, deps: str = '') -> int:
-    """Join the values 1 and 2 from two parallel steps with `reducer`, starting from 0, in a run with `deps`."""
+async def _run_two_parallel_values_through(
+    reducer: Any, *, takes_ctx: bool | None = None, deps: str = '', initial: int = 0
+) -> int:
+    """Join the values 1 and 2 from two parallel steps with `reducer`, starting from `initial`, in a run with `deps`."""
     g = GraphBuilder(output_type=int, deps_type=str)
 
     @g.step
@@ -311,7 +313,7 @@ async def _run_two_parallel_values_through(reducer: Any, *, takes_ctx: bool | No
     async def second(ctx: StepContext[None, str, None]) -> int:
         return 2
 
-    join = g.join(reducer, initial=0, takes_ctx=takes_ctx)
+    join = g.join(reducer, initial=initial, takes_ctx=takes_ctx)
 
     g.add(
         g.edge_from(g.start_node).to(first, second),
@@ -355,6 +357,20 @@ async def test_join_infers_a_context_injecting_decorator_by_default():
         return wrapper
 
     assert await _run_two_parallel_values_through(with_deps(sum_with_deps), deps='deps') == 3
+
+
+@pytest.mark.parametrize(('reducer', 'initial', 'expected'), [(max, 0, 2), (min, 3, 1)])
+async def test_join_reducer_without_readable_signature_is_plain(reducer: Any, initial: int, expected: int):
+    assert await _run_two_parallel_values_through(reducer, initial=initial) == expected
+
+
+async def test_join_context_reducer_without_readable_signature_declared_with_takes_ctx_true():
+    @functools.wraps(max)
+    def sum_with_deps(ctx: ReducerContext[None, str], current: int, value: int) -> int:
+        assert ctx.deps == 'deps'
+        return current + value
+
+    assert await _run_two_parallel_values_through(sum_with_deps, takes_ctx=True, deps='deps') == 3
 
 
 async def test_reduce_list_extend():
