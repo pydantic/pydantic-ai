@@ -297,7 +297,8 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
             raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
         choice = self.model_settings.get('tool_choice') if self.model_settings else None
-        if _forces_a_call(choice):
+        # An empty list is relaxed with the others, yet forces no call: it disables function tools, like `'none'`.
+        if _forces_a_call(choice) and choice != []:
             raise ValueError(
                 f"`InContextCompaction(model_settings=...)` can't set `tool_choice={choice!r}`: it forces a tool call, "
                 "and the record is a text reply. Leave `tool_choice` out, or use `'auto'` or `'none'`."
@@ -760,7 +761,7 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
 
 
 def _forces_a_call(choice: ToolChoice) -> TypeIs[Literal['required'] | list[str]]:
-    """Whether `choice` requires a tool call, so a request with it can't be answered in text."""
+    """Whether `choice` is `'required'` or a list: a request is relaxed from it, so it can be answered in text."""
     return choice == 'required' or isinstance(choice, list)
 
 
