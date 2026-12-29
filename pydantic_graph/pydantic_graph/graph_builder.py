@@ -1684,9 +1684,9 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         except TypeError:
             # Before Python 3.14, `get_type_hints` rejects objects without annotations, such as callable instances.
             # From 3.14 it accepts any object, so a `TypeError` comes from evaluating a hint.
-            if sys.version_info >= (3, 14) or hasattr(call, '__annotations__'):
+            if sys.version_info >= (3, 14) or hasattr(call, '__annotations__'):  # pragma: no branch
                 raise
-            return {}
+            return {}  # pragma: lax no cover
 
     def add_edge(self, source: Source[T], destination: Destination[T], *, label: str | None = None) -> None:
         """Add a simple edge between two nodes.

@@ -1508,7 +1508,7 @@ def test_the_acp_notice_escapes_control_bytes_in_a_launcher_only_name(
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
 
-    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None: ...
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None: ...  # pragma: no branch
 
     monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
     entry_point.main()

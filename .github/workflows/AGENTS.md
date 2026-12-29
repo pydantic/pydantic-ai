@@ -952,6 +952,7 @@ and the next hourly run finds it. `report-main-run` files the failure as one iss
 An hourly run on a commit that an earlier hourly run finished on tests nothing. `classify` outputs
 `already_tested`, every job that checks it skips, and the run ends with the earlier run's result. After a
 flake, re-run the oldest failed run on the commit: a later one only repeats that run's result.
+A re-run reports nothing once a newer commit has a result.
 
 A run on `main` is what saves the uv caches and the test-durations baseline. After a merge that changes a file
 that keys a cache, such as `uv.lock`, other runs miss that cache until the next hourly run saves it.

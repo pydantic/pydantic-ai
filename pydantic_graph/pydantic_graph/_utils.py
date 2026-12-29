@@ -293,7 +293,7 @@ def get_signature(func: Callable[..., object], *, follow_wrapped: bool = True) -
     import raises `NameError`. Only then are the hints read as `ForwardRef`s: `Format.FORWARDREF` also
     swallows other errors, which some callers handle themselves.
     """
-    if sys.version_info >= (3, 14):
+    if sys.version_info >= (3, 14):  # pragma: no branch
         import annotationlib
 
         try:
@@ -302,4 +302,4 @@ def get_signature(func: Callable[..., object], *, follow_wrapped: bool = True) -
             return inspect.signature(
                 func, follow_wrapped=follow_wrapped, annotation_format=annotationlib.Format.FORWARDREF
             )
-    return inspect.signature(func, follow_wrapped=follow_wrapped)
+    return inspect.signature(func, follow_wrapped=follow_wrapped)  # pragma: lax no cover

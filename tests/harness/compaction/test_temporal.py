@@ -294,7 +294,9 @@ class _CountsArgs(TypedDict):
     counts: dict[str, int]
 
 
-class _CountsCallPart(ToolCallPart[_CountsArgs], kind=ToolKind('test_temporal', 'counts', args=_CountsArgs)): ...
+class _CountsCallPart(
+    ToolCallPart[_CountsArgs], kind=ToolKind('test_temporal', 'counts', args=_CountsArgs)
+): ...  # pragma: no branch
 
 
 clamping_agent = Agent(

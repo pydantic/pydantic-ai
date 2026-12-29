@@ -3340,6 +3340,13 @@ jobs:
           RESULT: ${{ needs.check.result }}
           TITLE: The hourly CI run on `main` fails
         run: |
+          # A re-run on an older commit must not close or update an issue that a newer commit's run settled.
+          newer=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&branch=main&status=completed&per_page=100" \
+            --jq "[.workflow_runs[] | select(.id > $GITHUB_RUN_ID and .head_sha != \"$GITHUB_SHA\" and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].html_url // empty")
+          if [ -n "$newer" ]; then
+            echo "A newer commit already has a result: $newer"
+            exit 0
+          fi
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
             --jq '.[] | select(.title == env.TITLE) | .number' | head -n 1)

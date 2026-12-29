@@ -197,15 +197,23 @@ jq -r "$5" <<< "$GH_RUNS"
 
 
 @pytest.mark.parametrize(
-    ('result', 'open_issue', 'expected'),
+    ('result', 'open_issue', 'other_run', 'expected'),
     [
-        pytest.param('failure', '', 'issue create', id='new-failure'),
-        pytest.param('failure', '7', 'issue comment 7', id='still-failing'),
-        pytest.param('success', '7', 'issue close 7', id='fixed'),
-        pytest.param('success', '', '', id='green'),
+        pytest.param('failure', '', None, 'issue create', id='new-failure'),
+        pytest.param('failure', '7', None, 'issue comment 7', id='still-failing'),
+        pytest.param('success', '7', None, 'issue close 7', id='fixed'),
+        pytest.param('success', '', None, '', id='green'),
+        pytest.param('success', '7', (100, 'newer', 'failure'), '', id='rerun-green-on-an-older-commit'),
+        pytest.param('failure', '', (100, 'newer', 'success'), '', id='rerun-red-on-an-older-commit'),
+        pytest.param('success', '7', (100, 'newer', 'cancelled'), 'issue close 7', id='newer-run-cancelled'),
+        # Newer runs on the same commit only repeated this run's earlier result.
+        pytest.param('success', '7', (100, 'head', 'failure'), 'issue close 7', id='rerun-after-a-flake'),
+        pytest.param('success', '7', (98, 'older', 'failure'), 'issue close 7', id='older-run'),
     ],
 )
-def test_hourly_run_reports_to_one_issue(tmp_path: Path, result: str, open_issue: str, expected: str):
+def test_hourly_run_reports_to_one_issue(
+    tmp_path: Path, result: str, open_issue: str, other_run: tuple[int, str, str] | None, expected: str
+):
     job = JOB_ADAPTER.validate_python(_workflow()['jobs']['report-main-run'])
     assert "needs.classify.outputs.already_tested != 'true'" in STRING_ADAPTER.validate_python(job['if'])
     (step,) = JOB_STEPS_ADAPTER.validate_python(job)['steps']
@@ -216,6 +224,7 @@ case "$*" in
   api*"/issues?state=open"*) echo "$OPEN_ISSUE" ;;
   api*"/jobs?"*) echo '- [mypy](https://jobs/1)' ;;
   api*"status=success"*) echo green ;;
+  api*"event=schedule&branch=main&status=completed"*) jq -r "$4" <<< "$OTHER_RUNS" ;;
   issue*) echo "$*" >> "$CALLS" ;;
   *) exit 2 ;;
 esac
@@ -225,11 +234,18 @@ esac
     gh.chmod(0o755)
     calls = tmp_path / 'calls'
     calls.touch()
+    other_runs: list[dict[str, object]] = []
+    if other_run is not None:
+        run_id, sha, conclusion = other_run
+        other_runs.append(
+            {'id': run_id, 'head_sha': sha, 'conclusion': conclusion, 'html_url': f'https://runs/{run_id}'}
+        )
     env = {
         **os.environ,
         'PATH': f'{tmp_path}:{os.environ["PATH"]}',
         'CALLS': str(calls),
         'OPEN_ISSUE': open_issue,
+        'OTHER_RUNS': json.dumps({'workflow_runs': other_runs}),
         'RESULT': result,
         'TITLE': 'title',
         'RUNNER_TEMP': str(tmp_path),
@@ -243,7 +259,7 @@ esac
     assert process.returncode == 0, process.stderr
     called = calls.read_text(encoding='utf-8')
     assert called.startswith(expected) and bool(called) is bool(expected)
-    if result == 'failure':
+    if result == 'failure' and expected:
         body = (tmp_path / 'body.md').read_text(encoding='utf-8')
         assert '- [mypy](https://jobs/1)' in body
         assert 'https://github.com/pydantic/pydantic-ai/compare/green...head' in body

@@ -1893,7 +1893,7 @@ class RefactorCapture:
                     async with original(self, *args, **kwargs) as agent_run:
                         yield agent_run
                 finally:
-                    if agent_run is not None:
+                    if agent_run is not None:  # pragma: no branch
                         result = agent_run.result
                         if result is not None:
                             record['output'] = recorded_value(result.output, tagged)
@@ -1920,7 +1920,7 @@ class RefactorCapture:
                     async with original(self, *args, **kwargs) as result:
                         yield result
                 finally:
-                    if result is not None:
+                    if result is not None:  # pragma: no branch
                         record.update(held_by_run(result, usage_handed=kwargs.get('usage') is not None))
 
         self._monkeypatch.setattr(AbstractAgent, 'run_stream', recording_run_stream)

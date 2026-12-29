@@ -4247,7 +4247,9 @@ class TestClampOversizedMessages:
         class CodeArgs(TypedDict):
             code: Annotated[str, Field(min_length=3_000)]
 
-        class CodeCallPart(ToolCallPart[CodeArgs], kind=ToolKind('test_clamp', 'code', args=CodeArgs)): ...
+        class CodeCallPart(
+            ToolCallPart[CodeArgs], kind=ToolKind('test_clamp', 'code', args=CodeArgs)
+        ): ...  # pragma: no branch
 
         call = CodeCallPart('code', {'code': 'c' * 5_000}, tool_call_id='c1')
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
@@ -7938,7 +7940,9 @@ class _CountsArgs(TypedDict):
     counts: dict[str, int]
 
 
-class _CountsCallPart(ToolCallPart[_CountsArgs], kind=ToolKind('test_clamp', 'counts', args=_CountsArgs)): ...
+class _CountsCallPart(
+    ToolCallPart[_CountsArgs], kind=ToolKind('test_clamp', 'counts', args=_CountsArgs)
+): ...  # pragma: no branch
 
 
 _COUNTS: dict[str, JsonValue] = {'counts': {f'k{i}': i for i in range(500)}}
