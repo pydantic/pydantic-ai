@@ -251,10 +251,13 @@ under-search (such as `gpt-*` or small models), set `add_instructions=False` and
 `ModelInstructions({'gpt-*': always_line, '*': when_needed_line})`, naming `search_conversation_history` in each. Pass `search_when='always'` too, so every model gets a tool description that fits either line.
 
 For history saved in a `ConversationStore`, pass
-`ConversationStoreHistorySource(store, conversation_scope=user_id)`. `conversation_scope` is required: it limits
-every search to conversations saved with that `scope`, and `None` means every owner. Build it per run for a
-multi-tenant app. It searches each conversation's current history (not left branches), returns a forked history
-once, and takes its own `max_scanned_messages`.
+`ConversationStoreHistorySource(store, conversation_scope=user_scope)` (with a typed function such as
+`def user_scope(ctx: RunContext[str]) -> str: return ctx.deps`, or an async equivalent) to resolve the owner per
+run on a shared `Agent`, or pass a fixed string for a single-owner store. `conversation_scope` is required: it
+limits every search to conversations saved with that `scope`, and `None` means every owner. A callable resolver
+fails closed with `UserError` if it returns `None`, a blank string, or a non-string. Under `scope='all'`, it stops
+loading once it has `max_scanned_messages` messages. It searches each conversation's current history (not left
+branches), returns a forked history once, and takes its own `max_scanned_messages`.
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
@@ -294,7 +297,8 @@ Gotchas:
   both capabilities per run with `scope='all'`:
   `agent.run(q, capabilities=[StepPersistence(store=s), ConversationSearch(SnapshotHistorySource(s), scope='all')])`.
 - `scope='all'` is safe only when the source is limited to one principal: a step store holding one principal's
-  history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`.
+  history, or a `ConversationStoreHistorySource` with that principal's `conversation_scope` (static or resolved per
+  run via a callable).
 - `'conversation'` matches runs by `conversation_id`. Pass an authenticated, tenant-scoped
   `agent.run(..., conversation_id=...)`; follow-up runs that thread `message_history` inherit it,
   a run with neither gets a fresh id and searches only itself.
