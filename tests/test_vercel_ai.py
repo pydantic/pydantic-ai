@@ -137,6 +137,7 @@ from .conftest import (
     lowered_system_prompt,
     message,
     message_part,
+    mixed_pause_agent,
     provider_part_state_view,
     server_history_agent,
     tool_return_identities,
@@ -17364,6 +17365,109 @@ async def test_conversation_store_tool_approval():
     assert conversation_view(conversation.messages) == snapshot(
         ['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'text: ok']
     )
+
+
+async def _waiting_approvals(store: InMemoryConversationStore) -> list[str]:
+    conversation = await store.load('chat')
+    assert conversation is not None
+    waiting_on = conversation.deferred_tool_requests or DeferredToolRequests()
+    return [call.tool_call_id for call in waiting_on.approvals]
+
+
+async def test_conversation_store_rejects_a_new_message_while_an_approval_is_pending():
+    """A message from a client that doesn't know about the approval, such as a reloaded page, doesn't drop it.
+
+    See https://github.com/pydantic/pydantic-ai/issues/20794.
+    """
+    agent, requests, deleted = server_history_agent()
+    store = InMemoryConversationStore()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete]))
+    hello = UIMessage(id='u2', role='user', parts=[TextUIPart(text='hello')])
+
+    chunks = await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[hello]))
+
+    assert [chunk.error_text for chunk in chunks if isinstance(chunk, ErrorChunk)] == snapshot(
+        [
+            "The stored conversation is waiting for the approval of 1 tool call(s): delete_file ('del-1'). Approve or deny each one before adding to the conversation."
+        ]
+    )
+    assert len(requests) == 1
+    assert await _waiting_approvals(store) == ['del-1']
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete, _responded(('del-1', 'a.txt'))]))
+    assert deleted == ['a.txt']
+
+
+async def test_conversation_store_edit_of_the_message_that_asked_for_the_approval():
+    """An edit replaces the turn that waits for the approval, so it isn't adding to the conversation."""
+    agent, requests, deleted = server_history_agent()
+    store = InMemoryConversationStore()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete]))
+    edited = UIMessage(id='u1', role='user', parts=[TextUIPart(text='hello')])
+
+    chunks = await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[edited]))
+
+    assert not [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert len(requests) == 2
+    assert deleted == []
+    assert await _waiting_approvals(store) == []
+
+
+async def test_conversation_store_new_message_from_a_client_without_approvals():
+    """An `sdk_version=5` client is never asked for the approval, so its next message still runs."""
+    agent, requests, deleted = server_history_agent()
+    store = InMemoryConversationStore()
+    chunks: list[BaseChunk] = []
+    for message_id, text in ('u1', 'delete a.txt'), ('u2', 'hello'):
+        message = UIMessage(id=message_id, role='user', parts=[TextUIPart(text=text)])
+        adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[message]), conversation_store=store)
+        chunks = [chunk async for chunk in adapter.run_stream()]
+
+    assert not [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert len(requests) == 2
+    assert deleted == []
+    assert await _waiting_approvals(store) == []
+
+
+async def test_server_message_history_new_message_while_an_approval_is_pending():
+    """Without a store, the history doesn't say whether a call waits for an approval or a result, so the message runs."""
+    agent, requests, deleted = server_history_agent()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[delete]), None, sdk_version=6)
+    hello = UIMessage(id='u2', role='user', parts=[TextUIPart(text='hello')])
+
+    await _server_history_turn(agent, SubmitMessage(id='chat', messages=[hello]), stored, sdk_version=6)
+
+    assert len(requests) == 2
+    assert deleted == []
+
+
+async def test_conversation_store_frontend_tool_result_without_the_waiting_approval():
+    """A frontend result alone would close the approval waiting beside it, so both have to come together."""
+    agent, requests, deleted = mixed_pause_agent([ExternalToolset([ToolDefinition(name='pick_file')])])
+    store = InMemoryConversationStore()
+    go = UIMessage(id='u1', role='user', parts=[TextUIPart(text='go')])
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[go]))
+    picked = DynamicToolOutputAvailablePart(tool_name='pick_file', tool_call_id='front-1', input={}, output='a.txt')
+    called = UIMessage(id='a1', role='assistant', parts=[picked])
+
+    chunks = await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[go, called]))
+
+    assert [chunk.error_text for chunk in chunks if isinstance(chunk, ErrorChunk)] == snapshot(
+        [
+            "The stored conversation is waiting for the approval of 1 tool call(s): delete_file ('del-1'). Approve or deny each one before adding to the conversation."
+        ]
+    )
+    assert len(requests) == 1
+    assert await _waiting_approvals(store) == ['del-1']
+
+    answered = UIMessage(id='a1', role='assistant', parts=[picked, *_responded(('del-1', 'a.txt')).parts])
+    chunks = await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[go, answered]))
+
+    assert not [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert deleted == ['a.txt']
+    assert await _waiting_approvals(store) == []
 
 
 async def _answer_pending_delete(held: str, *approved: bool) -> tuple[list[Any], list[str]]:

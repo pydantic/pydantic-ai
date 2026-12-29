@@ -891,6 +891,19 @@ def _reject_answers_for_calls_not_pending(
         )
 
 
+def _reject_new_turn_at_pending_approval(turn: _ServerHeldTurn, waiting_on: DeferredToolRequests) -> None:
+    """Raise a `UserError` when the new turn adds to a stored conversation that is waiting for an approval.
+
+    The run would close the waiting call as interrupted and save that, so the approval could never be given.
+    """
+    if waiting := [call for call in waiting_on.approvals if call.tool_call_id in turn.pending]:
+        calls = ', '.join(f'{call.tool_name} ({call.tool_call_id!r})' for call in waiting)
+        raise UserError(
+            f'The stored conversation is waiting for the approval of {len(waiting)} tool call(s): {calls}. '
+            f'Approve or deny each one before adding to the conversation.'
+        )
+
+
 _CONVERSATION_CHANGED = (
     'The conversation was changed by another request while this one ran, so this turn was not saved. '
     'Reload the conversation from the server and try again.'
@@ -1227,7 +1240,9 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     taking `message_history` or `usage`, runs the agent on it and the client's new turn, and saves what the run
     added. A regenerate or edit keeps the turn it replaces as a branch of the stored conversation,
     which only changes once the run completes. An approval, denial or tool result from the client has to answer a call the stored
-    conversation's deferred tool requests are waiting on with that kind of answer.
+    conversation's deferred tool requests are waiting on with that kind of answer. While an approval is waiting,
+    a client that can answer it can't add to the conversation without approving or denying it: the run ends with a
+    protocol error event and nothing is saved.
 
     After the save, the stream sends the stored entries' ids to the client, as a Vercel AI
     `data-conversation-saved` part or an AG-UI `pydantic_ai_conversation_saved` custom event. If the
@@ -1658,6 +1673,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 await self._save_conversation(event.result)
             yield event
 
+    def _client_answers_approvals(self) -> bool:
+        """Whether the client is asked for approvals and can send the answers.
+
+        Refusing a message from a client that can't would end its conversation for good.
+        """
+        return False
+
     async def _load_conversation(
         self, conversation_id: str | None, deferred_tool_results: DeferredToolResults | None
     ) -> Conversation | None:
@@ -1680,6 +1702,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         )
         if deferred_tool_results is not None:
             _reject_answers_for_calls_not_pending(turn, deferred_tool_results, waiting_on=waiting_on)
+        elif turn.new_turn and self._client_answers_approvals():
+            _reject_new_turn_at_pending_approval(turn, waiting_on)
         new_turn = self.sanitize_messages(turn.new_turn, deferred_tool_results=deferred_tool_results)
         # A copy of the kept history, since a capability can change the run's messages in place, and the save
         # compares it with the stored one.
@@ -1904,7 +1928,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         With a [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store], the `UserError` for
         passing `message_history` or `usage` as well or for having no conversation ID to load also raises at the call
         site, but the conversation is loaded on the first iteration of the returned stream, so a `UserError`
-        for a conversation that wasn't found surfaces there. So does one for a store that failed to load
+        for a conversation that wasn't found surfaces there, as does one for a new turn added while an approval is
+        waiting. So does one for a store that failed to load
         it, which holds the store's own exception as its `__cause__` and leaves its text out of the stream.
         By then, the run's setup has happened, such as writing the client's state to `deps.state`.
 

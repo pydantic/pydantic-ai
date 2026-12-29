@@ -145,6 +145,7 @@ try:
         ENCRYPTED_VALUE_VERSION,
         ENQUEUED_MESSAGES_ACTIVITY_TYPE,
         FILE_ACTIVITY_TYPE,
+        INTERRUPTS_VERSION,
         MODEL_SETTINGS_DELTA_ACTIVITY_TYPE,
         MULTIMODAL_VERSION,
         REASONING_VERSION,
@@ -596,6 +597,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         forwarded_props = self.run_input.forwarded_props
         entry_id = forwarded_props.get('pydanticAiEntryId') if is_str_dict(forwarded_props) else None
         return entry_id if isinstance(entry_id, str) else None
+
+    def _client_answers_approvals(self) -> bool:
+        return HAS_INTERRUPTS and parse_ag_ui_version(self.ag_ui_version) >= INTERRUPTS_VERSION
 
     @cached_property
     def deferred_tool_results(self) -> DeferredToolResults | None:

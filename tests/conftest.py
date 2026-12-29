@@ -2586,6 +2586,39 @@ def tool_return_identities(messages: Sequence[ModelMessage]) -> list[tuple[type[
     ]
 
 
+def mixed_pause_agent(
+    toolsets: Sequence[AbstractToolset[None]] = (),
+) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:
+    """An agent whose first response calls the frontend `pick_file` tool beside the approval-gated `delete_file`.
+
+    Records its model requests and tool runs, like `server_history_agent`, and answers `ok` afterwards.
+    """
+    requests: list[list[ModelMessage]] = []
+    deleted: list[str] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        if len(requests) == 1:
+            yield {0: DeltaToolCall(name='pick_file', json_args='{}', tool_call_id='front-1')}
+            yield {1: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='del-1')}
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        toolsets=toolsets,
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    return agent, requests, deleted
+
+
 def server_history_agent(
     toolsets: Sequence[AbstractToolset[None]] = (), *, system_prompt: str | Sequence[str] = ()
 ) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]], list[str]]:
