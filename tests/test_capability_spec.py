@@ -8,6 +8,7 @@ from __future__ import annotations
 import builtins
 import importlib
 import inspect
+import json
 import pkgutil
 import re
 import warnings
@@ -118,7 +119,7 @@ with try_import() as anthropic_imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 with try_import() as openai_imports_successful:
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
@@ -4615,6 +4616,78 @@ class TestRunWithSpecAdditional:
         # `override(model_settings=...)` drops the spec's settings along with the run's.
         with agent.override(model_settings={'max_tokens': 100}):
             await agent.run('hello', spec=spec, model_settings=dynamic_settings)
+
+    @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+    @pytest.mark.parametrize(
+        ('broader', 'spec_settings', 'sent_effort', 'warned_source'),
+        [
+            # The spec's provider setting is narrower than the agent's `thinking`: it applies, without a warning.
+            ('both', {'openai_reasoning_effort': 'medium'}, 'medium', None),
+            # A broader provider setting beats the spec's `thinking`, and the warning says so.
+            ('model', {'thinking': 'high'}, 'low', "the model's `settings`"),
+            ('agent', {'thinking': 'high'}, 'low', "the agent's `model_settings`"),
+        ],
+    )
+    async def test_run_with_spec_thinking_override_warning_under_callable_model_settings(
+        self,
+        allow_model_requests: None,
+        broader: str,
+        spec_settings: dict[str, Any],
+        sent_effort: str,
+        warned_source: str | None,
+    ):
+        """The `thinking` override warning sees the spec's settings under a run's callable.
+
+        Not a VCR test: the warning and the reasoning effort sent are asserted directly.
+        """
+        sent: list[Any] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            sent.append(json.loads(request.content)['reasoning'])
+            content = [{'type': 'output_text', 'text': 'ok', 'annotations': list[object]()}]
+            message = {'type': 'message', 'id': 'msg_1', 'role': 'assistant', 'status': 'completed', 'content': content}
+            return httpx2.Response(
+                200,
+                json={
+                    'id': 'resp_1',
+                    'object': 'response',
+                    'created_at': 0,
+                    'model': 'gpt-5.2',
+                    'status': 'completed',
+                    'output': [message],
+                    'parallel_tool_calls': True,
+                    'tool_choice': 'auto',
+                    'tools': [],
+                },
+            )
+
+        effort = OpenAIResponsesModelSettings(openai_reasoning_effort='low')
+        model_settings = effort if broader in ('model', 'both') else None
+        agent_settings = effort if broader == 'agent' else None
+        if broader == 'both':
+            agent_settings = _ModelSettings(thinking='high')
+
+        def dynamic_settings(ctx: RunContext) -> _ModelSettings:
+            return _ModelSettings(max_tokens=100)
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+            provider = OpenAIProvider(api_key='mock-api-key', http_client=http_client)
+            model = OpenAIResponsesModel('gpt-5.2', provider=provider, settings=model_settings)
+            agent = Agent(model, model_settings=agent_settings)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                await agent.run('hello', spec={'model_settings': spec_settings}, model_settings=dynamic_settings)
+
+        assert [reasoning['effort'] for reasoning in sent] == [sent_effort]
+        messages = [str(w.message) for w in caught if 'takes precedence' in str(w.message)]
+        if warned_source is None:
+            assert messages == []
+        else:
+            assert messages == [
+                f"`openai_reasoning_effort` from {warned_source} takes precedence over `thinking='high'` from the "
+                "spec's `model_settings`. Set `openai_reasoning_effort` in the spec's `model_settings` instead of "
+                f'`thinking`, or remove it from {warned_source}.'
+            ]
 
 
 # --- override() with spec: additional field tests ---

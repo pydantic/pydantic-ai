@@ -965,6 +965,8 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
     """Whether `agent_model_settings` comes from `override(model_settings=...)`."""
     cap_model_settings: AgentModelSettings[AgentDepsT] | None
     run_model_settings: AgentModelSettings[AgentDepsT] | None
+    resolved_spec: _ResolvedSpec | None
+    """The run's spec. A run's callable wraps its settings, so the thinking check reads them from here."""
     _thinking_checked_model_ids: set[int] = dataclasses.field(default_factory=set[int], init=False)
     """The ids of the models this run has checked for a thinking override, so each warns once per run."""
 
@@ -981,6 +983,9 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
         step_model_id = id(step_model)
         if isinstance(step_model, models.Model) and step_model_id not in self._thinking_checked_model_ids:
             self._thinking_checked_model_ids.add(step_model_id)
+            spec_settings = None
+            if self.resolved_spec is not None and callable(self.run_model_settings):
+                spec_settings = self.resolved_spec.model_settings
             step_model._warn_if_thinking_overridden(  # pyright: ignore[reportPrivateUsage]
                 [
                     _SettingsLayer("the model's `settings`", step_model.settings),
@@ -997,6 +1002,7 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
                         None if callable(self.cap_model_settings) else self.cap_model_settings,
                         settable=False,
                     ),
+                    _SettingsLayer("the spec's `model_settings`", spec_settings),
                     _SettingsLayer(
                         "the run's `model_settings`",
                         None if callable(self.run_model_settings) else self.run_model_settings,
@@ -2557,6 +2563,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent_model_settings_overridden=agent_model_settings_overridden,
             cap_model_settings=cap_model_settings,
             run_model_settings=run_model_settings,
+            resolved_spec=resolved,
         )
 
         # Build toolset with per-run capability contributions
