@@ -1363,9 +1363,9 @@ def approval_ask(
     `DeferredToolRequests` output.
 
     The handler takes a resume token, so a durable run records it, and the durable runs of engines without
-    external event support, every engine but AWS Lambda so far, refuse it: there, use the two-parameter
-    handler `lambda ctx, requests: ask_permissions(requests, approver)`. On Lambda, the handler runs in a
-    step that records the answer, so the approver must answer quickly.
+    external event support refuse it: there, use the two-parameter handler
+    `lambda ctx, requests: ask_permissions(requests, approver)`. Where the wait is supported, the handler runs
+    in the unit that records its answer, so the approver must answer quickly.
     """
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
