@@ -33,7 +33,7 @@ from browser_use.llm.views import ChatInvokeCompletion
 from browser_use.telemetry.service import ProductTelemetry
 from browser_use.telemetry.views import BaseTelemetryEvent
 from browser_use.tools.registry.service import Registry
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
@@ -2641,3 +2641,284 @@ class TestPerRunCallables:
             ctx = RunContext[bool](deps=flag, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1)
             await _run_browse(cap, ctx, 'go')
         assert all(req.settings.tools is custom_tools for req in factory.requests)
+
+    async def test_cdp_url_credentials_are_scrubbed_from_exceptions(self, kill_calls: list[BrowserSession]) -> None:
+        class _BrokenStrError(Exception):
+            def __init__(self, payload: object) -> None:
+                self.payload = payload
+
+            def __str__(self) -> str:
+                if isinstance(self.payload, str):
+                    raise AttributeError('bad str')
+                return f'status={self.payload}'
+
+        class _AlteredStrError(Exception):
+            def __str__(self) -> str:
+                return f'wrapped:{super().__str__()}'
+
+        def raising_factory(exc: Exception) -> _FakeFactory:
+            return _FakeFactory(_FakeBrowserAgent(_FakeHistory(), error=exc))
+
+        # Direct timeout, IPv6, userinfo (including short password & username token), bare query, path token,
+        # malformed port/bracket URLs, trailing punctuation, and preserved unrelated URLs.
+        cases: list[tuple[str, str, str, tuple[str, ...]]] = [
+            (
+                'ws://127.0.0.1:9222/?token=MARKERTOKEN',
+                'connect() timed out: ws://127.0.0.1:9222/?token=MARKERTOKEN and '
+                'http://127.0.0.1:9222/json/version?token=MARKERTOKEN '
+                '(ref https://example.com/docs/page) echoed MARKERTOKEN',
+                'ws://127.0.0.1:9222',
+                ('MARKERTOKEN',),
+            ),
+            (
+                'https://USERTOKEN123:hunter2@cdp.example/devtools/PATHTOKEN123?BARETOKEN123&k=&x=1',
+                'failed USERTOKEN123 hunter2 PATHTOKEN123 BARETOKEN123 "https://cdp.example:bad"',
+                '<cdp_url>',
+                ('hunter2', 'USERTOKEN123', 'PATHTOKEN123', 'BARETOKEN123'),
+            ),
+            (
+                'ws://[::1]:9222/?token=IPV6SECRET99',
+                'failed ws://[::1]:9222/?token=IPV6SECRET99',
+                'ws://[::1]:9222',
+                ('IPV6SECRET99',),
+            ),
+            (
+                'ws://user:SUPERSECRET/pw@127.0.0.1:1/x',
+                "Port could not be cast to integer value as 'SUPERSECRET'",
+                'REDACTED',
+                ('SUPERSECRET',),
+            ),
+            (
+                'ws://user:hunter2/pw@127.0.0.1:1/x',
+                "Port could not be cast to integer value as 'hunter2'",
+                'REDACTED',
+                ('hunter2',),
+            ),
+            (
+                'ws://[::1/?token=UNCLOSED99',
+                'bad bracket UNCLOSED99',
+                'REDACTED',
+                ('UNCLOSED99',),
+            ),
+            (
+                'ws:///?token=NOHOSTSECRET',
+                'failed ws:///?token=NOHOSTSECRET',
+                '<cdp_url>',
+                ('NOHOSTSECRET',),
+            ),
+        ]
+        for url, raw_msg, expected_fragment, secrets in cases:
+            cap = BrowserUse[str](cdp_url=lambda ctx: ctx.deps, browser_agent=raising_factory(RuntimeError(raw_msg)))
+            ctx = RunContext[str](deps=url, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1)
+            with pytest.raises(RuntimeError) as exc_info:
+                await _run_browse(cap, ctx, 'go')
+            msg = str(exc_info.value)
+            assert expected_fragment in msg and all(secret not in msg for secret in secrets)
+            assert exc_info.value.__cause__ is None and exc_info.value.__suppress_context__ is True
+        # Unrelated URLs survive error scrubbing untouched.
+        ref_ctx = RunContext[str](
+            deps='ws://127.0.0.1:9222/?token=MARKERTOKEN',
+            model=TestModel(),
+            usage=RunUsage(),
+            prompt=None,
+            messages=[],
+            run_step=1,
+        )
+        with pytest.raises(RuntimeError, match=r'https://example\.com/docs/page'):
+            await _run_browse(
+                BrowserUse[str](cdp_url=lambda c: c.deps, browser_agent=raising_factory(RuntimeError(cases[0][1]))),
+                ref_ctx,
+            )
+
+        # Chained __cause__, broken/altered exception rebuilds, factory-time errors, clean passthrough, and no-cred URL.
+        url = 'ws://127.0.0.1:9222/?token=CHAINSECRET'
+        ctx = RunContext[str](deps=url, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1)
+        wrapped = RuntimeError('outer failure')
+        wrapped.__cause__ = RuntimeError(f'CDP connection to {url} timed out')
+        with pytest.raises(RuntimeError, match='outer failure') as exc_info:
+            await _run_browse(BrowserUse[str](cdp_url=lambda c: c.deps, browser_agent=raising_factory(wrapped)), ctx)
+        assert exc_info.value.__cause__ is None and exc_info.value.__suppress_context__ is True
+
+        broken = _BrokenStrError(503)
+        broken.__cause__ = RuntimeError(f'boom {url}')
+        with pytest.raises(RuntimeError, match=r'_BrokenStrError: status=503'):
+            await _run_browse(BrowserUse[str](cdp_url=lambda c: c.deps, browser_agent=raising_factory(broken)), ctx)
+
+        altered = _AlteredStrError(f'boom {url}')
+        with pytest.raises(RuntimeError, match=r'_AlteredStrError: wrapped:boom ws://127\.0\.0\.1:9222'):
+            await _run_browse(BrowserUse[str](cdp_url=lambda c: c.deps, browser_agent=raising_factory(altered)), ctx)
+
+        def failing_factory(request: BrowserTask) -> _FakeBrowserAgent:
+            raise RuntimeError(f'early connect {request.browser_session.cdp_url}')
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await _run_browse(BrowserUse[str](cdp_url=lambda c: c.deps, browser_agent=failing_factory), ctx)
+        assert 'CHAINSECRET' not in str(exc_info.value) and 'ws://127.0.0.1:9222' in str(exc_info.value)
+
+        clean_cause = ValueError('root cause')
+        clean_err = RuntimeError('unrelated https://example.com/ok')
+        clean_err.__cause__ = clean_cause
+        with pytest.raises(RuntimeError) as exc_info:
+            await _run_browse(BrowserUse[str](cdp_url=lambda c: c.deps, browser_agent=raising_factory(clean_err)), ctx)
+        assert exc_info.value is clean_err and exc_info.value.__cause__ is clean_cause
+
+        no_cred = 'ws://cdp.example/ws/path'
+        with pytest.raises(RuntimeError) as exc_info:
+            await _run_browse(
+                BrowserUse[str](
+                    cdp_url=lambda c: c.deps, browser_agent=raising_factory(RuntimeError(f'err {no_cred}'))
+                ),
+                RunContext[str](
+                    deps=no_cred, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1
+                ),
+            )
+        assert str(exc_info.value) == 'err ws://cdp.example'
+
+    async def test_cdp_url_credentials_are_scrubbed_from_outputs_and_discovered_endpoints(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        class _Output(BaseModel):
+            summary: str
+            url: str
+            score: float = 1.0
+
+        cfg_url = 'http://cfg.example:9222/?token=CFGSECRET99'
+        disc_url = 'ws://disc.example:9223/devtools/browser/DISCSECRET99'
+
+        class _MutatingAgent:
+            def __init__(self, session: BrowserSession, history: _FakeHistory, error: Exception | None) -> None:
+                self._session = session
+                self._history = history
+                self._error = error
+
+            async def run(self, max_steps: int = 500) -> _FakeHistory:
+                self._session.browser_profile.cdp_url = disc_url
+                if self._error is not None:
+                    raise self._error
+                return self._history
+
+        def mutating_factory(history: _FakeHistory, error: Exception | None = None):
+            def build(request: BrowserTask) -> _MutatingAgent:
+                return _MutatingAgent(request.browser_session, history, error)
+
+            return build
+
+        cfg_ctx = RunContext[str](
+            deps=cfg_url, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            await _run_browse(
+                BrowserUse[str](
+                    cdp_url=lambda c: c.deps,
+                    browser_agent=mutating_factory(_FakeHistory(), error=RuntimeError(f'err CFGSECRET99 {disc_url}')),
+                ),
+                cfg_ctx,
+            )
+        assert 'CFGSECRET99' not in str(exc_info.value) and 'DISCSECRET99' not in str(exc_info.value)
+
+        step_out = await _run_browse(
+            BrowserUse[str](
+                cdp_url=lambda c: c.deps,
+                browser_agent=mutating_factory(_FakeHistory(result=None, step_errors=[f'failed {cfg_url} {disc_url}'])),
+            ),
+            cfg_ctx,
+        )
+        assert 'CFGSECRET99' not in step_out and 'DISCSECRET99' not in step_out
+
+        text_out = await _run_browse(
+            BrowserUse[str](
+                cdp_url=lambda c: c.deps,
+                browser_agent=mutating_factory(
+                    _FakeHistory(result=f'see https://cfg.example:9222/docs/page not {cfg_url} or DISCSECRET99')
+                ),
+            ),
+            cfg_ctx,
+        )
+        assert 'CFGSECRET99' not in text_out and 'DISCSECRET99' not in text_out
+        assert 'https://cfg.example:9222/docs/page' in text_out
+
+        json_out = await _run_browse(
+            BrowserUse[str](
+                cdp_url=lambda c: c.deps,
+                output_schema=_Output,
+                browser_agent=mutating_factory(
+                    _FakeHistory(
+                        result='ok',
+                        structured=_Output(
+                            summary=f'tok {cfg_url} DISCSECRET99',
+                            url='https://cfg.example:9222/page',
+                            score=float('nan'),
+                        ),
+                    )
+                ),
+            ),
+            cfg_ctx,
+        )
+        assert 'CFGSECRET99' not in json_out and 'DISCSECRET99' not in json_out
+        assert 'https://cfg.example:9222/page' in json_out and json.loads(json_out)['score'] is None
+
+        class _ConstantsOutput(BaseModel):
+            model_config = ConfigDict(ser_json_inf_nan='constants')
+            score: float
+
+        const_out = await _run_browse(
+            BrowserUse[str](
+                cdp_url=lambda c: c.deps,
+                output_schema=_ConstantsOutput,
+                browser_agent=mutating_factory(
+                    _FakeHistory(result='ok', structured=_ConstantsOutput(score=float('nan')))
+                ),
+            ),
+            cfg_ctx,
+        )
+        assert const_out == '{"score":NaN}'
+
+        # Plain path words (`chromium`), non-credential params (`proxy=residential`), and trailing-slash origins
+        # are not corrupted in final answers while real tokens are redacted.
+        bl_url = 'wss://production-sfo.browserless.io/chromium?token=BLSECRET99&proxy=residential'
+        bl_out = await _run_browse(
+            BrowserUse[str](
+                cdp_url=lambda c: c.deps,
+                browser_agent=_success_factory(
+                    'See https://www.chromium.org/chromium-projects/ for residential use (tok BLSECRET99)'
+                ),
+            ),
+            RunContext[str](deps=bl_url, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1),
+        )
+        assert bl_out == 'See https://www.chromium.org/chromium-projects/ for residential use (tok REDACTED)'
+
+        slash_out = await _run_browse(
+            BrowserUse[str](
+                cdp_url=lambda c: c.deps,
+                browser_agent=_success_factory('Visit https://cdp.example/docs/page'),
+            ),
+            RunContext[str](
+                deps='https://cdp.example/', model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1
+            ),
+        )
+        assert slash_out == 'Visit https://cdp.example/docs/page'
+
+        # Shared `'agent'` session retains the originally configured cdp_url across calls after connect() overwrites it.
+        shared_cap = BrowserUse[None](
+            cdp_url=cfg_url,
+            session_scope='agent',
+            browser_agent=mutating_factory(_FakeHistory(result=f'saw {cfg_url} and {disc_url}')),
+        )
+        async with shared_cap:
+            out1 = await _run_browse(shared_cap, _ctx())
+            out2 = await _run_browse(shared_cap, _ctx())
+        assert 'CFGSECRET99' not in out1 and 'DISCSECRET99' not in out1
+        assert 'CFGSECRET99' not in out2 and 'DISCSECRET99' not in out2
+
+        with pytest.raises(ValidationError) as validation_info:
+            _Output.model_validate({'summary': f'leaked {cfg_url}', 'url': 123})
+        with pytest.raises(ModelRetry) as retry_info:
+            await _run_browse(
+                BrowserUse[str](
+                    cdp_url=lambda c: c.deps,
+                    output_schema=_Output,
+                    browser_agent=mutating_factory(_FakeHistory(result='bad', structured_error=validation_info.value)),
+                ),
+                cfg_ctx,
+            )
+        assert 'CFGSECRET99' not in str(retry_info.value) and retry_info.value.__cause__ is None

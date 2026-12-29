@@ -51,6 +51,9 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
         "the user's `extra_patterns`",
     ),
     'browser_use/_toolset.py::BrowserUseToolset.__init__': ('an alternation of escaped secret placeholders',),
+    'browser_use/_toolset.py::_without_endpoint_credentials': (
+        'an alternation of the escaped `cdp_url` credential values',
+    ),
     'file_system/_toolset.py::FileSystemToolset._search_files': ("the model's search pattern",),
     'freehand/_transcript.py::_CLOSE_ARRAY_RE': ('bytes pattern (not modeled by `StepCounter`)',),
     'freehand/_transcript.py::_JSON_TOKEN_RE': ('bytes pattern (not modeled by `StepCounter`)',),

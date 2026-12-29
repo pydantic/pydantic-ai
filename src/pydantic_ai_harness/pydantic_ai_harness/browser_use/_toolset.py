@@ -7,11 +7,11 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from typing import Literal, Protocol
-from urllib.parse import quote_plus, urlsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit
 
 import anyio
 import anyio.to_thread
@@ -37,6 +37,129 @@ except ImportError as _import_error:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 _TOOL_NAME = 'browse_web'
+_URL_IN_TEXT = re.compile(r'[a-zA-Z][\w+.\-]{0,31}://\S+')
+_MALFORMED_DELIMITERS = re.compile(r'[:/@?#&=]')
+_CREDENTIAL_KEY_PARTS = ('token', 'key', 'secret', 'pass', 'pwd', 'auth', 'bearer', 'sig', 'session', 'cookie', 'cred')
+
+
+def _parse_origin(url: str) -> tuple[str | None, str]:
+    """Return `(lower_host, origin)` for `url`, or `(None, '<cdp_url>')` when malformed."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None, '<cdp_url>'
+    if not parsed.scheme or not host:
+        return None, '<cdp_url>'
+    authority = f'[{host}]' if ':' in host else host
+    if port is not None:
+        authority = f'{authority}:{port}'
+    return host.lower(), f'{parsed.scheme}://{authority}'
+
+
+def _query_credential_value(param: str, *, strict_keys: bool) -> str | None:
+    if '=' not in param:
+        return param
+    key, _, value = param.partition('=')
+    if not value:
+        return None
+    if strict_keys and not any(part in key.lower() for part in _CREDENTIAL_KEY_PARTS):
+        return None
+    return value
+
+
+def _parsed_credential_candidates(cdp_url: str, *, strict_keys: bool) -> list[tuple[str, bool]]:
+    """Extract `(value, require_min_len)` pairs from a parsed `cdp_url`."""
+    try:
+        parsed = urlsplit(cdp_url)
+    except ValueError:
+        return []
+    candidates: list[tuple[str, bool]] = []
+    if parsed.password:
+        candidates.append((parsed.password, False))
+    if parsed.username:
+        candidates.append((parsed.username, True))
+    for param in parsed.query.split('&'):
+        if param and (value := _query_credential_value(param, strict_keys=strict_keys)):
+            candidates.append((value, True))
+    for seg in parsed.path.split('/'):
+        if seg and seg.lower() != 'devtools' and (not strict_keys or not seg.isalpha()):
+            candidates.append((seg, True))
+    return candidates
+
+
+def _malformed_credential_candidates(cdp_url: str) -> list[tuple[str, bool]]:
+    tail = cdp_url.partition('://')[2] or cdp_url
+    candidates: list[tuple[str, bool]] = []
+    if '@' in tail and ':' in (userinfo := tail.partition('@')[0]):
+        candidates.append((userinfo.partition(':')[2].split('/', 1)[0], False))
+    candidates.extend((piece, True) for piece in _MALFORMED_DELIMITERS.split(tail) if piece)
+    return candidates
+
+
+def _endpoint_credential_forms(cdp_url: str, *, malformed: bool, strict_keys: bool) -> set[str]:
+    """Extract credential variants (passwords, query values, usernames, path tokens) from `cdp_url`."""
+    candidates = _parsed_credential_candidates(cdp_url, strict_keys=strict_keys)
+    if malformed:
+        candidates.extend(_malformed_credential_candidates(cdp_url))
+    raw_values = [value for value, require_min in candidates if value and (not require_min or len(unquote(value)) >= 8)]
+    return {
+        form
+        for value in raw_values
+        for variant in (value, unquote(value), unquote_plus(value))
+        for form in (variant, quote(variant), quote_plus(variant))
+    }
+
+
+def _without_endpoint_credentials(message: str, cdp_urls: Sequence[str], *, rewrite_host_urls: bool = True) -> str:
+    """Replace each `cdp_url` and any credentials it carries in `message` with a credential-free form."""
+    text = message
+    forms: set[str] = set()
+    for cdp_url in cdp_urls:
+        cdp_host, safe = _parse_origin(cdp_url)
+        if cdp_url.lower() not in (safe.lower(), f'{safe.lower()}/'):
+            text = text.replace(cdp_url, safe)
+        if rewrite_host_urls:
+
+            def _clean_url(match: re.Match[str], *, _host: str | None = cdp_host) -> str:
+                url = match.group()
+                host, origin = _parse_origin(url)
+                if _host is None or host == _host or (host is None and _host in url.lower()):
+                    return origin
+                return url
+
+            text = _URL_IN_TEXT.sub(_clean_url, text)
+        forms.update(_endpoint_credential_forms(cdp_url, malformed=cdp_host is None, strict_keys=not rewrite_host_urls))
+    if not forms:
+        return text
+    return re.sub('|'.join(re.escape(form) for form in sorted(forms, key=len, reverse=True)), 'REDACTED', text)
+
+
+def _unique_cdp_urls(*urls: str | None) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(url for url in urls if url))
+
+
+def _scrub_endpoint_exception(exc: Exception, cdp_urls: Sequence[str]) -> Exception | None:
+    """Return a credential-scrubbed replacement when `exc` or its chain leaks any `cdp_url`, else `None`."""
+    leaked = False
+    cur: BaseException | None = exc
+    while cur is not None:
+        text = str(cur)
+        if _without_endpoint_credentials(text, cdp_urls) != text:
+            leaked = True
+            break
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    if not leaked:
+        return None
+    cleaned = _without_endpoint_credentials(str(exc), cdp_urls)
+    try:
+        rebuilt = type(exc)(cleaned)
+        if str(rebuilt) == cleaned:
+            return rebuilt
+    except Exception:
+        pass
+    return RuntimeError(f'{type(exc).__name__}: {cleaned}')
 
 
 @dataclass
@@ -751,37 +874,56 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             keep_alive=True if self._session_scope == 'agent' else None,
         )
 
-    async def _run_agent(self, task: str, llm: BaseChatModel, session: BrowserSession) -> BrowserAgentHistory:
-        """Build the sub-agent for `task` against `session` and run its loop."""
-        agent = self._browser_agent(
-            BrowserTask(
-                task=task,
-                llm=llm,
-                browser_session=session,
-                use_vision=self._use_vision,
-                output_schema=self._output_schema,
-                sensitive_data=_scope_flat_secrets(self._sensitive_data, session.browser_profile.allowed_domains),
-                extend_system_message=self._extend_system_message,
-                # Here rather than only in `default_browser_agent`, so a custom factory that
-                # forwards `settings.tools` drops `evaluate` too.
-                settings=self._settings if self._sensitive_data is None else _without_evaluate(self._settings),
-            )
-        )
-        if not self._browser_use_telemetry:
-            # Applied here rather than in `default_browser_agent`, so a custom factory
-            # that builds a real browser-use agent gets the same policy.
-            _disable_browser_use_telemetry(agent)
-        _stop_on_exhausted_budget(agent)
-        return await agent.run(max_steps=self._max_steps)
+    def _configured_cdp_url(self, cdp_url: str | None = None) -> str | None:
+        if cdp_url is not None:
+            return cdp_url
+        if isinstance(self._cdp_url, str):
+            return self._cdp_url
+        return self._browser_profile.cdp_url if self._browser_profile is not None else None
 
-    def _render_result(self, history: BrowserAgentHistory) -> str:
+    async def _run_agent(
+        self, task: str, llm: BaseChatModel, session: BrowserSession, *, configured_cdp_url: str | None = None
+    ) -> tuple[BrowserAgentHistory, tuple[str, ...]]:
+        """Build the sub-agent for `task` against `session` and run its loop."""
+        initial_cdp_url = session.cdp_url
+        try:
+            agent = self._browser_agent(
+                BrowserTask(
+                    task=task,
+                    llm=llm,
+                    browser_session=session,
+                    use_vision=self._use_vision,
+                    output_schema=self._output_schema,
+                    sensitive_data=_scope_flat_secrets(self._sensitive_data, session.browser_profile.allowed_domains),
+                    extend_system_message=self._extend_system_message,
+                    # Here rather than only in `default_browser_agent`, so a custom factory that
+                    # forwards `settings.tools` drops `evaluate` too.
+                    settings=self._settings if self._sensitive_data is None else _without_evaluate(self._settings),
+                )
+            )
+            if not self._browser_use_telemetry:
+                # Applied here rather than in `default_browser_agent`, so a custom factory
+                # that builds a real browser-use agent gets the same policy.
+                _disable_browser_use_telemetry(agent)
+            _stop_on_exhausted_budget(agent)
+            history = await agent.run(max_steps=self._max_steps)
+        except Exception as exc:
+            cdp_urls = _unique_cdp_urls(configured_cdp_url, initial_cdp_url, session.cdp_url)
+            if cdp_urls and (scrubbed := _scrub_endpoint_exception(exc, cdp_urls)) is not None:
+                raise scrubbed from None
+            raise
+        return history, _unique_cdp_urls(configured_cdp_url, initial_cdp_url, session.cdp_url)
+
+    def _render_result(self, history: BrowserAgentHistory, *, cdp_urls: Sequence[str] = ()) -> str:
         """The tool result for a finished run: text, schema JSON, or a failure report."""
         result = history.final_result()
         if result is None:
             step_errors = [error for error in history.errors() if error]
             detail = self._redact('; '.join(step_errors)) if step_errors else 'no further details'
+            if cdp_urls:
+                detail = _without_endpoint_credentials(detail, cdp_urls)
             return f'The browser agent stopped without producing a result ({detail}).'
-        answer = self._render_answer(result, history)
+        answer = self._render_answer(result, history, cdp_urls=cdp_urls)
         # The verdict is applied to whatever the answer turned out to be, schema JSON included:
         # `structured_output` parses the final result whether or not the sub-agent called `done`
         # with `success=False`, so reading it alone would present a run it gave up on as a clean
@@ -790,38 +932,43 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             return f'The browser agent could not fully complete the task. Its final result: {answer}'
         return answer
 
-    def _render_answer(self, result: str, history: BrowserAgentHistory) -> str:
+    def _render_answer(self, result: str, history: BrowserAgentHistory, *, cdp_urls: Sequence[str] = ()) -> str:
         """The answer itself, redacted: schema JSON when one is configured, otherwise the agent's own text."""
         if self._output_schema is None:
-            return self._redact(result)
+            return self._redact(result, cdp_urls=cdp_urls)
         try:
             structured = history.structured_output
         except ValidationError as error:
             # The error's text quotes the rejected input as a truncated `repr()`, which redaction
-            # cannot match, so with secrets configured only each failing location and message is kept.
+            # cannot match, so with secrets or a CDP endpoint only each failing location and message is kept.
+            redact_inputs = self._secret_pattern is not None or bool(cdp_urls)
             detail = (
-                str(error)
-                if self._secret_pattern is None
-                else '; '.join(
+                '; '.join(
                     f'{".".join(str(part) for part in item["loc"])}: {item["msg"]}'
                     for item in error.errors(include_input=False, include_url=False)
                 )
+                if redact_inputs
+                else str(error)
             )
-            raise ModelRetry(
-                self._redact(
-                    f'The browser agent finished, but its result did not match the configured output schema: {detail}'
-                )
-            ) from error
+            message = self._redact(
+                f'The browser agent finished, but its result did not match the configured output schema: {detail}',
+                cdp_urls=cdp_urls,
+            )
+            if cdp_urls:
+                raise ModelRetry(message) from None
+            raise ModelRetry(message) from error
         # A `None` here is unreachable with browser-use's own history, which parses whenever there
         # is a final result and a schema -- both already true. Only a custom factory's history can
         # land here, and its prose is a better answer than an invented failure.
         if structured is None:
-            return self._redact(result)
-        if self._secret_pattern is None:
+            return self._redact(result, cdp_urls=cdp_urls)
+        if self._secret_pattern is None and not cdp_urls:
             return structured.model_dump_json()
-        # Redacted value by value rather than as text, so the result stays valid JSON.
+        # Redacted value by value from valid JSON (preserving Pydantic's `ser_json_inf_nan` behavior).
         return json.dumps(
-            self._redact_json(structured.model_dump(mode='json')), ensure_ascii=False, separators=(',', ':')
+            self._redact_json(json.loads(structured.model_dump_json()), cdp_urls=cdp_urls),
+            ensure_ascii=False,
+            separators=(',', ':'),
         )
 
     async def browse_web(self, ctx: RunContext[AgentDepsT], task: str) -> str:
@@ -847,16 +994,16 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             cdp_url = raw_cdp_url
         with host_budget(ctx) as budget:
             if self._session_scope == 'call':
-                history = await self._run_in_fresh_session(task, llm, cdp_url=cdp_url)
+                history, cdp_urls = await self._run_in_fresh_session(task, llm, cdp_url=cdp_url)
             else:
                 await self._retry_pending_cleanup()
-                history = await self._run_in_shared_session(task, llm)
+                history, cdp_urls = await self._run_in_shared_session(task, llm)
         if budget.exceeded is not None:
             # browser-use swallows the error and carries on to a result; the host run must stop instead.
             raise budget.exceeded
-        return self._render_result(history)
+        return self._render_result(history, cdp_urls=cdp_urls)
 
-    def _redact_json(self, value: JsonValue) -> JsonValue:
+    def _redact_json(self, value: JsonValue, *, cdp_urls: Sequence[str] = ()) -> JsonValue:
         """`value` with every secret in its strings replaced; any other leaf holding one becomes a redacted string.
 
         Raises `ModelRetry` when two keys of one object redact to the same text, which a
@@ -865,32 +1012,34 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         if isinstance(value, dict):
             redacted_object: dict[str, JsonValue] = {}
             for key, item in value.items():
-                redacted_key = self._redact(key)
+                redacted_key = self._redact(key, cdp_urls=cdp_urls)
                 if redacted_key in redacted_object:
                     raise ModelRetry(
                         'The browser agent finished, but more than one key in its result redacts to '
                         f'`{redacted_key}`, so redacting it would drop an entry. '
                         'Ask for a result that is not keyed by secret values.'
                     )
-                redacted_object[redacted_key] = self._redact_json(item)
+                redacted_object[redacted_key] = self._redact_json(item, cdp_urls=cdp_urls)
             return redacted_object
         if isinstance(value, list):
-            return [self._redact_json(item) for item in value]
+            return [self._redact_json(item, cdp_urls=cdp_urls) for item in value]
         if isinstance(value, str):
-            return self._redact(value)
+            return self._redact(value, cdp_urls=cdp_urls)
         text = json.dumps(value)
-        redacted = self._redact(text)
+        redacted = self._redact(text, cdp_urls=cdp_urls)
         return value if redacted == text else redacted
 
-    def _redact(self, text: str) -> str:
-        """Replace each configured secret value in tool output with its placeholder.
+    def _redact(self, text: str, *, cdp_urls: Sequence[str] = ()) -> str:
+        """Replace configured secret values and any `cdp_url` credentials in tool output.
 
         One pass, longest match first, so a value that contains another is replaced whole,
         and a placeholder already in the text is left as it is.
         """
-        if self._secret_pattern is None:
-            return text
-        return self._secret_pattern.sub(lambda match: self._secret_placeholders[match.group()], text)
+        if self._secret_pattern is not None:
+            text = self._secret_pattern.sub(lambda match: self._secret_placeholders[match.group()], text)
+        if cdp_urls:
+            text = _without_endpoint_credentials(text, cdp_urls, rewrite_host_urls=False)
+        return text
 
     async def _close_session(self, session: BrowserSession) -> None:
         """Close `session`, retaining its identity when cleanup needs another attempt."""
@@ -902,7 +1051,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
 
     async def _run_in_fresh_session(
         self, task: str, llm: BaseChatModel, *, cdp_url: str | None = None
-    ) -> BrowserAgentHistory:
+    ) -> tuple[BrowserAgentHistory, tuple[str, ...]]:
         """One disposable session for one call, killed when the call ends, on success or failure."""
         state = self._call_cleanup
         async with state.call_condition:
@@ -912,7 +1061,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         session: BrowserSession | None = None
         try:
             session = await anyio.to_thread.run_sync(self._build_session, cdp_url)
-            return await self._run_agent(task, llm, session)
+            return await self._run_agent(task, llm, session, configured_cdp_url=self._configured_cdp_url(cdp_url))
         finally:
             with anyio.CancelScope(shield=True):
                 if session is not None:
@@ -921,7 +1070,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
                     state.active_call_sessions -= 1
                     state.call_condition.notify_all()
 
-    async def _run_in_shared_session(self, task: str, llm: BaseChatModel) -> BrowserAgentHistory:
+    async def _run_in_shared_session(
+        self, task: str, llm: BaseChatModel
+    ) -> tuple[BrowserAgentHistory, tuple[str, ...]]:
         """The `'agent'`-scoped shared session; the lock serializes calls -- one browser, one driver at a time."""
         async with self._session_lock:
             if self._session_closed:
@@ -935,7 +1086,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             if self._shared_session is None:
                 self._shared_session = await anyio.to_thread.run_sync(self._build_session)
             try:
-                return await self._run_agent(task, llm, self._shared_session)
+                return await self._run_agent(
+                    task, llm, self._shared_session, configured_cdp_url=self._configured_cdp_url()
+                )
             except BaseException:
                 # A failed or cancelled run can leave the shared browser in an
                 # unknown state; kill it so the next call starts fresh.
