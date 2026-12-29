@@ -37,6 +37,7 @@ from pydantic_ai._deferred_capabilities import (
     without_tool_removals,
 )
 from pydantic_ai._instrumentation import record_exception
+from pydantic_ai._tool_execution import last_response_index
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
@@ -1689,8 +1690,12 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         )
         if deferred_tool_results is not None:
             _reject_answers_for_calls_not_pending(turn, deferred_tool_results, waiting_on=waiting_on)
-        elif (
-            turn.new_turn
+        new_turn = self.sanitize_messages(turn.new_turn, deferred_tool_results=deferred_tool_results)
+        # A resubmission cut before the last response drops the waiting calls, even if an earlier call reused an id.
+        if (
+            deferred_tool_results is None
+            and new_turn
+            and (turn.cut_at is None or turn.cut_at > (last_response_index(stored) or 0))
             and self._client_answers_approvals()
             and (waiting := [call for call in waiting_on.approvals if call.tool_call_id in turn.pending])
         ):
@@ -1700,7 +1705,6 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 f'The stored conversation is waiting for the approval of {len(waiting)} tool call(s): {calls}. '
                 f'Approve or deny each one before adding to the conversation.'
             )
-        new_turn = self.sanitize_messages(turn.new_turn, deferred_tool_results=deferred_tool_results)
         # A copy of the kept history, since a capability can change the run's messages in place, and the save
         # compares it with the stored one.
         self._resubmitted_turn = (

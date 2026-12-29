@@ -15148,6 +15148,106 @@ async def test_conversation_store_new_message_with_only_some_of_the_approvals():
 
 
 @pytestmark_interrupts
+async def test_conversation_store_edit_after_the_model_reused_the_call_id():
+    """An edit that cuts the waiting call off isn't refused because an earlier call it keeps has the same id."""
+    deleted: list[str] = []
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        if len(requests) < 3:
+            yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='del-1')}
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='delete a.txt'), thread_id='thread'))
+    again = UserMessage(id='u2', content='again')
+    await _stored_turn(agent, store, create_input(again, thread_id='thread', resume=_approve('del-1')))
+    assert await waiting_approvals(store, 'thread') == ['del-1']
+
+    edited = UserMessage(id='u2', content='never mind')
+    events = await _stored_turn(agent, store, create_input(edited, thread_id='thread'))
+
+    assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot([])
+    assert len(requests) == 3
+    assert await waiting_approvals(store, 'thread') == []
+
+
+@pytestmark_interrupts
+async def test_conversation_store_edit_that_keeps_the_waiting_call():
+    """An approved tool can ask again, so a message sent with the approval is stored behind the waiting call.
+
+    Editing that message keeps the call, so it's refused like a new one.
+    """
+    requests: list[list[ModelMessage]] = []
+    attempts: list[bool] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        yield {0: DeltaToolCall(name='delete_file', json_args='{}', tool_call_id='del-1')}
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool
+    def delete_file(ctx: RunContext[object]) -> str:
+        attempts.append(ctx.tool_call_approved)
+        raise ApprovalRequired
+
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='delete a.txt'), thread_id='thread'))
+    also = UserMessage(id='u2', content='and be quick')
+    await _stored_turn(agent, store, create_input(also, thread_id='thread', resume=_approve('del-1')))
+    assert attempts == [False, True]
+    assert await waiting_approvals(store, 'thread') == ['del-1']
+
+    edited = UserMessage(id='u2', content='take your time')
+    events = await _stored_turn(agent, store, create_input(edited, thread_id='thread'))
+
+    assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot(
+        [
+            "The stored conversation is waiting for the approval of 1 tool call(s): 'delete_file' ('del-1'). Approve or deny each one before adding to the conversation."
+        ]
+    )
+    assert len(requests) == 1
+    assert await waiting_approvals(store, 'thread') == ['del-1']
+
+
+@pytestmark_interrupts
+async def test_conversation_store_message_the_adapter_sanitizes_away():
+    """A new turn that `sanitize_messages` leaves nothing of adds nothing, so the approval is asked for again."""
+
+    class DropsMessages(AGUIAdapter[None, str | DeferredToolRequests]):
+        def sanitize_messages(
+            self, messages: Sequence[ModelMessage], *, deferred_tool_results: DeferredToolResults | None = None
+        ) -> list[ModelMessage]:
+            return []
+
+    agent, requests, deleted = server_history_agent()
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='delete a.txt'), thread_id='thread'))
+    status = create_input(UserMessage(id='u2', content='typing'), thread_id='thread')
+
+    events = [event async for event in DropsMessages(agent, status, conversation_store=store).run_stream()]
+
+    assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot([])
+    assert len(requests) == 1
+    assert deleted == []
+    assert await waiting_approvals(store, 'thread') == ['del-1']
+
+
+@pytestmark_interrupts
 async def test_conversation_store_new_message_from_a_client_without_interrupts():
     """A client that is never asked for the approval can't answer it, so its next message still runs."""
     agent, requests, deleted = server_history_agent()
