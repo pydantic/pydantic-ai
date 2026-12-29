@@ -1222,6 +1222,106 @@ async def test_root_level_input_is_serialized_once_per_distinct_value():
     )
 
 
+@pytest.mark.parametrize('args', [{'a': 'oops'}, '{"a": "oops"}'], ids=['dict', 'json'])
+async def test_a_root_level_input_repeated_after_a_field_level_error_is_serialized_once(args: str | dict[str, Any]):
+    """A field's type error ahead of the missing fields doesn't make each of them carry the whole arguments.
+
+    Not a VCR test: it pins the retry content built from scripted invalid arguments; the model is a `FunctionModel`.
+    """
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('check', args)])
+        return ModelResponse(parts=[TextPart('understood')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def check(a: int, b: int, c: int, d: int) -> int:
+        return a + b + c + d  # pragma: no cover
+
+    result = await agent.run('go')
+
+    retried = message_part(result.all_messages(), ToolReturnPart, message_index=2)
+    assert retried.content == snapshot(
+        [
+            {
+                'type': 'int_parsing',
+                'loc': ['a'],
+                'msg': 'Input should be a valid integer, unable to parse string as an integer',
+                'input': 'oops',
+            },
+            {'type': 'missing', 'loc': ['b'], 'msg': 'Field required', 'input': {'a': 'oops'}},
+            {'type': 'missing', 'loc': ['c'], 'msg': 'Field required'},
+            {'type': 'missing', 'loc': ['d'], 'msg': 'Field required'},
+        ]
+    )
+
+
+async def test_a_root_level_input_equal_to_the_first_is_dropped_whatever_its_json():
+    """An input that compares equal to the first root-level one is dropped even when its JSON differs.
+
+    Not a VCR test: it pins the retry content built from scripted invalid arguments; the model is a `FunctionModel`.
+    """
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            args = {'a': {'x': 1, 'y': 2}, 'b': {'y': 2, 'x': 1}}
+            return ModelResponse(parts=[ToolCallPart('check', args)])
+        return ModelResponse(parts=[TextPart('understood')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def check(a: int, b: int) -> int:
+        return a + b  # pragma: no cover
+
+    result = await agent.run('go')
+
+    retried = message_part(result.all_messages(), ToolReturnPart, message_index=2)
+    assert retried.content == snapshot(
+        [
+            {'type': 'int_type', 'loc': ['a'], 'msg': 'Input should be a valid integer', 'input': {'x': 1, 'y': 2}},
+            {'type': 'int_type', 'loc': ['b'], 'msg': 'Input should be a valid integer'},
+        ]
+    )
+
+
+async def test_field_errors_keep_a_repeated_value_that_is_not_the_first_input():
+    """Two fields sent the same string, `None` or array each keep it, when it isn't the first root-level input.
+
+    Not a VCR test: it pins the retry content built from scripted invalid arguments; the model is a `FunctionModel`.
+    """
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            args = {'a': 'x', 'b': 'abc', 'c': 'abc', 'd': None, 'e': None, 'f': [1], 'g': [1]}
+            return ModelResponse(parts=[ToolCallPart('check', args)])
+        return ModelResponse(parts=[TextPart('understood')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def check(a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> int:
+        return a + b + c + d + e + f + g  # pragma: no cover
+
+    result = await agent.run('go')
+
+    retried = message_part(result.all_messages(), ToolReturnPart, message_index=2)
+    parsing = 'Input should be a valid integer, unable to parse string as an integer'
+    assert retried.content == snapshot(
+        [
+            {'type': 'int_parsing', 'loc': ['a'], 'msg': parsing, 'input': 'x'},
+            {'type': 'int_parsing', 'loc': ['b'], 'msg': parsing, 'input': 'abc'},
+            {'type': 'int_parsing', 'loc': ['c'], 'msg': parsing, 'input': 'abc'},
+            {'type': 'int_type', 'loc': ['d'], 'msg': 'Input should be a valid integer', 'input': None},
+            {'type': 'int_type', 'loc': ['e'], 'msg': 'Input should be a valid integer', 'input': None},
+            {'type': 'int_type', 'loc': ['f'], 'msg': 'Input should be a valid integer', 'input': [1]},
+            {'type': 'int_type', 'loc': ['g'], 'msg': 'Input should be a valid integer', 'input': [1]},
+        ]
+    )
+
+
 async def test_an_unrendered_feedback_part_reaching_a_model_directly_raises():
     """`prepare_messages` is where a `RetryFeedbackPart` becomes something a model can send, so a
     direct `Model.request()` that skipped it gets told to run it — mirroring the same contract for
