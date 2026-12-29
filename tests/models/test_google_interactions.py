@@ -865,11 +865,11 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                     ),
                 ],
                 usage=RequestUsage(
-                    details={'thoughts_tokens': 246, 'tool_use_tokens': 0, 'input_text_tokens': 11},
+                    details={'thoughts_tokens': 230, 'tool_use_tokens': 0, 'input_text_tokens': 11},
                     input_tokens=11,
-                    output_tokens=255,
-                    output_reasoning_tokens=246,
-                    cost=Decimal('0.00096450'),
+                    output_tokens=239,
+                    output_reasoning_tokens=230,
+                    cost=Decimal('0.00090450'),
                 ),
                 model_name='gemini-3.8-flash',
                 model_id='google:gemini-3.8-flash',
@@ -889,8 +889,8 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                         'total_cached_tokens': 0,
                         'total_input_tokens': 11,
                         'total_output_tokens': 9,
-                        'total_thought_tokens': 246,
-                        'total_tokens': 266,
+                        'total_thought_tokens': 230,
+                        'total_tokens': 250,
                         'total_tool_use_tokens': 0,
                     },
                     'service_tier': 'standard',
@@ -1190,8 +1190,8 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
 }
 
 
-STRUCTURED_OUTPUT_RESPONSE_FORMATS: dict[str, object] = {
-    'native': snapshot(
+STRUCTURED_OUTPUT_RESPONSE_FORMATS: dict[tuple[str, bool], object] = {
+    ('native', False): snapshot(
         {
             'mime_type': 'application/json',
             'schema': {
@@ -1204,8 +1204,22 @@ STRUCTURED_OUTPUT_RESPONSE_FORMATS: dict[str, object] = {
             'type': 'text',
         }
     ),
-    'tool': snapshot(None),
-    'prompted': snapshot({'mime_type': 'application/json', 'type': 'text'}),
+    ('native', True): snapshot(
+        {
+            'mime_type': 'application/json',
+            'schema': {
+                'properties': {'name': {'type': 'string'}, 'country': {'type': 'string'}},
+                'required': ['name', 'country'],
+                'type': 'object',
+                'title': City.__qualname__,
+            },
+            'type': 'text',
+        }
+    ),
+    ('tool', False): snapshot(None),
+    ('tool', True): snapshot(None),
+    ('prompted', False): snapshot({'mime_type': 'application/json', 'type': 'text'}),
+    ('prompted', True): snapshot({'mime_type': 'application/json', 'type': 'text'}),
 }
 
 
@@ -1219,7 +1233,7 @@ async def test_structured_output(
     allow_model_requests: None,
 ):
     output_type = (
-        NativeOutput(City, description='A city and its country.')
+        NativeOutput(City, description=None if stream else 'A city and its country.')
         if mode == 'native'
         else ToolOutput(City)
         if mode == 'tool'
@@ -1235,7 +1249,7 @@ async def test_structured_output(
         output, messages = result.output, result.all_messages()
     assert output == City(name='Paris', country='France')
     assert messages == STRUCTURED_OUTPUT_MESSAGES[mode, stream]
-    assert request_capture.body().get('response_format') == STRUCTURED_OUTPUT_RESPONSE_FORMATS[mode]
+    assert request_capture.body().get('response_format') == STRUCTURED_OUTPUT_RESPONSE_FORMATS[mode, stream]
 
 
 @pytest.mark.parametrize('stream', [False, True])
