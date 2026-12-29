@@ -2685,7 +2685,7 @@ _AGENT37_BODY = TypeAdapter(dict[str, object])
 _AGENT37_LAUNCH = TypeAdapter(tuple[str, dict[str, str], list[str]])
 
 AGENT37_REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
-AGENT37_KEY = 'a37-1'
+AGENT37_KEY = 'zq-secret-key'
 
 
 def _agent37_exec_result(stdout: str = '', *, exit_code: int = 0) -> httpx2.Response:
