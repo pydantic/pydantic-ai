@@ -484,6 +484,7 @@ class InstrumentationSettings:
             parameters,
             url_ids=set(mcp_url_ids),
             toolset_ids=parameters._telemetry_mcp_url_toolset_ids if parameters is not None else None,  # pyright: ignore[reportPrivateUsage]
+            include_content=self.include_content,
         )
         system_instructions_attributes = self.system_instructions_attributes(instruction_parts)
 

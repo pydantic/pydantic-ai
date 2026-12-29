@@ -86,6 +86,7 @@ from pydantic_ai.messages import (
     DataCapabilityPart,
     ImportedSource,
     InstructionCapabilityPart,
+    InstructionPart,
     ModelSource,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -1349,6 +1350,36 @@ async def test_no_content_reaches_telemetry_from_a_loaded_content_id(include_con
     check(exporter, include_content, {'content_id'})
 
 
+class InstructedContentIdCapability(DeferredContentIdCapability):
+    def get_instructions(self) -> str:
+        return 'Follow the skill.'
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_realtime_instruction_source_id(include_content: bool) -> None:
+    """A session seeded with a load sends the capability's instructions as a part whose source is its id."""
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': SECRETS['content_id']})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    loader = Agent(FunctionModel(respond), capabilities=[InstructedContentIdCapability()])
+    history = (await loader.run('go')).all_messages()
+    settings, exporter = redacted_setup(include_content)
+    plain = FakeRealtimeModel(FakeRealtimeConnection([OutputTranscript(text='done', is_final=True), ResponseDone()]))
+    traced = FakeRealtimeModel(FakeRealtimeConnection([OutputTranscript(text='done', is_final=True), ResponseDone()]))
+    for model, extra in ((plain, []), (traced, [Instrumentation(settings=settings)])):
+        agent = Agent(deps_type=type(None), capabilities=[InstructedContentIdCapability(), *extra])
+        async with agent.realtime(model, message_history=history).session() as session:
+            _ = [event async for event in session]
+
+    # Only the trace changes: what the provider is sent is what an uninstrumented session sends.
+    assert traced.last_instructions == plain.last_instructions
+    assert traced.last_tools == plain.last_tools
+    check(exporter, include_content, {'content_id'})
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_load_record_of_a_capability_that_is_gone(
     include_content: bool,
@@ -1469,6 +1500,44 @@ async def test_url_derived_mcp_ids_are_masked_when_a_hook_rebuilds_the_parameter
                 attributes['model_request_parameters'] = json.dumps(parameters)
     assert 'sentinel-host.example' not in str(recorded)
     assert (SECRETS['content_id'] in str(recorded)) == include_content
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('hook', ['before_model_request', 'prepare_model_request'])
+async def test_gone_toolset_id_stays_masked_when_a_hook_rebuilds_the_parameters(
+    hook: str, include_content: bool
+) -> None:
+    """An append-mode part outlives its toolset, whose id may be URL-derived, so no id field records it."""
+    toolset = FunctionToolset[None](id='sentinel-host.example')
+
+    @toolset.instructions
+    def guidance() -> InstructionPart:
+        return InstructionPart('guidance', on_change='append', dynamic=True)
+
+    history = (await Agent(TestModel(), deps_type=type(None), toolsets=[toolset]).run('hi')).all_messages()
+
+    async def rebuild(_: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        parts = request_context.model_request_parameters.instruction_parts
+        request_context.model_request_parameters = ModelRequestParameters(instruction_parts=parts)
+        return request_context
+
+    hooks = Hooks[None]()
+    if hook == 'before_model_request':
+        hooks.on.before_model_request(rebuild)
+    else:
+        hooks.on.prepare_model_request(rebuild)
+
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[hooks, Instrumentation(settings=settings)])
+    await agent.run('again', message_history=history)
+
+    recorded = ''.join(
+        str(value) for span in exporter.get_finished_spans() for value in (span.attributes or {}).values()
+    )
+    assert '"id":"toolset:sentinel-host.example"' not in recorded
+    assert '"id":"sentinel-host.example"' not in recorded
+    # With content on, the instruction text sent to the model names it too.
+    assert ('sentinel-host.example' in recorded) is include_content
 
 
 @pytest.mark.parametrize('include_content', [True, False])

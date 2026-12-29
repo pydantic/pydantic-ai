@@ -6392,6 +6392,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         resumed = ctx.deps.resumed_request
         position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
         length = len(history)
+        # A hook may set new parameters on `request_context` itself.
+        parameters_before_hooks = request_context.model_request_parameters
         try:
             processed_context = await root_capability.prepare_model_request(run_context, request_context)
         finally:
@@ -6415,7 +6417,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context._hooked_messages = list(request_context.messages)  # pyright: ignore[reportPrivateUsage]
         request_context.model_settings = processed_context.model_settings or None
         request_context.model_request_parameters = restore_telemetry_ids(
-            processed_context.model_request_parameters, self._step_built_parameters
+            processed_context.model_request_parameters, self._step_built_parameters, parameters_before_hooks
         )
         request_context.model_id = processed_context.model_id
         prepared = _PreparedAttempt.capture(request_context)

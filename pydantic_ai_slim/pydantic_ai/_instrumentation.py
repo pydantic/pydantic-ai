@@ -704,6 +704,16 @@ def model_metric_attributes(
 def model_request_parameters_attributes(
     model_request_parameters: ModelRequestParameters, *, include_content: bool = True
 ) -> dict[str, AttributeValue]:
+    if not include_content:
+        # Before serializing, while an instruction part's source is still typed.
+        model_request_parameters = replace(
+            model_request_parameters,
+            instruction_parts=_redact_instruction_source_ids(
+                model_request_parameters.instruction_parts,
+                capability_ids=model_request_parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
+                toolset_ids=set(),
+            ),
+        )
     serialized = _serialize_model_request_parameters(model_request_parameters)
     if isinstance(serialized, dict):
         # Serialization by inference ignores `Field(exclude=True)`.
@@ -1219,16 +1229,23 @@ def content_capability_ids(capabilities: Mapping[str, AbstractCapability[AgentDe
     }
 
 
-def restore_telemetry_ids(parameters: ModelRequestParameters, built: ModelRequestParameters) -> ModelRequestParameters:
+def restore_telemetry_ids(
+    parameters: ModelRequestParameters,
+    built: ModelRequestParameters,
+    before_hooks: ModelRequestParameters | None = None,
+) -> ModelRequestParameters:
     """`parameters` with the trace-only ids of `built`, the parameters the run built for this step.
 
     A request hook that returns a `ModelRequestParameters` of its own leaves them out, and with them what says which
     of the ids it was given a trace withholds.
+
+    `before_hooks` are the parameters those hooks were given, when the run withheld more toolset ids after building.
     """
     # The run always sets the URL ids, so parameters without them aren't derived from the ones it built.
     if parameters._telemetry_mcp_url_ids is not None:  # pyright: ignore[reportPrivateUsage]
         return parameters
     built_names = built._telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+    before_hooks = before_hooks or built
     return replace(
         parameters,
         _telemetry_mcp_url_ids=model_request_telemetry_url_ids(
@@ -1236,7 +1253,9 @@ def restore_telemetry_ids(parameters: ModelRequestParameters, built: ModelReques
             known_ids=built._telemetry_mcp_url_ids,  # pyright: ignore[reportPrivateUsage]
         ),
         _telemetry_mcp_url_toolset_ids=(
-            parameters._telemetry_mcp_url_toolset_ids | built._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+            parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+            | built._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+            | before_hooks._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
         ),
         _telemetry_mcp_url_tool_names=built_names,
         _telemetry_content_capability_ids=(
@@ -1384,8 +1403,8 @@ def _serialize_model_request_parameters(model_request_parameters: ModelRequestPa
             for tool in model_request_parameters.output_tools
         ],
         native_tools=native_tools,
-        instruction_parts=_redact_mcp_instruction_parts(
-            model_request_parameters.instruction_parts, url_ids, toolset_ids
+        instruction_parts=_redact_instruction_source_ids(
+            model_request_parameters.instruction_parts, capability_ids=url_ids, toolset_ids=toolset_ids
         ),
         deferred_capability_ids={
             '[REDACTED]' if identity in url_ids else identity
@@ -1438,19 +1457,19 @@ def _redact_mcp_tool_definition(
     )
 
 
-def _redact_mcp_instruction_parts(
-    instruction_parts: list[InstructionPart] | None, url_ids: set[str], toolset_ids: set[str]
+def _redact_instruction_source_ids(
+    instruction_parts: list[InstructionPart] | None, *, capability_ids: Set[str], toolset_ids: Set[str]
 ) -> list[InstructionPart] | None:
     from pydantic_ai.messages import CapabilityInstructionSource, ToolsetInstructionSource
 
-    if instruction_parts is None or not (url_ids or toolset_ids):
+    if instruction_parts is None or not (capability_ids or toolset_ids):
         return instruction_parts
     redacted_parts: list[InstructionPart] = []
     for part in instruction_parts:
         instruction_id = part.id
         if instruction_id is not None and (
             (isinstance(source := instruction_id.source, ToolsetInstructionSource) and source.id in toolset_ids)
-            or (isinstance(source, CapabilityInstructionSource) and source.id in url_ids)
+            or (isinstance(source, CapabilityInstructionSource) and source.id in capability_ids)
         ):
             redacted_parts.append(replace(part, id=replace(instruction_id, source=replace(source, id='[REDACTED]'))))
         else:
@@ -1963,11 +1982,13 @@ def get_instruction_parts(
     *,
     url_ids: set[str] | None = None,
     toolset_ids: set[str] | None = None,
+    include_content: bool,
 ) -> list[InstructionPart]:
-    """Get the instruction parts for the current request, with MCP-URL-derived source ids redacted.
+    """Get the instruction parts for the current request, with the source ids a trace withholds redacted.
 
     The parts `get_instructions` joins, kept apart so telemetry can record each one with its source.
-    `url_ids` and `toolset_ids` are the MCP identities derived from URLs, as `_redact_mcp_instruction_parts` takes them.
+    `url_ids` and `toolset_ids` are the MCP identities derived from URLs. Without `include_content`, the ids of
+    capabilities that come from run content are redacted too.
     """
     from pydantic_ai.messages import InstructionPart
     from pydantic_ai.models import _instruction_parts_of  # pyright: ignore[reportPrivateUsage]
@@ -1978,7 +1999,10 @@ def get_instruction_parts(
         parts = [InstructionPart(content=source.instructions)]
     else:
         parts = []
-    return _redact_mcp_instruction_parts(parts, url_ids or set(), toolset_ids or set()) or []
+    capability_ids = set(url_ids or ())
+    if not include_content and model_request_parameters:
+        capability_ids |= model_request_parameters._telemetry_content_capability_ids  # pyright: ignore[reportPrivateUsage]
+    return _redact_instruction_source_ids(parts, capability_ids=capability_ids, toolset_ids=toolset_ids or set()) or []
 
 
 def get_instructions(

@@ -458,6 +458,7 @@ class Instrumentation(AbstractCapability[Any]):
                 if ctx.tool_manager is not None
                 else None
             ),
+            include_content=settings.include_content,
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_part_capability_ids(
             message_history,
