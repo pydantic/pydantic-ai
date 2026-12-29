@@ -35,7 +35,8 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.context import Context
-from pydantic import BaseModel, Field, TypeAdapter, ValidationInfo, field_validator, model_serializer
+from pydantic import BaseModel, Field, TypeAdapter, ValidationInfo, field_serializer, field_validator, model_serializer
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
     Agent,
@@ -49,6 +50,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelResponse,
     RunContext,
+    TextOutput,
     TextPart,
     ToolApproved,
     ToolCallPart,
@@ -82,7 +84,9 @@ from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
 from pydantic_ai.embeddings import EmbeddingSettings, InstrumentedEmbeddingModel, TestEmbeddingModel
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
+from pydantic_ai.images import ImageGenerationSettings, InstrumentedImageGenerationModel, TestImageGenerationModel
 from pydantic_ai.messages import (
+    BinaryContent,
     DataCapabilityPart,
     ImportedSource,
     InstructionCapabilityPart,
@@ -107,6 +111,7 @@ from pydantic_ai.output import PromptedOutput
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
 from pydantic_ai.tools import Tool, ToolDefinition
+from pydantic_ai.transcription import InstrumentedTranscriptionModel, TestTranscriptionModel, TranscriptionSettings
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -363,80 +368,195 @@ class _DumpRaises(BaseModel):
         raise ValueError('refused')
 
 
-class _Numbers:
-    def __init__(self) -> None:
-        self.numbers = iter([1, 2])
-
-    def __iter__(self) -> _Numbers:
-        return self
-
-    def __next__(self) -> int:
-        return next(self.numbers)
-
-    def __repr__(self) -> str:
-        return 'Numbers()'
+@pydantic_dataclass
+class _HidesFieldDataclass:
+    data: object
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
 
 
-async def _recorded_run_metadata(value: object) -> str:
-    """What the agent run span records for run metadata holding `value`."""
+class _MasksInJson(BaseModel):
+    data: object = int
+    token: str = Field(default='SENTINEL-token', repr=False)
+
+    @field_serializer('token', when_used='json')
+    def mask(self, token: str) -> str:
+        return '***'
+
+
+class _RefersToItself(BaseModel):
+    child: object = None
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+def _circular_model() -> _RefersToItself:
+    model = _RefersToItself()
+    model.child = model
+    return model
+
+
+class _StrRaises:
+    def __str__(self) -> str:
+        raise RuntimeError('no text')
+
+
+def _traced() -> tuple[InstrumentationSettings, InMemorySpanExporter]:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    agent = Agent(TestModel(), capabilities=[Instrumentation(InstrumentationSettings(tracer_provider=provider))])
-    await agent.run('go', metadata={'value': value})
-    (recorded,) = [
-        (span.attributes or {}).get('metadata') for span in exporter.get_finished_spans() if span.parent is None
-    ]
+    return InstrumentationSettings(tracer_provider=provider), exporter
+
+
+def _recorded_attribute(exporter: InMemorySpanExporter, name: str) -> object:
+    """The decoded value of attribute `name` on the only root span."""
+    (recorded,) = [(span.attributes or {}).get(name) for span in exporter.get_finished_spans() if span.parent is None]
     assert isinstance(recorded, str)
-    return recorded
+    return json.loads(recorded)
+
+
+async def _recorded_run_metadata(value: object) -> object:
+    """What the agent run span records for run metadata holding `value`."""
+    settings, exporter = _traced()
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings)])
+    await agent.run('go', metadata={'value': value})
+    return _recorded_attribute(exporter, 'metadata')
+
+
+async def _recorded_final_result(value: object) -> object:
+    """What the agent run span records for a run whose output function returns `value`."""
+    settings, exporter = _traced()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    def produce(text: str) -> object:
+        return value
+
+    agent = Agent(FunctionModel(respond), output_type=TextOutput(produce), capabilities=[Instrumentation(settings)])
+    result = await agent.run('go')
+    assert result.output is value
+    return _recorded_attribute(exporter, 'final_result')
 
 
 @pytest.mark.parametrize(
     'value,expected',
     [
-        pytest.param(_HidesField(data='text'), snapshot('{"value":{"data":"text"}}'), id='serializable-model'),
-        pytest.param(_HidesField(data=b'\xff'), snapshot('{"value":{"data":"_w=="}}'), id='non-utf8-bytes'),
-        pytest.param(_HidesField(data=int), snapshot("\"{'value': {'data': <class 'int'>}}\""), id='type'),
-        pytest.param([_HidesField(data=int)], snapshot("\"{'value': [{'data': <class 'int'>}]}\""), id='model-in-list'),
-        pytest.param(_PlainObject(), snapshot('"{\'value\': PlainObject()}"'), id='plain-object'),
-        pytest.param(_DumpRaises(), snapshot('"Unable to serialize: dict"'), id='dump-raises'),
+        pytest.param(_HidesField(data='text'), snapshot({'value': {'data': 'text'}}), id='serializable-model'),
+        pytest.param(_HidesField(data=int), snapshot("{'value': {'data': \"<class 'int'>\"}}"), id='model'),
+        pytest.param([_HidesField(data=int)], snapshot("{'value': [{'data': \"<class 'int'>\"}]}"), id='model-in-list'),
+        pytest.param(
+            {'inner': _HidesField(data=int)},
+            snapshot("{'value': {'inner': {'data': \"<class 'int'>\"}}}"),
+            id='model-in-dict',
+        ),
+        pytest.param(
+            _HidesFieldDataclass(data=int), snapshot("{'value': {'data': \"<class 'int'>\"}}"), id='dataclass'
+        ),
+        pytest.param(
+            _MasksInJson(), snapshot("{'value': {'data': \"<class 'int'>\", 'token': '***'}}"), id='json-only-mask'
+        ),
+        pytest.param(_HidesField(data=b'\xff'), snapshot('Unable to serialize: dict'), id='non-utf8-bytes-in-model'),
+        pytest.param({'raw': b'\xff'}, snapshot({'value': {'raw': '_w=='}}), id='non-utf8-bytes'),
+        pytest.param(
+            {'raw': b'\xff', 'kind': int},
+            snapshot("{'value': {'raw': '_w==', 'kind': \"<class 'int'>\"}}"),
+            id='non-utf8-bytes-beside-type',
+        ),
+        pytest.param(_circular_model(), snapshot('Unable to serialize: dict'), id='circular-model'),
+        pytest.param(_PlainObject(), snapshot("{'value': 'PlainObject()'}"), id='plain-object'),
+        pytest.param(_DumpRaises(), snapshot('Unable to serialize: dict'), id='dump-raises'),
     ],
 )
-async def test_unserializable_value_is_recorded_without_excluded_fields(value: object, expected: str) -> None:
+async def test_unserializable_value_is_recorded_without_excluded_fields(value: object, expected: object) -> None:
     assert await _recorded_run_metadata(value) == expected
 
 
-async def test_recording_an_unserializable_value_does_not_consume_its_iterator() -> None:
-    numbers = _Numbers()
-    recorded = await _recorded_run_metadata([_HidesField(data=b'\xff'), numbers])
-    assert recorded == snapshot(
-        "\"{'value': [{'data': b'\\\\xff'}, SerializationIterator(index=0, iterator=Numbers())]}\""
-    )
-    assert list(numbers) == [1, 2]
+async def test_unserializable_value_is_recorded_as_its_str_and_a_held_object_as_its_repr() -> None:
+    assert await _recorded_final_result(ValueError('boom')) == snapshot('boom')
+    assert await _recorded_final_result([ValueError('boom')]) == snapshot('["ValueError(\'boom\')"]')
+    assert await _recorded_final_result(_StrRaises()) == snapshot('Unable to serialize: _StrRaises')
 
 
-async def test_recording_an_unserializable_generator_leaves_the_rest_of_it_readable() -> None:
-    items = (item for item in [int, 'a', 'b'])
+async def _run_image_generation(value: list[object]) -> None:
+    traced, _ = _traced()
+    model = InstrumentedImageGenerationModel(TestImageGenerationModel(), options=traced)
+    settings: ImageGenerationSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    await model.generate('a kiwi', settings=settings)
 
-    recorded = await _recorded_run_metadata(items)
 
-    assert 'SerializationIterator(' in recorded
-    # The failed JSON dump reads up to the item it can't encode; the fallback reads no further.
-    assert list(items) == ['a', 'b']
+async def _run_transcription(value: list[object]) -> None:
+    traced, _ = _traced()
+    model = InstrumentedTranscriptionModel(TestTranscriptionModel(), options=traced)
+    settings: TranscriptionSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    await model.transcribe(BinaryContent(b'audio', media_type='audio/wav'), settings=settings)
+
+
+async def _run_realtime_settings(value: list[object]) -> None:
+    traced, _ = _traced()
+    agent = Agent(capabilities=[Instrumentation(traced)])
+    settings: RealtimeModelSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
+    async with agent.realtime(model, model_settings=settings).session() as session:
+        _ = [event async for event in session]
+
+
+async def _run_realtime_metadata(value: list[object]) -> None:
+    traced, _ = _traced()
+    agent = Agent(capabilities=[Instrumentation(traced)], metadata={'value': value})
+    async with agent.realtime(FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))).session() as session:
+        _ = [event async for event in session]
+
+
+async def _run_output_function(value: list[object]) -> None:
+    await _recorded_final_result(value)
+
+
+async def _run_with_metadata(value: list[object]) -> None:
+    await _recorded_run_metadata(value)
+
+
+@pytest.mark.parametrize(
+    'run',
+    [
+        _run_image_generation,
+        _run_transcription,
+        _run_realtime_settings,
+        _run_realtime_metadata,
+        _run_output_function,
+        _run_with_metadata,
+    ],
+)
+async def test_recording_an_unserializable_value_does_not_consume_its_iterator(
+    run: Callable[[list[object]], Awaitable[None]],
+) -> None:
+    items = iter([1, 2])
+
+    await run([int, items])
+
+    assert list(items) == [1, 2]
+
+
+async def _recorded_embedding_settings(value: object) -> object:
+    traced, exporter = _traced()
+    model = InstrumentedEmbeddingModel(TestEmbeddingModel(), traced)
+    settings: EmbeddingSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    await model.embed('hello', input_type='query', settings=settings)
+    return _recorded_attribute(exporter, 'embedding_settings')
 
 
 async def test_embedding_settings_are_recorded_without_excluded_fields() -> None:
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    model = InstrumentedEmbeddingModel(TestEmbeddingModel(), InstrumentationSettings(tracer_provider=provider))
-    # A provider-specific setting `EmbeddingSettings` does not declare, holding a model that can't be dumped as JSON.
-    settings: EmbeddingSettings = {'custom': _HidesField(data=int)}  # pyright: ignore[reportAssignmentType]
+    assert await _recorded_embedding_settings(_HidesField(data=int)) == snapshot(
+        "{'custom': {'data': \"<class 'int'>\"}}"
+    )
 
-    await model.embed('hello', input_type='query', settings=settings)
 
-    (span,) = exporter.get_finished_spans()
-    assert (span.attributes or {})['embedding_settings'] == snapshot("\"{'custom': {'data': <class 'int'>}}\"")
+@pytest.mark.parametrize('first', [int, b'\xff'], ids=['type', 'non-utf8-bytes'])
+async def test_recording_embedding_settings_does_not_consume_their_iterator(first: object) -> None:
+    items = iter([1, 2])
+
+    recorded = await _recorded_embedding_settings([first, items])
+
+    assert recorded == snapshot('Unable to serialize: dict')
+    assert list(items) == [1, 2]
 
 
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:

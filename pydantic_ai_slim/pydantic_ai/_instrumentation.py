@@ -550,21 +550,31 @@ def serialize_any(value: Any) -> str:
         except UnicodeDecodeError:
             return _BASE64_ANY_ADAPTER.dump_python(value, mode='json')
     except Exception:
-        # `str(value)` would print a model's `Field(exclude=True)` fields. A Python-mode dump leaves them out,
-        # and leaves a plain object as it is.
-        try:
-            dumped = ANY_ADAPTER.dump_python(value, warnings=False)
-            text = str(dumped)
-            # A JSON dump would drain a one-shot iterator, which a Python-mode dump only wraps. This text check
-            # can also match a value whose own text contains that word; it then only skips the JSON form (base64).
-            if 'SerializationIterator(' not in text:
-                try:
-                    return _BASE64_ANY_ADAPTER.dump_python(dumped, mode='json', warnings=False)
-                except Exception:
-                    pass
-            return text
-        except Exception:
-            return f'Unable to serialize: {type(value).__name__}'
+        return serialize_unserializable(value)
+
+
+def serialize_unserializable(value: Any) -> str:
+    """The text recorded for a value that can't be dumped as JSON.
+
+    `str(value)` would print a model's `Field(exclude=True)` fields. A JSON dump leaves them out and runs the model's
+    JSON serializers, turning only what has no JSON form into text: the value itself as its `str()` and an object it
+    holds as its `repr()`, as `str(value)` would. The result stays a string, so content redaction withholds it.
+    """
+    try:
+        # That dump would drain a one-shot iterator. A Python-mode dump only wraps one, so it serves as the check.
+        # Its text is never recorded, as it skips JSON-only serializers.
+        if 'SerializationIterator(' not in str(ANY_ADAPTER.dump_python(value, warnings=False)):
+            return str(
+                _BASE64_ANY_ADAPTER.dump_python(
+                    value,
+                    mode='json',
+                    warnings=False,
+                    fallback=lambda item: str(item) if item is value else repr(item),
+                )
+            )
+    except Exception:
+        pass
+    return f'Unable to serialize: {type(value).__name__}'
 
 
 def serialize_tool_args(args: Mapping[str, object]) -> dict[str, JsonValue]:

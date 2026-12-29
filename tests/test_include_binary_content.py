@@ -689,7 +689,7 @@ async def test_tool_result_the_walk_cannot_traverse_is_recorded_as_before_with_b
     spans = capfire.exporter.exported_spans_as_dict()
     assert [
         span['attributes']['gen_ai.tool.call.result'] for span in spans if span['name'] == 'execute_tool final_result'
-    ] == snapshot(['"{\'rows\': Detached()}"'])
+    ] == snapshot(["\"{'rows': 'Detached()'}\""])
 
 
 async def test_the_walks_own_failure_does_not_report_a_binary_carrying_message(capfire: CaptureLogfire) -> None:

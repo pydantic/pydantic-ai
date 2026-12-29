@@ -2825,7 +2825,7 @@ def test_messages_to_otel_messages_serialization_errors():
                         'type': 'tool_call_response',
                         'id': 'return_tool_call_id',
                         'name': 'tool',
-                        'result': 'Unable to serialize: error!',
+                        'result': 'Unable to serialize: Bar',
                     }
                 ],
             },
