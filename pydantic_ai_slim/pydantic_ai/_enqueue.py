@@ -838,12 +838,12 @@ class UnitSideEffects:
     """What the unit changed of `tool_access='copy'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
     state key. The container writes each change back unless the run's value changed since the unit started."""
 
-    merged_state: Annotated[MergedState, Field(exclude_if=lambda merged: not merged)] = field(
-        default_factory=dict[str, 'tuple[int, Any, Any]']
-    )
+    merged_state: Annotated[MergedState | None, Field(exclude_if=lambda merged: not merged)] = None
     """What a tool call that had the run's own values wrote back to them, for a replay that doesn't run it again.
 
     See `CapabilityStateValues.logging_merges`. Unlike `capability_state`, a run that ran the call already has it.
+
+    A plain default rather than a `default_factory`, so a class attribute answers for a result pickled without the field.
     """
 
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True

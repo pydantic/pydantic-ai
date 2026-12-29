@@ -24,6 +24,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
+from pydantic_ai._capability_state import MergedState
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -33,6 +34,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapToolExecuteHandler,
 )
+from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilitySource,
@@ -1102,6 +1104,60 @@ async def test_dbos_recovery_of_a_parallel_call_that_raised_model_retry(
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
     state, _ = await _recovered_copy_state(kind, prompt, 'model')
     assert state == expected
+
+
+async def test_dbos_recovery_of_a_result_recorded_without_the_state_writes(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+
+    def record_without_field(result: CallToolResult, merged: MergedState) -> CallToolResult:
+        # DBOS pickles the instance's `__dict__`, so this records what a version without the field does.
+        assert result.side_effects is not None
+        del result.side_effects.__dict__['merged_state']
+        return result
+
+    monkeypatch.setattr(dbos_durability, 'with_merged_state', record_without_field)
+    crashes: list[bool] = [True]
+    seen: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(
+            [str(part.content) for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+        )
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('note', {'text': text}, text) for text in ('a', 'b')])
+        if crashes.pop() if crashes else False:
+            raise copy_state.ProcessCrash
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def note(ctx: RunContext[None], text: str) -> str:
+        ctx.enqueue(f'note {text}')
+        return text
+
+    agent = Agent(
+        FunctionModel(model),
+        name='dbos_recorded_without_state_writes',
+        deps_type=type(None),
+        tools=[note],
+        capabilities=[
+            InMemoryProvider('without_field', in_unit=lambda: DBOS.step_id is not None).capability(),
+            DBOSDurability[None](),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def recorded_without_state_writes() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = f'without-field-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await recorded_without_state_writes()
+    seen.clear()
+    handle: WorkflowHandleAsync[str] = await DBOS.resume_workflow_async(workflow_id)
+
+    assert await handle.get_result() == 'done'
+    assert sorted(seen[-1]) == ['go', 'note a', 'note b']
 
 
 @pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')

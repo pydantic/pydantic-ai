@@ -453,7 +453,7 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
-MergedState: TypeAlias = 'dict[str, tuple[int, Any, Any]]'
+MergedState: TypeAlias = dict[str, tuple[int, Any, Any]]
 """What a tool call wrote back to the run's values: by state key, when it wrote, the value it started from, and its value.
 
 Built-in types only, so a recording that holds it loads in a version that doesn't read it.
