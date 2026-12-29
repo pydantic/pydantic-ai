@@ -406,7 +406,11 @@ compacted history, and retention may delete older ones.
   the snapshot `state` column on open, existing rows reading as `complete`. Pass
   `connection=` instead of `database=` to share a `sqlite3.Connection`, opened
   with `check_same_thread=False` because hooks run on a worker thread; the store
-  leaves its busy timeout and journal mode as you set them.
+  leaves its busy timeout and journal mode as you set them. The
+  SQLite step, media and conversation stores can share one connection: their
+  calls take turns on it. Don't use it yourself while a call is running. The
+  store's first call commits an open transaction, so make one call before you
+  open a transaction of your own.
 - `MongoStepStore(client= or db_url=, database=...)`: collections `runs`,
   `events`, `snapshots`, `snapshot_messages`, `snapshot_instructions`,
   `snapshot_idempotency_keys`, `tool_effects`, and `counters` (atomic `$inc`

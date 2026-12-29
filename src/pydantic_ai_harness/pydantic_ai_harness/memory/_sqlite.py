@@ -96,7 +96,10 @@ def _child_args(prefix: str) -> tuple[str, str, str, str]:
 
 
 class SqliteMemoryStore:
-    """SQLite-backed store with transactional CAS, operation receipts, and write metadata."""
+    """SQLite-backed store with transactional CAS, operation receipts, and write metadata.
+
+    Give the store a `connection=` that nothing else uses.
+    """
 
     def __init__(
         self,

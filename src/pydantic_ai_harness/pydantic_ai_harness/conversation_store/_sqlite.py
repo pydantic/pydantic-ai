@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 
 import anyio
@@ -17,6 +17,7 @@ from pydantic_ai.conversation_store import (
     ConversationRecord,
     ConversationStore,
 )
+from pydantic_ai_harness._connection_turns import connection_turns
 from pydantic_ai_harness.conversation_store._codec import (
     detail_columns,
     dump_metadata,
@@ -127,13 +128,13 @@ class SqliteConversationStore(ConversationStore):
         self._database = Path(database) if database is not None else None
         self._connection = connection
         self._schema_ready = False
+        # For the schema of a database this store opens itself. Calls on a caller-owned connection use `_turns`.
         self._lock = threading.Lock()
+        self._turns: AbstractContextManager[None] = (
+            nullcontext() if connection is None else connection_turns(connection)
+        )
         if media_store == 'auto':
-            media_store = (
-                SqliteMediaStore(database=self._database)
-                if self._database is not None
-                else _LockedSqliteMediaStore(connection=connection, lock=self._lock)
-            )
+            media_store = SqliteMediaStore(database=self._database, connection=connection)
         self._media_store: MediaStore | None = media_store
         self._media_threshold_bytes = media_threshold_bytes
 
@@ -141,11 +142,12 @@ class SqliteConversationStore(ConversationStore):
     def _connected(self) -> Generator[sqlite3.Connection]:
         """A connection to use for one operation.
 
-        A connection the store opens is its own and closed afterwards. A caller-owned one is shared,
-        so operations on it take turns: two at once would interleave their savepoints.
+        A connection the store opens is its own and closed afterwards. A caller-owned one can be shared,
+        so calls on it take turns.
         """
         if self._connection is not None:
-            with self._lock:
+            turns = self._turns
+            with turns:
                 self._ensure_schema(self._connection)
                 yield self._connection
             return
@@ -222,24 +224,41 @@ class SqliteConversationStore(ConversationStore):
         messages: list[tuple[str, str]],
         expected_revision: str | None,
     ) -> None:
+        # Built before the turn starts.
+        conversation_id = record.conversation_id
+        new_ids = {entry.id for entry in entries}
+        referenced = sorted(
+            {
+                entry_id
+                for entry_id in (*(entry.parent_id for entry in entries), record.head_id)
+                if entry_id is not None and entry_id not in new_ids
+            }
+        )
+        entry_values = [
+            (entry.id, entry.parent_id, entry.kind, sha256)
+            for entry, (sha256, _) in zip(entries, messages, strict=True)
+        ]
+        record_values = (
+            conversation_id,
+            record.revision,
+            record.head_id,
+            record.scope,
+            record.updated_at.timestamp(),
+            dump_record(record),
+            record.title,
+            dump_metadata(record.metadata),
+        )
+        branch_values = [(conversation_id, entry_id) for entry_id in record.branches]
         with self._connected() as conn:
             with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
                 row = conn.execute(
                     'SELECT revision FROM conversation_records WHERE conversation_id = ?',
-                    (record.conversation_id,),
+                    (conversation_id,),
                 ).fetchone()
                 if (row[0] if row is not None else None) != expected_revision:
-                    raise ConversationConflict(record.conversation_id)
+                    raise ConversationConflict(conversation_id)
                 conn.executemany(
                     'INSERT OR IGNORE INTO conversation_messages (sha256, message) VALUES (?, ?)', messages
-                )
-                new_ids = {entry.id for entry in entries}
-                referenced = sorted(
-                    {
-                        entry_id
-                        for entry_id in (*(entry.parent_id for entry in entries), record.head_id)
-                        if entry_id is not None and entry_id not in new_ids
-                    }
                 )
                 (stored,) = conn.execute(
                     f'SELECT count(*) FROM conversation_entries WHERE id IN ({", ".join("?" * len(referenced))})',
@@ -247,13 +266,10 @@ class SqliteConversationStore(ConversationStore):
                 ).fetchone()
                 if stored < len(referenced):
                     # A concurrent delete or rewrite released an entry the new ones continue from, or a fork's head.
-                    raise ConversationConflict(record.conversation_id)
+                    raise ConversationConflict(conversation_id)
                 conn.executemany(
                     'INSERT INTO conversation_entries (id, parent_id, kind, sha256) VALUES (?, ?, ?, ?)',
-                    [
-                        (entry.id, entry.parent_id, entry.kind, sha256)
-                        for entry, (sha256, _) in zip(entries, messages, strict=True)
-                    ],
+                    entry_values,
                 )
                 conn.execute(
                     'INSERT INTO conversation_records '
@@ -261,21 +277,11 @@ class SqliteConversationStore(ConversationStore):
                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (conversation_id) DO UPDATE SET '
                     'revision = excluded.revision, head_id = excluded.head_id, scope = excluded.scope, '
                     'updated_at = excluded.updated_at, record = excluded.record',
-                    (
-                        record.conversation_id,
-                        record.revision,
-                        record.head_id,
-                        record.scope,
-                        record.updated_at.timestamp(),
-                        dump_record(record),
-                        record.title,
-                        dump_metadata(record.metadata),
-                    ),
+                    record_values,
                 )
-                conn.execute('DELETE FROM conversation_branches WHERE conversation_id = ?', (record.conversation_id,))
+                conn.execute('DELETE FROM conversation_branches WHERE conversation_id = ?', (conversation_id,))
                 conn.executemany(
-                    'INSERT INTO conversation_branches (conversation_id, entry_id) VALUES (?, ?)',
-                    [(record.conversation_id, entry_id) for entry_id in record.branches],
+                    'INSERT INTO conversation_branches (conversation_id, entry_id) VALUES (?, ?)', branch_values
                 )
 
     async def write_details(
@@ -388,25 +394,3 @@ def _release(conn: sqlite3.Connection, entry_id: str | None) -> None:
             'AND NOT EXISTS (SELECT 1 FROM conversation_entries WHERE sha256 = ?)',
             (sha256, sha256),
         )
-
-
-class _LockedSqliteMediaStore(SqliteMediaStore):
-    """A `SqliteMediaStore` on a caller-owned connection the conversation store shares, under the store's lock.
-
-    Media is stored before a save takes the lock, so without it a save's media could run on the connection
-    in the middle of another save's transaction.
-    """
-
-    def __init__(self, *, connection: sqlite3.Connection | None, lock: threading.Lock) -> None:
-        super().__init__(connection=connection)
-        self._lock = lock
-
-    def _open(self) -> sqlite3.Connection:
-        self._lock.acquire()
-        return super()._open()
-
-    def _maybe_close(self, conn: sqlite3.Connection) -> None:
-        try:
-            super()._maybe_close(conn)
-        finally:
-            self._lock.release()
