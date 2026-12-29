@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -41,7 +41,7 @@ class _SuppliedBackend(AzureContainerAppsSandboxBackend):
         self,
         *,
         run_id: str | None,
-        client_factory: Callable[[], SandboxGroupClient] | None = None,
+        client_factory: Callable[[], SandboxGroupClient | Awaitable[SandboxGroupClient]] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -72,13 +72,17 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
     and `FileSystem`. See [Workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/) for more.
     """
 
-    client: SandboxGroupClient | Callable[[RunContext[AgentDepsT]], SandboxGroupClient] | None = None
+    client: (
+        SandboxGroupClient
+        | Callable[[RunContext[AgentDepsT]], SandboxGroupClient | Awaitable[SandboxGroupClient]]
+        | None
+    ) = None
     """A `SandboxGroupClient` (from `azure.containerapps.sandbox.aio`) to share across runs on one event loop (which
-    you close), or a sync callable `(ctx: RunContext[AgentDepsT]) -> SandboxGroupClient` that builds a per-tenant
-    client from `ctx.deps` without doing I/O (the capability closes each client returned by the callable when its run
-    ends; your credential's lifetime remains yours). When `None`, each run opens one for the group
-    `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP` and `AZURE_CONTAINERAPPS_SANDBOX_GROUP` name, in the region
-    `AZURE_CONTAINERAPPS_SANDBOX_REGION` (or at `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT`), authenticated with
+    you close), or a sync or async callable `(ctx: RunContext[AgentDepsT]) -> SandboxGroupClient | Awaitable[SandboxGroupClient]`
+    that builds a per-tenant client from `ctx.deps` on first workspace use (the capability closes each client returned
+    by the callable when its run ends; your credential's lifetime remains yours). When `None`, each run opens one for
+    the group `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP` and `AZURE_CONTAINERAPPS_SANDBOX_GROUP` name, in the
+    region `AZURE_CONTAINERAPPS_SANDBOX_REGION` (or at `AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT`), authenticated with
     `DefaultAzureCredential`, and closes both when the run ends. A spec cannot set it."""
 
     disk: str | None = None
@@ -230,7 +234,7 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         """Build the backend for this run. No I/O here: it creates or attaches on first use."""
         if ref is not None and ref.provider != PROVIDER:
             return None
-        client_factory: Callable[[], SandboxGroupClient] | None = None
+        client_factory: Callable[[], SandboxGroupClient | Awaitable[SandboxGroupClient]] | None = None
         fixed_client: SandboxGroupClient | None = None
         if callable(self.client):
             client_factory = functools.partial(self.client, ctx)

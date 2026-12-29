@@ -151,8 +151,10 @@ async def test_the_run_leaves_a_supplied_client_open(fake_azure: FakeAzure) -> N
         tools=[_touch],
         capabilities=[AzureContainerAppsSandbox(client=group)],
     )
-    await agent.run('go')
+    result = await agent.run('go')
     assert not group.closed and fake_azure.groups == [group]
+    assert await result.workspace.read_bytes('note') == b'kept'
+    assert not group.closed
 
 
 async def test_per_run_client_callable_closes_its_client_and_refuses_contextless_methods(fake_azure: FakeAzure) -> None:
@@ -205,6 +207,10 @@ async def test_per_run_client_callable_isolates_concurrent_tenants(tmp_path: Pat
     for fake in tenants.values():
         fake.root.mkdir()
 
+    async def build_client(ctx: RunContext[str]) -> FakeGroupClient:
+        await asyncio.sleep(0)
+        return tenants[ctx.deps].group()
+
     async def write_and_read(ctx: RunContext[str]) -> str:
         await ctx.workspace.write_bytes('whoami', ctx.deps.encode())
         return (await ctx.workspace.read_bytes('whoami')).decode()
@@ -213,7 +219,7 @@ async def test_per_run_client_callable_isolates_concurrent_tenants(tmp_path: Pat
         TestModel(call_tools=['write_and_read']),
         deps_type=str,
         tools=[write_and_read],
-        capabilities=[AzureContainerAppsSandbox[str](client=lambda ctx: tenants[ctx.deps].group())],
+        capabilities=[AzureContainerAppsSandbox[str](client=build_client)],
     )
     results = await asyncio.gather(*(agent.run('go', deps=name) for name in tenants))
     for name, result in zip(tenants, results, strict=True):

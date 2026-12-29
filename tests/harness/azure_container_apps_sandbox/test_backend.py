@@ -46,10 +46,16 @@ def _ref(sandbox_id: str) -> WorkspaceRef:
 
 
 async def _assert_process_terminated(pid: int) -> None:
-    """Assert `pid` has exited, tolerating a brief zombie state before PID 1 reaps it."""
-    result = await anyio.run_process(['ps', '-o', 'stat=', '-p', str(pid)], check=False)
-    stat = result.stdout.decode(errors='replace').strip()
-    assert result.returncode != 0 or not stat or stat.startswith('Z'), f'process {pid} still alive (stat={stat!r})'
+    """Assert `pid` has exited, tolerating brief exit or zombie state before PID 1 reaps it."""
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: waiting for kernel to process SIGKILL before PID 1 reaps the detached child
+        while True:  # pragma: no branch
+            result = await anyio.run_process(['ps', '-o', 'stat=', '-p', str(pid)], check=False)
+            stat = result.stdout.decode(errors='replace').strip()
+            if result.returncode != 0 or not stat or stat.startswith('Z'):
+                return
+            # Process may still be transitioning to zombie/reaped right after SIGKILL on a loaded runner.
+            await anyio.sleep(0.02)  # pragma: lax no cover
 
 
 # Minimal in-memory transport double for testing the real `SandboxGroupClient` pipeline.
@@ -749,6 +755,7 @@ class TestCommands:
         monkeypatch.setattr(sandbox, 'exec', slow_launch)
         marker = fake_azure.root / 'late_launch_ran'
         with pytest.raises(WorkspaceTimeoutError):
+            # real-wait: triggers timeout while fake launch exec is stalled
             await backend.run(f'touch {marker}', shell=True, timeout=0.1)
         # Replaying the captured late launch after stop fails and never creates the marker.
         late = await real_exec(captured_launch[0])
@@ -779,34 +786,62 @@ class TestCommands:
     async def test_timeout_partial_output_and_descendant_sigkill(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(f'{_COMMANDS}._WAIT_SECONDS', 0)
         backend = AzureContainerAppsSandboxBackend()
-        with pytest.raises(WorkspaceTimeoutError) as raised:
-            await backend.run('printf started; printf oops >&2; sleep 30', shell=True, timeout=1)
-        assert (raised.value.stdout, raised.value.stderr) == ('started', 'oops')
+        sandbox = await backend.get_sandbox()
+        real_exec = sandbox.exec
+        active_scope: list[anyio.CancelScope] = []
+        real_move_on_after = anyio.move_on_after
+
+        def capture_scope(delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
+            scope = real_move_on_after(delay, shield=shield)
+            if not shield:
+                active_scope.append(scope)
+            return scope
+
+        monkeypatch.setattr(anyio, 'move_on_after', capture_scope)
+
+        # Cancel the deadline as soon as the detached command writes its marker, avoiding real-clock startup races.
+        async def run_until_ready(command: str, ready_file: Path) -> WorkspaceTimeoutError:
+            marker = anyio.Path(ready_file)
+
+            async def exec_until_ready(
+                cmd: str, *, working_directory: str | None = None, **kwargs: object
+            ) -> ExecResult:
+                res = await real_exec(cmd, working_directory=working_directory, **kwargs)
+                if 'head -c 32 "$D/rc"' in cmd and await marker.exists() and (await marker.stat()).st_size > 0:
+                    active_scope[-1].cancel()
+                return res
+
+            monkeypatch.setattr(sandbox, 'exec', exec_until_ready)
+            with pytest.raises(WorkspaceTimeoutError) as raised:
+                await backend.run(command, shell=True, timeout=READINESS_WAIT_TIMEOUT)
+            return raised.value
+
+        ready = fake_azure.root / 'ready'
+        raised = await run_until_ready(f'printf started; printf oops >&2; echo ok > {ready}; sleep 30', ready)
+        assert (raised.stdout, raised.stderr) == ('started', 'oops')
 
         # A descendant ignoring SIGTERM is killed by SIGKILL escalation when the command times out.
         pid_file = fake_azure.root / 'descendant.pid'
-        with pytest.raises(WorkspaceTimeoutError):
-            await backend.run(
-                f'sh -c \'trap "" TERM; echo $$ > {pid_file}; exec sleep 30\' & exec sleep 30',
-                shell=True,
-                timeout=1,
-            )
+        await run_until_ready(
+            f'sh -c \'trap "" TERM; echo $$ > {pid_file}; exec sleep 30\' & exec sleep 30',
+            pid_file,
+        )
         await _assert_process_terminated(int(pid_file.read_text().strip()))
 
         # Undecodable base64 tail reads as empty rather than crashing.
-        sandbox = await backend.get_sandbox()
-        real_exec = sandbox.exec
-
         async def corrupt_stop(command: str, *, working_directory: str | None = None, **kwargs: object) -> ExecResult:
             res = await real_exec(command, working_directory=working_directory, **kwargs)
             if ': > "$D/stop"' in command:
                 return ExecResult(exit_code=0, stdout='aGk=\nnot base64!\n', stderr='', execution_time_ms=0)
+            if 'head -c 32 "$D/rc"' in command:
+                active_scope[-1].cancel()
             return res
 
         monkeypatch.setattr(sandbox, 'exec', corrupt_stop)
         with pytest.raises(WorkspaceTimeoutError) as raised2:
-            await backend.run('sleep 30', shell=True, timeout=0.4)
+            await backend.run('sleep 30', shell=True, timeout=READINESS_WAIT_TIMEOUT)
         assert (raised2.value.stdout, raised2.value.stderr) == ('hi', '')
         await backend.aclose()
 
@@ -859,7 +894,8 @@ class TestCommands:
         sandbox = await backend.get_sandbox()
 
         # Still-running command polls across multiple `_wait_once` calls.
-        assert (await backend.run('sleep 0.2; echo finished', shell=True)).stdout == 'finished\n'
+        # real-wait: spans multiple poll cycles on fake detached command
+        assert (await backend.run('sleep 0.1; echo finished', shell=True)).stdout == 'finished\n'
 
         # Launch 409 resumes and succeeds; persistent launch 409 raises WorkspaceError.
         fake_azure.sandboxes[sandbox.sandbox_id].state = 'Suspended'

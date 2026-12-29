@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import posixpath
@@ -52,6 +53,7 @@ except ImportError as _import_error:
         'Install `pydantic-ai-harness[azure-container-apps]` (Python 3.13 or later) to use AzureContainerAppsSandbox.'
     ) from _import_error
 
+# Captured before tests monkeypatch `SandboxGroupClient` with a factory function, so `isinstance` keeps checking the real class.
 _SANDBOX_GROUP_CLIENT_TYPE = SandboxGroupClient
 
 logger = logging.getLogger(__name__)
@@ -351,7 +353,7 @@ class SandboxSession:
         backend: WorkspaceBackend,
         *,
         client: SandboxGroupClient | None,
-        client_factory: Callable[[], SandboxGroupClient] | None = None,
+        client_factory: Callable[[], SandboxGroupClient | Awaitable[SandboxGroupClient]] | None = None,
         ref: WorkspaceRef | None,
         options: CreateOptions,
         working_dir: str | None,
@@ -437,21 +439,26 @@ class SandboxSession:
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
 
+    async def _resolve_group(self) -> SandboxGroupClient:
+        if self.client is not None:
+            return self.client
+        if self._owned is None:
+            if self.client_factory is not None:
+                resolved = self.client_factory()
+                if inspect.isawaitable(resolved):
+                    resolved = await resolved
+                if not isinstance(resolved, _SANDBOX_GROUP_CLIENT_TYPE):
+                    raise UserError(
+                        'The `client` callable on `AzureContainerAppsSandbox` must return an async '
+                        f'`SandboxGroupClient`, got {type(resolved).__name__!r}.'
+                    )
+                self._owned = _OwnedClient(resolved)
+            else:
+                self._owned = await _OwnedClient.open()
+        return self._owned.client
+
     async def _start_sandbox(self) -> SandboxClient:
-        group = self.client
-        if group is None:
-            if self._owned is None:
-                if self.client_factory is not None:
-                    resolved = self.client_factory()
-                    if not isinstance(resolved, _SANDBOX_GROUP_CLIENT_TYPE):
-                        raise UserError(
-                            'The `client` callable on `AzureContainerAppsSandbox` must return an async '
-                            f'`SandboxGroupClient`, got {type(resolved).__name__!r}.'
-                        )
-                    self._owned = _OwnedClient(resolved)
-                else:
-                    self._owned = await _OwnedClient.open()
-            group = self._owned.client
+        group = await self._resolve_group()
         if (ref := self.ref) is None:
             ref = await run_to_completion(lambda: self._create(group))
         sandbox = self._sandbox

@@ -294,7 +294,7 @@ class FakeSandboxClient(SandboxClient):
         if self._fake.path is not None:
             env['PATH'] = self._fake.path
         # Only macOS needs the `setsid` shim; Linux has `setsid` on PATH.
-        elif (shim_dir := _setsid_shim_dir()) is not None:  # pragma: no branch
+        elif (shim_dir := _setsid_shim_dir()) is not None:  # pragma: lax no cover
             env['PATH'] = f'{shim_dir}:{env.get("PATH", "")}'
         with anyio.CancelScope() as scope:
             state.running.add(scope)

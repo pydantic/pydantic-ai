@@ -163,7 +163,7 @@ Without `client=`, each run opens a client and a `DefaultAzureCredential` from t
 
 ## Use different credentials for each user
 
-When each tenant has their own Azure subscription, sandbox group, or credential, pass a sync callable `(ctx: RunContext[Deps]) -> SandboxGroupClient` as `client=`. Building a `SandboxGroupClient` does no I/O, and the capability closes each client returned by the callable when its run ends (your credential's lifetime remains yours):
+When each tenant has their own Azure subscription, sandbox group, or credential, pass a sync or async callable `(ctx: RunContext[Deps]) -> SandboxGroupClient | Awaitable[SandboxGroupClient]` as `client=`. The callable runs lazily on first workspace use (so async secret or database lookups are supported), and the capability closes each client returned by the callable when its run ends (your credential's lifetime remains yours):
 
 ```python {names="defined"}
 from dataclasses import dataclass
@@ -219,7 +219,7 @@ async def delete_sandbox(ref: WorkspaceRef) -> None:
 
 | Option | What it does |
 | --- | --- |
-| `client` | A `SandboxGroupClient` for the sandbox group (which you close), or a sync callable `(ctx: RunContext[Deps]) -> SandboxGroupClient` returning a per-tenant client (which the capability closes when the run ends). Default: `None`, a client per run from the environment, authenticated with `DefaultAzureCredential`. Code only: an agent spec cannot set it. |
+| `client` | A `SandboxGroupClient` for the sandbox group (which you close), or a sync or async callable `(ctx: RunContext[Deps]) -> SandboxGroupClient | Awaitable[SandboxGroupClient]` returning a per-tenant client (which the capability closes when the run ends). Default: `None`, a client per run from the environment, authenticated with `DefaultAzureCredential`. Code only: an agent spec cannot set it. |
 | `disk` | Public image a new sandbox starts from. Default: `None`, `'ubuntu'` unless `disk_id` or `snapshot_id` is given. |
 | `disk_id` | Private image a new sandbox starts from, instead of `disk`. Default: `None`. |
 | `snapshot_id` | Snapshot a new sandbox starts from, instead of `disk`. Cannot be combined with `cpu`, `memory`, `idle_timeout`, or `auto_suspend_mode`: a restored sandbox keeps the snapshot's size and suspend policy. Azure's SDK omits labels on snapshot restores, so durable-execution retries cannot reconcile an ambiguous create by label. Default: `None`. |
