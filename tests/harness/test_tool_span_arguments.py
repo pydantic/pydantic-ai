@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
 
 import pytest
 from opentelemetry.context import Context
@@ -35,7 +34,7 @@ from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.tool_budgets import ToolBudgets
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
-Build = Callable[[Path], Sequence[AbstractCapability[Any]]]
+Build = Callable[[Path], Sequence[AbstractCapability[None]]]
 
 
 class _RecordStarts(SpanProcessor):
@@ -84,11 +83,12 @@ BUILDS: dict[str, Build] = {
 }
 
 
-async def pending_probe_arguments(capabilities: Sequence[AbstractCapability[Any]]) -> list[object]:
+async def pending_probe_arguments(capabilities: Sequence[AbstractCapability[None]]) -> list[object]:
     """The arguments on the pending `probe` span of a run beside `capabilities`."""
     starts = _RecordStarts()
     agent = Agent(
         FunctionModel(_call_probe),
+        deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         tools=[probe],
         capabilities=[_instrumentation(starts), *capabilities],
