@@ -517,6 +517,16 @@ def test_a_list_the_validated_items_do_not_line_up_with_is_marked_whole(
     assert masked(trace, {'v': sent}) == {'v': shown}
 
 
+def test_a_list_with_an_item_an_earlier_stage_marked_still_marks_items_by_position():
+    trace = ToolArgsTrace(validation_hooks=True)
+    trace.raw_validated({'v': ['X', 'b']})
+    trace.validated({'v': ['X', 'b']})
+    trace.hooks_validated({'v': ['X', 'b']})
+    trace.executing({'v': ['X', 'c']}, handed_over=True)
+
+    assert masked(trace, {'v': ['a', 'b']}) == {'v': [REDACTED, REDACTED]}
+
+
 @dataclass
 class Link:
     url: str | None = None

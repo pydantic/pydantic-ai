@@ -123,7 +123,11 @@ async def test_pending_tool_span_of_a_limited_delegate_has_the_arguments() -> No
 
     agent = Agent(
         FunctionModel(parent),
-        capabilities=[instrumentation, SubAgents(agents=[SubAgent(delegate)])],
+        capabilities=[
+            instrumentation,
+            # A delegate with its own limits counts separately, so the parent's need that capability.
+            SubAgents(agents=[SubAgent(delegate, usage_limits=UsageLimits(tool_calls_limit=5))]),
+        ],
     )
 
     await agent.run('go', usage_limits=UsageLimits(tool_calls_limit=5))
