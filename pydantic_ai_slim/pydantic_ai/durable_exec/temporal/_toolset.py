@@ -165,7 +165,7 @@ class TemporalWrapperToolset(WrapperToolset[AgentDepsT], ABC):
 PAYLOAD_SIZE_ERROR_TYPES = ('PayloadsTooLarge', 'PayloadSizeError')
 """The failure types Temporal stamps on an activity whose payload exceeds the server blob-size limit.
 
-Both spellings live inside the `>=1.24` range the `temporal` extra declares, so both are matched:
+Both spellings live inside the `>=1.30` range the `temporal` extra declares, so both are matched:
 `temporalio` 1.31 moved the size check out of the Python SDK and into Temporal's Rust core, which stamps
 `PayloadsTooLarge`; up to and including 1.30 the SDK raised a private `_PayloadSizeError` that its own
 `DefaultFailureConverter` stamped `PayloadSizeError`.

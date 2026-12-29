@@ -1573,7 +1573,8 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 `'closest'` ancestors of this join.
             takes_ctx: Whether the reducer is called with a [`ReducerContext`][pydantic_graph.join.ReducerContext]
                 first. `None` infers it from the reducer's signature: exactly two parameters is a plain reducer, any
-                other count a context reducer.
+                other count a context reducer. A reducer whose signature can't be read, such as the built-ins `max` and
+                `min`, is called as a plain reducer, so one that wants the context needs `takes_ctx=True`.
 
         Returns:
             A [`Join`][pydantic_graph.join.Join] node to connect into the graph
@@ -2524,6 +2525,9 @@ _YAML_QUOTED_TITLE = re.compile(
 )
 """Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
 
+_LINE_BREAK = re.compile(r'\r\n?|\n')
+"""Matches the line breaks Mermaid recognizes, which would split a statement."""
+
 _YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
 """Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
 
@@ -2640,10 +2644,15 @@ class MermaidGraph:
             render_end_id = '[*]' if edge.end_id == EndNode.id else edge.end_id
             edge_line = f'  {render_start_id} --> {render_end_id}'
             if edge.label and edge_labels:
-                edge_line += f': {edge.label}'
+                edge_line += f': {_escape_label_newlines(edge.label)}'
             lines.append(edge_line)
 
         return '\n'.join(lines)
+
+
+def _escape_label_newlines(label: str) -> str:
+    """Write newlines in a label as Mermaid line breaks, so they don't split the statement."""
+    return _LINE_BREAK.sub('<br/>', label)
 
 
 def _mermaid_node_lines(node: MermaidNode) -> list[str]:
@@ -2653,7 +2662,7 @@ def _mermaid_node_lines(node: MermaidNode) -> list[str]:
         case 'step':
             line = f'  {node.id}'
             if node.label:
-                line += f': {node.label}'
+                line += f': {_escape_label_newlines(node.label)}'
             return [line]
         case 'join':
             return [f'  state {node.id} <<join>>']

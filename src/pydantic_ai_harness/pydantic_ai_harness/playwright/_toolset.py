@@ -1144,9 +1144,10 @@ class PlaywrightBrowserSession:
         page = await session.ensure_page()
     ```
 
-    `cdp_url` can also be a function, sync or async, that takes no arguments and
-    returns the endpoint: the first connect calls it, and its result is reused
-    until the session is entered again.
+    `storage_state` and `cdp_url` can each be a function, sync or async, that
+    takes no arguments and returns the value for this session: the first launch
+    calls them under the launch lock, and their results are reused until the
+    session is entered again.
     """
 
     def __init__(
@@ -1154,7 +1155,7 @@ class PlaywrightBrowserSession:
         *,
         policy: EgressPolicy | None = None,
         headless: bool = True,
-        storage_state: StorageState | None = None,
+        storage_state: StorageState | Callable[[], StorageState | None | Awaitable[StorageState | None]] | None = None,
         cdp_url: str | Callable[[], str | Awaitable[str]] | None = None,
         cdp_context: CdpContextMode = 'new',
         auto_install_chromium: bool = False,
@@ -1171,7 +1172,11 @@ class PlaywrightBrowserSession:
         self.policy = policy if policy is not None else EgressPolicy()
         """Egress policy the route guard enforces, and the default for a toolset built on this session."""
         self._headless = headless
-        self._storage_state = storage_state
+        self._storage_state_function: Callable[[], StorageState | None | Awaitable[StorageState | None]] | None = (
+            storage_state if callable(storage_state) else None
+        )
+        self._storage_state: StorageState | None = None if callable(storage_state) else storage_state
+        self._storage_state_resolved: bool = not callable(storage_state)
         self._cdp_url_function = None if cdp_url is None or isinstance(cdp_url, str) else cdp_url
         self._cdp_url = cdp_url if isinstance(cdp_url, str) else None
         self._cdp_context: CdpContextMode = cdp_context
@@ -1236,6 +1241,31 @@ class PlaywrightBrowserSession:
         operation's span cannot be recovered from the OpenTelemetry context there.
         The toolset publishes it here for the length of an operation instead.
         """
+
+    async def _resolve_storage_state_unlocked(self) -> StorageState | None:
+        """Resolve a dynamic `storage_state` function while `_launch_lock` is held; failures are not cached."""
+        if self._storage_state_resolved:
+            return self._storage_state
+        assert self._storage_state_function is not None
+        raw = self._storage_state_function()
+        resolved = await self._bounded(raw) if isinstance(raw, Awaitable) else raw
+        if resolved is not None and not isinstance(resolved, dict):
+            raise UserError(
+                f'`storage_state` callable must return a storage state dict or `None`, got {type(resolved).__name__}.'
+            )
+        self._storage_state = resolved
+        self._storage_state_resolved = True
+        return resolved
+
+    async def _resolve_cdp_url_unlocked(self) -> str | None:
+        """Resolve a dynamic `cdp_url` function while `_launch_lock` is held; failures are not cached."""
+        if self._cdp_url is None and self._cdp_url_function is not None:
+            endpoint = self._cdp_url_function()
+            resolved: object = await self._bounded(endpoint) if isinstance(endpoint, Awaitable) else endpoint
+            if not isinstance(resolved, str) or not resolved.strip():
+                raise UserError('`cdp_url` callable must return a non-empty URL string.')
+            self._cdp_url = resolved
+        return self._cdp_url
 
     def record(self, event: BrowserEvent) -> None:
         """Log a browser event and attach it to the operation that was running.
@@ -1467,6 +1497,9 @@ class PlaywrightBrowserSession:
         is the documented exception.
         """
         assert self._driver_cm is not None
+        # Resolve storage state before starting the driver or launching/attaching to a browser,
+        # so an invalid resolver fails closed without launching Chromium or provisioning a remote browser.
+        await self._resolve_storage_state_unlocked()
         if self._driver is None:
             self._driver = await self._driver_cm.__aenter__()
             self._driver_entered = True
@@ -1954,18 +1987,16 @@ class PlaywrightBrowserSession:
         gets `_enforced_policy_launch_args`, and `_launch_proxy` decides what it
         connects through.
         """
-        if self._cdp_url is None and self._cdp_url_function is not None:
-            endpoint = self._cdp_url_function()
-            self._cdp_url = await self._bounded(endpoint) if isinstance(endpoint, Awaitable) else endpoint
-        if self._cdp_url is not None:
+        cdp_url = await self._resolve_cdp_url_unlocked()
+        if cdp_url is not None:
             try:
                 # Without `no_defaults`, Playwright makes the default context save downloads to
                 # its own temporary directory and emulates focus in the user's tabs.
                 return await pw.chromium.connect_over_cdp(
-                    self._cdp_url, timeout=self._launch_timeout_ms, no_defaults=self._cdp_context == 'default'
+                    cdp_url, timeout=self._launch_timeout_ms, no_defaults=self._cdp_context == 'default'
                 )
             except PlaywrightError as exc:
-                raise PlaywrightError(_without_endpoint_credentials(str(exc), self._cdp_url)) from exc
+                raise PlaywrightError(_without_endpoint_credentials(str(exc), cdp_url)) from exc
         if await anyio.Path(pw.chromium.executable_path).exists():
             return await self._launch_chromium(pw)
         # Binary genuinely absent: raise a clear install hint, or fetch it when
@@ -2307,6 +2338,9 @@ class PlaywrightBrowserSession:
         self._driver_cm = async_playwright()
         self._driver = None
         self._driver_entered = False
+        if self._storage_state_function is not None:
+            self._storage_state = None
+            self._storage_state_resolved = False
         if self._cdp_url_function is not None:
             self._cdp_url = None
         self.launch_error = None

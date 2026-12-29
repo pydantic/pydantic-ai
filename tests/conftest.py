@@ -800,7 +800,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.write', 'pydantic_ai_pax/cli/shell_terminal.py', 'pass_through'),
     ('os.write', 'pydantic_ai_pax/cli/self_update.py', '_print_line'),
     # On Windows, the socket pair that lets Ctrl+C wake the loop connects over loopback, once per turn.
-    ('socket.socket.accept', 'pydantic_ai_pax/ui/prompt/interrupts.py', '_wake'),
+    ('socket.socket.accept', 'pydantic_ai_pax/ui/prompt/interrupts.py', 'wake_on_signals'),
     # Rich writes each render to its console's file: the terminal, `os.devnull` for a background agent, or a test's file.
     ('io.TextIOWrapper.write', 'rich/console.py', '_write_buffer'),
     ('io.BufferedWriter.write', 'rich/console.py', '_write_buffer'),
@@ -2381,11 +2381,7 @@ def model(
     bedrock_provider: BedrockProvider,
 ) -> Model:  # pragma: lax no cover
     try:
-        if request.param == 'test':
-            from pydantic_ai.models.test import TestModel
-
-            return TestModel()
-        elif request.param == 'openai':
+        if request.param == 'openai':
             from pydantic_ai.models.openai import OpenAIChatModel
             from pydantic_ai.providers.openai import OpenAIProvider
 

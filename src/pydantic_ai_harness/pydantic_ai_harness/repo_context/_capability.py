@@ -50,6 +50,7 @@ from pydantic_ai_harness._workspace import (
 )
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
+from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace
 from pydantic_ai_harness.repo_context._loader import (
     ContextFile,
     ContextSource,
@@ -128,6 +129,9 @@ the check that the model wrote the file. A run a durable engine recorded before 
 _PREPARE_ON_ACTIVATE_PATCH = 'pydantic_ai_harness:repo_context_prepare_on_activate'
 """The durable replay patch for preparing a copy loaded mid-run in `on_activate`, which added workspace calls at the
 load: a run a durable engine recorded before it replays without them, so the copy loads no files, as it did then."""
+_LOAD_ONCE_PATCH = 'pydantic_ai_harness:repo_context_load_once'
+"""The durable replay patch for asking the workspace about each path once while a run's files load: a run a durable
+engine recorded before it replays with the repeated calls it made."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
@@ -503,6 +507,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return DurableTraits(
             deferred_replay_patches=(
                 _PREPARE_ON_ACTIVATE_PATCH,
+                _LOAD_ONCE_PATCH,
                 _NESTED_AUTHORITY_PATCH,
                 _GITMODULES_PATCH,
                 _STATE_PATCH,
@@ -510,6 +515,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         )
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        if patch_id == _LOAD_ONCE_PATCH:
+            return self.autoload_instructions or self.nested_traversal
         # The nested-traversal patches are only asked with nested traversal on.
         return patch_id == _PREPARE_ON_ACTIVATE_PATCH or self.nested_traversal
 
@@ -526,7 +533,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._lowered = ctx.workspace.authority != 'operator'
         return run
 
-    async def _start_nested_traversal(self, ctx: RunContext[AgentDepsT], state: _RunState) -> None:
+    async def _start_nested_traversal(
+        self, ctx: RunContext[AgentDepsT], state: _RunState, workspace: Workspace
+    ) -> None:
         """Ask the replay patches nested traversal follows, and read the submodules `.gitmodules` records.
 
         Asked once, at the same point of every run, before any traversal reads a nested file.
@@ -537,8 +546,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         reads_gitmodules = await replay_patched(ctx, _GITMODULES_PATCH)
         state.states_files = await replay_patched(ctx, _STATE_PATCH)
         if reads_gitmodules:
-            working_dir = await self._working_dir(state, ctx.workspace)
-            state.recorded_submodules = await _read_gitmodules(ctx.workspace, working_dir)
+            working_dir = await self._working_dir(state, workspace)
+            state.recorded_submodules = await _read_gitmodules(workspace, working_dir)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
@@ -565,10 +574,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         state.data_parts = []
         state.unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
-        if self.nested_traversal:
-            await self._start_nested_traversal(ctx, state)
-            state.stated_files = _stated_files(ctx.messages)
         workspace = ctx.workspace
+        if self._needs_replay_patch(ctx, _LOAD_ONCE_PATCH) and await replay_patched(ctx, _LOAD_ONCE_PATCH):
+            workspace = LoadOnceWorkspace(workspace)
+        if self.nested_traversal:
+            await self._start_nested_traversal(ctx, state, workspace)
+            state.stated_files = _stated_files(ctx.messages)
         state.excluded_files = await self._resolve_excluded_files(workspace)
         if self.nested_traversal and not self._lowered:
             # With any file below `'operator'` where nested traversal reads, the precedence sentence mustn't rank its

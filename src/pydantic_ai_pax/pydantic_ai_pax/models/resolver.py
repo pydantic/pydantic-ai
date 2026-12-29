@@ -543,6 +543,12 @@ class ModelResolver:
             from pydantic_ai_pax.models import key_profiles
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
+        from pydantic_ai_pax.models.model_catalog import check_installed
+
+        try:
+            await to_thread.run_sync(check_installed, name, abandon_on_cancel=True)
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
         return name
 
     async def _built(self, name: str) -> dict[str, str]:

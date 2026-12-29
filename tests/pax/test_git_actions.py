@@ -543,6 +543,40 @@ async def test_sandbox_seed_commit_check_never_sees_api_keys(sensor_repo: tuple[
     _assert_only_keys_withheld(log, 'git')
 
 
+def test_project_lookup_git_options(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The project lookup passes the shared Git options."""
+    run = subprocess.run
+    commands: list[list[str]] = []
+
+    def record(
+        command: list[str],
+        *,
+        check: bool,
+        capture_output: bool,
+        text: bool,
+        encoding: str | None = None,
+        env: dict[str, str],
+        timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return run(
+            command,
+            check=check,
+            capture_output=capture_output,
+            text=True,
+            encoding=encoding,
+            env=env,
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(subprocess, 'run', record)
+    assert worktree_roots(project_identity(str(repo))) == [str(repo)]
+
+    assert any('symbolic-ref' in command for command in commands)
+    assert any('worktree' in command for command in commands)
+    assert all('safe.bareRepository=explicit' in command for command in commands)
+
+
 async def test_bare_git_and_gh_reads_never_see_api_keys(
     sensor_repo: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
