@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, getcontext, localcontext
 
 import pytest
 from genai_prices import Usage as GenaiPricesUsage, calc_price
@@ -2412,6 +2412,54 @@ def test_check_before_request_cost_exceeded():
 
 def test_check_before_request_cost_within_limit():
     UsageLimits(cost_limit=Decimal('0.01')).check_before_request(RunUsage(cost=Decimal('0.005')))
+
+
+# The three tests below are not VCR tests: the defect is core's own `Decimal` arithmetic, so a recorded
+# provider response would pin nothing. A `FunctionModel` reports the sub-cent costs a caller's lowered
+# `decimal` precision used to round away, which hid the accumulated cost from `UsageLimits.cost_limit`.
+def test_cost_limit_enforced_under_lowered_decimal_precision() -> None:
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.01004')))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the `cost_limit` of 0.01')):
+            Agent(FunctionModel(model_function)).run_sync('go', usage_limits=UsageLimits(cost_limit=Decimal('0.01')))
+        assert getcontext().prec == 3
+
+
+def test_accumulated_cost_stays_exact_under_lowered_decimal_precision() -> None:
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if sum(isinstance(m, ModelResponse) for m in messages) < 1:
+            return ModelResponse(parts=[ToolCallPart('ping', {})], usage=RequestUsage(cost=Decimal('100.000')))
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.00004')))
+
+    agent = Agent(FunctionModel(model_function))
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    with localcontext() as ctx:
+        ctx.prec = 6
+        result = agent.run_sync('go')
+        assert getcontext().prec == 6
+
+    assert result.usage.cost == Decimal('100.00004')
+
+
+def test_cost_limit_equality_still_allowed_under_lowered_decimal_precision() -> None:
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.01')))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        result = Agent(FunctionModel(model_function)).run_sync(
+            'go', usage_limits=UsageLimits(cost_limit=Decimal('0.01'))
+        )
+        assert getcontext().prec == 3
+
+    assert result.usage.cost == Decimal('0.01')
 
 
 async def test_calling_usage_like_a_v1_method_warns_and_returns_the_usage():
