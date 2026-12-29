@@ -3324,6 +3324,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """
         tool_defs, tool_choice = self._tool_choice_declarations(model_settings, model_request_parameters)
         if not tool_defs:
+            # No `tool_choice` is sent with only native tools, so `'none'` doesn't stop them from running:
+            # https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use
+            # Pinned by `test_anthropic_tool_choice_none_does_not_stop_native_tools`.
             return [], None
 
         # `'deferred'` visibility means "withhold this tool's schema", which

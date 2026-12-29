@@ -289,8 +289,9 @@ declines (`compaction.skipped='request_limit'`) when it would leave no request a
 Each compaction emits a `compact_messages` span with the record's token usage, and each fall-through one with
 `compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
 `model_settings` applies to the record request alone, merged over the conversation's settings, which keep
-every setting it doesn't name. `tool_choice='none'` doesn't stop hosted tools on Google, nor on Anthropic
-when the request has only hosted tools. `framing_announcement` in `model_settings` is ignored, and a
+every setting it doesn't name. On Anthropic, a `tool_choice` or thinking setting that differs from the conversation's leaves the cached message history unread.
+`tool_choice='none'` doesn't stop native tools on Google, nor on Anthropic when the request has only native
+tools. `framing_announcement` in `model_settings` is ignored, and a
 `tool_choice` there that forces a call raises a `ValueError`.
 
 ### `RelevanceCompaction`

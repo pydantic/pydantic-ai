@@ -584,7 +584,7 @@ Because capability-supplied settings are resolved per step, the callable's retur
 
 ### Provider Support
 
-All providers support `'auto'` and `'none'`. `'none'` doesn't necessarily stop [native tools](native-tools.md), which the provider runs: Google still ran a web search under it, and Anthropic, which is sent no `tool_choice` when a request has only native tools, ran one too.
+All providers support `'auto'` and `'none'`. `'none'` doesn't necessarily stop [native tools](native-tools.md), which the provider runs: Anthropic, which is sent no `tool_choice` when a request has only native tools, still ran a web search.
 
 Key differences for other options:
 

@@ -284,8 +284,9 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
 
     They're merged over the conversation's settings, `extra_headers` header by header, so a setting not named here
     stays the conversation's. The settings the run's capabilities add with `resolve_model_settings` still come last.
-    `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises a `ValueError`,
-    since the record is a text reply.
+    On Anthropic, a `tool_choice` or thinking setting that differs from the conversation's leaves the cached message
+    history unread. `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises
+    a `ValueError`, since the record is a text reply.
     """
 
     id: str | None = 'in_context_compaction'
@@ -298,7 +299,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
         choice = self.model_settings.get('tool_choice') if self.model_settings else None
         # An empty list is relaxed with the others, yet forces no call: it disables function tools, like `'none'`.
-        if _forces_a_call(choice) and choice != []:
+        if _is_relaxed(choice) and choice != []:
             raise ValueError(
                 f"`InContextCompaction(model_settings=...)` can't set `tool_choice={choice!r}`: it forces a tool call, "
                 "and the record is a text reply. Leave `tool_choice` out, or use `'auto'` or `'none'`."
@@ -760,7 +761,7 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 
 
-def _forces_a_call(choice: ToolChoice) -> TypeIs[Literal['required'] | list[str]]:
+def _is_relaxed(choice: ToolChoice) -> TypeIs[Literal['required'] | list[str]]:
     """Whether `choice` is `'required'` or a list: a request is relaxed from it, so it can be answered in text."""
     return choice == 'required' or isinstance(choice, list)
 
@@ -768,7 +769,7 @@ def _forces_a_call(choice: ToolChoice) -> TypeIs[Literal['required'] | list[str]
 def _text_settings(settings: ModelSettings | None, parameters: ModelRequestParameters) -> ModelSettings | None:
     """*settings* with a `tool_choice` that forces a tool call relaxed to allow text, keeping its tools."""
     choice = settings.get('tool_choice') if settings else None
-    if not _forces_a_call(choice):
+    if not _is_relaxed(choice):
         return settings
     relaxed: ToolChoice = 'auto'
     if isinstance(choice, list):
