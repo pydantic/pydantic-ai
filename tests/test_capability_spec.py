@@ -4531,7 +4531,7 @@ class TestRunWithSpecAdditional:
             seen.append(dict(ctx.model_settings or {}))
             return returned
 
-        spec_settings: dict[str, Any] = {'temperature': 0.5, 'top_p': 0.5, 'max_tokens': 50}
+        spec_settings: dict[str, object] = {'temperature': 0.5, 'top_p': 0.5, 'max_tokens': 50}
         spec = AgentSpec(model_settings=spec_settings)
 
         if stream:
@@ -4604,18 +4604,15 @@ class TestRunWithSpecAdditional:
 
         @agent.tool_plain
         def noop() -> str:
-            return 'ok'  # pragma: no cover
-
-        def dynamic_settings(ctx: RunContext) -> _ModelSettings:
-            return _ModelSettings(tool_choice='auto')
+            return 'ok'
 
         spec = {'model_settings': {'tool_choice': tool_choice}}
         with pytest.raises(UserError, match='tool_choice'):
-            await agent.run('hello', spec=spec, model_settings=dynamic_settings)
+            await agent.run('hello', spec=spec, model_settings=lambda ctx: _ModelSettings(tool_choice='auto'))
 
         # `override(model_settings=...)` drops the spec's settings along with the run's.
         with agent.override(model_settings={'max_tokens': 100}):
-            await agent.run('hello', spec=spec, model_settings=dynamic_settings)
+            await agent.run('hello', spec=spec, model_settings=lambda ctx: _ModelSettings(tool_choice='auto'))
 
     @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
     @pytest.mark.parametrize(
@@ -4632,7 +4629,7 @@ class TestRunWithSpecAdditional:
         self,
         allow_model_requests: None,
         broader: str,
-        spec_settings: dict[str, Any],
+        spec_settings: dict[str, str],
         sent_effort: str,
         warned_source: str | None,
     ):
@@ -4640,7 +4637,7 @@ class TestRunWithSpecAdditional:
 
         Not a VCR test: the warning and the reasoning effort sent are asserted directly.
         """
-        sent: list[Any] = []
+        sent: list[dict[str, object]] = []
 
         def handler(request: httpx2.Request) -> httpx2.Response:
             sent.append(json.loads(request.content)['reasoning'])
