@@ -1035,16 +1035,16 @@ async def test_indexed_state_resolution_bounded_by_query_terms() -> None:
     conn.set_trace_callback(traced_sql.append)
     try:
         assert [m.conversation_id for m in await _find(sqlite_source, 'base_needle_falcon', limit=5)] == ['big-state']
-        assert not any('st.on_change' in sql for sql in traced_sql)
-        assert not any('chain (conversation_id, updated_at' in sql for sql in traced_sql)
+        assert not any('/* pai:state_metadata */' in sql for sql in traced_sql)
+        assert not any('/* pai:state_owners */' in sql for sql in traced_sql)
 
         traced_sql.clear()
         assert [m.conversation_id for m in await _find(sqlite_source, 'state_needle_osprey', limit=5)] == ['big-state']
-        meta_queries = [sql for sql in traced_sql if 'st.on_change' in sql]
+        meta_queries = [sql for sql in traced_sql if '/* pai:state_metadata */' in sql]
         assert len(meta_queries) == 1
         assert 'target_key' in meta_queries[0]
         assert 'unrelated_0' not in meta_queries[0]
-        assert len([sql for sql in traced_sql if 'chain (conversation_id, updated_at' in sql]) == 1
+        assert len([sql for sql in traced_sql if '/* pai:state_owners */' in sql]) == 1
     finally:
         conn.set_trace_callback(None)
         conn.close()
@@ -1057,12 +1057,12 @@ async def test_indexed_state_resolution_bounded_by_query_terms() -> None:
 
         pool.statements.clear()
         assert [m.conversation_id for m in await _find(pg_source, 'base_needle_falcon', limit=5)] == ['big-state']
-        assert not any('st.on_change' in sql for sql in pool.statements)
-        assert not any('chain (conversation_id, updated_at' in sql for sql in pool.statements)
+        assert not any('/* pai:state_metadata */' in sql for sql in pool.statements)
+        assert not any('/* pai:state_owners */' in sql for sql in pool.statements)
 
         pool.statements.clear()
         assert [m.conversation_id for m in await _find(pg_source, 'state_needle_osprey', limit=5)] == ['big-state']
-        assert len([sql for sql in pool.statements if 'st.on_change' in sql]) == 1
-        assert len([sql for sql in pool.statements if 'chain (conversation_id, updated_at' in sql]) == 1
+        assert len([sql for sql in pool.statements if '/* pai:state_metadata */' in sql]) == 1
+        assert len([sql for sql in pool.statements if '/* pai:state_owners */' in sql]) == 1
     finally:
         pool.close()

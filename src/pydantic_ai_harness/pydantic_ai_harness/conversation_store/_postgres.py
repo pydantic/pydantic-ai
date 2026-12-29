@@ -1038,7 +1038,7 @@ class _PostgresSearchBackend:
         mk_pos = mv_pos + 1
         mn_pos = mv_pos + 2
         meta_raw = await connection.fetch(
-            f'{cte_sql} '
+            f'/* pai:state_metadata */ {cte_sql} '
             'SELECT st.entry_id, st.ordinal, st.record_id, st.state_kind, st.state_key, st.on_change, st.withdrawn '
             f'FROM {self._search_state} st '
             f'JOIN {self._search_entries} s ON s.entry_id = st.entry_id '
@@ -1065,6 +1065,7 @@ class _PostgresSearchBackend:
         owner_args.append(state_entry_ids)
         ids_pos = len(owner_args)
         owner_rows = await connection.fetch(
+            '/* pai:state_owners */ '
             'WITH RECURSIVE chain (conversation_id, updated_at, id, depth) AS ('
             f'SELECT conversation_id, updated_at, head_id, 0 FROM {self._records} WHERE {where_sql} '
             'UNION ALL '

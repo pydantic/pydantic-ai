@@ -1072,7 +1072,7 @@ async def test_postgres_caller_connection_search_index(monkeypatch: pytest.Monke
         orig_fetch = connection.fetch
 
         async def drop_chain_owners(query: str, *args: object) -> Sequence[Sequence[object]]:
-            if 'chain (conversation_id, updated_at' in query:
+            if '/* pai:state_owners */' in query:
                 return []
             return await orig_fetch(query, *args)
 

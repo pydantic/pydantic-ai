@@ -849,6 +849,7 @@ def _sqlite_matching_state(
     ]
     matching_keys = list(dict.fromkeys((row.state_kind, row.state_key) for row in matching_rows))
     meta_raw = conn.execute(
+        '/* pai:state_metadata */ '
         "WITH keys (kind, key) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)) "
         'SELECT st.entry_id, st.ordinal, st.record_id, st.state_kind, st.state_key, st.on_change, st.withdrawn '
         'FROM conversation_entry_search_state st '
@@ -874,6 +875,7 @@ def _sqlite_matching_state(
     where_sql, owner_args = _sqlite_record_filters(scope, conversation_id)
     owner_args.append(json.dumps(state_entry_ids))
     owner_rows = conn.execute(
+        '/* pai:state_owners */ '
         'WITH RECURSIVE chain (conversation_id, updated_at, id, depth) AS ('
         f'SELECT conversation_id, updated_at, head_id, 0 FROM conversation_records WHERE {where_sql} '
         'UNION ALL '
