@@ -157,6 +157,7 @@ try:
         AsyncAnthropicVertex,  # pyright: ignore[reportPrivateImportUsage]
         AsyncStream,
         Omit,
+        __version__ as _anthropic_version,
         omit as OMIT,
     )
     from anthropic.types.anthropic_beta_param import AnthropicBetaParam
@@ -421,6 +422,9 @@ _BATCH_UNSUPPORTED_CLIENTS = (
 # on Google Cloud (Google managed, Vertex AI's `AsyncAnthropicVertex`) set their own:
 # https://platform.claude.com/docs/en/about-claude/model-deprecations#overview
 _OWN_DEPRECATION_SCHEDULE_CLIENTS = (AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle, AsyncAnthropicVertex)
+_BEDROCK_SENDS_CLIENT_BETAS = tuple(int(part) for part in _anthropic_version.split('.')[:2]) >= (2, 23)
+"""Whether `AsyncAnthropicBedrock` moves the betas in its `default_headers` into the request body, as it does from
+`anthropic` 2.23.0: https://github.com/anthropics/anthropic-sdk-python/blob/main/CHANGELOG.md"""
 _SAMPLING_REJECTED_API_VERSION = '2026-10-21'
 """The first Messages API version that rejects `temperature`, `top_p` and `top_k` on every model:
 https://platform.claude.com/docs/en/api/migration-2026-10-21"""
@@ -867,7 +871,8 @@ class AnthropicModelSettings(ModelSettings, total=False):
     Each item can be a known beta name (e.g. 'interleaved-thinking-2025-05-14') or a custom string.
     Merged with auto-added betas (e.g. builtin tools), any betas from an `anthropic-beta` header in
     `extra_headers`, however its name is capitalized, and those in the client's `default_headers`, except on
-    `AsyncAnthropicBedrock`, where Bedrock ignores them. See the Anthropic docs for available beta features.
+    `AsyncAnthropicBedrock` with `anthropic<2.23`, which never sends them to Bedrock. See the Anthropic docs for
+    available beta features.
     """
 
     anthropic_speed: Literal['standard', 'fast']
@@ -2534,10 +2539,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _client_default_betas(self) -> set[str]:
         """The betas in the client's `default_headers`, which a request's own `anthropic-beta` header replaces.
 
-        The legacy Bedrock API reads betas from the request body alone, and the SDK moves only a request's own betas
-        there, so a beta in that client's headers never applies and isn't added.
+        The legacy Bedrock API reads betas from the request body alone. Before `anthropic` 2.23 the SDK moves only a
+        request's own betas there, so a beta in that client's headers never applies and isn't added. From 2.23 it
+        moves the client's too, but only while no request header replaces them.
         """
-        if isinstance(self.client, AsyncAnthropicBedrock):
+        if isinstance(self.client, AsyncAnthropicBedrock) and not _BEDROCK_SENDS_CLIENT_BETAS:
             return set()
         beta_header = ''
         for name, value in self.client.default_headers.items():

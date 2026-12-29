@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 import httpx2
 import pytest
+from pytest_mock import MockerFixture
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelRequest
@@ -27,6 +28,7 @@ with try_import() as imports_successful:
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
         AsyncAnthropicVertex,
+        __version__ as anthropic_version,
     )
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
@@ -118,24 +120,75 @@ async def test_client_default_beta_is_counted_with_ours(allow_model_requests: No
     assert sent.header_lines == [['b-client,b-setting,token-counting-2024-11-01']]
 
 
+def _bedrock_sends_client_betas() -> bool:
+    """Whether the installed SDK moves the betas in a Bedrock client's `default_headers` into the request body."""
+    return tuple(int(part) for part in anthropic_version.split('.')[:2]) >= (2, 23)
+
+
 @pytest.mark.parametrize(
-    'settings,body_field',
+    'settings,older_sdk_body,newer_sdk_body',
     [
-        pytest.param({'max_tokens': 16}, None, id='no betas of ours'),
-        pytest.param({'max_tokens': 16, 'anthropic_betas': ['b-setting']}, ['b-setting'], id='betas of ours'),
+        pytest.param({'max_tokens': 16}, None, ['b-client'], id='no betas of ours'),
+        pytest.param(
+            {'max_tokens': 16, 'anthropic_betas': ['b-setting']},
+            ['b-setting'],
+            ['b-client', 'b-setting'],
+            id='betas of ours',
+        ),
     ],
 )
-async def test_bedrock_client_default_beta_stays_out_of_the_body(
-    allow_model_requests: None, settings: AnthropicModelSettings, body_field: list[str] | None
+async def test_bedrock_client_default_beta_follows_the_sdk(
+    allow_model_requests: None,
+    settings: AnthropicModelSettings,
+    older_sdk_body: list[str] | None,
+    newer_sdk_body: list[str],
 ):
-    """The legacy Bedrock API reads betas from the body alone, where the SDK moves only per-request ones.
+    """The legacy Bedrock API reads betas from the body, where `anthropic` puts the client's from 2.23.
 
-    Verified live: a beta Bedrock rejects in the body is ignored in a client's `default_headers`. Sending the client's
-    betas in the body would apply betas that never applied on this client.
+    Before that, a beta in the client's `default_headers` never applied, and sending it in the body would start applying
+    one Bedrock may reject.
     """
     sent = SentBetas()
     client = AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')
 
     await Agent(sent.model(client, {'anthropic-beta': 'b-client'})).run('hello', model_settings=settings)
 
-    assert sent.body_fields == [body_field]
+    assert sent.body_fields == [newer_sdk_body if _bedrock_sends_client_betas() else older_sdk_body]
+
+
+async def test_bedrock_client_default_beta_is_merged_with_ours(allow_model_requests: None, mocker: MockerFixture):
+    """With an SDK that sends the client's betas, ours carry them, as the request header replaces the client's.
+
+    The SDK check is patched because the locked and lowest `anthropic` versions are both older than 2.23.
+    """
+    mocker.patch('pydantic_ai.models.anthropic._BEDROCK_SENDS_CLIENT_BETAS', True)
+    sent = SentBetas()
+    client = AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')
+
+    await Agent(sent.model(client, {'anthropic-beta': 'b-client'})).run(
+        'hello', model_settings=AnthropicModelSettings(max_tokens=16, anthropic_betas=['b-setting'])
+    )
+
+    assert sent.body_fields == [['b-client', 'b-setting']]
+
+
+@pytest.mark.parametrize(
+    'client',
+    [*CLIENTS, pytest.param(lambda: AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1'), id='bedrock')],
+)
+async def test_beta_both_the_client_and_we_name_is_sent_once(
+    allow_model_requests: None, mocker: MockerFixture, client: Callable[[], AsyncAnthropicClient]
+):
+    """The SDK check is patched so that Bedrock merges on an `anthropic` older than 2.23 too."""
+    mocker.patch('pydantic_ai.models.anthropic._BEDROCK_SENDS_CLIENT_BETAS', True)
+    sent = SentBetas()
+
+    await Agent(sent.model(client(), {'anthropic-beta': 'b-both, b-both'})).run(
+        'hello', model_settings=AnthropicModelSettings(max_tokens=16, anthropic_betas=['b-both'])
+    )
+
+    # Bedrock from `anthropic` 2.23 takes the betas out of the header once they're in the body.
+    header_dropped = isinstance(client(), AsyncAnthropicBedrock) and _bedrock_sends_client_betas()
+    assert sent.header_lines == [[] if header_dropped else ['b-both']]
+    bedrock_body = ['b-both'] if isinstance(client(), AsyncAnthropicBedrock) else None
+    assert sent.body_fields == [bedrock_body]
