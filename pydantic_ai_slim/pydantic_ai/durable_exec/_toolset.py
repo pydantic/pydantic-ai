@@ -797,6 +797,11 @@ async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     return replace(result, side_effects=effects) if effects else result
 
 
+def has_usage(usage: RunUsage) -> bool:
+    """Whether `usage` counts anything, including requests whose tokens the provider didn't report."""
+    return usage.has_values() or bool(usage.unmeasured_requests)
+
+
 async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
     """Run a tool call in its child workflow, carrying what it adds to `ctx.usage` in its recorded result."""
     # A custom run context may not carry `usage` across the boundary, and reading it would then raise.
@@ -806,7 +811,7 @@ async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[Call
     usage_before = copy.copy(usage)
     result = await coro
     usage_delta = usage - usage_before
-    if usage_delta.has_values() or usage_delta.unmeasured_requests:
+    if has_usage(usage_delta):
         return replace(result, usage_delta=usage_delta)
     return result
 

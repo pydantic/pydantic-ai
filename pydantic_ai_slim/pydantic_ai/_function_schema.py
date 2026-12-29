@@ -1254,6 +1254,10 @@ def _is_wrapped_single_arg(value: Any, name: str) -> TypeIs[dict[Any, Any]]:
     return isinstance(value, dict) and list(cast(dict[Any, Any], value)) == [name]
 
 
+# A strict single model argument is read as Python here, unlike a tool that declares several model-facing
+# parameters, whose arguments are validated as JSON when they arrive as a JSON string (#19575). Reading it
+# as JSON would change results for tools whose `on_tool_validate_error` hooks repair refused arguments, and
+# would change what recorded durable runs replay.
 def _validate_single_arg(
     value: Any,
     handler: core_schema.ValidatorFunctionWrapHandler,

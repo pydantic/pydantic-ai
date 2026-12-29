@@ -956,7 +956,7 @@ async def test_huggingface_midstream_error(allow_model_requests: None):
     )
     stream = [hf_chunk, error]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    m = HuggingFaceModel('test-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='test'))
+    m = HuggingFaceModel('test-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     with pytest.raises(ModelHTTPError) as exc_info:

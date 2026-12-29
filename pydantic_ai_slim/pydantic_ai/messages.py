@@ -79,7 +79,7 @@ from ._framing import (
     frame_tags,
     model_visible_name_error,
 )
-from ._instrumentation import serialize_any, tool_result_otel_value
+from ._instrumentation import serialize_any, serialize_tool_args, tool_result_otel_value
 from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type, media_type_for_file_name
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
@@ -7886,7 +7886,7 @@ def _tool_call_otel_part(part: BaseToolCallPart, settings: InstrumentationSettin
         if isinstance(part.args, str):
             call_part['arguments'] = part.args
         else:
-            call_part['arguments'] = {k: serialize_any(v) for k, v in part.args.items()}
+            call_part['arguments'] = serialize_tool_args(part.args)
     return call_part
 
 
