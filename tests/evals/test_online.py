@@ -407,41 +407,68 @@ class _Regional:
         return x * 2
 
 
+class _SelfWrapped:
+    """A callable whose `__wrapped__` chain loops, so unwrapping it raises `ValueError`."""
+
+    def __init__(self) -> None:
+        self.__wrapped__ = self
+        # Without its own signature, `inspect.signature` would follow the loop too.
+        self.__signature__ = inspect.Signature([inspect.Parameter('x', inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+
+    def __call__(self, x: int) -> int:
+        return x * 2
+
+
 @needs_logfire
+@pytest.mark.parametrize('target', [None, 'custom-target'], ids=['default-target', 'explicit-target'])
 @pytest.mark.parametrize(
     'task,expected_span_name',
     [
         pytest.param(functools.partial(_scale, region='eu'), 'Calling _scale', id='partial'),
+        pytest.param(
+            functools.partial(functools.partial(_scale, region='eu')), 'Calling _scale', id='partial-of-partial'
+        ),
+        pytest.param(_Doubler(), 'Calling _Doubler.__call__', id='callable-instance'),
         pytest.param(_Regional(region='eu'), 'Calling _Regional.__call__', id='callable-dataclass'),
+        pytest.param(_SelfWrapped(), 'Calling _SelfWrapped', id='wrapper-loop'),
     ],
 )
 async def test_evaluate_decorator_span_name_from_default_target(
-    capfire: CaptureLogfire, task: Callable[[int], int], expected_span_name: str
+    capfire: CaptureLogfire, target: str | None, task: Callable[[int], int], expected_span_name: str
 ):
     """Not a VCR test: it checks the telemetry this process emits, and no provider request is made."""
     config = OnlineEvalConfig(emit_otel_events=False)
 
-    config.evaluate(AlwaysTrue())(task)(21)
+    config.evaluate(AlwaysTrue(), target=target)(task)(21)
     await wait_for_evaluations()
 
     span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
     assert expected_span_name in span_names, span_names
-    assert not any("'eu'" in name for name in span_names), span_names
+    assert not any("'eu'" in name or '0x' in name for name in span_names), span_names
 
 
 @needs_logfire
 @pytest.mark.parametrize(
-    'name_attributes,expected_name,expected_repr_calls',
+    'name_attributes,target,expected_span_name',
     [
-        ({'__name__': 'named', '__qualname__': 'Outer.named'}, 'Outer.named', 0),
-        ({'__name__': 'named'}, 'named', 0),
-        ({}, 'repr_of_callable', 1),
+        pytest.param(
+            {'__name__': 'named', '__qualname__': 'Outer.named'},
+            'double',
+            f'Calling {__name__}.Outer.named',
+            id='name-and-qualname',
+        ),
+        pytest.param({'__name__': 'named'}, 'double', f'Calling {__name__}.named', id='name-only'),
+        pytest.param({'__qualname__': 'Outer.named'}, 'double', f'Calling {__name__}.Outer.named', id='qualname-only'),
+        pytest.param({'__qualname__': 'Outer.named'}, None, None, id='qualname-only-default-target'),
+        pytest.param({}, 'double', None, id='unnamed'),
     ],
 )
-async def test_evaluate_decorator_default_span_name_calls_repr_only_without_name(
-    capfire: CaptureLogfire, name_attributes: dict[str, str], expected_name: str, expected_repr_calls: int
+async def test_evaluate_decorator_default_span_name_never_calls_repr(
+    capfire: CaptureLogfire, name_attributes: dict[str, str], target: str | None, expected_span_name: str | None
 ):
-    """`__repr__` is the default span name's last resort, so a named callable is never asked for it.
+    """A callable's own `__repr__` never names its span, as it can differ between processes or hold arguments.
+
+    An `expected_span_name` of `None` stands for the name from the default target.
 
     Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
     """
@@ -459,14 +486,15 @@ async def test_evaluate_decorator_default_span_name_calls_repr_only_without_name
 
     func = Double()
     func.__dict__.update(name_attributes)
-    wrapped = config.evaluate(AlwaysTrue(), target='double')(func)
+    wrapped = config.evaluate(AlwaysTrue(), target=target)(func)
     assert wrapped(21) == 42
 
     await wait_for_evaluations()
 
-    assert repr_calls == expected_repr_calls
+    assert repr_calls == 0
     span_names = [span['name'] for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)]
-    assert f'Calling {__name__}.{expected_name}' in span_names, span_names
+    assert (expected_span_name or f'Calling {Double.__qualname__}.__call__') in span_names, span_names
+    assert not any(repr(func) in name for name in span_names), span_names
 
 
 async def test_evaluate_decorator_type_checking_only_hint(tmp_path: Path):
@@ -2509,6 +2537,33 @@ def test_extract_args_unknown_parameter_raises():
         @evaluate(AlwaysTrue(), extract_args=['nonexistent'])
         async def f(x: int) -> int:  # pragma: no cover
             return x
+
+
+@needs_logfire
+@pytest.mark.parametrize(
+    'task,expected_name',
+    [
+        pytest.param(functools.partial(_double), '_double', id='partial'),
+        pytest.param(_Doubler(), '_Doubler.__call__', id='callable-instance'),
+        pytest.param(functools.partial(_Doubler()), '_Doubler.__call__', id='partial-callable-instance'),
+    ],
+)
+def test_extract_args_unknown_parameter_without_qualname(task: Callable[[int], int], expected_name: str):
+    """Not a VCR test: decorating a local callable makes no provider request."""
+    with pytest.raises(ValueError) as exc_info:
+        evaluate(AlwaysTrue(), extract_args=['nonexistent'])(task)
+    assert str(exc_info.value) == f"extract_args references parameters not in {expected_name}: ['nonexistent']"
+
+
+@needs_logfire
+def test_extract_args_unknown_parameter_does_not_unwrap_a_callable_with_qualname():
+    """Not a VCR test: decorating a local callable makes no provider request."""
+    task = _SelfWrapped()
+    task.__dict__['__qualname__'] = 'Outer.task'
+
+    with pytest.raises(ValueError) as exc_info:
+        evaluate(AlwaysTrue(), extract_args=['nonexistent'])(task)
+    assert str(exc_info.value) == "extract_args references parameters not in Outer.task: ['nonexistent']"
 
 
 @needs_logfire
