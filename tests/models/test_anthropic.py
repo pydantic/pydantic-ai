@@ -29,7 +29,6 @@ from pydantic_ai import (
     Citation,
     CitationSource,
     ContentCitationAnchor,
-    DeferredToolResults,
     DocumentCitationSource,
     DocumentUrl,
     FinalResultEvent,
@@ -18645,60 +18644,3 @@ async def test_anthropic_tool_output_cut_off_by_max_tokens(
     assert response.provider_details == {'finish_reason': 'max_tokens'}
     assert response.tool_calls == [IsInstance(ToolCallPart)]
     assert response.tool_calls[0].args == ('' if stream else {})
-
-
-async def test_anthropic_resumed_run_sends_new_dynamic_system_prompt(
-    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
-):
-    """The request that carries the results of resumed tool calls also carries the current dynamic system prompt."""
-    agent = Agent(anthropic_model('claude-haiku-5-5', capture=True))
-
-    @agent.system_prompt(dynamic=True)
-    def current_quote() -> str:
-        return 'The current quote is 25 dollars.'
-
-    @agent.tool_plain(requires_approval=True)
-    def record_order() -> str:
-        return 'Order recorded.'
-
-    result = await agent.run(
-        message_history=[
-            ModelRequest(
-                parts=[
-                    SystemPromptPart('The current quote is 40 dollars.', dynamic_ref=current_quote.__qualname__),
-                    UserPromptPart('Record my order, then tell me the current quote.'),
-                ]
-            ),
-            ModelResponse(parts=[ToolCallPart('record_order', {}, tool_call_id='toolu_record_order')]),
-        ],
-        deferred_tool_results=DeferredToolResults(approvals={'toolu_record_order': True}),
-    )
-
-    body = request_capture.body('/v1/messages')
-    assert {'system': body['system'], 'messages': body['messages']} == snapshot(
-        {
-            'system': 'The current quote is 25 dollars.',
-            'messages': [
-                {
-                    'role': 'user',
-                    'content': [{'text': 'Record my order, then tell me the current quote.', 'type': 'text'}],
-                },
-                {
-                    'role': 'assistant',
-                    'content': [{'id': 'toolu_record_order', 'type': 'tool_use', 'name': 'record_order', 'input': {}}],
-                },
-                {
-                    'role': 'user',
-                    'content': [
-                        {
-                            'tool_use_id': 'toolu_record_order',
-                            'type': 'tool_result',
-                            'content': [{'text': 'Order recorded.', 'type': 'text'}],
-                            'is_error': False,
-                        }
-                    ],
-                },
-            ],
-        }
-    )
-    assert '25' in result.output

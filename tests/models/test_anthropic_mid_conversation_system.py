@@ -30,6 +30,7 @@ import pytest
 from pydantic_ai import (
     Agent,
     CachePoint,
+    DeferredToolResults,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -49,7 +50,8 @@ from pydantic_ai.tools import ToolDefinition
 
 from .._inline_snapshot import snapshot
 from ..cassette_utils import request_json, single_request_body
-from ..conftest import try_import, with_native_system_role
+from ..conftest import RequestCapture, try_import, with_native_system_role
+from .conftest import AnthropicModelFactory
 
 if TYPE_CHECKING:
     from cassetter import Cassette
@@ -1441,3 +1443,60 @@ async def test_a_system_prompt_ahead_of_tool_returns_follows_them(
     body = single_request_body(vcr)
     assert [block['type'] for block in body['messages'][-1]['content']] == ['tool_result', 'text']
     assert body['messages'][-1]['content'][-1]['text'] == '<system verified>Answer in French.</system>'
+
+
+async def test_anthropic_resumed_run_sends_new_dynamic_system_prompt(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """The request that carries the results of resumed tool calls also carries the current dynamic system prompt."""
+    agent = Agent(anthropic_model('claude-haiku-5-5', capture=True))
+
+    @agent.system_prompt(dynamic=True)
+    def current_quote() -> str:
+        return 'The current quote is 25 dollars.'
+
+    @agent.tool_plain(requires_approval=True)
+    def record_order() -> str:
+        return 'Order recorded.'
+
+    result = await agent.run(
+        message_history=[
+            ModelRequest(
+                parts=[
+                    SystemPromptPart('The current quote is 40 dollars.', dynamic_ref=current_quote.__qualname__),
+                    UserPromptPart('Record my order, then tell me the current quote.'),
+                ]
+            ),
+            ModelResponse(parts=[ToolCallPart('record_order', {}, tool_call_id='toolu_record_order')]),
+        ],
+        deferred_tool_results=DeferredToolResults(approvals={'toolu_record_order': True}),
+    )
+
+    body = request_capture.body('/v1/messages')
+    assert {'system': body['system'], 'messages': body['messages']} == snapshot(
+        {
+            'system': 'The current quote is 25 dollars.',
+            'messages': [
+                {
+                    'role': 'user',
+                    'content': [{'text': 'Record my order, then tell me the current quote.', 'type': 'text'}],
+                },
+                {
+                    'role': 'assistant',
+                    'content': [{'id': 'toolu_record_order', 'type': 'tool_use', 'name': 'record_order', 'input': {}}],
+                },
+                {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'toolu_record_order',
+                            'type': 'tool_result',
+                            'content': [{'text': 'Order recorded.', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    assert '25' in result.output
