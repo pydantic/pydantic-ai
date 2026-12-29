@@ -2290,8 +2290,7 @@ class TestPerRunCallables:
                 await both_in_resolver[1 - idx].wait()
             return ctx.deps.cdp_url
 
-        async def resolve_domains(ctx: RunContext[_TenantDeps]) -> list[str]:
-            await anyio.lowlevel.checkpoint()
+        def resolve_domains(ctx: RunContext[_TenantDeps]) -> list[str]:
             return list(ctx.deps.allowed_domains)
 
         class _TenantAgent:
@@ -2368,17 +2367,17 @@ class TestPerRunCallables:
         shared = BrowserProfile(cross_origin_iframes=True, prohibited_domains=['bad.example'], args=['--lang=en-US'])
         factory = _success_factory('secret-val')
 
-        async def async_profile(ctx: RunContext[None]) -> BrowserProfile:
+        def sync_profile(ctx: RunContext[None]) -> BrowserProfile:
             return shared
 
-        async def async_secrets(ctx: RunContext[None]) -> dict[str, str | dict[str, str]]:
+        def sync_secrets(ctx: RunContext[None]) -> dict[str, str | dict[str, str]]:
             return {'https://example.com': {'x_secret': 'secret-val'}}
 
         cap = BrowserUse[None](
             cdp_url=lambda ctx: 'ws://sync.example:9222',
-            browser_profile=async_profile,
+            browser_profile=sync_profile,
             allowed_domains=lambda ctx: ['example.com'],
-            sensitive_data=async_secrets,
+            sensitive_data=sync_secrets,
             browser_agent=factory,
         )
         assert await _run_browse(cap, _ctx()) == '<secret>x_secret</secret>'
@@ -2434,8 +2433,19 @@ class TestPerRunCallables:
         ).run('idle')
         assert called == []
 
-        # Pending cleanup from a failed session teardown in a DynamicToolset run is retried by `BrowserUse.aclose()`.
+        # `BrowserUse.aclose()` waits for an in-flight per-run `browse_web` call and retries its failed kill.
+        call_started = anyio.Event()
+        release_call = anyio.Event()
         retry_calls = 0
+
+        class _BlockingAgent:
+            def __init__(self, request: BrowserTask) -> None:
+                self._request = request
+
+            async def run(self, max_steps: int = 500) -> _FakeHistory:
+                call_started.set()
+                await release_call.wait()
+                return _FakeHistory(result='ok', success=True)
 
         async def flaky_kill(session: BrowserSession) -> bool:
             nonlocal retry_calls
@@ -2444,13 +2454,41 @@ class TestPerRunCallables:
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr('pydantic_ai_harness.browser_use._toolset._kill', flaky_kill)
-            cleanup_cap = BrowserUse[None](
-                allowed_domains=lambda ctx: ['example.com'], browser_agent=_success_factory()
-            )
-            await _run_browse(cleanup_cap, _ctx())
-            assert retry_calls == 1
-            await cleanup_cap.aclose()
-            assert retry_calls == 2
+            cleanup_cap = BrowserUse[None](allowed_domains=lambda ctx: ['example.com'], browser_agent=_BlockingAgent)
+            aclose_done = anyio.Event()
+
+            async def run_aclose() -> None:
+                await call_started.wait()
+                await cleanup_cap.aclose()
+                aclose_done.set()
+
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_run_browse, cleanup_cap, _ctx())
+                    tg.start_soon(run_aclose)
+                    await call_started.wait()
+                    await anyio.wait_all_tasks_blocked()
+                    assert not aclose_done.is_set() and retry_calls == 0
+                    release_call.set()
+            assert aclose_done.is_set() and retry_calls == 2
+
+        # Async callables passed to sync-only per-run fields fail closed without unawaited-coroutine warnings.
+        async def async_prof(ctx: RunContext[None]) -> BrowserProfile:
+            return BrowserProfile()  # pragma: no cover
+
+        async def async_dom(ctx: RunContext[None]) -> list[str]:
+            return ['example.com']  # pragma: no cover
+
+        async def async_sec(ctx: RunContext[None]) -> dict[str, str]:
+            return {'k': 'v'}  # pragma: no cover
+
+        for kwargs, match in (
+            ({'browser_profile': async_prof}, 'browser_profile'),
+            ({'allowed_domains': async_dom}, 'allowed_domains'),
+            ({'sensitive_data': async_sec}, 'sensitive_data'),
+        ):
+            with pytest.raises(UserError, match=match):
+                await _run_browse(BrowserUse[None](**kwargs), _ctx())  # type: ignore[arg-type]
 
     @pytest.mark.parametrize(
         ('field_name', 'bad_value', 'match'),

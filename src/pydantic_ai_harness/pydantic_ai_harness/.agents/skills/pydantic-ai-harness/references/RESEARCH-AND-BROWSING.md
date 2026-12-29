@@ -330,9 +330,10 @@ Key fields: `llm=None`, `allowed_domains=None`, `block_ip_addresses=True`, `head
 `extend_system_message=None` (steers the sub-agent), `guidance=None` (steers the host),
 `session_scope='call'` or `'agent'`, `cdp_url=None`, `browser_profile=None`, `browser_agent=None`
 (factory, for tests or custom setup), `browser_use_telemetry=False`. For multi-tenant agents,
-`browser_profile`, `allowed_domains`, and `sensitive_data` accept a sync or async `RunContext`
-callable resolved once per run (or on load with `defer_loading=True`) via `DynamicToolset`, and
-`cdp_url` accepts one resolved lazily on each `browse_web` call (requires `session_scope='call'`;
+`browser_profile`, `allowed_domains`, and `sensitive_data` accept a sync `RunContext` callable
+resolved per run (or on load with `defer_loading=True`) via `DynamicToolset` (must be
+deterministic given `ctx.deps` with no I/O under durable execution), and `cdp_url` accepts a sync
+or async callable resolved lazily on each `browse_web` call (requires `session_scope='call'`;
 `from_spec` stays static-only). `cdp_url` (`None`/blank) and `allowed_domains` (`None`/`[]`/non-list)
 fail closed with `UserError`; ending a call disconnects rather than kills a remote `cdp_url` browser.
 
@@ -362,8 +363,9 @@ Gotchas:
   that reaches 100 entries once the harness's `file://` rules (and, with `block_ip_addresses`, its
   localhost rules) are added raises `ValueError`.
   The default factory removes `read_file` and `upload_file`.
-  With `sensitive_data` set (or callable), every factory's `settings.tools` drops `evaluate`; a
-  factory that builds its own `Tools` must drop it too.
+  When resolved `sensitive_data` is not `None`, every factory's `settings.tools` drops `evaluate`
+  (when callable `sensitive_data` is paired with a custom `agent_settings.tools`, `evaluate` is
+  dropped upfront); a factory that builds its own `Tools` must drop it too.
 - browser-use's per-run telemetry event (task, visited URLs, result) is off for the capability's
   agents; `browser_use_telemetry=True` sends it. Set `ANONYMIZED_TELEMETRY=false` to also stop
   browser-use's process-wide PostHog client (which captures uncaught exceptions).

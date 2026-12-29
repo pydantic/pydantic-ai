@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypeGuard
 
-import anyio
 from pydantic import BaseModel
 
+from pydantic_ai._utils import run_in_executor
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -20,15 +21,14 @@ from pydantic_ai_harness.browser_use._settings import BrowserAgentSettings
 from pydantic_ai_harness.browser_use._toolset import (
     BrowserAgentFactory,
     BrowserUseToolset,
-    call_resolver,
+    CallCleanupState,
     default_browser_agent,
     normalize_allowed_domains,
-    retry_pending_cleanup,
     session_prohibited_domains,
 )
 
 try:
-    from browser_use.browser import BrowserProfile, BrowserSession
+    from browser_use.browser import BrowserProfile
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'browser-use is required for BrowserUse. Install it with: pip install "pydantic-ai-harness[browser-use]"'
@@ -154,16 +154,15 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     by its `UsageLimits`; a browser-use chat model's calls are neither.
     """
 
-    browser_profile: (
-        BrowserProfile
-        | Callable[[RunContext[AgentDepsT]], BrowserProfile | None | Awaitable[BrowserProfile | None]]
-        | None
-    ) = field(default=None, repr=False)
+    browser_profile: BrowserProfile | Callable[[RunContext[AgentDepsT]], BrowserProfile | None] | None = field(
+        default=None, repr=False
+    )
     """Full browser configuration: proxy, `user_data_dir`, `storage_state`, viewport, and the rest.
 
-    Also accepts a sync/async `(ctx: RunContext) -> BrowserProfile | None` per run
-    (requires `session_scope='call'`); deep-copied per run, and an explicit
-    `allowed_domains=[]` fails closed with `UserError` unless overridden.
+    Also accepts a sync `(ctx: RunContext) -> BrowserProfile | None` resolved per
+    run from `ctx.deps` (requires `session_scope='call'`); deep-copied per run,
+    and an explicit `allowed_domains=[]` fails closed with `UserError` unless
+    overridden.
 
     Kept out of `repr()` for the same reason as `sensitive_data`: a profile carries proxy
     credentials and `storage_state` cookies.
@@ -174,11 +173,12 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     passed fields.
     """
 
-    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]] | None = None
+    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str]] | None = None
     """Domains the sub-agent may navigate to; `None` means no restriction.
 
-    Also accepts a sync/async `(ctx: RunContext) -> list[str]` per run (requires
-    `session_scope='call'`; `None`, `[]`, or non-list raises `UserError`).
+    Also accepts a sync `(ctx: RunContext) -> list[str]` resolved per run from
+    `ctx.deps` (requires `session_scope='call'`; `None`, `[]`, or non-list
+    raises `UserError`).
 
     Enforced by browser-use's `BrowserProfile`; navigation outside the list is
     blocked. Glob patterns like `'*.example.com'` are supported. A bare
@@ -229,16 +229,14 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     as a retry prompt to the host model.
     """
 
-    sensitive_data: (
-        _SensitiveData
-        | Callable[[RunContext[AgentDepsT]], _SensitiveData | None | Awaitable[_SensitiveData | None]]
-        | None
-    ) = field(default=None, repr=False)
+    sensitive_data: _SensitiveData | Callable[[RunContext[AgentDepsT]], _SensitiveData | None] | None = field(
+        default=None, repr=False
+    )
     """Secrets the sub-agent may type without the values entering its own messages.
 
-    Also accepts a sync/async `(ctx: RunContext) -> dict | None` per run (requires
-    `session_scope='call'`; with custom `agent_settings.tools`, `evaluate` is
-    excluded upfront).
+    Also accepts a sync `(ctx: RunContext) -> dict | None` resolved per run from
+    `ctx.deps` (requires `session_scope='call'`; with custom
+    `agent_settings.tools`, `evaluate` is excluded upfront).
 
     Kept out of `repr()`, so the values do not reach a traceback, a log line, or a span
     attribute.
@@ -335,10 +333,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
 
     _toolset: BrowserUseToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The cached toolset, so `'agent'`-scoped session state has one owner."""
-    _pending_cleanup: list[BrowserSession] = field(default_factory=list, init=False, repr=False, compare=False)
-    _cleanup_lock: anyio.Lock = field(
-        default_factory=lambda: anyio.Lock(fast_acquire=True), init=False, repr=False, compare=False
-    )
+    _call_cleanup: CallCleanupState = field(default_factory=CallCleanupState, init=False, repr=False, compare=False)
 
     def _has_dynamic_toolset_fields(self) -> bool:
         return (
@@ -418,8 +413,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         browser_profile: BrowserProfile | None,
         allowed_domains: list[str] | None,
         sensitive_data: _SensitiveData | None,
-        pending_cleanup: list[BrowserSession] | None = None,
-        cleanup_lock: anyio.Lock | None = None,
+        call_cleanup: CallCleanupState | None = None,
     ) -> BrowserUseToolset[AgentDepsT]:
         return BrowserUseToolset[AgentDepsT](
             browser_agent=self.browser_agent if self.browser_agent is not None else default_browser_agent,
@@ -438,8 +432,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
             cdp_url=self.cdp_url,
             browser_use_telemetry=self.browser_use_telemetry,
             id=self.id or 'browser_use',
-            _pending_cleanup=pending_cleanup,
-            _cleanup_lock=cleanup_lock,
+            _call_cleanup=call_cleanup,
         )
 
     async def _resolve_profile(self, ctx: RunContext[AgentDepsT]) -> tuple[BrowserProfile | None, bool]:
@@ -448,7 +441,11 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
             and not isinstance(self.browser_profile, BrowserProfile)
             and callable(self.browser_profile)
         ):
-            raw_profile = await call_resolver(self.browser_profile, ctx)
+            # Constructing `BrowserProfile` checks the default downloads directory with `os.stat`,
+            # so run the sync factory in the thread executor rather than blocking the event loop.
+            raw_profile: object = await run_in_executor(self.browser_profile, ctx)
+            if inspect.iscoroutine(raw_profile):
+                raw_profile.close()
             if raw_profile is not None and not isinstance(raw_profile, BrowserProfile):
                 raise UserError(
                     'The `browser_profile` callable must return a `BrowserProfile` or `None`, '
@@ -459,9 +456,11 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
             return self.browser_profile.model_copy(deep=True), False
         return None, False
 
-    async def _resolve_allowed_domains(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
+    def _resolve_allowed_domains(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
         if callable(self.allowed_domains):
-            raw_domains = await call_resolver(self.allowed_domains, ctx)
+            raw_domains: object = self.allowed_domains(ctx)
+            if inspect.iscoroutine(raw_domains):
+                raw_domains.close()
             if not _is_str_list(raw_domains) or not raw_domains:
                 raise UserError(
                     'The `allowed_domains` callable must return a non-empty list of domain strings '
@@ -470,9 +469,11 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
             return normalize_allowed_domains(raw_domains)
         return list(self.allowed_domains) if self.allowed_domains is not None else None
 
-    async def _resolve_sensitive_data(self, ctx: RunContext[AgentDepsT]) -> _SensitiveData | None:
+    def _resolve_sensitive_data(self, ctx: RunContext[AgentDepsT]) -> _SensitiveData | None:
         if callable(self.sensitive_data):
-            raw_secrets = await call_resolver(self.sensitive_data, ctx)
+            raw_secrets: object = self.sensitive_data(ctx)
+            if inspect.iscoroutine(raw_secrets):
+                raw_secrets.close()
             if raw_secrets is not None and not _is_valid_sensitive_data(raw_secrets):
                 raise UserError(
                     'The `sensitive_data` callable must return a mapping of strings or domain-scoped string dicts, '
@@ -483,8 +484,8 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
 
     async def _build_for_run(self, ctx: RunContext[AgentDepsT]) -> BrowserUseToolset[AgentDepsT]:
         browser_profile, profile_from_callable = await self._resolve_profile(ctx)
-        allowed_domains = await self._resolve_allowed_domains(ctx)
-        sensitive_data = await self._resolve_sensitive_data(ctx)
+        allowed_domains = self._resolve_allowed_domains(ctx)
+        sensitive_data = self._resolve_sensitive_data(ctx)
 
         if allowed_domains is None and browser_profile is not None and browser_profile.allowed_domains is not None:
             if profile_from_callable and len(browser_profile.allowed_domains) == 0:
@@ -513,8 +514,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
             browser_profile=browser_profile,
             allowed_domains=allowed_domains,
             sensitive_data=sensitive_data,
-            pending_cleanup=self._pending_cleanup,
-            cleanup_lock=self._cleanup_lock,
+            call_cleanup=self._call_cleanup,
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
@@ -574,8 +574,8 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         """
         if self._toolset is not None:
             await self._toolset.aclose()
-        if self._pending_cleanup:
-            await retry_pending_cleanup(self._pending_cleanup, self._cleanup_lock)
+        elif self._has_dynamic_toolset_fields():
+            await self._call_cleanup.aclose()
 
     async def __aenter__(self) -> BrowserUse[AgentDepsT]:
         """Enter an `async with` block; the session is cleaned up on exit."""

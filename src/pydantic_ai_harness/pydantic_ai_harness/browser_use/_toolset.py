@@ -39,6 +39,44 @@ logger = logging.getLogger(__name__)
 _TOOL_NAME = 'browse_web'
 
 
+@dataclass
+class CallCleanupState:
+    """Shared `'call'`-scope active-call tracking and failed-teardown retry queue across per-run toolsets."""
+
+    pending_cleanup: list[BrowserSession] = field(default_factory=list)
+    cleanup_lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True))
+    call_condition: asyncio.Condition = field(  # noqa: TID251  (not converted to anyio yet)
+        default_factory=asyncio.Condition  # noqa: TID251  (not converted to anyio yet)
+    )
+    active_call_sessions: int = 0
+    call_cleanup_in_progress: bool = False
+
+    async def close_session(self, session: BrowserSession) -> None:
+        with anyio.CancelScope(shield=True):
+            if not await _kill(session):
+                async with self.cleanup_lock:
+                    self.pending_cleanup.append(session)
+
+    async def retry_pending(self) -> None:
+        async with self.cleanup_lock:
+            pending = list(self.pending_cleanup)
+            self.pending_cleanup.clear()
+            for session in pending:
+                if not await _kill(session):
+                    self.pending_cleanup.append(session)
+
+    async def aclose(self, *, retry: Callable[[], Awaitable[None]] | None = None) -> None:
+        async with self.call_condition:
+            await self.call_condition.wait_for(lambda: not self.call_cleanup_in_progress)
+            self.call_cleanup_in_progress = True
+            try:
+                await self.call_condition.wait_for(lambda: self.active_call_sessions == 0)
+                await (retry() if retry is not None else self.retry_pending())
+            finally:
+                self.call_cleanup_in_progress = False
+                self.call_condition.notify_all()
+
+
 async def call_resolver(
     resolver: Callable[[RunContext[AgentDepsT]], object],
     ctx: RunContext[AgentDepsT],
@@ -46,16 +84,6 @@ async def call_resolver(
     """Invoke a sync or async per-run resolver, running sync callables via `run_in_executor`."""
     outcome: object = resolver(ctx) if is_async_callable(resolver) else await run_in_executor(resolver, ctx)
     return await outcome if inspect.isawaitable(outcome) else outcome
-
-
-async def retry_pending_cleanup(pending_cleanup: list[BrowserSession], cleanup_lock: anyio.Lock) -> None:
-    """Retry sessions whose previous teardown failed or timed out, mutating `pending_cleanup` in place."""
-    async with cleanup_lock:
-        pending = list(pending_cleanup)
-        pending_cleanup.clear()
-        for session in pending:
-            if not await _kill(session):
-                pending_cleanup.append(session)
 
 
 # browser-use matches a prohibited URL pattern case-sensitively against the raw URL, while
@@ -626,8 +654,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         cdp_url: str | Callable[[RunContext[AgentDepsT]], str | Awaitable[str]] | None,
         browser_use_telemetry: bool = False,
         id: str | None = None,
-        _pending_cleanup: list[BrowserSession] | None = None,
-        _cleanup_lock: anyio.Lock | None = None,
+        _call_cleanup: CallCleanupState | None = None,
     ) -> None:
         if session_scope == 'agent' and callable(cdp_url):
             raise UserError(
@@ -664,12 +691,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         self._session_scope: Literal['call', 'agent'] = session_scope
         self._cdp_url = cdp_url
         self._shared_session: BrowserSession | None = None
-        self._pending_cleanup: list[BrowserSession] = _pending_cleanup if _pending_cleanup is not None else []
+        self._call_cleanup = _call_cleanup if _call_cleanup is not None else CallCleanupState()
+        self._pending_cleanup = self._call_cleanup.pending_cleanup
         self._session_closed = False
-        self._active_call_sessions = 0
-        self._call_cleanup_in_progress = False
-        self._call_condition = asyncio.Condition()  # noqa: TID251  (not converted to anyio yet)
-        self._cleanup_lock = _cleanup_lock if _cleanup_lock is not None else anyio.Lock(fast_acquire=True)
         self._session_lock = anyio.Lock(fast_acquire=True)
         # Shared `'agent'`-scoped sessions serialize on `_session_lock`; marking the
         # tool sequential preserves model emission order across calls in one response.
@@ -871,23 +895,21 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
 
     async def _close_session(self, session: BrowserSession) -> None:
         """Close `session`, retaining its identity when cleanup needs another attempt."""
-        with anyio.CancelScope(shield=True):
-            if not await _kill(session):
-                async with self._cleanup_lock:
-                    self._pending_cleanup.append(session)
+        await self._call_cleanup.close_session(session)
 
     async def _retry_pending_cleanup(self) -> None:
         """Retry sessions whose previous teardown failed or timed out."""
-        await retry_pending_cleanup(self._pending_cleanup, self._cleanup_lock)
+        await self._call_cleanup.retry_pending()
 
     async def _run_in_fresh_session(
         self, task: str, llm: BaseChatModel, *, cdp_url: str | None = None
     ) -> BrowserAgentHistory:
         """One disposable session for one call, killed when the call ends, on success or failure."""
-        async with self._call_condition:
-            await self._call_condition.wait_for(lambda: not self._call_cleanup_in_progress)
+        state = self._call_cleanup
+        async with state.call_condition:
+            await state.call_condition.wait_for(lambda: not state.call_cleanup_in_progress)
             await self._retry_pending_cleanup()
-            self._active_call_sessions += 1
+            state.active_call_sessions += 1
         session: BrowserSession | None = None
         try:
             session = await anyio.to_thread.run_sync(self._build_session, cdp_url)
@@ -896,9 +918,9 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             with anyio.CancelScope(shield=True):
                 if session is not None:
                     await self._close_session(session)
-                async with self._call_condition:
-                    self._active_call_sessions -= 1
-                    self._call_condition.notify_all()
+                async with state.call_condition:
+                    state.active_call_sessions -= 1
+                    state.call_condition.notify_all()
 
     async def _run_in_shared_session(self, task: str, llm: BaseChatModel) -> BrowserAgentHistory:
         """The `'agent'`-scoped shared session; the lock serializes calls -- one browser, one driver at a time."""
@@ -936,15 +958,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         Cancel the run first if you need to close sooner.
         """
         if self._session_scope == 'call':
-            async with self._call_condition:
-                await self._call_condition.wait_for(lambda: not self._call_cleanup_in_progress)
-                self._call_cleanup_in_progress = True
-                try:
-                    await self._call_condition.wait_for(lambda: self._active_call_sessions == 0)
-                    await self._retry_pending_cleanup()
-                finally:
-                    self._call_cleanup_in_progress = False
-                    self._call_condition.notify_all()
+            await self._call_cleanup.aclose(retry=self._retry_pending_cleanup)
             return
 
         async with self._session_lock:
