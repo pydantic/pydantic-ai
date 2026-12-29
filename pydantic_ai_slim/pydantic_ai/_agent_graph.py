@@ -67,7 +67,6 @@ from pydantic_ai._parts_manager import (
     ui_visibility_stamps,
 )
 from pydantic_ai._tool_execution import (
-    build_tool_return_part,
     last_response_index,
     output_tool_retries_exceeded,
     pending_output,
@@ -2425,7 +2424,8 @@ def _repeats_recorded_denial(
 ) -> bool:
     """Whether `supplied` is the denial `part` already records for a call of `response`.
 
-    A run cancelled after it was given a denial records it, so resuming with the same results supplies it again.
+    A run that failed after it recorded a denial it was given leaves it in the history, so resuming with the
+    same results supplies it again.
     """
     return (
         isinstance(supplied, ToolDenied)
@@ -2436,22 +2436,6 @@ def _repeats_recorded_denial(
             (call.tool_name, call.tool_call_id) == (part.tool_name, part.tool_call_id) for call in response.tool_calls
         )
     )
-
-
-def _insert_in_call_order(
-    parts: list[_messages.ModelRequestPart],
-    part: _messages.ModelRequestPart,
-    index: int,
-    positions: dict[_ToolCallKey, int],
-) -> None:
-    """Insert the return of the call at `index` before those of later calls, and before any user content."""
-    for position, other in enumerate(parts):
-        if isinstance(other, _messages.UserPromptPart) or (
-            _is_tool_result_part(other) and positions.get((other.tool_name or '', other.tool_call_id), -1) > index
-        ):
-            parts.insert(position, part)
-            return
-    parts.append(part)
 
 
 def _with_system_prompt_statements(
@@ -7864,55 +7848,52 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             _anchored_evidence=anchored_evidence,
         )
 
+        # This will raise errors for any tool name conflicts
+        ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+        # A run resumed with the results of deferred tool calls comes here without a model request first, so it
+        # activates here, before it executes the tools; every other run already has.
+        await activate_capabilities(run_context)
+        # The manager was already prepared for this same run step before the model request, so
+        # `for_run_step` normally returns it unchanged, keeping the retries it accumulated — which is
+        # why the evidence lands field by field rather than by swapping in `run_context`. (It does
+        # re-resolve when capability availability moved since preparation, e.g. a history processor
+        # injected a `load_capability` exchange; that path carries the same retries through and ends
+        # up holding `run_context`, whose evidence this assignment then re-applies harmlessly.)
+        # Only the retrospective evidence is carried: replacing the prospective shared sets would
+        # affect the next request's reveal pruning and search ranking.
+        assert ctx.deps.tool_manager.ctx is not None
+        ctx.deps.tool_manager.ctx._anchored_evidence = anchored_evidence  # pyright: ignore[reportPrivateUsage]
+
+        # Under `end_strategy='early'`, `response_output` holds the response's `(text, files)`. If it carries a
+        # valid non-tool output (schema-validated text, or an image) and every co-emitted tool call is a plain
+        # function tool, that output is the final result and the tools are recorded as skipped.
+        #
+        # We check the tool kinds here (rather than letting `process_tool_calls` sort it out) for two reasons:
+        # output and deferred (external/unapproved) tool calls must go through normal processing, and
+        # `_process_response_output` runs the output validators, so we only want to invoke it once we know the
+        # response output can actually win. `for_run_step` above populated the tool defs used here.
+        #
+        # The precedence is deliberate: calling an output tool is an explicit "finish the run" signal, and a
+        # deferred call may need an external result or human approval — whereas the model's text may just be
+        # supporting prose (it doesn't know we might treat that text as final), so text must not silently
+        # cancel either. A co-emitted output tool call therefore still produces the final result, and a
+        # co-emitted deferred call is still surfaced, rather than being preempted by the text.
+        final_result: result.FinalResult[NodeRunEndT] | None = submitted
+        if (
+            final_result is None
+            and response_output is not None
+            and all(
+                (tool_def := ctx.deps.tool_manager.get_tool_def(call.tool_name)) is None or tool_def.kind == 'function'
+                for call in tool_calls
+            )
+        ):
+            text, files = response_output
+            final_result = await self._process_response_output(ctx, text=text, files=files)
+
         output_parts: list[_messages.ModelRequestPart] = []
         output_final_result: deque[result.FinalResult[NodeRunEndT]] = deque(maxlen=1)
-        executing_tools = False
 
         try:
-            # This will raise errors for any tool name conflicts
-            ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
-            # A run resumed with the results of deferred tool calls comes here without a model request first, so it
-            # activates here, before it executes the tools; every other run already has.
-            await activate_capabilities(run_context)
-            # The manager was already prepared for this same run step before the model request, so
-            # `for_run_step` normally returns it unchanged, keeping the retries it accumulated — which is
-            # why the evidence lands field by field rather than by swapping in `run_context`. (It does
-            # re-resolve when capability availability moved since preparation, e.g. a history processor
-            # injected a `load_capability` exchange; that path carries the same retries through and ends
-            # up holding `run_context`, whose evidence this assignment then re-applies harmlessly.)
-            # Only the retrospective evidence is carried: replacing the prospective shared sets would
-            # affect the next request's reveal pruning and search ranking.
-            assert ctx.deps.tool_manager.ctx is not None
-            ctx.deps.tool_manager.ctx._anchored_evidence = anchored_evidence  # pyright: ignore[reportPrivateUsage]
-
-            # Under `end_strategy='early'`, `response_output` holds the response's `(text, files)`. If it carries a
-            # valid non-tool output (schema-validated text, or an image) and every co-emitted tool call is a plain
-            # function tool, that output is the final result and the tools are recorded as skipped.
-            #
-            # We check the tool kinds here (rather than letting `process_tool_calls` sort it out) for two reasons:
-            # output and deferred (external/unapproved) tool calls must go through normal processing, and
-            # `_process_response_output` runs the output validators, so we only want to invoke it once we know the
-            # response output can actually win. `for_run_step` above populated the tool defs used here.
-            #
-            # The precedence is deliberate: calling an output tool is an explicit "finish the run" signal, and a
-            # deferred call may need an external result or human approval — whereas the model's text may just be
-            # supporting prose (it doesn't know we might treat that text as final), so text must not silently
-            # cancel either. A co-emitted output tool call therefore still produces the final result, and a
-            # co-emitted deferred call is still surfaced, rather than being preempted by the text.
-            final_result: result.FinalResult[NodeRunEndT] | None = submitted
-            if (
-                final_result is None
-                and response_output is not None
-                and all(
-                    (tool_def := ctx.deps.tool_manager.get_tool_def(call.tool_name)) is None
-                    or tool_def.kind == 'function'
-                    for call in tool_calls
-                )
-            ):
-                text, files = response_output
-                final_result = await self._process_response_output(ctx, text=text, files=files)
-
-            executing_tools = True
             # When `final_result` is set (schema-validated text or image output already won under
             # `end_strategy='early'`), `process_tool_calls` records the tool calls as skipped rather than
             # executing them.
@@ -7933,30 +7914,26 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             ) as events:
                 async for event in events:
                     yield event
-        except BaseException as e:
-            # Before the tools execute, only the cancellation of a run given deferred tool results ends the turn:
-            # otherwise the calls stay open. Any other error there, including the ones durable execution engines
-            # suspend a run with, has to let resuming run them.
-            if executing_tools or (isinstance(e, asyncio.CancelledError) and self.tool_call_results is not None):
-                # Capture the partial tool returns collected so far. State is 'interrupted'
-                # so `capture_run_messages` consumers can detect partial state. The user prompt
-                # is intentionally omitted: this request was never sent to the model.
-                #
-                # It's appended even when no tool finished and it's therefore empty: this node only runs
-                # for a response that made tool calls, so the marker is what tells the resume path that
-                # those calls will never be answered and need synthesized `'interrupted'` returns.
-                # Without it, a run cancelled during its first (or only) tool call would leave a history
-                # that can't take a new prompt.
-                ctx.state.appended_messages.append(
-                    ctx.state.message_history,
-                    _messages.ModelRequest(
-                        parts=self._with_supplied_denials(ctx.deps.tool_manager, tool_calls, output_parts),
-                        run_id=ctx.state.run_id,
-                        conversation_id=ctx.state.conversation_id,
-                        timestamp=now_utc(),
-                        state='interrupted',
-                    ),
-                )
+        except BaseException:
+            # Capture the partial tool returns collected so far. State is 'interrupted'
+            # so `capture_run_messages` consumers can detect partial state. The user prompt
+            # is intentionally omitted: this request was never sent to the model.
+            #
+            # It's appended even when no tool finished and it's therefore empty: this node only runs
+            # for a response that made tool calls, so the marker is what tells the resume path that
+            # those calls will never be answered and need synthesized `'interrupted'` returns.
+            # Without it, a run cancelled during its first (or only) tool call would leave a history
+            # that can't take a new prompt.
+            ctx.state.appended_messages.append(
+                ctx.state.message_history,
+                _messages.ModelRequest(
+                    parts=list(output_parts),
+                    run_id=ctx.state.run_id,
+                    conversation_id=ctx.state.conversation_id,
+                    timestamp=now_utc(),
+                    state='interrupted',
+                ),
+            )
             raise
 
         if output_final_result:
@@ -7968,36 +7945,6 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 output_parts.append(_messages.UserPromptPart(self.user_prompt))
 
             self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=output_parts))
-
-    def _with_supplied_denials(
-        self,
-        tool_manager: ToolManager[DepsT],
-        tool_calls: list[_messages.ToolCallPart],
-        output_parts: list[_messages.ModelRequestPart],
-    ) -> list[_messages.ModelRequestPart]:
-        """`output_parts`, plus the supplied denial of each call they don't answer, in call order.
-
-        A denial is a decision already made, so an interrupted run keeps it, though the call never started.
-        """
-        parts = list(output_parts)
-        if self.tool_call_results is None:
-            return parts
-        positions = {(call.tool_name, call.tool_call_id): index for index, call in enumerate(tool_calls)}
-        answered = {(part.tool_name or '', part.tool_call_id) for part in parts if _is_tool_result_part(part)}
-        # A supplied result is keyed by ID alone, so it can't be told which call with a repeated ID it denies.
-        id_counts = Counter(call.tool_call_id for call in tool_calls)
-        for index, call in enumerate(tool_calls):
-            denied = self.tool_call_results.get(call.tool_call_id)
-            key = (call.tool_name, call.tool_call_id)
-            if not isinstance(denied, ToolDenied) or key in answered or id_counts[call.tool_call_id] > 1:
-                continue
-            # The tool manager is unprepared if the run was cancelled while preparing it.
-            tool_def = None if tool_manager.tools is None else tool_manager.get_tool_def(call.tool_name)
-            part = build_tool_return_part(denied, call=call, tool_kind=tool_def.tool_kind if tool_def else None)[0]
-            if (answerer := (self.tool_call_answered_by or {}).get(call.tool_call_id)) is not None:
-                part = replace(part, answered_by=answerer)
-            _insert_in_call_order(parts, part, index, positions)
-        return parts
 
     async def _process_response_output(
         self,

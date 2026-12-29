@@ -3689,229 +3689,47 @@ async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
 
 
 _DENIAL = ToolDenied('not this one')
-_DeniedCancelPoint = Literal['prepare', 'parallel execute', 'sequential execute']
 
 
-def _denial_results() -> DeferredToolResults:
-    return DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}, answered_by={'c1': 'alice'})
-
-
-def _denial_history(*calls: ToolCallPart) -> list[ModelMessage]:
-    return [ModelRequest.user_text_prompt('go'), ModelResponse(parts=list(calls))]
-
-
-def _denial_agent(
-    ran: list[str], *, block: _DeniedCancelPoint | None = None, fail_prepare: bool = False
-) -> tuple[Agent[None, str | DeferredToolRequests], asyncio.Event]:
-    reached = asyncio.Event()
-
-    async def wait_for_cancel() -> None:
-        reached.set()
-        await asyncio.Event().wait()
-
-    async def prepare(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
-        if fail_prepare:
-            raise RuntimeError('prepare failed')
-        if block == 'prepare':
-            await wait_for_cancel()
-        return tool_def
-
+def _denial_agent() -> Agent[None, str | DeferredToolRequests]:
     agent: Agent[None, str | DeferredToolRequests] = Agent(
         TestModel(call_tools=[]), output_type=[str, DeferredToolRequests]
     )
 
-    @agent.tool_plain(requires_approval=True, prepare=prepare, sequential=block == 'sequential execute')
-    async def approved() -> str:
-        if block in ('parallel execute', 'sequential execute'):
-            await wait_for_cancel()
-        ran.append('approved')
-        return 'done'
-
     @agent.tool_plain(requires_approval=True)
-    async def denied() -> str:
-        ran.append('denied')  # pragma: no cover
+    def approved() -> str:
         return 'done'  # pragma: no cover
 
-    return agent, reached
+    @agent.tool_plain(requires_approval=True)
+    def denied() -> str:
+        return 'done'  # pragma: no cover
+
+    return agent
 
 
-async def _cancel_denial_run(
-    history: list[ModelMessage], block: _DeniedCancelPoint, results: DeferredToolResults
-) -> list[ModelMessage]:
-    ran: list[str] = []
-    agent, reached = _denial_agent(ran, block=block)
-    token = CancellationToken()
-    with capture_run_messages() as messages:
-        run = asyncio.create_task(
-            agent.run(message_history=history, deferred_tool_results=results, cancellation_token=token)
-        )
-        await reached.wait()
-        token.cancel()
-        with pytest.raises(RunCancelled):
-            await run
-    assert ran == []
-    return list(messages)
-
-
-def _returns(messages: list[ModelMessage]) -> list[tuple[str, str, str, object, str | None]]:
-    return [
-        (part.tool_name, part.tool_call_id, part.outcome, part.content, part.answered_by)
-        for message in messages
-        for part in message.parts
-        if isinstance(part, ToolReturnPart)
-    ]
-
-
-_DENIED_RETURN = ('denied', 'c1', 'denied', 'not this one', 'alice')
-_APPROVED_RETURN = ('approved', 'c2', 'success', 'done', None)
-
-
-@pytest.mark.parametrize('block', ['prepare', 'parallel execute', 'sequential execute'])
-async def test_cancelled_resume_keeps_supplied_denial(block: _DeniedCancelPoint):
-    """The denial is recorded wherever the cancel lands, even when the denied call never started."""
-    calls = [ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2')]
-    if block == 'sequential execute':
-        calls.reverse()
-    messages = await _cancel_denial_run(_denial_history(*calls), block, _denial_results())
-
-    marker = messages[-1]
-    assert isinstance(marker, ModelRequest)
-    assert marker.state == 'interrupted'
-    assert _returns([marker]) == [_DENIED_RETURN]
-
-    ran: list[str] = []
-    agent, _ = _denial_agent(ran)
-    new_prompt = await agent.run('next', message_history=messages)
-    assert sorted(_returns(new_prompt.all_messages())) == [
-        ('approved', 'c2', 'interrupted', 'The tool call was interrupted before a result was produced.', None),
-        _DENIED_RETURN,
-    ]
-    assert ran == []
-
-    resumed = await agent.run(message_history=messages, deferred_tool_results=_denial_results())
-    assert _returns(resumed.all_messages()) == [_DENIED_RETURN, _APPROVED_RETURN]
-    assert ran == ['approved']
-
-    ran.clear()
-    with_prompt = await agent.run('next', message_history=messages, deferred_tool_results=_denial_results())
-    assert _returns(with_prompt.all_messages()) == [_DENIED_RETURN, _APPROVED_RETURN]
-    assert [
-        part.content
-        for message in with_prompt.all_messages()
-        for part in message.parts
-        if isinstance(part, UserPromptPart)
-    ] == ['go', 'next']
-    assert ran == ['approved']
-
-
-async def test_resume_cancelled_twice_keeps_one_denial():
-    history = _denial_history(ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2'))
-    messages = await _cancel_denial_run(history, 'prepare', _denial_results())
-    messages = await _cancel_denial_run(messages, 'parallel execute', _denial_results())
-    assert _returns(messages) == [_DENIED_RETURN]
-
-    ran: list[str] = []
-    agent, _ = _denial_agent(ran)
-    resumed = await agent.run(message_history=messages, deferred_tool_results=_denial_results())
-
-    assert _returns(resumed.all_messages()) == [_DENIED_RETURN, _APPROVED_RETURN]
-    assert ran == ['approved']
-
-
-async def test_cancelled_resume_of_only_a_denied_call_can_be_resumed_again():
-    ran: list[str] = []
-    agent, _ = _denial_agent(ran)
-    results = DeferredToolResults(approvals={'c1': _DENIAL}, answered_by={'c1': 'alice'})
-    history = _denial_history(ToolCallPart('denied', {}, 'c1'))
-    history.append(
+async def test_resume_repeating_a_recorded_denial():
+    """Not a VCR test: the recorded denial is checked against the supplied one before any model request."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1')]),
         ModelRequest(
             parts=[ToolReturnPart('denied', 'not this one', 'c1', outcome='denied', answered_by='alice')],
             state='interrupted',
-        )
+        ),
+    ]
+
+    resumed = await _denial_agent().run(
+        message_history=history,
+        deferred_tool_results=DeferredToolResults(approvals={'c1': _DENIAL}, answered_by={'c1': 'alice'}),
     )
 
-    resumed = await agent.run(message_history=history, deferred_tool_results=results)
-
-    assert _returns(resumed.all_messages()) == [_DENIED_RETURN]
+    assert [
+        (part.tool_call_id, part.outcome, part.content)
+        for message in resumed.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ] == [('c1', 'denied', 'not this one')]
     assert isinstance(resumed.all_messages()[-1], ModelResponse)
-    assert ran == []
-
-
-async def test_cancelled_resume_puts_denial_before_queued_user_content():
-    reached = asyncio.Event()
-    agent: Agent[None, str | DeferredToolRequests] = Agent(
-        TestModel(call_tools=[]), output_type=[str, DeferredToolRequests]
-    )
-
-    @agent.tool_plain(requires_approval=True, sequential=True)
-    async def first() -> ToolReturn[str]:
-        return ToolReturn('one', content='extra')
-
-    @agent.tool_plain(requires_approval=True, sequential=True)
-    async def slow() -> str:
-        reached.set()
-        await asyncio.Event().wait()
-        return 'two'  # pragma: no cover
-
-    @agent.tool_plain(requires_approval=True)
-    async def denied() -> str:
-        return 'three'  # pragma: no cover
-
-    history = _denial_history(
-        ToolCallPart('first', {}, 'c1'), ToolCallPart('slow', {}, 'c2'), ToolCallPart('denied', {}, 'c3')
-    )
-    token = CancellationToken()
-    with capture_run_messages() as messages:
-        run = asyncio.create_task(
-            agent.run(
-                message_history=history,
-                deferred_tool_results=DeferredToolResults(approvals={'c1': True, 'c2': True, 'c3': _DENIAL}),
-                cancellation_token=token,
-            )
-        )
-        await reached.wait()
-        token.cancel()
-        with pytest.raises(RunCancelled):
-            await run
-
-    assert [(type(part), getattr(part, 'tool_call_id', None)) for part in messages[-1].parts] == [
-        (ToolReturnPart, 'c1'),
-        (ToolReturnPart, 'c3'),
-        (UserPromptPart, None),
-    ]
-
-
-async def test_cancelled_resume_denial_with_tool_call_id_reused_from_an_earlier_response():
-    history: list[ModelMessage] = [
-        *_denial_history(ToolCallPart('approved', {}, 'c1')),
-        ModelRequest(parts=[ToolReturnPart('approved', 'done', 'c1')]),
-        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2')]),
-    ]
-
-    messages = await _cancel_denial_run(history, 'prepare', _denial_results())
-
-    assert _returns([messages[-1]]) == [_DENIED_RETURN]
-    ran: list[str] = []
-    agent, _ = _denial_agent(ran)
-    resumed = await agent.run(message_history=messages, deferred_tool_results=_denial_results())
-    assert _returns(resumed.all_messages()[len(history) :]) == [_DENIED_RETURN, _APPROVED_RETURN]
-    assert ran == ['approved']
-
-
-async def test_error_while_preparing_resumed_tools_leaves_calls_open():
-    """Only a cancellation records the marker before the tools execute: after an error, resuming runs them."""
-    history = _denial_history(ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2'))
-    ran: list[str] = []
-    failing, _ = _denial_agent(ran, fail_prepare=True)
-    with capture_run_messages() as messages:
-        with pytest.raises(RuntimeError, match='prepare failed'):
-            await failing.run(message_history=history, deferred_tool_results=_denial_results())
-    assert messages == history
-
-    agent, _ = _denial_agent(ran)
-    resumed = await agent.run(message_history=list(messages), deferred_tool_results=_denial_results())
-    assert _returns(resumed.all_messages()) == [_DENIED_RETURN, _APPROVED_RETURN]
-    assert ran == ['approved']
 
 
 @pytest.mark.parametrize(
@@ -3950,27 +3768,12 @@ async def test_error_while_preparing_resumed_tools_leaves_calls_open():
     ],
 )
 async def test_resume_cannot_change_a_recorded_result(recorded: ToolReturnPart, results: DeferredToolResults):
-    ran: list[str] = []
-    agent, _ = _denial_agent(ran)
-    history = _denial_history(ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2'))
-    history.append(ModelRequest(parts=[recorded], state='interrupted'))
+    """Not a VCR test: the run is rejected before any model request."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2')]),
+        ModelRequest(parts=[recorded], state='interrupted'),
+    ]
 
     with pytest.raises(UserError, match="Tool call 'c1' was already executed"):
-        await agent.run(message_history=history, deferred_tool_results=results)
-    assert ran == []
-
-
-async def test_denial_of_a_repeated_tool_call_id_is_not_recorded():
-    """One result can't be matched to either of two calls, so the run fails and the marker records neither."""
-    ran: list[str] = []
-    agent, _ = _denial_agent(ran)
-    history = _denial_history(ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c1'))
-
-    with capture_run_messages() as messages:
-        with pytest.raises(UserError, match='duplicate tool_call_id'):
-            await agent.run(
-                message_history=history, deferred_tool_results=DeferredToolResults(approvals={'c1': _DENIAL})
-            )
-
-    assert _returns(messages) == []
-    assert ran == []
+        await _denial_agent().run(message_history=history, deferred_tool_results=results)
