@@ -15,9 +15,10 @@ import pytest
 import trio
 from dirty_equals import HasRepr
 
-from ..conftest import no_leaked_tasks, try_import
+from ..conftest import UndrivableEventLoop, no_leaked_tasks, try_import, undrivable_event_loop
 
 with try_import() as imports_successful:
+    from pydantic_ai.exceptions import UserError
     from pydantic_evals._utils import (
         UNSET,
         Unset,
@@ -81,6 +82,62 @@ async def test_run_until_complete_cancels_a_task_passed_in_when_the_drive_fails(
         run_until_complete(task)
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+class _FutureHoldingEventLoop(UndrivableEventLoop):
+    """An undrivable loop with enough to hold a future."""
+
+    def get_debug(self) -> bool:
+        return False
+
+
+class _OpenUndrivableEventLoop(_FutureHoldingEventLoop):
+    """An undrivable loop that does answer `is_closed()`."""
+
+    def is_closed(self) -> bool:
+        return False
+
+
+def test_run_until_complete_cancels_a_future_passed_in_on_an_undrivable_loop():
+    """A loop that can't be driven still cancels a `Future` passed in.
+
+    This is a unit test rather than VCR because the loop is rejected before anything is scheduled,
+    so no model request is made.
+    """
+    with undrivable_event_loop(_OpenUndrivableEventLoop):
+        future: asyncio.Future[None] = asyncio.Future(loop=asyncio.get_event_loop())
+        with pytest.raises(UserError):
+            run_until_complete(future)
+
+    assert future.cancelled()
+
+
+def test_run_until_complete_leaves_a_future_of_a_runtime_owned_loop():
+    """A future on a runtime-owned loop is left for that loop's runtime.
+
+    This is a unit test rather than VCR because the loop is rejected before anything is scheduled,
+    so no model request is made.
+    """
+    with undrivable_event_loop(_FutureHoldingEventLoop):
+        future: asyncio.Future[None] = asyncio.Future(loop=asyncio.get_event_loop())
+        with pytest.raises(UserError):
+            run_until_complete(future)
+
+    assert not future.done()
+
+
+def test_run_until_complete_leaves_a_future_of_another_loop():
+    """Only a future on the rejected loop is cancelled.
+
+    This is a unit test rather than VCR because the loop is rejected before anything is scheduled,
+    so no model request is made.
+    """
+    future: asyncio.Future[None] = asyncio.Future(loop=_FutureHoldingEventLoop())
+    with undrivable_event_loop(_OpenUndrivableEventLoop):
+        with pytest.raises(UserError):
+            run_until_complete(future)
+
+    assert not future.done()
 
 
 def test_run_until_complete_propagates_coroutine_error():

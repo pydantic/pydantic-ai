@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ParamSpec, TypeIs
 
 from pydantic_ai._utils import check_event_loop, is_str_dict
+from pydantic_ai.exceptions import UserError
 from pydantic_graph._utils import is_runtime_owned_event_loop
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
@@ -189,7 +190,13 @@ def run_until_complete(coro: Awaitable[T]) -> T:
     running event loop, cancels it.
     """
     loop = get_event_loop()
-    check_event_loop(loop, coro)
+    try:
+        check_event_loop(loop, coro)
+    except UserError:
+        # A runtime-owned loop's futures are its own to run, and a future of another loop is not ours.
+        if isinstance(coro, asyncio.Future) and coro.get_loop() is loop and not is_runtime_owned_event_loop(loop):
+            coro.cancel()
+        raise
     task = asyncio.ensure_future(coro, loop=loop)
     try:
         return loop.run_until_complete(task)
