@@ -12,7 +12,7 @@ resolved on a typical Linux host still does. An extension it doesn't list needs 
 from __future__ import annotations
 
 import os
-from mimetypes import MimeTypes
+import posixpath
 from urllib.parse import urlparse
 
 EXTENSION_MEDIA_TYPES: dict[str, str] = {
@@ -595,42 +595,36 @@ _SUFFIX_MAP = {
     '.txz': '.tar.xz',
 }
 
-_ENCODINGS_MAP = {
-    '.gz': 'gzip',
-    '.Z': 'compress',
-    '.bz2': 'bzip2',
-    '.xz': 'xz',
-    '.br': 'br',
-}
-
-
-def _build_guesser() -> MimeTypes:
-    # `MimeTypes()` reads the host's MIME files and the Python version's defaults, so `__init__` is skipped and every
-    # map is set from the fixed data.
-    guesser = MimeTypes.__new__(MimeTypes)
-    guesser.types_map = ({}, {})
-    guesser.types_map_inv = ({}, {})
-    guesser.suffix_map = dict(_SUFFIX_MAP)
-    guesser.encodings_map = dict(_ENCODINGS_MAP)
-    for extension, media_type in EXTENSION_MEDIA_TYPES.items():
-        guesser.add_type(media_type, extension)
-    return guesser
-
-
-_guesser = _build_guesser()
+_ENCODING_SUFFIXES = frozenset({'.gz', '.Z', '.bz2', '.xz', '.br'})
 
 
 def guess_media_type(url_or_path: str | os.PathLike[str]) -> str | None:
     """The media type for the extension of a URL or file path, or `None` when the table has no entry for it."""
-    url_or_path = os.fspath(url_or_path)
-    scheme, _, path, _, _, _ = urlparse(url_or_path)
-    # Python 3.12+ reads only a URL's path, but 3.11 also reads the query string and fragment as part of the
-    # extension, so the path is split off here, without `;` parameters, to give the same answer on every version.
-    # A one-letter scheme is a Windows drive, and a `data:` URL carries its own media type.
-    if len(scheme) > 1 and scheme != 'data':
-        url_or_path = path
-    media_type, _ = _guesser.guess_type(url_or_path)
-    return media_type
+    # The lookup follows `mimetypes.MimeTypes.guess_type`, which can't run in a Temporal workflow on Python 3.14+: it
+    # imports `os` when called, and the workflow sandbox answers that import with a restricted `os`.
+    path = os.fspath(url_or_path)
+    # The second pass reads a URL whose path is a URL itself, such as `blob:https://example.com/a.png`.
+    for _ in range(2):
+        scheme, _, url_path, _, _, _ = urlparse(path)
+        if scheme == 'data':
+            media_type, comma, _ = url_path.partition(',')
+            if not comma:
+                return None
+            media_type = media_type.partition(';')[0]
+            return media_type if '/' in media_type and '=' not in media_type else 'text/plain'
+        if len(scheme) <= 1:
+            # A one-letter scheme is a Windows drive.
+            path = os.path.splitdrive(path)[1]
+            break
+        # Only a URL's path is read, without its `;` parameters, query string and fragment.
+        path = url_path
+
+    base, extension = posixpath.splitext(path)
+    while (suffix := extension.lower()) in _SUFFIX_MAP:
+        base, extension = posixpath.splitext(base + _SUFFIX_MAP[suffix])
+    if extension in _ENCODING_SUFFIXES:
+        extension = posixpath.splitext(base)[1]
+    return EXTENSION_MEDIA_TYPES.get(extension.lower())
 
 
 def media_type_for_file_name(file_name: str | os.PathLike[str]) -> str:

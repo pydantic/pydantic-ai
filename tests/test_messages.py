@@ -780,6 +780,52 @@ def test_media_type_inference_treats_compression_suffix_as_encoding():
     assert DocumentUrl('https://example.com/a.csv.gz').media_type == 'text/csv'
 
 
+@pytest.mark.parametrize(
+    'url_or_path,media_type',
+    [
+        ('https://example.com/a.tgz', 'application/x-tar'),
+        ('https://example.com/a.svgz', 'image/svg+xml'),
+        ('https://example.com/a.png;v=1?file=b.gif#c.pdf', 'image/png'),
+        ('https://example.com/a', None),
+        ('https://example.com/.png', None),
+        ('blob:https://example.com/a.png', 'image/png'),
+        # The host isn't read as a file name.
+        ('blob:https://example.md', None),
+        ('data:image/png;base64,iVBORw0KGgo=', 'image/png'),
+        ('data:,hello', 'text/plain'),
+        ('data:charset=utf-8,hello', 'text/plain'),
+        ('data:image/png', None),
+        (r'C:\files\a.png', 'image/png'),
+        (Path('files/a.png'), 'image/png'),
+    ],
+)
+def test_media_type_inference_by_url_shape(url_or_path: str | Path, media_type: str | None):
+    """Unit test: inference parses the string and makes no request, so a recording would add nothing."""
+    assert _media_types.guess_media_type(url_or_path) == media_type
+
+
+@pytest.mark.parametrize('file_url', [ImageUrl, DocumentUrl, AudioUrl, VideoUrl])
+def test_media_type_inference_does_not_import(
+    file_url: type[ImageUrl | DocumentUrl | AudioUrl | VideoUrl], monkeypatch: pytest.MonkeyPatch
+):
+    """Dumping a file URL imports nothing, so it works in a Temporal workflow.
+
+    An import that runs in workflow code gets the sandbox's restricted module, even when the importing module is
+    passed through. Python 3.14's `mimetypes` imports `os` when it guesses a type.
+    https://github.com/pydantic/pydantic-ai/issues/17036
+    """
+    adapter = TypeAdapter(file_url)
+    url = file_url('https://example.com/a.pdf')
+
+    def refuse_import(name: str, *_: object) -> None:  # pragma: no cover
+        raise AssertionError(f'imported `{name}` while inferring a media type')
+
+    with monkeypatch.context() as patch:
+        patch.setattr('builtins.__import__', refuse_import)
+        dumped = adapter.dump_python(url)
+    assert dumped['media_type'] == 'application/pdf'
+
+
 def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Unit test: it patches the host's MIME files, which a recorded request can't do."""
     host_file = tmp_path / 'mime.types'
@@ -788,7 +834,7 @@ def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monk
     monkeypatch.setattr(mimetypes, 'inited', False)
     try:
         importlib.reload(_media_types)
-        # Building the guesser didn't load the host's MIME files.
+        # Loading the module didn't load the host's MIME files.
         assert not mimetypes.inited
         assert _media_types.guess_media_type('https://example.com/file.hostonly') is None
         assert _media_types.guess_media_type('file.png') == 'image/png'
