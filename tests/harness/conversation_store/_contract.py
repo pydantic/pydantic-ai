@@ -47,6 +47,8 @@ class Backend:
     count_messages: Callable[[], Awaitable[int]]
     delete_entry: Callable[[str], Awaitable[None]]
     delete_messages: Callable[[], Awaitable[None]]
+    edit_messages: Callable[[str, str], Awaitable[None]]
+    """Replace text inside the stored messages, leaving their keys, as a hand edit would."""
     stored_message_bytes: Callable[[], Awaitable[int]]
     collects_garbage: bool = True
     """Whether deleting a conversation deletes the entries and messages nothing else uses."""
@@ -165,6 +167,68 @@ class ConversationStoreContract:
     @pytest.fixture
     def backend(self) -> Backend:
         raise NotImplementedError
+
+    async def test_an_edited_message_fails_its_digest(self, backend: Backend) -> None:
+        conversation = Conversation(messages=[_prompt('keep the files')])
+        await backend.store.save(conversation)
+        record = await backend.store.read_record(conversation.conversation_id)
+        assert record is not None and record.head_id is not None
+        await backend.edit_messages('keep the files', 'delete the files')
+
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(conversation.conversation_id)
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.read_entry(record.head_id)
+
+        # Forking reads the whole history first, so it can't start before the edited message either.
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.fork(conversation.conversation_id, at=0)
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.branch(conversation.conversation_id, at=0, expected_revision=conversation.revision)
+
+        # A save that has to compare with the stored history, as after the conversation was serialized, keeps working.
+        compared = Conversation(
+            messages=[*conversation.messages, _prompt('once more')],
+            conversation_id=conversation.conversation_id,
+            revision=conversation.revision,
+        )
+        assert await backend.store.save(compared)
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(conversation.conversation_id)
+        conversation.revision = compared.revision
+
+        # A save that only appends doesn't read the older rows, so the next load is what raises.
+        conversation.messages.append(_prompt('and then?'))
+        assert len(await backend.store.save(conversation)) == 1
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(conversation.conversation_id)
+
+        # Saving the same message again keeps the stored row.
+        again = Conversation(messages=conversation.messages[:1])
+        await backend.store.save(again)
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(again.conversation_id)
+
+    async def test_a_save_that_reads_further_back_compares_without_checking(self, backend: Backend) -> None:
+        request, follow_up = _prompt('keep the files'), _prompt('and the logs')
+        stored = Conversation(messages=[request, follow_up, ModelResponse(parts=[TextPart('done')])])
+        await backend.store.save(stored)
+        # A space changes the stored text and leaves the message it loads as, so the comparison still matches.
+        await backend.edit_messages('"content":"keep the files"', '"content": "keep the files"')
+
+        # A run merges the two adjacent requests, so comparing its history reads back past the last two entries,
+        # which is a second read, to the edited one. This pins the override of core's private method: a save that
+        # no longer goes through it raises here.
+        merged = ModelRequest(parts=[*request.parts, *follow_up.parts])
+        sent = Conversation(
+            messages=[merged, stored.messages[2], _prompt('once more')],
+            conversation_id=stored.conversation_id,
+            revision=stored.revision,
+            new_message_index=2,
+        )
+        assert len(await backend.store.save(sent)) == 1
+        with pytest.raises(ValueError, match='stored message digest mismatch'):
+            await backend.store.load(stored.conversation_id)
 
     async def test_a_conversation_round_trips_and_continuing_stores_only_new_messages(self, backend: Backend) -> None:
         store = backend.store

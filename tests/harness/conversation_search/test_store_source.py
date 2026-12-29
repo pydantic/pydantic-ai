@@ -5,10 +5,15 @@ Not VCR tests: the behavior is what the source reads from a store and how it ran
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai.conversation import Conversation
@@ -254,3 +259,54 @@ def test_max_scanned_messages_belongs_to_the_source() -> None:
     source = ConversationStoreHistorySource(store, conversation_scope=None)
     with pytest.raises(UserError, match='cannot be set with a `SearchableHistorySource`'):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()
+
+
+async def test_an_edited_message_leaves_only_its_conversation_out_of_a_search_over_all(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    database = tmp_path / 'chats.db'
+    store = SqliteConversationStore(database=database)
+    await _save(store, 'damaged', _turn('keep the files', 'ok'))
+    await _save(store, 'intact', _turn('the giraffe is tall', 'ok'))
+    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        ((key,),) = connection.execute("SELECT sha256 FROM conversation_messages WHERE message LIKE '%keep%'")
+        connection.execute(
+            "UPDATE conversation_messages SET message = replace(message, 'keep', 'drop') WHERE sha256 = ?", (key,)
+        )
+    source = ConversationStoreHistorySource(store, conversation_scope=None)
+
+    with caplog.at_level(logging.WARNING):
+        matches = await _find(source, 'giraffe')
+
+    assert [match.conversation_id for match in matches] == ['intact']
+    assert "Leaving conversation 'damaged' out of the search: stored message digest mismatch for " in caplog.text
+    assert 'files' not in caplog.text
+    # A search of that conversation alone carries on too, with nothing to match.
+    assert list(await _find(source, 'files', conversation_id='damaged')) == []
+    with pytest.raises(ValueError, match='stored message digest mismatch'):
+        await store.load('damaged')
+
+
+async def test_a_search_raises_for_an_unparsable_message(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / 'chats.db'
+    store = SqliteConversationStore(database=database)
+    await _save(store, 'damaged', _turn('keep the files', 'ok'))
+    await _save(store, 'intact', _turn('the giraffe is tall', 'ok'))
+    # A row that matches its key and is not a message, so reading it fails on validation.
+    message = '{"kind":"note","text":"keep the files"}'
+    key = hashlib.sha256(message.encode()).hexdigest()
+    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+        ((old,),) = connection.execute(
+            "SELECT sha256 FROM conversation_messages WHERE message LIKE '%keep the files%'"
+        ).fetchall()
+        connection.execute(
+            'UPDATE conversation_messages SET sha256 = ?, message = ? WHERE sha256 = ?', (key, message, old)
+        )
+        connection.execute('UPDATE conversation_entries SET sha256 = ? WHERE sha256 = ?', (key, old))
+    source = ConversationStoreHistorySource(store, conversation_scope=None)
+
+    for conversation_id in (None, 'damaged'):
+        with pytest.raises(ValidationError):
+            await _find(source, 'giraffe', conversation_id=conversation_id)

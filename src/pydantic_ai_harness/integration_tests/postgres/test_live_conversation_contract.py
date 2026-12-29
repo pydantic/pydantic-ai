@@ -41,12 +41,17 @@ def _backend(store: PostgresConversationStore, pool: PostgresPool, prefix: str) 
     async def delete_messages() -> None:
         await damage(f'DELETE FROM {prefix}_conv_messages')
 
+    async def edit_messages(old: str, new: str) -> None:
+        await damage(f'UPDATE {prefix}_conv_messages SET message = replace(message, $1, $2)', old, new)
+
     async def stored_message_bytes() -> int:
         async with pool.acquire() as connection:
             value = await connection.fetchval(f'SELECT sum(length(message)) FROM {prefix}_conv_messages')
         return int(value) if isinstance(value, int) else 0
 
-    return Backend(store, count_entries, count_messages, delete_entry, delete_messages, stored_message_bytes)
+    return Backend(
+        store, count_entries, count_messages, delete_entry, delete_messages, edit_messages, stored_message_bytes
+    )
 
 
 class TestLivePostgresConversationStore(ConversationStoreContract):

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from pydantic import TypeAdapter
 
-from pydantic_ai.conversation_store import ConversationDetails, ConversationEntry, ConversationRecord
+from pydantic_ai.conversation_store import ConversationDetails, ConversationEntry, ConversationRecord, ConversationStore
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai_harness.media import MediaStore, externalize_media, restore_media
 from pydantic_ai_harness.step_persistence._messages import keyed_messages
@@ -65,8 +68,61 @@ async def keyed_entry_messages(
     return keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(payload))
 
 
-async def load_message(text: str, *, media_store: MediaStore | None) -> ModelMessage:
-    """The message stored as `text`, with externalized parts read back from `media_store`."""
+class MessageDigestMismatch(ValueError):
+    """A stored message that no longer matches the SHA-256 key it is stored under."""
+
+
+_comparing: ContextVar[bool] = ContextVar('pydantic_ai_harness_conversation_save', default=False)
+
+
+class DigestCheckedStore(ConversationStore):
+    """The digest check on stored messages.
+
+    Checks each stored message a read returns against its key, but not the reads `save` compares with, or a
+    subclass's own reads during them.
+    """
+
+    # Overrides a private method of core's `ConversationStore`: `save` makes all its comparison reads inside it.
+    async def _unsaved_after_history(
+        self,
+        record: ConversationRecord | None,
+        conversation_id: str,
+        messages: list[ModelMessage],
+        branches: list[str],
+        *,
+        window: int | None,
+    ) -> tuple[str | None, list[ModelMessage], list[str]]:
+        token = _comparing.set(True)
+        try:
+            return await super()._unsaved_after_history(record, conversation_id, messages, branches, window=window)
+        finally:
+            _comparing.reset(token)
+
+
+@contextmanager
+def history_check() -> Generator[bool]:
+    """Whether this `read_history` checks digests: not when it is one `save` compares with.
+
+    The switch is off while the read runs, so user code it reaches, like `MediaStore.get`, reads checked.
+    """
+    check = not _comparing.get()
+    token = _comparing.set(False)
+    try:
+        yield check
+    finally:
+        _comparing.reset(token)
+
+
+async def load_message(
+    text: str | bytes, *, sha256: str, media_store: MediaStore | None, check: bool = True
+) -> ModelMessage:
+    """The message stored as `text` under `sha256`, with externalized parts read back from `media_store`.
+
+    Raises `MessageDigestMismatch` when `check` is set and `text` doesn't match `sha256`.
+    """
+    # SQLite returns a row written as a BLOB as `bytes`, which `json.loads` takes as it does `str`.
+    if check and hashlib.sha256(text.encode() if isinstance(text, str) else text).hexdigest() != sha256:
+        raise MessageDigestMismatch(f'stored message digest mismatch for {sha256}')
     payload: object = json.loads(text)
     if media_store is not None:
         payload = await restore_media(payload, media_store=media_store)

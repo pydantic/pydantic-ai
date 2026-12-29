@@ -16,13 +16,14 @@ from pydantic_ai.conversation_store import (
     ConversationDetails,
     ConversationEntry,
     ConversationRecord,
-    ConversationStore,
 )
 from pydantic_ai_harness._mongo_driver_info import harness_driver_info
 from pydantic_ai_harness.conversation_store._codec import (
+    DigestCheckedStore,
     detail_columns,
     dump_metadata,
     dump_record,
+    history_check,
     keyed_entry_messages,
     load_message,
     load_record,
@@ -51,7 +52,7 @@ _ENTRY_DOCUMENT_ADAPTER: TypeAdapter[_EntryDocument] = TypeAdapter(_EntryDocumen
 _ENTRY_DOCUMENTS_ADAPTER: TypeAdapter[list[_EntryDocument]] = TypeAdapter(list[_EntryDocument])
 
 
-class MongoConversationStore(ConversationStore):
+class MongoConversationStore(DigestCheckedStore):
     """A [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] in MongoDB.
 
     Pass `client=` (a shared `AsyncMongoClient`) or `db_url=` (the store creates and owns its own
@@ -207,7 +208,9 @@ class MongoConversationStore(ConversationStore):
         return ConversationEntry(
             id=entry_id,
             parent_id=None if parent_id is None else str(parent_id),
-            message=await load_message(str(message['message']), media_store=self._media_store),
+            message=await load_message(
+                str(message['message']), sha256=str(doc['sha256']), media_store=self._media_store
+            ),
         )
 
     async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
@@ -217,44 +220,52 @@ class MongoConversationStore(ConversationStore):
         """
         if head_id is None or limit == 0:
             return []
-        lookup: _MongoDocument = {
-            'from': 'conversation_entries',
-            'startWith': '$parent_id',
-            'connectFromField': 'parent_id',
-            'connectToField': '_id',
-            'as': 'ancestors',
-            'depthField': 'depth',
-        }
-        if limit is not None:
-            # Depth 0 is the head's parent, so `limit - 2` keeps `limit` entries with the head.
-            lookup['maxDepth'] = limit - 2
-        pipeline: list[_MongoDocument] = [{'$match': {'_id': head_id}}]
-        if limit != 1:
-            pipeline.append({'$graphLookup': lookup})
-        chain: list[_EntryDocument] = []
-        async for doc in await self._db['conversation_entries'].aggregate(pipeline):
-            ancestors = _ENTRY_DOCUMENTS_ADAPTER.validate_python(doc.pop('ancestors', []))
-            chain = [_ENTRY_DOCUMENT_ADAPTER.validate_python(doc), *sorted(ancestors, key=lambda a: a.get('depth', 0))]
-        chain.reverse()
-        if not chain or (chain[0]['parent_id'] is not None and (limit is None or len(chain) < limit)):
-            raise missing_entries_error(head_id)
-        stored = {
-            str(message['_id']): str(message['message'])
-            async for message in find_message_docs(self._db['conversation_messages'], {doc['sha256'] for doc in chain})
-        }
-        entries: list[ConversationEntry] = []
-        for doc in chain:
-            text = stored.get(doc['sha256'])
-            if text is None:
+        with history_check() as check:
+            lookup: _MongoDocument = {
+                'from': 'conversation_entries',
+                'startWith': '$parent_id',
+                'connectFromField': 'parent_id',
+                'connectToField': '_id',
+                'as': 'ancestors',
+                'depthField': 'depth',
+            }
+            if limit is not None:
+                # Depth 0 is the head's parent, so `limit - 2` keeps `limit` entries with the head.
+                lookup['maxDepth'] = limit - 2
+            pipeline: list[_MongoDocument] = [{'$match': {'_id': head_id}}]
+            if limit != 1:
+                pipeline.append({'$graphLookup': lookup})
+            chain: list[_EntryDocument] = []
+            async for doc in await self._db['conversation_entries'].aggregate(pipeline):
+                ancestors = _ENTRY_DOCUMENTS_ADAPTER.validate_python(doc.pop('ancestors', []))
+                chain = [
+                    _ENTRY_DOCUMENT_ADAPTER.validate_python(doc),
+                    *sorted(ancestors, key=lambda a: a.get('depth', 0)),
+                ]
+            chain.reverse()
+            if not chain or (chain[0]['parent_id'] is not None and (limit is None or len(chain) < limit)):
                 raise missing_entries_error(head_id)
-            entries.append(
-                ConversationEntry(
-                    id=doc['_id'],
-                    parent_id=doc['parent_id'],
-                    message=await load_message(text, media_store=self._media_store),
+            stored = {
+                str(message['_id']): str(message['message'])
+                async for message in find_message_docs(
+                    self._db['conversation_messages'], {doc['sha256'] for doc in chain}
                 )
-            )
-        return entries
+            }
+            entries: list[ConversationEntry] = []
+            for doc in chain:
+                text = stored.get(doc['sha256'])
+                if text is None:
+                    raise missing_entries_error(head_id)
+                entries.append(
+                    ConversationEntry(
+                        id=doc['_id'],
+                        parent_id=doc['parent_id'],
+                        message=await load_message(
+                            text, sha256=doc['sha256'], media_store=self._media_store, check=check
+                        ),
+                    )
+                )
+            return entries
 
 
 def _load_record(doc: _MongoDocument) -> ConversationRecord:
