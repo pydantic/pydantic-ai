@@ -816,19 +816,28 @@ async def test_azure_grok_keeps_the_description_beside_a_root_definitions_ref(
         )
         await Agent(OpenAIChatModel('grok-4', provider=provider), tools=[tool]).run('Say hi.')
 
-    assert request_capture.body('/chat/completions')['tools'] == [
-        {
-            'type': 'function',
-            'function': {
-                'name': 'save',
-                'description': 'Save a node',
-                'parameters': {
-                    'type': 'object',
-                    'description': 'Beside the reference.',
-                    'properties': {'value': {'type': 'string'}},
-                    'definitions': {'Node': {**node, 'additionalProperties': False}},
-                    'additionalProperties': False,
+    assert request_capture.body('/chat/completions')['tools'] == snapshot(
+        [
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'save',
+                    'description': 'Save a node',
+                    'parameters': {
+                        'type': 'object',
+                        'description': 'Beside the reference.',
+                        'properties': {'value': {'type': 'string'}},
+                        'definitions': {
+                            'Node': {
+                                'type': 'object',
+                                'description': 'From the definition.',
+                                'properties': {'value': {'type': 'string'}},
+                                'additionalProperties': False,
+                            }
+                        },
+                        'additionalProperties': False,
+                    },
                 },
-            },
-        }
-    ]
+            }
+        ]
+    )

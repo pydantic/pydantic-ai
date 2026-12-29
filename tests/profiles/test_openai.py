@@ -745,10 +745,88 @@ async def _sent_tool_function(
 
 
 @pytest.mark.parametrize(
-    'name,token', [('Node', 'Node'), ('a/b', 'a~1b'), ('a b', 'a%20b')], ids=['plain', 'escaped', 'percent-encoded']
+    'name,token,sent',
+    [
+        pytest.param(
+            'Node',
+            'Node',
+            snapshot(
+                (
+                    True,
+                    {
+                        'definitions': {
+                            'Node': {
+                                'type': 'object',
+                                'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                                'required': ['next'],
+                                'additionalProperties': False,
+                            }
+                        },
+                        'type': 'object',
+                        'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                        'required': ['next'],
+                        'additionalProperties': False,
+                    },
+                )
+            ),
+            id='plain',
+        ),
+        pytest.param(
+            'a/b',
+            'a~1b',
+            snapshot(
+                (
+                    True,
+                    {
+                        'definitions': {
+                            'a/b': {
+                                'type': 'object',
+                                'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                                'required': ['next'],
+                                'additionalProperties': False,
+                            }
+                        },
+                        'type': 'object',
+                        'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                        'required': ['next'],
+                        'additionalProperties': False,
+                    },
+                )
+            ),
+            id='escaped',
+        ),
+        pytest.param(
+            'a b',
+            'a%20b',
+            snapshot(
+                (
+                    True,
+                    {
+                        'definitions': {
+                            'a b': {
+                                'type': 'object',
+                                'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                                'required': ['next'],
+                                'additionalProperties': False,
+                            }
+                        },
+                        'type': 'object',
+                        'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                        'required': ['next'],
+                        'additionalProperties': False,
+                    },
+                )
+            ),
+            id='percent-encoded',
+        ),
+    ],
 )
 async def test_root_ref_into_definitions(
-    allow_model_requests: None, request_capture: RequestCapture, name: str, token: str
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    name: str,
+    token: str,
+    sent: tuple[bool, dict[str, JsonValue]],
 ):
     """A root `$ref` into draft-07 `definitions` is sent as an object, like one into `$defs`."""
     ref: dict[str, JsonValue] = {'$ref': f'#/definitions/{token}'}
@@ -760,14 +838,7 @@ async def test_root_ref_into_definitions(
 
     function = await _sent_tool_function(request_capture, {**ref, 'definitions': {name: node}}, strict=None)
 
-    sent_node: dict[str, JsonValue] = {
-        'type': 'object',
-        'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
-        'required': ['next'],
-        'additionalProperties': False,
-    }
-    assert function['strict'] is True
-    assert function['parameters'] == {**sent_node, 'definitions': {name: sent_node}}
+    assert (function['strict'], function['parameters']) == sent
 
 
 async def test_root_ref_into_defs_keeps_its_sibling_any_of(allow_model_requests: None, request_capture: RequestCapture):
@@ -837,9 +908,38 @@ async def test_root_ref_keeps_the_definition_any_of(allow_model_requests: None, 
     )
 
 
-@pytest.mark.parametrize('key', ['$defs', 'definitions'])
+@pytest.mark.parametrize(
+    'key,parameters',
+    [
+        pytest.param(
+            '$defs',
+            snapshot(
+                {
+                    'type': 'object',
+                    'definitions': {'Node': {'type': 'object', 'properties': {'from_definitions': {'type': 'string'}}}},
+                    'anyOf': [{'$ref': '#'}],
+                    'properties': {'from_defs': {'type': 'string'}},
+                    '$defs': {'Node': {'type': 'object', 'properties': {'from_defs': {'type': 'string'}}}},
+                }
+            ),
+            id='$defs',
+        ),
+        pytest.param(
+            'definitions',
+            snapshot(
+                {
+                    'type': 'object',
+                    'definitions': {'Node': {'type': 'object', 'properties': {'from_definitions': {'type': 'string'}}}},
+                    'properties': {'from_definitions': {'type': 'string'}},
+                    '$defs': {'Node': {'type': 'object', 'properties': {'from_defs': {'type': 'string'}}}},
+                }
+            ),
+            id='definitions',
+        ),
+    ],
+)
 async def test_root_ref_path_picks_between_defs_and_definitions(
-    allow_model_requests: None, request_capture: RequestCapture, key: str
+    allow_model_requests: None, request_capture: RequestCapture, key: str, parameters: dict[str, JsonValue]
 ):
     """With a name under both `$defs` and `definitions`, the root `$ref` path picks the definition."""
     schema: dict[str, JsonValue] = {
@@ -851,11 +951,8 @@ async def test_root_ref_path_picks_between_defs_and_definitions(
 
     function = await _sent_tool_function(request_capture, schema, strict=False)
 
-    parameters = function['parameters']
-    assert isinstance(parameters, dict)
     # Only the `definitions` path drops the `anyOf` that a key beside the root `$ref` leaves.
-    assert ('anyOf' in parameters) is (key == '$defs')
-    assert parameters['properties'] == {f'from_{key.lstrip("$")}': {'type': 'string'}}
+    assert function['parameters'] == parameters
 
 
 async def test_root_ref_below_a_definition(allow_model_requests: None, request_capture: RequestCapture):
@@ -873,9 +970,19 @@ async def test_root_ref_below_a_definition(allow_model_requests: None, request_c
 
     function = await _sent_tool_function(request_capture, schema, strict=False)
 
-    parameters = function['parameters']
-    assert isinstance(parameters, dict)
-    assert parameters['properties'] == {'right': {'type': 'string'}}
+    assert function['parameters'] == snapshot(
+        {
+            'definitions': {
+                'A': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'object', 'properties': {'right': {'type': 'string'}}}},
+                },
+                'A/properties/x': {'type': 'object', 'properties': {'wrong': {'type': 'string'}}},
+            },
+            'type': 'object',
+            'properties': {'right': {'type': 'string'}},
+        }
+    )
 
 
 async def test_root_ref_keeps_the_document_definitions(allow_model_requests: None, request_capture: RequestCapture):
@@ -900,15 +1007,22 @@ async def test_root_ref_keeps_the_document_definitions(allow_model_requests: Non
 
     function = await _sent_tool_function(request_capture, schema, strict=False)
 
-    parameters = function['parameters']
-    assert isinstance(parameters, dict)
-    assert parameters['properties'] == properties
-    definitions = parameters['definitions']
-    assert isinstance(definitions, dict)
-    assert set(definitions) == {'Node', 'Inner'}
-    defs = parameters['$defs']
-    assert isinstance(defs, dict)
-    assert set(defs) == {'Global'}
+    assert function['parameters'] == snapshot(
+        {
+            'definitions': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {'inner': {'$ref': '#/definitions/Inner'}, 'shared': {'$ref': '#/$defs/Global'}},
+                    'definitions': {'Own': {'type': 'string'}},
+                    '$defs': {'Local': {'type': 'string'}},
+                },
+                'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+            },
+            '$defs': {'Global': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
+            'type': 'object',
+            'properties': {'inner': {'$ref': '#/definitions/Inner'}, 'shared': {'$ref': '#/$defs/Global'}},
+        }
+    )
 
 
 async def test_root_ref_to_a_missing_definition(allow_model_requests: None, request_capture: RequestCapture):
@@ -921,10 +1035,14 @@ async def test_root_ref_to_a_missing_definition(allow_model_requests: None, requ
 
     function = await _sent_tool_function(request_capture, schema, strict=False)
 
-    parameters = function['parameters']
-    assert isinstance(parameters, dict)
-    assert parameters['anyOf'] == [{'$ref': '#'}]
-    assert parameters['properties'] == {}
+    assert function['parameters'] == snapshot(
+        {
+            'type': 'object',
+            'definitions': {'Node': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+            'anyOf': [{'$ref': '#'}],
+            'properties': {},
+        }
+    )
 
 
 async def test_root_ref_keeps_a_sibling_one_of(allow_model_requests: None, request_capture: RequestCapture):
@@ -937,7 +1055,20 @@ async def test_root_ref_keeps_a_sibling_one_of(allow_model_requests: None, reque
 
     function = await _sent_tool_function(request_capture, schema, strict=True)
 
-    parameters = function['parameters']
-    assert isinstance(parameters, dict)
-    assert parameters['anyOf'] == [{'required': ['a']}, {'required': ['b']}]
-    assert parameters['properties'] == {'a': {'type': 'string'}}
+    assert function['parameters'] == snapshot(
+        {
+            'definitions': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {'a': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['a'],
+                }
+            },
+            'anyOf': [{'required': ['a']}, {'required': ['b']}],
+            'type': 'object',
+            'properties': {'a': {'type': 'string'}},
+            'additionalProperties': False,
+            'required': ['a'],
+        }
+    )
