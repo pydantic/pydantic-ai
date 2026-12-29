@@ -51,7 +51,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import FramingAnnouncement, ModelSettings, ToolOrOutput
+from pydantic_ai.settings import FramingAnnouncement, ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -1412,19 +1412,26 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         [(_, info)] = recorder.compactions
         assert info.model_settings == {'max_tokens': 7}
 
-    async def test_a_tool_choice_in_model_settings_that_forces_a_call_is_relaxed(self):
-        """Not a VCR test: the relaxation happens before any provider adapter sees the settings."""
+    @pytest.mark.parametrize('choice', ['required', ['search'], []])
+    def test_a_tool_choice_in_model_settings_that_forces_a_call_is_rejected(self, choice: ToolChoice):
+        """Not a VCR test: the capability is rejected when it's built, before any request."""
+        with pytest.raises(ValueError, match=r"can't set `tool_choice=.*`'auto'` or `'none'`"):
+            InContextCompaction(model_settings={'tool_choice': choice})
+
+    @pytest.mark.parametrize('choice', ['auto', 'none', ToolOrOutput(function_tools=['search']), None])
+    async def test_a_tool_choice_in_model_settings_that_allows_text_is_passed_on(self, choice: ToolChoice):
+        """Not a VCR test: it reads the settings the model is handed."""
         recorder = Recorder(record='<summary>s</summary>')
         agent = Agent(
             FunctionModel(recorder),
             tools=[search],
-            capabilities=[InContextCompaction(model_settings={'tool_choice': 'required'})],
+            capabilities=[InContextCompaction(model_settings={'tool_choice': choice})],
         )
 
         await agent.run('next', message_history=history(), compact=True)
 
         [(_, info)] = recorder.compactions
-        assert info.model_settings == {'tool_choice': 'auto'}
+        assert info.model_settings == {'tool_choice': choice}
 
     async def test_a_record_cut_off_at_the_output_limit_names_it(self):
         """Not a VCR test: a function model cuts the record off at an exact point, inside its `<summary>`."""

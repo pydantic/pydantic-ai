@@ -12,6 +12,8 @@ from dataclasses import KW_ONLY, dataclass, replace
 from itertools import groupby, islice
 from typing import Literal, cast
 
+from typing_extensions import TypeIs
+
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import (
@@ -239,8 +241,8 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
 
     It's opt-in, and it's only cheaper while the prompt cache is warm. Letting the model answer in text can change
     the request beyond the instruction: under tool output it no longer forces a tool call, which Anthropic counts as
-    a `tool_choice` change that leaves the history uncached; a `tool_choice` setting that forces a call is relaxed
-    to allow text, keeping its tools; and native or prompted output is dropped.
+    a `tool_choice` change that leaves the history uncached; the conversation's `tool_choice` that forces a call is
+    relaxed to allow text, keeping its tools; and native or prompted output is dropped.
     Pinned parts are kept after the summary. When the record request fails or its record can't be parsed, a
     `'manual'` compaction raises the error, an
     [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] for an unparsable record, and any
@@ -281,9 +283,9 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
     """Settings for the record request alone, such as `max_tokens`, `timeout` or `tool_choice`.
 
     They're merged over the conversation's settings, `extra_headers` header by header, so a setting not named here
-    stays the conversation's. A `tool_choice` that forces a call is relaxed like the conversation's, and the settings
-    the run's capabilities add with `resolve_model_settings` still come last. `framing_announcement` in
-    `model_settings` is ignored.
+    stays the conversation's. The settings the run's capabilities add with `resolve_model_settings` still come last.
+    `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises a `ValueError`,
+    since the record is a text reply.
     """
 
     id: str | None = 'in_context_compaction'
@@ -294,6 +296,12 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             raise ValueError('`max_quotes` must be non-negative.')
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
             raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
+        choice = self.model_settings.get('tool_choice') if self.model_settings else None
+        if _forces_a_call(choice):
+            raise ValueError(
+                f"`InContextCompaction(model_settings=...)` can't set `tool_choice={choice!r}`: it forces a tool call, "
+                "and the record is a text reply. Leave `tool_choice` out, or use `'auto'` or `'none'`."
+            )
         if self.model_settings is not None and 'framing_announcement' in self.model_settings:
             warnings.warn(
                 '`framing_announcement` in `InContextCompaction(model_settings=...)` is ignored: '
@@ -751,16 +759,20 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 
 
+def _forces_a_call(choice: ToolChoice) -> TypeIs[Literal['required'] | list[str]]:
+    """Whether `choice` requires a tool call, so a request with it can't be answered in text."""
+    return choice == 'required' or isinstance(choice, list)
+
+
 def _text_settings(settings: ModelSettings | None, parameters: ModelRequestParameters) -> ModelSettings | None:
     """*settings* with a `tool_choice` that forces a tool call relaxed to allow text, keeping its tools."""
     choice = settings.get('tool_choice') if settings else None
-    if choice == 'required':
-        relaxed: ToolChoice = 'auto'
-    elif isinstance(choice, list):
+    if not _forces_a_call(choice):
+        return settings
+    relaxed: ToolChoice = 'auto'
+    if isinstance(choice, list):
         names = {tool.name for tool in parameters.function_tools}
         relaxed = ToolOrOutput(function_tools=[name for name in choice if name in names])
-    else:
-        return settings
     return {**(settings or {}), 'tool_choice': relaxed}
 
 

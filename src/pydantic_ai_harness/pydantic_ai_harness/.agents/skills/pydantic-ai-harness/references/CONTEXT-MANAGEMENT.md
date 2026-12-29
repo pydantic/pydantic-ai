@@ -290,7 +290,8 @@ Each compaction emits a `compact_messages` span with the record's token usage, a
 `compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
 `model_settings` applies to the record request alone, merged over the conversation's settings, which keep
 every setting it doesn't name. `tool_choice='none'` doesn't stop hosted tools on Google, nor on Anthropic
-when the request has only hosted tools. `framing_announcement` in `model_settings` is ignored.
+when the request has only hosted tools. `framing_announcement` in `model_settings` is ignored, and a
+`tool_choice` there that forces a call raises a `ValueError`.
 
 ### `RelevanceCompaction`
 

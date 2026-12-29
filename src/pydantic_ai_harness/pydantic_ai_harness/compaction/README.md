@@ -634,16 +634,9 @@ emits a `compact_messages` span with the record request's input, cache-read and 
 
 ### Settings for the record request
 
-`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. A reply cut off before its `<summary>` closes counts as one without a record, and the error says it was cut off. `framing_announcement` in `model_settings` is ignored.
+`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. A reply cut off before its `<summary>` closes counts as one without a record, and the error says it was cut off. `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises a `ValueError`, since the record is a text reply.
 
-`tool_choice='none'` turns off function tools, not [output tools](https://pydantic.dev/docs/ai/core-concepts/output/#tool-output): with output tools, the request can then declare only those and send a different `tool_choice`. Like any `tool_choice` change, it can cost cache reads. What it does to the request depends on the provider. The table describes requests without output tools:
-
-| Provider | Function tools | Hosted tools, such as web search |
-|---|---|---|
-| OpenAI Chat Completions | Sent as `"none"`, tools still declared | Not verified |
-| OpenAI Responses | Sent as `"none"`, tools still declared | Not verified |
-| Anthropic | Sent as `{"type": "none"}`, tools still declared | With only hosted tools, no `tool_choice` is sent, and a web search ran |
-| Google | Sent as function calling mode `NONE` | Not stopped: a web search ran |
+`tool_choice='none'` doesn't necessarily stop hosted tools: see [provider support](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#provider-support).
 
 ## `RelevanceCompaction`: keep what the task still needs
 
