@@ -275,13 +275,17 @@ async def seeded(tmp_path_factory: pytest.TempPathFactory) -> tuple[InMemoryStep
     sqlite = SqliteStepStore(database=database)
     await _seed(memory)
     await _seed(sqlite)
-    # A narrower search then has other conversations' runs in the index to leave out.
-    await _search(_toolset(sqlite), 'zebra')
+    # Only a search of scope `all` indexes every run, and narrower searches need the other runs indexed to leave them
+    # out. This one builds the index, so compare it too.
+    cold = await _search(_toolset(sqlite), 'ZEBRA')
+    assert _excerpts(cold) == _excerpts(await _search(_toolset(memory), 'ZEBRA'))
     return memory, sqlite, database
 
 
 class TestSqliteIndexedHistorySource:
-    # One case per scope, so that each stays within CI's per-test time budget.
+    # One case per scope, conversation, and run, so that each stays within CI's per-test time budget. One xdist worker
+    # runs them all, so `seeded` is set up once.
+    @pytest.mark.xdist_group('sqlite_search_parity')
     @pytest.mark.parametrize(
         ('scope', 'conversation_id', 'run_id'),
         [
