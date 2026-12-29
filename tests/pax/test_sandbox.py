@@ -2685,6 +2685,7 @@ _AGENT37_BODY = TypeAdapter(dict[str, object])
 _AGENT37_LAUNCH = TypeAdapter(tuple[str, dict[str, str], list[str]])
 
 AGENT37_REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
+# Holds letters outside 0-9a-f, so no generated UUID or hex id in the exported spans can contain it.
 AGENT37_KEY = 'zq-secret-key'
 
 
