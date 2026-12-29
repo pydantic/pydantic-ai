@@ -511,6 +511,21 @@ async def test_describing_counts_toward_the_runs_usage_and_limits():
     assert describer.calls == 2
 
 
+async def test_svg_image_urls_count_toward_request_limit():
+    """SVG `ImageUrl` items are described by the fallback model and must count toward `request_limit`."""
+    describer = Describer()
+    text_only = TestModel(profile=ModelProfile(supports_image_input=False))
+    agent = Agent(text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describer))])
+
+    svgs = [
+        ImageUrl('https://example.com/0', media_type='image/svg+xml'),
+        ImageUrl('https://example.com/1', media_type='image/svg+xml'),
+    ]
+    with pytest.raises(UsageLimitExceeded, match='request_limit of 1'):
+        await agent.run(svgs, usage_limits=UsageLimits(request_limit=1))
+    assert describer.calls == 0
+
+
 async def test_distinct_files_are_described_concurrently():
     """Each distinct file is described once, and all of them at the same time rather than one after another."""
     started = {'first': anyio.Event(), 'second': anyio.Event()}
