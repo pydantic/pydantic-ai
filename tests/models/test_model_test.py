@@ -1324,6 +1324,22 @@ def test_int_inclusive_upper_bound_reachable():
     assert generated_values(0.0, 1e20, [10**20]) == [10**20]
 
 
+def test_int_two_value_exclusive_range_generates_both_values():
+    """A two-value integer range written with exclusive bounds generates both values, like its inclusive form."""
+
+    class Exclusive(BaseModel):
+        slots: Annotated[set[Annotated[int, Field(gt=0, lt=3)]], Field(min_length=2)]
+
+    class Inclusive(BaseModel):
+        slots: Annotated[set[Annotated[int, Field(ge=1, le=2)]], Field(min_length=2)]
+
+    def generated_slots(model: type[BaseModel], seed: int) -> list[int]:
+        return sorted(_JsonSchemaTestData(model.model_json_schema(), seed=seed).generate()['slots'])
+
+    for seed in range(3):
+        assert generated_slots(Exclusive, seed) == generated_slots(Inclusive, seed) == [1, 2]
+
+
 class Cat(BaseModel):
     kind: Literal['cat']
     name: str

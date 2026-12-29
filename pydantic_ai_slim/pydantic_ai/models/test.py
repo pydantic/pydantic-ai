@@ -980,9 +980,13 @@ class _JsonSchemaTestData:
             if minimum == maximum:
                 return minimum
             span = maximum - minimum
-            # Only a schema without any exclusive key, even an ignored one, reaches its maximum. Letting exclusive
-            # ranges reach it too would change the values existing snapshots pin for them.
-            if 'exclusiveMinimum' not in schema and 'exclusiveMaximum' not in schema and span > 0:
+            if span == 1:
+                # A two-value range is the one span where staying half-open leaves a single value, so every item of a
+                # unique array would repeat it.
+                span += 1
+            elif 'exclusiveMinimum' not in schema and 'exclusiveMaximum' not in schema and span > 0:
+                # Only a schema without any exclusive key, even an ignored one, reaches its maximum. Letting exclusive
+                # ranges reach it too would change the values existing snapshots pin for them.
                 span += 1
             return minimum + self.seed % span
         elif minimum is not None:
