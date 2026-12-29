@@ -2160,6 +2160,11 @@ def _decode_mapping(data: dict[str, object]) -> str:
         (_decode_object, {'data': _CIRCULAR}, snapshot('"[[...]]"')),
         (_decode_object_with_count, {'data': _NoJsonForm(), 'count': 1}, snapshot('{"data":"no JSON form","count":1}')),
         (_decode_mapping, {'data': {'k': _NoJsonForm()}}, snapshot('{"k":"no JSON form"}')),
+        (
+            _decode_mapping,
+            {'data': {'data': b'hello', 'other': b'\x89PNG\xff'}},
+            snapshot('{"data":"hello","other":"iVBOR_8="}'),
+        ),
         # A model that can't serialize its own `bytes` is recorded as its text, as on tool spans; `count` stays apart.
         (
             _decode_model_with_count,
@@ -2178,6 +2183,7 @@ def _decode_mapping(data: dict[str, object]) -> str:
         'circular',
         'no-json-form-arguments',
         'no-json-form-mapping',
+        'mapping-utf8-sibling',
         'model-arguments',
     ],
 )
