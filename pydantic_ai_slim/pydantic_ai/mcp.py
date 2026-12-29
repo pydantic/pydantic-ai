@@ -114,6 +114,9 @@ from ._usage_reservations import RequestReservation
 from .messages import _lower_authority  # pyright: ignore[reportPrivateUsage]
 from .settings import ModelSettings
 
+# The longest a ping of a session a request failed on may hold up the requests waiting behind it: the 5s that
+# v1's MCP servers allowed for establishing a connection.
+_LIVENESS_PING_TIMEOUT = 5.0
 # fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
 _HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusError]] = (
     httpx2.HTTPStatusError,
@@ -1144,6 +1147,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
 
+    # Whether a request has raised since the session was last known to be alive.
+    _request_failed: bool = False
+    # What a call on a lost session raises, kept while reconnecting fails, and why the last attempt failed.
+    _lost_error: Exception | None = None
+    _connect_error: Exception | None = None
+    # What closing a lost session raised, which leaving the toolset raises unless it was replaced.
+    _close_error: Exception | None = None
+    _opened_in_run: bool = False
+
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
         # `anyio.Lock` binds to the event loop on which it's first used; deferring creation to first
@@ -1568,10 +1580,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 'the server as part of an agent run, or through the copy `await toolset.for_run(ctx)` returns.'
             )
         async with self:
-            if self._kept_tools is not None:
-                # Entering opens nothing with a kept tool list, so this is where the session opens. It stays open
-                # for as long as the toolset is entered, which an agent run does for its whole length.
-                await self._ensure_session()
+            # Entering opens nothing with a kept tool list, so this is where the session opens. It stays open for
+            # as long as the toolset is entered, which an agent run does for its whole length. A session that lost
+            # its connection in the meantime is replaced here too.
+            await self._ensure_session()
             if (calling := self._calling_run_contexts) is None:
                 yield
                 return
@@ -1582,6 +1594,20 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             finally:
                 # By identity: `RunContext` equality compares `deps`, which needn't be comparable.
                 del calling[next(i for i, recorded in enumerate(calling) if recorded is run_context)]
+
+    @contextmanager
+    def _request(self) -> Generator[None]:
+        """Wrap a request to the server, raising a lost session's error if it couldn't be replaced."""
+        if self._exit_stack is None and self._lost_error is not None:
+            raise self._lost_error.with_traceback(None) from self._connect_error
+        try:
+            yield
+        except ToolError:
+            # The server ran the request and answered, so there's nothing to check.
+            raise
+        except Exception:
+            self._request_failed = True
+            raise
 
     @property
     def _initialized(self) -> bool:
@@ -1645,13 +1671,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # `RunContext` would pin the agent, toolset and transport until the server stops,
         # the run's span would be credited with sampling served for later runs, and a run a
         # handler starts would inherit the opening run's `user_id`.
-        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them.
+        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them,
+        # unless it replaces a lost session that was opened outside any run, as by `async with agent:`.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
-        session_run_context = get_current_run_context() if keeps_connection else None
+        reopens_outside_run = self._initialized and not self._opened_in_run
+        session_run_context = get_current_run_context() if keeps_connection and not reopens_outside_run else None
+        detached = keeps_connection or reopens_outside_run
         with (
-            set_current_run_context(None) if keeps_connection else nullcontext(),
-            _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
-            _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
+            set_current_run_context(None) if detached else nullcontext(),
+            _usage_attribution.accumulate(None) if detached else nullcontext(),
+            _run_user.bind_user_id(None) if detached else nullcontext(),
         ):
             if _MCP_SDK_V2:
                 await _hold_client(self.client, exit_stack)
@@ -1672,10 +1701,55 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return self
 
     async def _ensure_session(self) -> None:
-        """Open the session unless it's open, for a toolset with a kept tool list, whose entering doesn't."""
+        """Open the session unless it's open and alive.
+
+        A session is replaced if the client reports it disconnected, or a request failed and a ping shows it's dead.
+        """
         async with self._enter_lock:
-            if self._exit_stack is None:
+            if self._exit_stack is not None:
+                if self._request_failed:
+                    if (error := await self._ping_error()) is None:
+                        self._request_failed = False
+                        return
+                    self._lost_error = error
+                elif self.client.is_connected():
+                    return
+                lost, self._exit_stack = self._exit_stack, None
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await lost.aclose()
+                    except Exception as e:
+                        self._close_error = e
+            reopening = self._initialized
+            try:
                 await self._open_session()
+            except Exception as e:
+                if self._lost_error is None:
+                    raise
+                # `_request` raises `_lost_error` where the request is made, so it's handled as that error is.
+                self._connect_error = e
+                return
+            self._request_failed = False
+            self._lost_error = self._connect_error = self._close_error = None
+            if reopening:
+                # The new session may be to a restarted server, which can list different things.
+                self._invalidate_tools_cache()
+                self._invalidate_resources_cache()
+                self._invalidate_prompts_cache()
+
+    async def _ping_error(self) -> Exception | None:
+        """What a ping of the server raises if the session is dead, or `None` if it may be alive."""
+        try:
+            with anyio.fail_after(_LIVENESS_PING_TIMEOUT):
+                await self.client.ping()
+        except TimeoutError:
+            return None
+        except McpError as e:
+            # Protocol revisions without `ping` answer that it's unknown.
+            return None if e.error.code == mcp_types.METHOD_NOT_FOUND else e
+        except Exception as e:
+            return e
+        return None
 
     async def _open_session(self) -> None:
         """Connect to the server and record what it says about itself; the caller holds `_enter_lock`."""
@@ -1732,6 +1806,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                                 UserWarning,
                                 stacklevel=3,
                             )
+            if not self._initialized:
+                self._opened_in_run = get_current_run_context() is not None
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
@@ -1748,10 +1824,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 if self._running_count == 0:
                     raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
                 self._running_count -= 1
-                if self._running_count == 0 and self._exit_stack is not None:
+                if self._running_count == 0:
                     try:
-                        await self._exit_stack.aclose()
+                        if self._exit_stack is not None:
+                            await self._exit_stack.aclose()
+                        elif self._close_error is not None:
+                            raise self._close_error
                     finally:
+                        self._request_failed = False
+                        self._lost_error = self._connect_error = self._close_error = None
                         self._exit_stack = None
                         self._server_info = None
                         self._server_capabilities = None
@@ -1790,7 +1871,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             return list(self._cached_tools)
         async with self._connected():
             generation = self._tools_cache_generation
-            tools = await self.client.list_tools()
+            with self._request():
+                tools = await self.client.list_tools()
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_tools and generation == self._tools_cache_generation:
                 self._cached_tools = tools
@@ -1933,15 +2015,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         """Call a tool and return its successful result, raising per `tool_error_behavior` otherwise."""
         async with self._connected():
             try:
-                if use_task:
-                    result = await self._call_tool_as_task(name, args, metadata)
-                else:
-                    result = await self.client.call_tool(
-                        name=name,
-                        arguments=args,
-                        meta=metadata,
-                        raise_on_error=self.tool_error_behavior == 'error',
-                    )
+                with self._request():
+                    if use_task:
+                        result = await self._call_tool_as_task(name, args, metadata)
+                    else:
+                        result = await self.client.call_tool(
+                            name=name,
+                            arguments=args,
+                            meta=metadata,
+                            raise_on_error=self.tool_error_behavior == 'error',
+                        )
             except ToolError as e:
                 if self.tool_error_behavior == 'error':
                     raise
@@ -2147,7 +2230,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 return []
             generation = self._prompts_cache_generation
             try:
-                mcp_prompts = await self.client.list_prompts()
+                with self._request():
+                    mcp_prompts = await self.client.list_prompts()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
@@ -2174,7 +2258,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     code=-32601,
                 )
             try:
-                result = await self.client.get_prompt(name, arguments)
+                with self._request():
+                    result = await self.client.get_prompt(name, arguments)
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             return PromptResult(
@@ -2204,7 +2289,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 return []
             generation = self._resources_cache_generation
             try:
-                mcp_resources = await self.client.list_resources()
+                with self._request():
+                    mcp_resources = await self.client.list_resources()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
@@ -2225,7 +2311,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             if not self.capabilities.resources:
                 return []
             try:
-                mcp_templates = await self.client.list_resource_templates()
+                with self._request():
+                    mcp_templates = await self.client.list_resource_templates()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
         return [ResourceTemplate.from_mcp_sdk(t) for t in mcp_templates]
@@ -2257,7 +2344,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         resource_uri = uri if isinstance(uri, str) else uri.uri
         async with self._connected():
             try:
-                contents = await self.client.read_resource(AnyUrl(resource_uri))
+                with self._request():
+                    contents = await self.client.read_resource(AnyUrl(resource_uri))
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
 
@@ -2300,7 +2388,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 tool = next((t for t in await self.list_tools() if t.name == name), None)
                 if tool is None or not _is_visible_to(tool, 'app'):
                     raise MCPError(message=f'Tool {name!r} is not available to apps', code=mcp_types.INVALID_PARAMS)
-                result = await self.client.call_tool(name=name, arguments=arguments, raise_on_error=False)
+                with self._request():
+                    result = await self.client.call_tool(name=name, arguments=arguments, raise_on_error=False)
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
         return _call_tool_result_to_wire(result)
@@ -2325,7 +2414,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         """
         async with self._connected():
             try:
-                result = await self.client.read_resource_mcp(uri)
+                with self._request():
+                    result = await self.client.read_resource_mcp(uri)
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
         return result.model_dump(mode='json', by_alias=True, exclude_none=True)

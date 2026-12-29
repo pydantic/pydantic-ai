@@ -670,7 +670,7 @@ async def app_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
             raise MCPError(message=f'Method {method!r} is not supported', code=METHOD_NOT_FOUND)
 ```
 
-Use one `MCPToolset` per server, and keep it entered (`async with weather:`) while pages are open so requests don't reconnect.
+Use one `MCPToolset` per server, and keep it entered (`async with weather:`) while pages are open so requests don't reconnect. If the connection is lost, the next call reconnects without sending the failed call again, and a stateful server starts a new session.
 
 [`capabilities.extensions`][pydantic_ai.mcp.ServerCapabilities.extensions] lists the extensions a server supports; MCP Apps servers list `'io.modelcontextprotocol/ui'`. Some servers only offer app tools to clients that advertise the matching client extension. `MCPToolset` doesn't by default. On FastMCP 4, pass a client that does; FastMCP 3 clients can't:
 
