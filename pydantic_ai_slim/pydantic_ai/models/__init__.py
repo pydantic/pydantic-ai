@@ -5345,6 +5345,9 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
             'File URLs must be downloaded within a per-request download budget; '
             'open one with `_open_request_download_budget()`.'
         )
+    if max_bytes is None:
+        # Through the public function, so a test that replaces it covers the adapters too.
+        return await download_item(item, data_format, type_format)
     return await _download_file(item, data_format, type_format, max_bytes=max_bytes)
 
 
