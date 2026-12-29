@@ -11170,6 +11170,28 @@
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_protocol.py::apply_effects"
       ]
     },
+    "UsageBase.has_values": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::has_usage"
+      ]
+    },
+    "UsageBase.unmeasured_requests": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::has_usage"
+      ]
+    },
     "UsageLimits": {
       "engines": [
         "dbos",

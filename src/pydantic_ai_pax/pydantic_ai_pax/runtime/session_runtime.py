@@ -91,7 +91,7 @@ from pydantic_ai_pax.config import (
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.errors import error_message
-from pydantic_ai_pax.models import login_names
+from pydantic_ai_pax.models import claude_code, login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
@@ -438,7 +438,7 @@ async def _delete_conversation_files(event: ConversationDeleted, *, settings_dat
     await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
     for folder in {event.directory, event.repository, workspace}:
         if folder is not None:
-            await delete_checkpoint(folder, event.conversation_id)
+            await delete_checkpoint(folder, event.conversation_id, is_git_dir=folder == event.repository)
 
 
 def create_shell(
@@ -2111,8 +2111,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     self.tasks.wake_if_waiting()
                     # The first window lookup imports the model's provider SDK, a fifth of a second for OpenAI's.
                     # Done here on a worker thread, keys typed at the new prompt echo meanwhile.
-                    if (profiled := self._window_model()) is not None:
-                        await to_thread.run_sync(infer_model_profile, profiled)
+                    if (profiled := self._window_model()) is not None and (
+                        missing := await to_thread.run_sync(_missing_sdk, profiled)
+                    ):
+                        self.console.print(
+                            terminal_text(missing, keep=''), style=theme.color(theme.WARNING), markup=False
+                        )
                     reason = await self._read_loop()
                     return reason
         finally:
@@ -2504,7 +2508,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
             saved = saved_context_window(self.context.store, chain_settings_model(self.context.chains(), model))
-            self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
+            self.status.model_window = saved or _profile_window(profiled)
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"
             self.status.model_window = agent_model.context_window
@@ -3457,6 +3461,32 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return ended
 
 
+def _missing_sdk(model: str) -> str | None:
+    """Import `model`'s provider SDK, as its profile lookup does; what to install when it is missing."""
+    if provider_of(model) == claude_code.ACCOUNT:
+        claude_code.add_sdk_path()
+    try:
+        infer_model_profile(model)
+    except ImportError as exc:
+        from pydantic_ai_pax.models.model_catalog import check_installed
+
+        missing = str(exc)
+        try:
+            check_installed(model)
+        except ValueError as checked:
+            missing = str(checked)
+        return missing
+    return None
+
+
+def _profile_window(model: str) -> int | None:
+    """`model`'s window from its profile; none while its provider's SDK is missing, which a turn reports."""
+    try:
+        return infer_model_profile(model).get('context_window')
+    except ImportError:
+        return None
+
+
 def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:
     """The context a conversation's last response left, as a resumed one reads before its next turn.
 
@@ -3755,7 +3785,8 @@ async def _run_prompt(
                     status.context_estimated = False
                     break
             if not renderer.rendered_text or not isinstance(result.output, str):
-                console.print(str(result.output), markup=False)
+                output = str(result.output).replace('\r\n', '\n')
+                console.print(terminal_plain_text(output), markup=False)
                 console.print()
             return TurnEnd(
                 text=turn_text if turn_text is not None else (text or ''), outcome='completed', result=result
@@ -3779,7 +3810,8 @@ async def _run_prompt(
                 )
                 console.print()
                 return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
-            console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            message = terminal_plain_text(error_message(exc).replace('\r\n', '\n'))
+            console.print(f'{type(exc).__name__}: {message}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
                 style=theme.color(theme.MUTED),

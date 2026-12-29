@@ -130,6 +130,7 @@ from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWork
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from pydantic_ai_pax.ui import telemetry
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
@@ -2888,6 +2889,62 @@ class TestAgent37:
         await provider.close(backend)
         await provider.delete(ref)
         assert all(client.is_closed for client in wire.clients)
+
+    async def test_key_header_is_scrubbed_from_telemetry(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """With HTTP requests traced and content included, the exported key header is redacted.
+
+        OTel's header capture variable adds a second attribute for the header, its name spelled with underscores.
+        """
+        from tests.pax.test_logfire import Recorder, close as close_plugin, load_logfire, make_host
+
+        save_key(name='AGENT37_API_KEY', value=AGENT37_KEY)
+        monkeypatch.setenv('OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST', 'X-Agent37-Key')
+        recorder = Recorder()
+        monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.logfire.logfire.configure', recorder.configure)
+        wire = FakeAgent37Wire(home=str(tmp_path / 'home'), working_dir=str(tmp_path / 'workspace'))
+
+        async def handle_async_request(
+            transport: httpx2.AsyncHTTPTransport, request: httpx2.Request
+        ) -> httpx2.Response:
+            del transport
+            return await wire.handle(request)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, 'handle_async_request', handle_async_request)
+
+        plugin = load_logfire(make_host(httpx=True, include_content=True))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
+        provider = agent37_provider.Agent37Provider(working_dir=wire.working_dir)
+        try:
+            ref, backend = await provider.create(github=None)
+            telemetry.record('setting {setting} changed', setting='sessions.naming')
+            telemetry.record('key saved', key_name='AGENT37_API_KEY')
+        finally:
+            await close_plugin(plugin)
+        await provider.close(backend)
+        await provider.delete(ref)
+
+        attributes = [dict(span.attributes or {}) for span in recorder.spans()]
+        for name in ('http.request.header.x-agent37-key', 'http.request.header.x_agent37_key'):
+            headers = [a[name] for a in attributes if name in a]
+            assert headers
+            assert all(header == (f"[Scrubbed due to '{name}']",) for header in headers)
+        serialized = json.dumps(
+            [
+                {
+                    'name': span.name,
+                    'attributes': dict(span.attributes or {}),
+                    'events': [
+                        {'name': event.name, 'attributes': dict(event.attributes or {})} for event in span.events
+                    ],
+                }
+                for span in recorder.spans()
+            ],
+            default=str,
+        )
+        assert AGENT37_KEY not in serialized
+        # The names `keep_names` exempts from scrubbing are still exported.
+        assert [a['setting'] for a in attributes if 'setting' in a] == ['sessions.naming']
+        assert [a['key_name'] for a in attributes if 'key_name' in a] == ['AGENT37_API_KEY']
 
     async def test_a_create_that_never_reaches_agent37_leaves_nothing_behind(
         self, fake_agent37: FakeAgent37Wire
