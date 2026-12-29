@@ -90,7 +90,7 @@ async def _sent_model_settings(
     params: _RequestParams, run_context: RunContext[Any], model: Model
 ) -> ModelSettings | None:
     """The activity's recorded settings, plus what capabilities add with `resolve_model_settings` where it's sent."""
-    recorded = restore_tool_choice(cast(ModelSettings | None, params.model_settings))
+    recorded = restore_tool_choice(params.model_settings)
     return merge_request_settings(recorded, await resolve_request_settings(run_context, model))
 
 

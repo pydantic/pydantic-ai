@@ -1536,7 +1536,7 @@ def _load_evaluator_from_registry(
 ) -> BaseEvalT:
     """Load an evaluator from the registry based on a specification."""
 
-    def instantiate(cls: type[BaseEvalT], args: tuple[Any, ...], kwargs: dict[str, Any]) -> BaseEvalT:
+    def instantiate(cls: type[BaseEvalT], args: tuple[object, ...], kwargs: dict[str, object]) -> BaseEvalT:
         evaluator = cls(*args, **kwargs)
         # A judge's settings are written in the file, which holds a `ToolOrOutput` as a mapping.
         if isinstance(evaluator, LLMJudge | StructuredJudge | GEval):

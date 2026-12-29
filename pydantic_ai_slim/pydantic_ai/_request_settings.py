@@ -6,7 +6,8 @@ See [`AbstractCapability.resolve_model_settings`][pydantic_ai.capabilities.Abstr
 from __future__ import annotations as _annotations
 
 import warnings
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from ._utils import is_list, is_str_dict
 from ._warnings import PydanticAIDeprecationWarning
@@ -29,7 +30,12 @@ _CREDENTIAL_HEADER_NAMES = frozenset({'authorization', 'proxy-authorization', 'c
 _CREDENTIAL_HEADER_SUFFIXES = ('-key', '-token', '-secret')
 
 
-def restore_tool_choice(model_settings: ModelSettings | None, *, strict: bool = False) -> ModelSettings | None:
+def _is_settings_dict(value: object) -> TypeGuard[ModelSettings]:
+    """Whether `value` is the `dict` that `ModelSettings` is at runtime."""
+    return is_str_dict(value)
+
+
+def restore_tool_choice(model_settings: Mapping[str, object] | None, *, strict: bool = False) -> ModelSettings | None:
     """`model_settings` with a `tool_choice` mapping read back as the `ToolOrOutput` it stands for.
 
     `ToolOrOutput` is the only dataclass among the settings, so JSON, such as a durable engine's payload or a spec,
@@ -42,25 +48,28 @@ def restore_tool_choice(model_settings: ModelSettings | None, *, strict: bool = 
     """
     if model_settings is None:
         return None
-    tool_choice: object = model_settings.get('tool_choice')
-    if not is_str_dict(tool_choice):
-        return model_settings
-    unknown = ', '.join(f'`{key}`' for key in tool_choice if key != 'function_tools')
-    names = tool_choice.get('function_tools')
-    if unknown:
-        problem = f'unknown key {unknown}'
-    elif 'function_tools' not in tool_choice:
-        problem = 'missing key `function_tools`'
-    elif is_list(names) and all(isinstance(name, str) for name in names):
-        return {**model_settings, 'tool_choice': ToolOrOutput(function_tools=[str(name) for name in names])}
-    else:
-        problem = '`function_tools` is not a list of tool names'
-    if strict:
-        raise ValueError(
-            f'Invalid `tool_choice` mapping in `model_settings`: {problem}. '
-            "A mapping stands for `ToolOrOutput` and takes the form `{'function_tools': ['tool_name']}`."
-        )
-    return model_settings
+    settings: object = model_settings
+    tool_choice = model_settings.get('tool_choice')
+    if is_str_dict(tool_choice):
+        unknown = ', '.join(f'`{key}`' for key in tool_choice if key != 'function_tools')
+        names = tool_choice.get('function_tools')
+        problem = None
+        if unknown:
+            problem = f'unknown key {unknown}'
+        elif 'function_tools' not in tool_choice:
+            problem = 'missing key `function_tools`'
+        elif is_list(names) and all(isinstance(name, str) for name in names):
+            read = ToolOrOutput(function_tools=[str(name) for name in names])
+            settings = {**model_settings, 'tool_choice': read}
+        else:
+            problem = '`function_tools` is not a list of tool names'
+        if strict and problem:
+            raise ValueError(
+                f'Invalid `tool_choice` mapping in `model_settings`: {problem}. '
+                "A mapping stands for `ToolOrOutput` and takes the form `{'function_tools': ['tool_name']}`."
+            )
+    assert _is_settings_dict(settings)
+    return settings
 
 
 def merge_request_settings(base: ModelSettings | None, overrides: ModelSettings | None) -> ModelSettings | None:

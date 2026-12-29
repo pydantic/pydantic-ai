@@ -117,7 +117,7 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     if hint is None:
         return value
     if is_str_dict(value) and any(_is_model_settings(member) for member in _members(hint)):
-        value = restore_tool_choice(cast(ModelSettings, value), strict=True)
+        value = restore_tool_choice(value, strict=True)
     try:
         adapter = _adapter(_strict_scalars(hint))
     except Exception:
@@ -140,7 +140,7 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     raise ValueError(f'invalid value for `{name}`: {mismatch}')
 
 
-def _is_model_settings(hint: Any) -> bool:
+def _is_model_settings(hint: object) -> bool:
     """Whether `hint` is `ModelSettings` or a `TypedDict` that extends it, which `issubclass` can't tell."""
     return hint is ModelSettings or any(_is_model_settings(base) for base in getattr(hint, '__orig_bases__', ()))
 
