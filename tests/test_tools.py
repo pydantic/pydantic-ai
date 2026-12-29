@@ -114,6 +114,7 @@ from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
 from .capability_models import build_run_context
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+from .history_invariants import tool_pairing_violations
 from .lazy_hint_utils import lazy_hint_source
 
 
@@ -8578,3 +8579,69 @@ async def test_args_validator_with_unreadable_signature_is_called_as_before():
     toolset = FunctionToolset([Tool(sum_all, args_validator=Unreadable())])
     assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2]}) == 3
     assert received == [{'nums': [1, 2]}]
+
+
+@pytest.mark.parametrize(
+    'args', [pytest.param({'a': 'not-an-int'}, id='validation_error'), pytest.param({'a': 0}, id='model_retry')]
+)
+async def test_retried_call_with_an_empty_tool_call_id_is_answered_under_it(args: dict[str, Any]):
+    """A provider may send `''` as a call id; the retry has to answer that call, not a generated id.
+
+    `FunctionModel` rather than a VCR test, to pick the call id.
+    """
+
+    def call_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='add', args=args, tool_call_id='')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_model))
+
+    @agent.tool_plain
+    def add(a: int) -> int:
+        if a == 0:
+            raise ModelRetry('a must not be zero')
+        return a  # pragma: no cover
+
+    result = await agent.run('go')
+
+    messages = result.all_messages()
+    retried = message_part(messages, ToolReturnPart, message_index=2)
+    assert (retried.tool_call_id, retried.outcome) == ('', 'retried')
+    assert tool_pairing_violations(messages) == []
+
+
+async def test_successful_and_retried_calls_with_an_empty_tool_call_id_are_both_answered():
+    """Two calls under `''` in one response: one succeeds, and the other, an output tool call, is retried.
+
+    Two function tool calls can't share an id, so an output tool call is how one response gets here.
+    `FunctionModel` rather than a VCR test, to pick the call ids.
+    """
+
+    def call_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='add', args={'a': 1}, tool_call_id=''),
+                    ToolCallPart(tool_name='final_result', args={'response': 'not-an-int'}, tool_call_id=''),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart(tool_name='final_result', args={'response': 2})])
+
+    agent = Agent(FunctionModel(call_model), output_type=ToolOutput(int), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    def add(a: int) -> int:
+        return a
+
+    result = await agent.run('go')
+
+    messages = result.all_messages()[:3]
+    assert [
+        (part.tool_name, part.tool_call_id, part.outcome)
+        for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)
+    ] == [
+        ('add', '', 'success'),
+        ('final_result', '', 'retried'),
+    ]
+    assert tool_pairing_violations(messages) == []
