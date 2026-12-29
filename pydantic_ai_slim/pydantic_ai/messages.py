@@ -529,7 +529,7 @@ class VideoUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        if format := _video_format_lookup.get(self.media_type):
+        if format := _video_format_lookup.get(self.media_type.lower()):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -578,7 +578,7 @@ class AudioUrl(FileUrl):
     @property
     def format(self) -> AudioFormat:
         """The file format of the audio file."""
-        if format := _audio_format_lookup.get(self.media_type):
+        if format := _audio_format_lookup.get(self.media_type.lower()):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -626,7 +626,7 @@ class ImageUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        if format := _image_format_lookup.get(self.media_type):
+        if format := _image_format_lookup.get(self.media_type.lower()):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -967,17 +967,17 @@ class BinaryContent:
     @property
     def is_audio(self) -> bool:
         """Return `True` if the media type is an audio type."""
-        return self.media_type.startswith('audio/')
+        return self.media_type.lower().startswith('audio/')
 
     @property
     def is_image(self) -> bool:
         """Return `True` if the media type is an image type."""
-        return self.media_type.startswith('image/')
+        return self.media_type.lower().startswith('image/')
 
     @property
     def is_video(self) -> bool:
         """Return `True` if the media type is a video type."""
-        return self.media_type.startswith('video/')
+        return self.media_type.lower().startswith('video/')
 
     @property
     def is_document(self) -> bool:
@@ -988,7 +988,7 @@ class BinaryContent:
         Text-like content outside the known types (JSON, YAML, XML, ...) is left to the model adapter, which inlines it
         as text where the API has no file part.
         """
-        if self.media_type in _document_format_lookup:
+        if self.media_type.lower() in _document_format_lookup:
             return True
         if self.is_audio or self.is_image or self.is_video or _utils.is_text_like_media_type(self.media_type):
             return False
@@ -998,11 +998,11 @@ class BinaryContent:
     def format(self) -> str:
         """The file format of the binary content."""
         if self.is_audio:
-            format = _audio_format_lookup.get(self.media_type)
+            format = _audio_format_lookup.get(self.media_type.lower())
         elif self.is_image:
-            format = _image_format_lookup.get(self.media_type)
+            format = _image_format_lookup.get(self.media_type.lower())
         elif self.is_video:
-            format = _video_format_lookup.get(self.media_type)
+            format = _video_format_lookup.get(self.media_type.lower())
         else:
             format = _document_format(self.media_type)
         if format is None:
@@ -1246,7 +1246,7 @@ class UploadedFile:
         Maps media types to format strings (e.g. `'image/png'` -> `'png'`). Covers image, video,
         audio, and document types. Currently used by Bedrock, which requires explicit format strings.
         """
-        media_type = self.media_type
+        media_type = self.media_type.lower()
         try:
             if media_type.startswith('image/'):
                 return _image_format_lookup[media_type]
@@ -1706,6 +1706,7 @@ def _document_format(media_type: str) -> str | None:
     still a document, under the generic `bin` format, so an explicit media type works without a table entry; a `+yaml`
     type is not, so adapters that can inline it as text do.
     """
+    media_type = media_type.lower()
     if format := _document_format_lookup.get(media_type):
         return format
     if extension := MEDIA_TYPE_EXTENSIONS.get(media_type):

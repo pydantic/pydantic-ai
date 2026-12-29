@@ -129,6 +129,15 @@ def test_image_url():
     assert image_url.format == 'jpeg'
 
 
+def test_media_type_is_case_insensitive():
+    assert ImageUrl(url='data:IMAGE/PNG;base64,iVBORw0KGgo=').format == 'png'
+    assert ImageUrl(url='https://example.com/a', media_type='IMAGE/PNG').format == 'png'
+    assert DocumentUrl(url='data:Application/PDF;base64,JVBERg==').format == 'pdf'
+    assert AudioUrl(url='https://example.com/a', media_type='AUDIO/MP3').format == 'mp3'
+    assert VideoUrl(url='https://example.com/a', media_type='VIDEO/MP4').format == 'mp4'
+    assert BinaryContent(data=b'x', media_type='IMAGE/PNG').format == 'png'
+
+
 def test_video_url():
     video_url = VideoUrl(url='https://example.com/video.mp4')
     assert video_url.media_type == 'video/mp4'
