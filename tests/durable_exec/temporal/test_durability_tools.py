@@ -123,6 +123,7 @@ try:
         NondeterminismError,
     )
 
+    from pydantic_ai.durable_exec._base import STREAMED_RETRY_UNLOADS_PATCH
     from pydantic_ai.durable_exec._toolset import unwrap_tool_call_result
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
@@ -1358,14 +1359,16 @@ async def test_durability_applies_an_unload_before_a_streamed_retry_behind_a_pat
 
     Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
     """
+    # Runs in progress hold this ID in their history, so renaming it breaks their replay.
+    assert STREAMED_RETRY_UNLOADS_PATCH == 'pydantic_ai:streamed_retry_unloads'
+
     real_patched = workflow.patched
-    patch_id = 'pydantic_ai:streamed_retry_unloads'
 
     def before_the_patch(asked: str) -> bool:
-        return asked != patch_id and real_patched(asked)
+        return asked != STREAMED_RETRY_UNLOADS_PATCH and real_patched(asked)
 
     def with_the_patch(asked: str) -> bool:
-        return asked == patch_id or real_patched(asked)
+        return asked == STREAMED_RETRY_UNLOADS_PATCH or real_patched(asked)
 
     if not patched:
         monkeypatch.setattr(workflow, 'patched', before_the_patch)
