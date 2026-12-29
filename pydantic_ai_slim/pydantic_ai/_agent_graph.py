@@ -2368,7 +2368,10 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 if not _is_tool_result_part(part):
                     continue
                 if part.tool_call_id in tool_call_results and not _repeats_recorded_denial(
-                    tool_call_results[part.tool_call_id], part, last_model_response
+                    tool_call_results[part.tool_call_id],
+                    part,
+                    last_model_response,
+                    deferred_tool_results.answered_by,
                 ):
                     raise exceptions.UserError(
                         f'Tool call {part.tool_call_id!r} was already executed and its result cannot be overridden.'
@@ -2421,17 +2424,19 @@ def _repeats_recorded_denial(
     supplied: DeferredToolResult | Literal['skip'],
     part: _messages.ModelRequestPart,
     response: _messages.ModelResponse,
+    answered_by: dict[str, str],
 ) -> bool:
     """Whether `supplied` is the denial `part` already records for a call of `response`.
 
     A run that failed after it recorded a denial it was given leaves it in the history, so resuming with the
-    same results supplies it again.
+    same results supplies it again. Naming a different answerer for the call isn't a repeat.
     """
     return (
         isinstance(supplied, ToolDenied)
         and isinstance(part, _messages.ToolReturnPart)
         and part.outcome == 'denied'
         and part.content == supplied.message
+        and answered_by.get(part.tool_call_id, part.answered_by) == part.answered_by
         and any(
             (call.tool_name, call.tool_call_id) == (part.tool_name, part.tool_call_id) for call in response.tool_calls
         )

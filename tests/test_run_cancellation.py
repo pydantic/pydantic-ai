@@ -3732,6 +3732,52 @@ async def test_resume_repeating_a_recorded_denial():
     assert isinstance(resumed.all_messages()[-1], ModelResponse)
 
 
+async def test_resume_cancelled_after_recording_a_denial_takes_the_same_results_again():
+    """Not a VCR test: the cancel has to land while an approved tool runs, which no recording controls."""
+    running = asyncio.Event()
+    finished: list[str] = []
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        TestModel(call_tools=[]), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    async def approved() -> str:
+        if not running.is_set():
+            running.set()
+            await asyncio.Event().wait()
+        finished.append('approved')
+        return 'done'
+
+    @agent.tool_plain(requires_approval=True)
+    def denied() -> str:
+        return 'done'  # pragma: no cover
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2')]),
+    ]
+    results = DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}, answered_by={'c1': 'alice'})
+    token = CancellationToken()
+    with capture_run_messages() as messages:
+        run = asyncio.create_task(
+            agent.run(message_history=history, deferred_tool_results=results, cancellation_token=token)
+        )
+        await running.wait()
+        token.cancel()
+        with pytest.raises(RunCancelled):
+            await run
+
+    resumed = await agent.run(message_history=messages, deferred_tool_results=results)
+
+    assert [
+        (part.tool_call_id, part.outcome, part.content, part.answered_by)
+        for message in resumed.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ] == [('c1', 'denied', 'not this one', 'alice'), ('c2', 'success', 'done', None)]
+    assert finished == ['approved']
+
+
 @pytest.mark.parametrize(
     'recorded,results',
     [
@@ -3764,6 +3810,11 @@ async def test_resume_repeating_a_recorded_denial():
             ToolReturnPart('approved', 'not this one', 'c1', outcome='denied'),
             DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}),
             id='denial recorded for another tool',
+        ),
+        pytest.param(
+            ToolReturnPart('denied', 'not this one', 'c1', outcome='denied', answered_by='alice'),
+            DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}, answered_by={'c1': 'bob'}),
+            id='denial by another answerer',
         ),
     ],
 )
