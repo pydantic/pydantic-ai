@@ -99,7 +99,7 @@ from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.function import FunctionToolsetTool
-from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
@@ -181,6 +181,7 @@ from ._toolset import (
     guard_run_context,
     has_usage,
     load_failed_unit_side_effects,
+    measure_added_usage,
     opts_out_of_durable_unit,
     record_tool_call_result,
     resolve_tool_durable_config,
@@ -2374,13 +2375,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _tool_unit_result(self, ctx: RunContext[AgentDepsT], call: Awaitable[Any]) -> CallToolResult:
         """Run a tool call's body in its unit, recording what the container applies when it gets the result."""
-        # A custom run context may not carry `usage` across the boundary, and reading it would then raise.
-        usage: RunUsage | None = ctx.__dict__.get('usage') if self._records_unit_usage else None
-        usage_before = copy.copy(usage)
-        result = await record_tool_call_result(call)
-        if usage is None or usage_before is None or not has_usage(unit_usage := usage - usage_before):
-            return result
-        return replace(result, unit_usage=unit_usage)
+        if not self._records_unit_usage:
+            return await record_tool_call_result(call)
+        result, unit_usage = await measure_added_usage(ctx, record_tool_call_result(call))
+        return result if unit_usage is None else replace(result, unit_usage=unit_usage)
 
     async def _patched(self, patch_id: str) -> bool:
         """Whether this run takes the code path a change identified by `patch_id` introduced.

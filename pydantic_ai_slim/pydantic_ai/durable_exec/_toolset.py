@@ -481,8 +481,9 @@ class _CarriesUsage:
     usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
         default=None, compare=False
     )
-    # What the body of a tool call's step, activity or task added to the run's usage. Apart from `usage_delta`, which
-    # releases before this field existed also add for a unit that isn't a child workflow. Left out of the payload too.
+    # What a tool call's body added to `ctx.usage` in its step, activity or task. A field of its own because released
+    # workers add `usage_delta` from any tool result. A child workflow sets `usage_delta` instead. Left out of the
+    # payload when unset.
     unit_usage: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
         default=None, compare=False
     )
@@ -807,19 +808,27 @@ def has_usage(usage: RunUsage) -> bool:
     return usage.has_values() or bool(usage.unmeasured_requests)
 
 
-async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
-    """Run a tool call in its child workflow, carrying what it adds to `ctx.usage` in its recorded result."""
+async def measure_added_usage(
+    ctx: RunContext[Any], coro: Awaitable[CallToolResult]
+) -> tuple[CallToolResult, RunUsage | None]:
+    """Run a tool call, returning its result and what it added to `ctx.usage`, or `None` if it added nothing."""
     # A custom run context may not carry `usage` across the boundary, and reading it would then raise.
     usage: RunUsage | None = ctx.__dict__.get('usage')
     if usage is None:
-        return await coro
+        return await coro, None
     usage_before = copy.copy(usage)
     result = await coro
-    usage_delta = usage - usage_before
-    if has_usage(usage_delta):
-        # The body can run in the engine's tool call unit too, which records the same usage as its own.
-        return replace(result, usage_delta=usage_delta, unit_usage=None)
-    return result
+    added = usage - usage_before
+    return result, added if has_usage(added) else None
+
+
+async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
+    """Run a tool call in its child workflow, carrying what it adds to `ctx.usage` in its recorded result."""
+    result, usage_delta = await measure_added_usage(ctx, coro)
+    if usage_delta is None:
+        return result
+    # The body can run in the engine's tool call unit too, which records the same usage as its own.
+    return replace(result, usage_delta=usage_delta, unit_usage=None)
 
 
 def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:

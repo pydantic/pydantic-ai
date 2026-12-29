@@ -3755,6 +3755,24 @@ async def test_durability_tool_usage_history_recorded_before_the_patch_replays_w
     assert await _replay_tool_usage(history) == result
 
 
+def _carried_on_by_an_older_worker(durability: TemporalDurability[None]) -> bool:
+    """Write the marker as the upgraded worker did, then add nothing, as the older worker it moved to would."""
+    workflow.deprecate_patch('pydantic_ai:unit_usage')
+    return False
+
+
+async def test_durability_history_carried_past_a_limit_by_an_older_worker_fails_to_replay(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as older:
+        older.setattr(TemporalDurability, '_counts_unit_usage', _carried_on_by_an_older_worker)
+        result, history = await _run_tool_usage(client, 'spend_function', 50)
+
+    assert result == 'usage.requests=2 usage.input_tokens=2 usage.tool_calls=1'
+    with pytest.raises(NondeterminismError):
+        await _replay_tool_usage(history)
+
+
 # A tool call whose activity finishes while a capability operation's activity is still in flight.
 
 _quick_call_finished = threading.Event()
@@ -3844,10 +3862,17 @@ async def test_durability_counts_both_an_operation_and_the_tool_call_that_finish
         plugins=[AgentPlugin(_operation_beside_tool_agent)],
         workflow_runner=UnsandboxedWorkflowRunner(),
     ):
-        result = await client.execute_workflow(
+        handle = await client.start_workflow(
             OperationBesideToolWorkflow.run,
             args=[prompt],
             id=f'{OperationBesideToolWorkflow.__name__}-{uuid.uuid4()}',
             task_queue=TASK_QUEUE,
         )
-    assert result == expected
+        assert await handle.result() == expected
+        history = await handle.fetch_history()
+
+    await Replayer(
+        workflows=[OperationBesideToolWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
