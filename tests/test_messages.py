@@ -808,7 +808,7 @@ def test_media_type_inference_by_url_shape(url_or_path: str | Path, media_type: 
 def test_media_type_inference_does_not_import(
     file_url: type[ImageUrl | DocumentUrl | AudioUrl | VideoUrl], monkeypatch: pytest.MonkeyPatch
 ):
-    """Dumping a file URL imports nothing, so it works in a Temporal workflow.
+    """Dumping a file URL imports nothing, so it works in a Temporal workflow. No request is made to record.
 
     An import that runs in workflow code gets the sandbox's restricted module, even when the importing module is
     passed through. Python 3.14's `mimetypes` imports `os` when it guesses a type.

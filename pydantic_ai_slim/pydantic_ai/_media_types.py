@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import sys
 from urllib.parse import urlparse
 
 EXTENSION_MEDIA_TYPES: dict[str, str] = {
@@ -595,7 +596,9 @@ _SUFFIX_MAP = {
     '.txz': '.tar.xz',
 }
 
-_ENCODING_SUFFIXES = frozenset({'.gz', '.Z', '.bz2', '.xz', '.br'})
+# `mimetypes` splits a local path by the host's rules since Python 3.13, and by POSIX rules before that. The two differ
+# on Windows, for a name such as `C:\dir\.png`, and each version keeps its result.
+_split_local_path = os.path.splitext if sys.version_info >= (3, 13) else posixpath.splitext
 
 
 def guess_media_type(url_or_path: str | os.PathLike[str]) -> str | None:
@@ -603,6 +606,7 @@ def guess_media_type(url_or_path: str | os.PathLike[str]) -> str | None:
     # The lookup follows `mimetypes.MimeTypes.guess_type`, which can't run in a Temporal workflow on Python 3.14+: it
     # imports `os` when called, and the workflow sandbox answers that import with a restricted `os`.
     path = os.fspath(url_or_path)
+    splitext = posixpath.splitext
     # The second pass reads a URL whose path is a URL itself, such as `blob:https://example.com/a.png`.
     for _ in range(2):
         scheme, _, url_path, _, _, _ = urlparse(path)
@@ -615,15 +619,16 @@ def guess_media_type(url_or_path: str | os.PathLike[str]) -> str | None:
         if len(scheme) <= 1:
             # A one-letter scheme is a Windows drive.
             path = os.path.splitdrive(path)[1]
+            splitext = _split_local_path
             break
         # Only a URL's path is read, without its `;` parameters, query string and fragment.
         path = url_path
 
-    base, extension = posixpath.splitext(path)
+    base, extension = splitext(path)
     while (suffix := extension.lower()) in _SUFFIX_MAP:
-        base, extension = posixpath.splitext(base + _SUFFIX_MAP[suffix])
-    if extension in _ENCODING_SUFFIXES:
-        extension = posixpath.splitext(base)[1]
+        base, extension = splitext(base + _SUFFIX_MAP[suffix])
+    if extension in {'.gz', '.Z', '.bz2', '.xz', '.br'}:
+        extension = splitext(base)[1]
     return EXTENSION_MEDIA_TYPES.get(extension.lower())
 
 
