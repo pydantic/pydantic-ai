@@ -155,7 +155,11 @@ MAPS: dict[str, Case | Exempt] = {
             'schema_enforcement_failed': Exempt(
                 'Claude 5.6 structured outputs end with it; the SDK literal lists it from a later release, '
                 'and the map keys it by string so an earlier release maps it.'
-            )
+            ),
+            'server_timeout': Exempt(
+                'Resumable Messages end with it; the SDK literal lists it from 2.25, and the map keys it by '
+                'string so an earlier release maps it.'
+            ),
         },
         marks=requires(anthropic_available, 'anthropic'),
     ),

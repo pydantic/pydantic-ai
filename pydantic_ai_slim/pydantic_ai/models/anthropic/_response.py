@@ -32,6 +32,8 @@ FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'max_tokens': 'length',
     'model_context_window_exceeded': 'length',
     'schema_enforcement_failed': 'error',
+    # A server timeout ends the response with only the complete blocks, which is not a normal stop.
+    'server_timeout': 'error',
     'stop_sequence': 'stop',
     'tool_use': 'tool_call',
     'pause_turn': None,
