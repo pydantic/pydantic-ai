@@ -35,6 +35,10 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapperCapability,
 )
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution
 from pydantic_ai.messages import (
     ModelMessage,
@@ -630,6 +634,11 @@ class KeepDelegatesChecked(AbstractCapability[AgentDepsT]):
 
     permissions: Permissions[AgentDepsT]
 
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, KeepDelegatesChecked, _EXECUTED_ARGS_HOOKS)
+
     async def before_tool_execute(
         self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> dict[str, Any]:
@@ -735,6 +744,11 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
             check_available=check_available,
             upload_hold=upload_hold,
         )
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, ToolHoldGuard, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self,

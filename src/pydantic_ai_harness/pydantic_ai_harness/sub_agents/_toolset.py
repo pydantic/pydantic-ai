@@ -37,6 +37,10 @@ from pydantic_ai.capabilities import (
     NodeResult,
     ValidatedToolArgs,
 )
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -308,6 +312,11 @@ class _ParentLimits(AbstractCapability[Any]):
             # Once the response is committed, as core checks the run's own token and cost limits.
             self._check(_check_spend)
         return result
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, _ParentLimits, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs

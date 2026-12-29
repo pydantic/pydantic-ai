@@ -17,7 +17,14 @@ from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
-from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapRunHandler, WrapToolExecuteHandler
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    AgentNode,
+    NodeResult,
+    WrapRunHandler,
+    WrapToolExecuteHandler,
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolFailedError, ToolRetryError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
@@ -832,6 +839,11 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         """
         await self._record_event(ctx, kind='model_request_failed', error=repr(error))
         raise error
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, StepPersistence, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self,

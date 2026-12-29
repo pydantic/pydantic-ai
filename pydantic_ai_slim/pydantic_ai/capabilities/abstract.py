@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
+from functools import lru_cache
 from itertools import chain
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeAlias, cast, get_args
 
@@ -536,8 +537,14 @@ _VALIDATED_ARGS_HOOKS = ('before_tool_validate', 'wrap_tool_validate', 'after_to
 
 def _overrides_any(capability: object, base: type, hooks: tuple[str, ...]) -> bool:
     """Whether `capability` overrides any of `hooks` that `base` defines, on its class or assigned on the instance."""
-    own = getattr(capability, '__dict__', {})
-    return any(hook in own or getattr(type(capability), hook) is not getattr(base, hook) for hook in hooks)
+    own: dict[str, object] = getattr(capability, '__dict__', {})
+    return not own.keys().isdisjoint(hooks) or _class_overrides_any(type(capability), base, hooks)
+
+
+@lru_cache
+def _class_overrides_any(cls: type, base: type, hooks: tuple[str, ...]) -> bool:
+    """The class part of `_overrides_any`, cached because every instrumented tool call asks for it."""
+    return any(getattr(cls, hook) is not getattr(base, hook) for hook in hooks)
 
 
 @dataclass(init=False)

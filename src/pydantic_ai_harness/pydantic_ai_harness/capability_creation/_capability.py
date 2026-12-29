@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING
 import anyio.to_thread
 
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -169,6 +173,11 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         """
         if self.defer_loading and await replay_patched(ctx, _CHECK_ON_ACTIVATE_PATCH):
             await self._check_workspace(ctx.workspace)
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, CapabilityCreation, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs

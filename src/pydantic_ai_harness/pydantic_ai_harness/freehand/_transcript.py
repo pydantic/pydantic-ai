@@ -19,6 +19,10 @@ from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import DeferredToolRequests
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs, durable_operation
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ModelHTTPError, RetryModelRequest
 from pydantic_ai.messages import (
     BaseToolReturnPart,
@@ -1538,6 +1542,11 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         if checked is None or checked[0].status not in ('ok', 'oversized'):
             await self._persist_transcript(ctx, state, result.all_messages())
         return result
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, _EditableTranscript, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self,

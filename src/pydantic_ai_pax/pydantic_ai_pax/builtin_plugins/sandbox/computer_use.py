@@ -13,6 +13,10 @@ from pydantic_ai import (
     RunContext,
 )
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.computer_use import (
     COMPUTER_KIND,
     Click,
@@ -165,6 +169,12 @@ class _FullAccessComputerUse(WrapperCapability[None]):
     """
 
     full_access: Callable[[], bool] = field(repr=False)
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        own = _overrides_any(self, _FullAccessComputerUse, _EXECUTED_ARGS_HOOKS)
+        return own or self.wrapped._can_change_executed_args
 
     async def before_tool_execute(
         self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs

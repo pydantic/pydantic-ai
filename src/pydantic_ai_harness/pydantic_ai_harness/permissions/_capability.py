@@ -22,7 +22,12 @@ from pydantic_ai._enqueue import register_acted_on_metadata
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs, WrapperCapability
-from pydantic_ai.capabilities.abstract import leaf_capabilities
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
+)
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
@@ -527,6 +532,16 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 if await matches_tool_selector(rule.tools, ctx, tool_def):
                     _check_args(rule, tool_def)
         return tool_defs
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, Permissions, _EXECUTED_ARGS_HOOKS)
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        # This validation hook hands the arguments on unchanged.
+        return _overrides_any(self, Permissions, _VALIDATED_ARGS_HOOKS)
 
     async def after_tool_validate(
         self,

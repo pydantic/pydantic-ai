@@ -13,6 +13,11 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai import ModelRequestNode
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -219,6 +224,16 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         if not ctx.tool_call_approved:
             return 'Plan mode is already off; normal permissions apply.'
         return 'Plan approved. Plan mode is now off and normal permissions apply. Proceed with implementing the plan.'
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, PlanModeGuard, _EXECUTED_ARGS_HOOKS)
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        # This validation hook hands the arguments on unchanged.
+        return _overrides_any(self, PlanModeGuard, _VALIDATED_ARGS_HOOKS)
 
     async def after_tool_validate(
         self,

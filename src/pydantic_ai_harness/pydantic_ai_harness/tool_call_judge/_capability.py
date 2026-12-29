@@ -9,6 +9,10 @@ from typing import Any, ClassVar, Literal
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, durable_operation
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart, ToolReturn
@@ -265,6 +269,11 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
         """Report a failed run's coverage too, then let the error propagate."""
         self._coverage(ctx).report(ctx, self.tools, owner='ToolCallJudge', prefix='tool_call_judge')
         raise error
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, ToolCallJudge, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self,

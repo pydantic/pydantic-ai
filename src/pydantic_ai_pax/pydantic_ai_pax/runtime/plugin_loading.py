@@ -27,7 +27,11 @@ from anyio import CancelScope, to_thread
 
 from pydantic_ai import AgentRunResult, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
-from pydantic_ai.capabilities.abstract import WrapRunHandler
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    WrapRunHandler,
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset, WrapperToolset
@@ -313,6 +317,11 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             'plugins loaded into the live session, and the tasks serving their tools, cannot survive '
             f'{spec.durable_unit_noun} replay or worker restart'
         )
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, LoadAuthoredPlugin, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]

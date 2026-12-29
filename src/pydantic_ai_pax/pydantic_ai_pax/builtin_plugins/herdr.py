@@ -20,6 +20,10 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
     on_event,
 )
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
 from pydantic_ai_pax.builtin_plugins.herdr_client import SOURCE, HerdrClient, Lane
@@ -211,6 +215,11 @@ class _Reporting(AbstractCapability[None]):
 
     async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         return await self.reporter.run(ctx, handler=handler)
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, _Reporting, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
         self,

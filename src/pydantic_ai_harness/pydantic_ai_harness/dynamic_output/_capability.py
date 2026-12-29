@@ -15,6 +15,10 @@ from pydantic import BaseModel, ConfigDict, GetCoreSchemaHandler
 from pydantic_core import core_schema
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.output import OutputContext, ToolOutput
@@ -321,6 +325,11 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         kind = info.get('kind')
         assert isinstance(kind, str)
         return kind
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, DynamicOutput, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self,

@@ -26,6 +26,10 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -1018,6 +1022,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             and not _runs_tools_sequentially(ctx)
             and _in_flight_unavailable(ctx) is None
         )
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, BackgroundTools, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
         self,

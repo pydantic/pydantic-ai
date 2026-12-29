@@ -12,7 +12,11 @@ from typing import Any, ClassVar
 from pydantic_ai import CallToolsNode, DeferredToolRequests, PendingModelResponse, RunContext
 from pydantic_ai._capability_parts import check_operator_text
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, CapabilityOrdering, CapabilityState, NodeResult
-from pydantic_ai.capabilities.abstract import ValidatedToolArgs
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    ValidatedToolArgs,
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
     ModelMessage,
@@ -215,6 +219,11 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         from the others.
         """
         return replace(self)
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, RequireVerification, _EXECUTED_ARGS_HOOKS)
 
     async def before_tool_execute(
         self,

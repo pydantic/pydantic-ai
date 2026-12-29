@@ -9,6 +9,10 @@ from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Literal, NoReturn, TypeAlias
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapToolExecuteHandler
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipToolExecution, UserError
 from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -85,6 +89,11 @@ class ToolBudgets(AbstractCapability[AgentDepsT]):
         two registrations of one instance would share their counts.
         """
         return replace(self)
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, ToolBudgets, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
         self,

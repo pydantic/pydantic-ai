@@ -45,6 +45,10 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
     WrapToolExecuteHandler,
 )
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.messages import AgentStreamEvent, InstructionPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import (
@@ -653,6 +657,11 @@ class ShowSandboxCalls(AbstractCapability[AgentDepsT]):
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> 'ShowSandboxCalls[AgentDepsT]':
         """Keep held launches per run."""
         return ShowSandboxCalls()
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, ShowSandboxCalls, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
         self,

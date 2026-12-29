@@ -1589,3 +1589,15 @@ async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
     await agent.run('hi', capabilities=[wrap(Hint(run_text, bundled=bundled))])
 
     assert seen == [expected]
+
+
+def test_a_hook_assigned_on_one_instance_counts_after_its_class_was_looked_up():
+    """A unit test: the class lookup is cached, and the cache must not hide what one instance adds."""
+
+    async def wrap_tool_execute(*args: object, **kwargs: object) -> object: ...  # pragma: no cover
+
+    first, second = Capability[None](), Capability[None]()
+    assert not first._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    second.wrap_tool_execute = wrap_tool_execute
+    assert second._can_change_executed_args  # pyright: ignore[reportPrivateUsage]
+    assert not first._can_change_executed_args  # pyright: ignore[reportPrivateUsage]

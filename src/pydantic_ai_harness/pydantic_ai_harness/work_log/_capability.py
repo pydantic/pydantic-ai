@@ -18,6 +18,10 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
     durable_operation,
 )
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -182,6 +186,11 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         if tool_def.tool_kind not in _OWN_KINDS:
             await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(result)))
         return result
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, WorkLog, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
         self,

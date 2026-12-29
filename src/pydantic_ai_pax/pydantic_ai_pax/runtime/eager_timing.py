@@ -6,6 +6,10 @@ from time import perf_counter
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapToolExecuteHandler
+from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
@@ -78,6 +82,11 @@ class EagerTiming(AbstractCapability[AgentDepsT]):
             window = self._by_index.pop((ctx.run_step, event.index), None) or _StreamWindow()
             window.ended = perf_counter()
             self._windows[(ctx.run_step, event.part.tool_call_id)] = window
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # These execute hooks hand the arguments on unchanged.
+        return _overrides_any(self, EagerTiming, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
         self,
