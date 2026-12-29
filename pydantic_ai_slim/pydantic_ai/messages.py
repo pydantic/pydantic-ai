@@ -990,7 +990,8 @@ class BinaryContent:
         """
         if self.media_type in _document_format_lookup:
             return True
-        # Matches case: some models accept a file whose type has capital letters as a document.
+        # Matches case: the OpenAI Responses and xAI adapters send a type such as `application/JSON` as a
+        # document.
         if (
             self.is_audio
             or self.is_image
