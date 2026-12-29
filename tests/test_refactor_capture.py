@@ -1503,21 +1503,23 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunCaptur
             pytester.makepyfile(test_run_results=RUN_RESULTS.format(text=text))
         else:
             pytester.makepyfile(test_streams=STREAMS.format(text=text), test_requests=REQUESTS.format(text=text))
-        loops_before = _open_event_loops()
+
+        def open_event_loops() -> weakref.WeakSet[asyncio.AbstractEventLoop]:
+            return weakref.WeakSet(
+                loop
+                for loop in gc.get_objects()
+                if isinstance(loop, asyncio.AbstractEventLoop) and not loop.is_closed()
+            )
+
+        loops_before = open_event_loops()
         result = pytester.runpytest_inprocess(
             '-p', 'no:cacheprovider', '-p', 'tests.refactor_capture', f'{CAPTURE_OPTION}={capture_dir}', *args
         )
-        left_open = [loop for loop in _open_event_loops() if loop not in loops_before]
+        left_open = [loop for loop in open_event_loops() if loop not in loops_before]
         assert not left_open, f'the inner session left event loops open: {left_open}'
         return result
 
     return run
-
-
-def _open_event_loops() -> weakref.WeakSet[asyncio.AbstractEventLoop]:
-    return weakref.WeakSet(
-        loop for loop in gc.get_objects() if isinstance(loop, asyncio.AbstractEventLoop) and not loop.is_closed()
-    )
 
 
 def test_capture_records_each_stream_per_test(run: RunCapture, tmp_path: Path):
