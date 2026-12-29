@@ -275,8 +275,8 @@ async def seeded(tmp_path_factory: pytest.TempPathFactory) -> tuple[InMemoryStep
     sqlite = SqliteStepStore(database=database)
     await _seed(memory)
     await _seed(sqlite)
-    # Only a search of scope `all` indexes every run, and narrower searches need the other runs indexed to leave them
-    # out. This one builds the index, so compare it too.
+    # Only a search of scope `all` with no `run_id` indexes every run, and narrower searches need the other runs indexed
+    # to leave them out. This one builds the index, so compare it too.
     cold = await _search(_toolset(sqlite), 'ZEBRA')
     assert _excerpts(cold) == _excerpts(await _search(_toolset(memory), 'ZEBRA'))
     return memory, sqlite, database
