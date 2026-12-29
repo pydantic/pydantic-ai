@@ -1355,6 +1355,57 @@ class TestMCPToolsetIntegration:
         assert not toolset.is_running
         assert not toolset.client.is_connected()
 
+    async def test_request_failing_during_a_ping_is_checked_too(self, monkeypatch: pytest.MonkeyPatch):
+        server: FastMCP[None] = FastMCP('healthy')
+
+        @server.tool
+        def ping() -> str:
+            return 'pong'
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            ping_server = toolset.client.ping
+            pinging, release = anyio.Event(), anyio.Event()
+            pings: list[None] = []
+
+            async def held_ping() -> Any:
+                pings.append(None)
+                pinging.set()
+                await release.wait()
+                return await ping_server()
+
+            with pytest.raises(MCPError):
+                await toolset.get_prompt('missing')
+
+            async def fail_during_the_ping() -> None:
+                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                    await pinging.wait()
+                # A request already past the session check, failing while the ping is in flight.
+                with pytest.raises(ValueError):
+                    with toolset._request():  # pyright: ignore[reportPrivateUsage]
+                        raise ValueError('failed during the ping')
+                release.set()
+
+            monkeypatch.setattr(toolset.client, 'ping', held_ping)
+            await asyncio.gather(toolset.direct_call_tool('ping', {}), fail_during_the_ping())
+            await toolset.direct_call_tool('ping', {})
+            assert len(pings) == 2
+
+    async def test_user_supplied_client_lost_between_calls_keeps_its_error(self, monkeypatch: pytest.MonkeyPatch):
+        """A `Client` passed in and lost with no failed request is reconnected, or fails as a request on it would."""
+        server = _RestartableServer()
+        client = Client(
+            StreamableHttpTransport('http://testserver/mcp', httpx_client_factory=server.http_client_factory)
+        )
+        toolset = MCPToolset(client)
+        async with server, toolset:
+            monkeypatch.setattr(client, 'is_connected', lambda: False)
+            monkeypatch.setattr(client, 'ping', AsyncMock(side_effect=ValueError('what a request would raise')))
+            assert await toolset.direct_call_tool('ping', {}) == 'pong'
+            server.down = True
+            with pytest.raises(ValueError, match='what a request would raise'):
+                await toolset.direct_call_tool('ping', {})
+
     async def test_reconnect_refreshes_the_cached_lists(self):
         server = _RestartableServer()
         toolset = MCPToolset('http://testserver/mcp', http_client=server.http_client)
@@ -1376,6 +1427,9 @@ class TestMCPToolsetIntegration:
             server.down = False
             assert await toolset.direct_call_tool('ping', {}) == 'pong'
             assert await listed() == (['ping', 'pong'], ['greet'], ['memory://greeting'])
+            assert await toolset.direct_call_tool('pong', {}) == 'ping'
+            assert len((await toolset.get_prompt('greet')).messages) == 1
+            assert await toolset.read_resource('memory://greeting') == 'hello'
 
     async def test_leaving_a_toolset_whose_server_stayed_down_raises(self):
         server = _RestartableServer()
@@ -1563,7 +1617,7 @@ class TestMCPToolsetIntegration:
         assert not toolset.client.is_connected()
 
     async def test_client_entered_by_the_caller_keeps_its_error(self):
-        """A `Client` the caller holds open can't be reconnected, so calls fail as they would without trying."""
+        """A `Client` the caller holds open can't be reconnected, so calls fail with what they raised before."""
         server = _RestartableServer()
         client = Client(
             StreamableHttpTransport('http://testserver/mcp', httpx_client_factory=server.http_client_factory)
@@ -4487,15 +4541,15 @@ class _RestartableServer:
         if self.upgraded:
 
             @server.tool
-            def pong() -> str:  # pragma: no cover
+            def pong() -> str:
                 return 'ping'
 
             @server.prompt
-            def greet() -> str:  # pragma: no cover
+            def greet() -> str:
                 return 'hello'
 
             @server.resource('memory://greeting')
-            def greeting() -> str:  # pragma: no cover
+            def greeting() -> str:
                 return 'hello'
 
         app = server.http_app(stateless_http=self.stateless, json_response=True)

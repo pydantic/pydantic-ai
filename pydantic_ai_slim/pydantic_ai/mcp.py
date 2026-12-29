@@ -1144,16 +1144,17 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
 
-    # Whether a request has raised since the session was last known to be alive.
-    _request_failed: bool = False
+    # How many requests have raised, and how many of them the session has been checked after. A count, not a
+    # flag, so a request that fails while a ping is in flight is checked in turn.
+    _request_failures: int = 0
+    _checked_failures: int = 0
     # What a call on a lost session raises, kept while reconnecting fails, and why the last attempt failed.
     _lost_error: Exception | None = None
     _connect_error: Exception | None = None
     # What closing a lost session raised, which leaving the toolset raises unless it was replaced.
     _close_error: Exception | None = None
     _opened_in_run: bool = False
-    # The longest a ping of a session a request failed on may hold up the requests waiting behind it: the default
-    # `timeout` that v1's `MCPServer` classes allowed for establishing a connection.
+    # The longest a ping may hold up the requests waiting behind it for `_enter_lock`.
     _liveness_ping_timeout: float = 5.0
 
     @functools.cached_property
@@ -1603,10 +1604,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         try:
             yield
         except ToolError:
-            # The server ran the request and answered, so there's nothing to check.
+            # A tool's own error: the server ran the call and answered. Any other error may come from a lost session,
+            # which can't be told apart from an error the server answered without matching codes or messages.
             raise
         except Exception:
-            self._request_failed = True
+            self._request_failures += 1
             raise
 
     @property
@@ -1706,14 +1708,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         A session is replaced if the client reports it disconnected, or a request failed and a ping shows it's dead.
         """
         async with self._enter_lock:
+            failures = self._request_failures
             if self._exit_stack is not None:
-                if self._request_failed:
+                if failures != self._checked_failures:
                     if (error := await self._ping_error()) is None:
-                        self._request_failed = False
+                        self._checked_failures = failures
                         return
                     self._lost_error = error
                 elif self.client.is_connected():
                     return
+                elif self._client_source is None:
+                    # A `Client` the caller passed in may be one they entered too, which can't be reconnected: keep
+                    # the error its requests raise, for that case.
+                    self._lost_error = await self._ping_error()
                 lost, self._exit_stack = self._exit_stack, None
                 with anyio.CancelScope(shield=True):
                     try:
@@ -1729,7 +1736,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 # `_request` raises `_lost_error` where the request is made, so it's handled as that error is.
                 self._connect_error = e
                 return
-            self._request_failed = False
+            self._checked_failures = failures
             self._lost_error = self._connect_error = self._close_error = None
             if reopening:
                 # The new session may be to a restarted server, which can list different things.
@@ -1831,7 +1838,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         elif self._close_error is not None:
                             raise self._close_error
                     finally:
-                        self._request_failed = False
+                        self._checked_failures = self._request_failures
                         self._lost_error = self._connect_error = self._close_error = None
                         self._exit_stack = None
                         self._server_info = None
