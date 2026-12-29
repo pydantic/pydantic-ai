@@ -1104,6 +1104,28 @@ def test_int_unsatisfiable_range(bounds: dict[str, int], expected: list[int]) ->
     assert [_JsonSchemaTestData({'type': 'integer', **bounds}, seed=seed).generate() for seed in range(3)] == expected
 
 
+@pytest.mark.parametrize(
+    'bounds,expected',
+    [
+        pytest.param({'maximum': 2, 'exclusiveMaximum': True}, snapshot([0, 1, 0, 1]), id='maximum'),
+        pytest.param({'exclusiveMinimum': True, 'maximum': 2}, snapshot([1, 2, 1, 2]), id='minimum'),
+        pytest.param(
+            {'exclusiveMinimum': True, 'maximum': 4, 'exclusiveMaximum': True, 'multipleOf': 2},
+            snapshot([2, 2, 2, 2]),
+            id='multiple_of',
+        ),
+    ],
+)
+def test_int_draft4_exclusive_bounds(bounds: dict[str, object], expected: list[int]) -> None:
+    """A draft-4 `true` excludes the inclusive bound beside it, so no seed generates that bound.
+
+    Pydantic never emits the boolean form, so this calls the generator directly with a hand-written schema.
+    """
+    schema = {'type': 'integer', 'minimum': 0, **bounds}
+
+    assert [_JsonSchemaTestData(schema, seed=seed).generate() for seed in range(4)] == expected
+
+
 def test_narrow_exclusive_bounds_tool_args():
     """An agent tool with `Field(ge=0, lt=1)`-style parameters runs without errors."""
 

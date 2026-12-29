@@ -1114,7 +1114,9 @@ class _JsonSchemaTestData:
         if (exc_max := self._finite_bound(schema, 'exclusiveMaximum')) is not None:
             maximum = self._tightest_bound(maximum, math.ceil(exc_max) - 1, min)
 
-        if minimum is not None and maximum is not None and minimum != maximum:
+        if minimum is not None and maximum is not None:
+            # A one-sided range keeps its values: moving them can give a unique array with `multipleOf` duplicates.
+            minimum, maximum = self._exclude_draft4_bounds(schema, minimum, maximum)
             step = self._finite_bound(schema, 'multipleOf')
             if step is not None and step > 0:
                 # Pick among the multiples themselves: rounding each value of the range to a multiple afterwards gives
@@ -1126,6 +1128,15 @@ class _JsonSchemaTestData:
                     # Returned without `_multiple_of`, whose float division loses multiples of a step like `0.1`.
                     return (first + self.seed % (last - first + 1)) * unit
         return self._multiple_of(self._seeded_int(minimum, maximum), schema)
+
+    @staticmethod
+    def _exclude_draft4_bounds(schema: dict[str, Any], minimum: int, maximum: int) -> tuple[int, int]:
+        """A two-sided range without the inclusive bounds that a draft-4 boolean `true` excludes."""
+        if schema.get('exclusiveMinimum') is True:
+            minimum = math.floor(schema['minimum']) + 1
+        if schema.get('exclusiveMaximum') is True:
+            maximum = math.ceil(schema['maximum']) - 1
+        return minimum, maximum
 
     def _seeded_int(self, minimum: int | None, maximum: int | None) -> int:
         """The seed's pick from an integer range, before any `multipleOf`."""
