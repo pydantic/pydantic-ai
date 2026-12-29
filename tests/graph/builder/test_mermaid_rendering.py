@@ -265,7 +265,9 @@ async def test_render_step_label_with_newline(newline: str):
         g.edge_from(fetch).to(g.end_node),
     )
 
-    assert '  fetch: Fetch data<br/>from API' in g.build().render().split('\n')
+    assert g.build().render() == (
+        'stateDiagram-v2\n  fetch: Fetch data<br/>from API\n\n  [*] --> fetch\n  fetch --> [*]'
+    )
 
 
 @pytest.mark.parametrize('newline', ['\n', '\r\n', '\r'], ids=['lf', 'crlf', 'cr'])
@@ -282,7 +284,7 @@ async def test_render_edge_label_with_newline(newline: str):
         g.edge_from(step_a).to(g.end_node),
     )
 
-    assert '  [*] --> step_a: line1<br/>line2' in g.build().render().split('\n')
+    assert g.build().render() == ('stateDiagram-v2\n  step_a\n\n  [*] --> step_a: line1<br/>line2\n  step_a --> [*]')
 
 
 async def test_render_newline_free_labels_unchanged():
