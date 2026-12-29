@@ -21,6 +21,8 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentStreamEvent,
+    Citation,
+    ContentCitationAnchor,
     DeferredToolResults,
     ModelMessage,
     ModelRequest,
@@ -1165,6 +1167,70 @@ def test_anthropic_citations_batch_decode_follows_the_open_turn(history: list[Mo
     )
 
     assert [part.tool_call_id for part in response.parts if isinstance(part, NativeToolCallPart)] == expected_calls
+
+
+async def test_anthropic_citations_batch_decode_reads_pages_fetched_earlier(allow_model_requests: None):
+    """A batch result cites a page fetched in an earlier response by its URL, as `request()` does.
+
+    Unit test: a batch decodes a stored result without a request, so no recording exercises the decode on its own.
+    """
+    page = 'Pydantic AI is a Python agent framework.'
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Fetch https://example.com/.')]),
+        ModelResponse(
+            parts=[
+                NativeToolReturnPart(
+                    tool_name='web_fetch',
+                    tool_call_id='srvtoolu_1',
+                    provider_name='anthropic',
+                    content={
+                        'type': 'web_fetch_result',
+                        'url': 'https://example.com/',
+                        'content': {
+                            'type': 'document',
+                            'source': {'type': 'text', 'media_type': 'text/plain', 'data': page},
+                        },
+                    },
+                )
+            ],
+            provider_name='anthropic',
+        ),
+        ModelRequest(parts=[UserPromptPart(content='What is it? Cite the page.')]),
+    ]
+    citation = {
+        'type': 'char_location',
+        'cited_text': page,
+        'document_index': 0,
+        'document_title': 'Example',
+        'start_char_index': 0,
+        'end_char_index': len(page),
+    }
+    blocks = [{'type': 'text', 'text': 'A framework.', 'citations': [citation]}]
+    message = _anthropic_response('msg_1', blocks, 'end_turn', container=None, stream=False).json()
+    settings = AnthropicModelSettings(max_tokens=64)
+    parameters = ModelRequestParameters()
+
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, json=message))
+    async with httpx2.AsyncClient(transport=transport) as http_client:
+        model = AnthropicModel(
+            'claude-sonnet-4-6',
+            provider=AnthropicProvider(anthropic_client=AsyncAnthropic(api_key='x', http_client=http_client)),
+        )
+        requested = await model.request(history, settings, parameters)
+    batched = model.batch_decode(
+        BatchResult(custom_id='item', status='succeeded', body=json.dumps({'type': 'succeeded', 'message': message})),
+        BatchRequest(custom_id='item', messages=history, model_settings=settings, model_request_parameters=parameters),
+    )
+
+    for response in (requested, batched):
+        [text] = response.parts
+        assert isinstance(text, TextPart)
+        assert text.citations == [
+            Citation(
+                sources=[WebCitationSource(url='https://example.com/', title='Example', excerpts=[page])],
+                anchor=ContentCitationAnchor(start=0, end=len('A framework.')),
+            )
+        ]
 
 
 @pytest.mark.vcr()

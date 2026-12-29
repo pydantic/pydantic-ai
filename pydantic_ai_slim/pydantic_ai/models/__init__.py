@@ -1286,7 +1286,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         Raises the [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] the request would have raised, or one
         saying the request expired or was cancelled before the model ran it. `request` must be the request the result
-        belongs to, as its settings and parameters determine how the result is read; its messages aren't used.
+        belongs to, as its messages, settings and parameters determine how the result is read.
         """
         raise NotImplementedError(f'`{self.__class__.__name__}` does not support batch requests.')
 
