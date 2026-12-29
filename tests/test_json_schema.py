@@ -2177,6 +2177,50 @@ def test_inline_defs_keeps_as_written_a_definition_that_refs_a_transformed_one_w
     assert not validator.is_valid({'guard': {'y': {'n': 1}}})
 
 
+def test_inline_defs_keeps_the_other_keywords_of_a_ref_under_not_that_already_resolves():
+    """A `$ref` with keywords beside it means both, so it stays rather than having them replace the definition's.
+
+    Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+    node: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'type': 'integer', 'minimum': 0}, 'next': {'$ref': '#/$defs/Node'}},
+        'required': ['a'],
+    }
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'n': {'$ref': '#/$defs/Node'}, 'guard': {'not': {'$ref': '#/$defs/Node', 'required': ['b']}}},
+        '$defs': {'Node': node},
+    }
+
+    walked = _DropMinimumTransformer(schema).walk()
+
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'guard': {'b': 1}})
+    assert not validator.is_valid({'guard': {'a': 1, 'b': 1}})
+
+
+def test_inline_defs_as_written_name_does_not_decode_to_another_definition():
+    """A `%` in the name of the as-written copy would let its `$ref` name a definition that is spelled decoded.
+
+    Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+    node: JsonSchema = {
+        'type': 'object',
+        'properties': {'n': {'type': 'integer', 'minimum': 0}, 'next': {'$ref': '#/$defs/N%20'}},
+    }
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'n': {'$ref': '#/$defs/N%20'}, 'guard': {'not': {'$ref': '#/$defs/N%20'}}},
+        '$defs': {'N%20': node, 'N _as_written': {'type': 'string'}},
+    }
+
+    walked = _DropMinimumTransformer(schema).walk()
+
+    assert walked['$defs']['root']['properties']['guard'] == {'not': {'$ref': '#/$defs/N_20_as_written'}}
+    assert walked['$defs']['N_20_as_written']['properties']['n'] == {'type': 'integer', 'minimum': 0}
+
+
 def test_inline_defs_second_pass_copies_do_not_grow_with_the_nesting_depth():
     """Telling whether `transform()` changed a node doesn't copy what is nested below it.
 

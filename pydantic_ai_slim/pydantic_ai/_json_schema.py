@@ -306,7 +306,8 @@ class UnwalkedRefWriter:
     `WALKED_KEYWORDS` as written, so inlining drops `$defs` without reaching a `$ref` there. The `$ref`'s other keywords
     are merged over the definition, as inlining merges them, and `transform()` doesn't run on it, as it doesn't on
     anything else written there. A `$ref` that leads back into a definition it is already inside stays, as a recursive
-    one does where the walk inlines, and `kept` names the definition.
+    one does where the walk inlines, and `kept` names the definition. So does a `$ref` to a definition in `stay`, or
+    into one, with its other keywords.
     """
 
     WALKED_KEYWORDS: ClassVar[frozenset[str]] = frozenset(
@@ -330,6 +331,8 @@ class UnwalkedRefWriter:
     defs: Mapping[str, _JsonSchemaNode]
     inlined: InlinedValues
     """The count each written-out definition adds to, like a definition the walk inlines."""
+    stay: frozenset[str] = frozenset()
+    """The definitions the output already keeps, when every `$ref` under a keyword the walk doesn't enter resolves."""
     kept: list[str] = field(default_factory=list[str])
     """The definitions a `$ref` that stays points at, in the order they're found."""
     wrote_out: bool = False
@@ -378,13 +381,15 @@ class UnwalkedRefWriter:
         if not isinstance(ref, str) or not ref.startswith('#/$defs/'):
             return None
         name = definition_key(ref, self.defs)
+        # The second segment is the definition, also in a JSON pointer that goes on into it.
+        stays = bool(self.stay) and definition_key('#/$defs/' + ref.split('/')[2], self.defs) in self.stay
         if name in self.defs:
             key, target = name, self.defs[name]
         elif (pointed := resolve_json_pointer(self.schema, ref)) is not None:
             key, target = ref, pointed
         else:
             return None
-        if key in stack:
+        if stays or key in stack:
             # A JSON pointer that closes a cycle stays pointing at nothing: only a whole definition can be kept.
             if key == name and name not in self.kept:
                 self.kept.append(name)
@@ -547,7 +552,7 @@ class JsonSchemaTransformer(ABC):
             definition = merge_definition(writer.defs[name], {})
             writer.inlined.add_copy(definition)
             kept[name] = writer.write_out(definition, unwalked=True, stack=(name,))
-        if aliases := self._as_written_aliases(defs, kept):
+        if writer.stay and (aliases := self._as_written_aliases(defs, kept)):
             writer.aliased = True
 
             def repoint(ref: str) -> str:
@@ -607,7 +612,8 @@ class JsonSchemaTransformer(ABC):
         taken: set[str] = set()
         for name in kept:
             if name in differing:
-                alias = f'{name}_as_written'
+                # A `%` would let the `$ref` to the alias decode to the name of another definition.
+                alias = f'{name.replace("%", "_")}_as_written'
                 while alias in self.defs or alias in taken:
                     alias = f'{alias}_as_written'
                 aliases[name] = alias
@@ -646,19 +652,25 @@ class JsonSchemaTransformer(ABC):
         """`walk()`'s second pass, over the `$ref`s into `$defs` under keywords the walk doesn't enter.
 
         It runs when the first pass, `walked`, leaves a `$ref` dangling, or leaves such a `$ref` pointing at a recursive
-        definition. In the latter case `walked` is kept unless `transform()` changed that definition or one it leads to,
-        in which case the definition as written goes under `$defs` under a name of its own.
+        definition.
 
-        Each `$defs` `$ref` under a keyword the walk doesn't enter is written out in place by `UnwalkedRefWriter`: in
-        the schema before the walk, and in each definition as the walk reaches it. A recursive one stays, and the
-        definition it points at goes under `$defs`. Writing out counts toward `MAX_INLINED_SCHEMA_VALUES` like
+        Where a `$ref` dangles, each `$defs` `$ref` under a keyword the walk doesn't enter is written out in place by
+        `UnwalkedRefWriter`: in the schema before the walk, and in each definition as the walk reaches it. A recursive
+        one stays, and the definition it points at goes under `$defs`.
+
+        Where none dangles, each of those `$ref`s stays with its other keywords. `walked` is kept unless `transform()`
+        changed the definition one points at, or one that leads to, in which case the definition as written goes under
+        `$defs` under a name of its own and the `$ref` points there.
+
+        Writing out counts toward `MAX_INLINED_SCHEMA_VALUES` like
         inlining does. A schema whose writing out passes that limit, or raises `RecursionError` on a long chain of
         definitions, keeps `walked`, which the first pass produced without raising. Any other raise propagates.
         """
         schema = self.schema
         recursive_refs, is_strict_compatible = set(self.recursive_refs), self.is_strict_compatible
         inlined_values = self._inlined.count
-        self._unwalked_ref_writer = writer = UnwalkedRefWriter(schema, self.defs, self._inlined)
+        stay = frozenset[str]() if dangling else frozenset(recursive_refs)
+        self._unwalked_ref_writer = writer = UnwalkedRefWriter(schema, self.defs, self._inlined, stay=stay)
         self._inlined.count = 0
         try:
             self.schema = writer.write_out({k: v for k, v in schema.items() if k != '$defs'}, unwalked=False)
@@ -751,16 +763,16 @@ class JsonSchemaTransformer(ABC):
                 if members := schema.get(union_kind):
                     schema[union_kind] = [self._handle(member) for member in members]
         # Apply the base transform
-        if self._unwalked_ref_writer is None:
-            return self.transform(schema)
         return self._transform_counting_changes(schema)
 
     def _transform_counting_changes(self, schema: JsonSchema) -> JsonSchema:
-        """`transform()`, counting in `_transform_changes` a node it changed.
+        """`transform()`, counting in `_transform_changes` a node it changed, where `walk()` needs the count.
 
         Comparing with a deep copy would cost the whole subtree at every node, so only what `_snapshot` copies is
         compared as values. An in-place change further down, which no built-in transformer makes, isn't counted.
         """
+        if (writer := self._unwalked_ref_writer) is None or not writer.stay:
+            return self.transform(schema)
         before = _snapshot(schema)
         transformed = self.transform(schema)
         if _snapshot(transformed) != before:
@@ -952,10 +964,13 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     it inlined; for a nullable one, put it in an `anyOf` with `{'type': 'null'}` instead of using a `type` list.
 
     Keywords that apply to every type, such as `not`, `if`/`then`/`else`, `dependentSchemas` and
-    `unevaluatedProperties`, aren't walked, so `transform()` doesn't run under them. A `$ref` there is replaced by its
-    definition as written, and one that leads back into its own definition stays, with the definition kept under
-    `$defs`. When a subclass's `transform()` changes that definition, or one it leads to through `$ref`s, the `$ref`
-    points at a second copy of it as written, named `<name>_as_written`.
+    `unevaluatedProperties`, aren't walked, so `transform()` doesn't run under them. When a `$ref` there would be left
+    dangling, each one is replaced by its definition as written, and one that leads back into its own definition stays,
+    with the definition kept under `$defs`.
+
+    When they all resolve, they stay. If a subclass's `transform()` changes the keywords or direct subschemas of a
+    definition one of them points at, or of one it leads to through `$ref`s, that `$ref` points at a second copy of the
+    definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
