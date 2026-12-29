@@ -17,7 +17,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import Base64Bytes, BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import Base64Bytes, BaseModel, ConfigDict, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -2117,6 +2117,15 @@ _CIRCULAR: list[object] = []
 _CIRCULAR.append(_CIRCULAR)
 
 
+class _Base64InputModel(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    data: bytes
+
+
+def _decode_model_with_count(model: _Base64InputModel, count: int) -> str:
+    return 'decoded'
+
+
 def _decode_base64(data: Base64Bytes) -> str:
     return 'decoded'
 
@@ -2133,6 +2142,10 @@ def _decode_object_with_count(data: object, count: int) -> str:
     return 'decoded'
 
 
+def _decode_mapping(data: dict[str, object]) -> str:
+    return 'decoded'
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize(
     'output_function,args,recorded',
@@ -2146,6 +2159,13 @@ def _decode_object_with_count(data: object, count: int) -> str:
         (_decode_object, {'data': _NoJsonForm()}, snapshot('"no JSON form"')),
         (_decode_object, {'data': _CIRCULAR}, snapshot('"[[...]]"')),
         (_decode_object_with_count, {'data': _NoJsonForm(), 'count': 1}, snapshot('{"data":"no JSON form","count":1}')),
+        (_decode_mapping, {'data': {'k': _NoJsonForm()}}, snapshot('{"k":"no JSON form"}')),
+        # A model that can't serialize its own `bytes` is recorded as its text, as on tool spans; `count` stays apart.
+        (
+            _decode_model_with_count,
+            '{"model":{"data":"//4="},"count":1}',
+            snapshot('{"model":"data=b\'\\\\xff\\\\xfe\'","count":1}'),
+        ),
     ],
     ids=[
         'utf8',
@@ -2157,6 +2177,8 @@ def _decode_object_with_count(data: object, count: int) -> str:
         'no-json-form',
         'circular',
         'no-json-form-arguments',
+        'no-json-form-mapping',
+        'model-arguments',
     ],
 )
 def test_unencodable_output_function_args_span_attributes(
