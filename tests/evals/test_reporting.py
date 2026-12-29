@@ -2111,6 +2111,50 @@ async def test_diff_averages_match_summary_for_scores_labels_metrics_and_duratio
 """)
 
 
+async def test_diff_table_shows_non_finite_durations_without_a_difference(sample_report_case: ReportCase):
+    """A non-finite duration prints as `inf` or `nan`, with no unit and no difference, in case and averages rows."""
+    baseline = EvaluationReport(cases=[replace(sample_report_case, task_duration=1.0, total_duration=1.0)], name='base')
+    report = EvaluationReport(
+        cases=[replace(sample_report_case, task_duration=float('inf'), total_duration=float('nan'))], name='new'
+    )
+
+    def durations_only(ascii_only: bool) -> str:
+        return render_table(
+            report.console_table(
+                baseline,
+                include_input=False,
+                include_total_duration=True,
+                score_configs={},
+                ascii_only=ascii_only,
+            )
+        )
+
+    assert durations_only(ascii_only=False) == snapshot("""\
+                                      Evaluation Diff: base → new
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels                 ┃ Metrics         ┃ Assertions ┃         Durations ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello          │ accuracy: 0.950 │ ✔          │  task: 1.0s → inf │
+│           │              │                        │                 │            │ total: 1.0s → nan │
+├───────────┼──────────────┼────────────────────────┼─────────────────┼────────────┼───────────────────┤
+│ Averages  │ score1: 2.50 │ label1: {'hello': 1.0} │ accuracy: 0.950 │ 100.0% ✔   │  task: 1.0s → inf │
+│           │              │                        │                 │            │ total: 1.0s → nan │
+└───────────┴──────────────┴────────────────────────┴─────────────────┴────────────┴───────────────────┘
+""")
+    assert durations_only(ascii_only=True) == snapshot("""\
+                                      Evaluation Diff: base -> new
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels                 ┃ Metrics         ┃ Assertions ┃          Durations ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello          │ accuracy: 0.950 │ v          │  task: 1.0s -> inf │
+│           │              │                        │                 │            │ total: 1.0s -> nan │
+├───────────┼──────────────┼────────────────────────┼─────────────────┼────────────┼────────────────────┤
+│ Averages  │ score1: 2.50 │ label1: {'hello': 1.0} │ accuracy: 0.950 │ 100.0% v   │  task: 1.0s -> inf │
+│           │              │                        │                 │            │ total: 1.0s -> nan │
+└───────────┴──────────────┴────────────────────────┴─────────────────┴────────────┴────────────────────┘
+""")
+
+
 async def test_diff_table_has_no_averages_row_when_the_baseline_side_is_empty(sample_report_case: ReportCase):
     """A diff with no matching baseline cases renders no Averages row (the helper returns `None` for an empty list)."""
     report = EvaluationReport(cases=[sample_report_case], name='test_report')
