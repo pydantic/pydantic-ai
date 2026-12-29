@@ -43,6 +43,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai.capabilities import (
     Capability,
@@ -124,6 +125,8 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
+        ModelCompactMessagesParams,
+        ModelRequestParams,
         ToolsetCallToolParams,
     )
     from pydantic_ai.durable_exec.hatchet import (
@@ -1774,6 +1777,75 @@ def test_request_sets_cross_sorted():
         _RequestWire, {'model_request_parameters': {'revealed_tool_names': list(parameters.revealed_tool_names)}}
     )
     assert payload == {'model_request_parameters': {'revealed_tool_names': ['alpha', 'bravo', 'charlie']}}
+
+
+class _UnboundRuntime:
+    """What the transports need from `HatchetDurability`, for a run context that doesn't cross."""
+
+    agent = None
+
+    def __init__(self, ctx: RunContext[Any]) -> None:
+        self._ctx = ctx
+
+    def serialize_operation_run_context(self, ctx: RunContext[Any]) -> dict[str, Any]:
+        return {}
+
+    def deserialize_operation_run_context(self, serialized: dict[str, Any], deps: Any) -> RunContext[Any]:
+        return self._ctx
+
+    def dump_deps(self, deps: Any) -> None:
+        return None
+
+    def load_deps(self, payload: object) -> None:
+        return None
+
+
+@pytest.mark.parametrize('legacy_payload', [True, False])
+@pytest.mark.parametrize('compact', [True, False])
+def test_hatchet_transport_restores_content_capability_ids(compact: bool, legacy_payload: bool):
+    """The ids that come from content cross with a request, so telemetry in the task withholds them.
+
+    A unit test: only an instrumented model inside the task reads them, and an old payload can't be produced by a run.
+    """
+    model = TestModel()
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    transports = HatchetParameterTransports(_UnboundRuntime(ctx))
+    parameters = ModelRequestParameters(
+        deferred_capability_ids={'SENTINEL-skill'}, _telemetry_content_capability_ids={'SENTINEL-skill'}
+    )
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+
+    if compact:
+        compact_transport = transports.compact_messages()
+        payload = compact_transport.dump(
+            ModelCompactMessagesParams(
+                request_context=ModelRequestContext(
+                    model=model, messages=messages, model_settings=None, model_request_parameters=parameters
+                ),
+                instructions=None,
+                run_context=ctx,
+            )
+        )
+        assert isinstance(payload.params, dict)
+        if legacy_payload:
+            del payload.params['telemetry_content_capability_ids']
+        loaded = compact_transport.load(payload, runtime=object())
+        restored = loaded.request_context.model_request_parameters
+    else:
+        request_transport = transports.model_request(ModelResponse)
+        payload = request_transport.dump(
+            ModelRequestParams(
+                messages=messages, model_settings=None, model_request_parameters=parameters, run_context=ctx
+            )
+        )
+        assert isinstance(payload.params, dict)
+        if legacy_payload:
+            del payload.params['telemetry_content_capability_ids']
+        restored = request_transport.load(payload, runtime=object()).model_request_parameters
+
+    attributes = str(model_request_parameters_attributes(restored, include_content=False))
+    # A payload from before the field says nothing about which ids come from content.
+    assert ('SENTINEL-skill' in attributes) == legacy_payload
 
 
 def test_engine_spec_names_hatchet_nondeterminism_error():

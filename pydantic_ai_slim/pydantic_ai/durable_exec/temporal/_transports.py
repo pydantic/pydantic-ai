@@ -239,6 +239,7 @@ class _RequestParams:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
+    telemetry_content_capability_ids: set[str] | None = None
     serialized_run_context: Any
     model_id: str | None = None
     attempt: int = 1
@@ -294,6 +295,7 @@ class _CompactMessagesParams:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
+    telemetry_content_capability_ids: set[str] | None = None
     streaming: bool
     instructions: str | None
     serialized_run_context: Any
@@ -312,9 +314,10 @@ def restore_telemetry_mcp_url_ids(
     url_ids: set[str] | None,
     toolset_ids: set[str] | None,
     tool_names: set[str] | None,
+    content_capability_ids: set[str] | None,
     agent: AbstractAgent[AgentDepsT, OutputDataT] | None,
 ) -> None:
-    """Restore URL provenance omitted from the provider request payload."""
+    """Restore the trace-only ID provenance omitted from the provider request payload."""
     legacy_dynamic_local_ids: set[str] = set()
     if url_ids is None:
         url_ids, legacy_dynamic_local_ids = _legacy_url_ids(parameters, agent)
@@ -328,6 +331,7 @@ def restore_telemetry_mcp_url_ids(
                 toolset_ids.update(mcp_telemetry_url_toolset_ids(toolset))
     parameters._telemetry_mcp_url_toolset_ids = toolset_ids  # pyright: ignore[reportPrivateUsage]
     parameters._telemetry_mcp_url_tool_names = tool_names  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_content_capability_ids = content_capability_ids or set()  # pyright: ignore[reportPrivateUsage]
 
 
 def _legacy_url_ids(
@@ -402,6 +406,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(params.model_request_parameters),
                 telemetry_mcp_url_toolset_ids=params.model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
                 telemetry_mcp_url_tool_names=params.model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+                telemetry_content_capability_ids=params.model_request_parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
                 model_id=params.model_id,
                 attempt=params.attempt,
@@ -416,6 +421,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
             request.telemetry_mcp_url_ids,
             request.telemetry_mcp_url_toolset_ids,
             request.telemetry_mcp_url_tool_names,
+            request.telemetry_content_capability_ids,
             self._durability.agent,
         )
         ctx = self._durability.deserialize_operation_run_context(request.serialized_run_context, deps)
@@ -448,6 +454,7 @@ class _CompactMessagesTransport(
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(params.request_context.model_request_parameters),
                 telemetry_mcp_url_toolset_ids=params.request_context.model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
                 telemetry_mcp_url_tool_names=params.request_context.model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+                telemetry_content_capability_ids=params.request_context.model_request_parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
                 streaming=params.request_context.streaming,
                 instructions=params.instructions,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
@@ -463,6 +470,7 @@ class _CompactMessagesTransport(
             params.telemetry_mcp_url_ids,
             params.telemetry_mcp_url_toolset_ids,
             params.telemetry_mcp_url_tool_names,
+            params.telemetry_content_capability_ids,
             self._durability.agent,
         )
         ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)

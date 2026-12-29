@@ -2433,7 +2433,8 @@ async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: 
         parameters = info.model_request_parameters
         assert parameters._telemetry_mcp_url_ids is not None  # pyright: ignore[reportPrivateUsage]
         observed_ids.append(parameters._telemetry_mcp_url_ids)  # pyright: ignore[reportPrivateUsage]
-        attributes = model_request_parameters_attributes(parameters)
+        attributes = model_request_parameters_attributes(parameters, include_content=False)
+        assert 'SENTINEL-skill' not in str(attributes)
         serialized = attributes['model_request_parameters']
         assert isinstance(serialized, str)
         assert json.loads(serialized)['function_tools'][0]['capability_id'] == '[REDACTED]'
@@ -2478,10 +2479,11 @@ async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: 
                     'server guidance', id=InstructionId(ToolsetInstructionSource(identity), name='instructions')
                 )
             ],
-            deferred_capability_ids={identity},
+            deferred_capability_ids={identity, 'SENTINEL-skill'},
             _telemetry_mcp_url_ids={identity},
         ),
         telemetry_mcp_url_ids={identity},
+        telemetry_content_capability_ids={'SENTINEL-skill'},
         serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
     )
     wire = TypeAdapter(_RequestParams).dump_python(params, mode='json')
@@ -2681,7 +2683,9 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
     model = TestModel()
     ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
     parameters = ModelRequestParameters(
-        function_tools=[ToolDefinition(name='ping', capability_id=identity)], _telemetry_mcp_url_ids={identity}
+        function_tools=[ToolDefinition(name='ping', capability_id=identity)],
+        deferred_capability_ids={'SENTINEL-skill'},
+        _telemetry_mcp_url_ids={identity},
     )
     common: dict[str, Any] = {
         'messages': [ModelRequest.user_text_prompt('hello')],
@@ -2699,6 +2703,7 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
             telemetry_mcp_url_ids={identity},
             telemetry_mcp_url_toolset_ids={identity},
             telemetry_mcp_url_tool_names={'ping'},
+            telemetry_content_capability_ids={'SENTINEL-skill'},
             streaming=False,
             instructions=None,
         )
@@ -2707,6 +2712,7 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
             wire.pop('telemetry_mcp_url_ids')
             wire.pop('telemetry_mcp_url_toolset_ids')
             wire.pop('telemetry_mcp_url_tool_names')
+            wire.pop('telemetry_content_capability_ids')
         decoded = TypeAdapter(_CompactMessagesParams).validate_python(wire)
         loaded = _CompactMessagesTransport(bound_durability).load((decoded, None), runtime=object())
         restored = loaded.request_context.model_request_parameters
@@ -2716,12 +2722,14 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
             telemetry_mcp_url_ids={identity},
             telemetry_mcp_url_toolset_ids={identity},
             telemetry_mcp_url_tool_names={'ping'},
+            telemetry_content_capability_ids={'SENTINEL-skill'},
         )
         wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
         if legacy_payload:
             wire.pop('telemetry_mcp_url_ids')
             wire.pop('telemetry_mcp_url_toolset_ids')
             wire.pop('telemetry_mcp_url_tool_names')
+            wire.pop('telemetry_content_capability_ids')
         decoded = TypeAdapter(_RequestParams).validate_python(wire)
         loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load(
             (decoded, None), runtime=object()
@@ -2731,7 +2739,11 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
     assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
     assert restored._telemetry_mcp_url_toolset_ids == (set() if legacy_payload else {identity})  # pyright: ignore[reportPrivateUsage]
     assert restored._telemetry_mcp_url_tool_names == (None if legacy_payload else {'ping'})  # pyright: ignore[reportPrivateUsage]
-    assert identity not in str(model_request_parameters_attributes(restored))
+    assert restored._telemetry_content_capability_ids == (set() if legacy_payload else {'SENTINEL-skill'})  # pyright: ignore[reportPrivateUsage]
+    attributes = str(model_request_parameters_attributes(restored, include_content=False))
+    assert identity not in attributes
+    # A payload from before the field says nothing about which ids come from content.
+    assert ('SENTINEL-skill' in attributes) == legacy_payload
 
 
 @pytest.mark.parametrize('derived_id', [True, False])
