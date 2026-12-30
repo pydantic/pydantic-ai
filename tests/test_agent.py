@@ -5512,6 +5512,16 @@ def test_agent_conversation_id_resolves_from_message_history() -> None:
     assert all(cid == first.conversation_id for cid in new_conv_ids)
 
 
+@pytest.mark.parametrize('prior_id', [None, 'previous'])
+def test_merged_request_reaches_model_with_current_conversation_id(prior_id: str | None) -> None:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert [m.conversation_id for m in messages] == ['current']
+        return ModelResponse(parts=[TextPart('ok')])
+
+    history = [ModelRequest(parts=[UserPromptPart('context')], conversation_id=prior_id)]
+    Agent(FunctionModel(respond)).run_sync('hello', message_history=history, conversation_id='current')
+
+
 def test_agent_conversation_id_explicit_override() -> None:
     agent = Agent(TestModel(custom_output_text='explicit'))
 
@@ -6191,6 +6201,7 @@ def test_failed_run_history_is_resumable():
                 UserPromptPart(content='Never mind.', timestamp=IsNow(tz=UTC)),
             ],
             timestamp=IsNow(tz=UTC),
+            conversation_id=result.conversation_id,
         )
     )
 

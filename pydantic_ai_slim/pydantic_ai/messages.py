@@ -8438,11 +8438,10 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -
             or not message.instructions
             or last_message.instructions == message.instructions
         )
-        # We intentionally don't block merging when `conversation_id` or application metadata
-        # differ. These fields are only bookkeeping for callers; they're never part of what gets
-        # sent to the model. Refusing to merge on a mismatch would leave two consecutive requests
-        # where the model expects one. Framework protocol state in `__pydantic_ai__` is different:
-        # model implementations read it, so combine only that reserved namespace below.
+        # Don't block merging when `conversation_id` or application metadata differ:
+        # that would leave two consecutive requests where the model expects one.
+        # Preserve the most recent non-None conversation ID for models that use it
+        # for session continuity, and merge only the reserved `__pydantic_ai__` metadata.
     ):
         parts = [*last_message.parts, *message.parts]
         parts.sort(key=_tool_results_first_sort_key)
@@ -8450,6 +8449,9 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -
             parts=parts,
             instructions=last_message.instructions or message.instructions,
             timestamp=message.timestamp or last_message.timestamp,
+            conversation_id=message.conversation_id
+            if message.conversation_id is not None
+            else last_message.conversation_id,
             metadata=_merged_reserved_metadata(last_message, message),
         )
         clean_messages[-1] = merged_message
