@@ -1155,6 +1155,19 @@ class _JsonSchemaTestData:
             return maximum - self.seed
         return self.seed
 
+    @staticmethod
+    def _dyadic_fraction(index: int) -> float:
+        """Return a distinct dyadic fraction in (0, 1) for positive `index` (van der Corput sequence)."""
+        result = 0.0
+        denom = 1.0
+        n = index
+        while n > 0:
+            denom *= 2.0
+            if n & 1:
+                result += 1.0 / denom
+            n >>= 1
+        return result
+
     def _number_gen(self, schema: dict[str, Any]) -> float:
         """Generate a float from a JSON Schema number."""
         minimum = self._tightest_bound(schema.get('minimum'), schema.get('exclusiveMinimum'), max)
@@ -1163,6 +1176,10 @@ class _JsonSchemaTestData:
             if minimum == maximum:
                 return float(minimum)
             span = maximum - minimum
+            if span <= 1 and not isinstance(minimum, bool) and not isinstance(maximum, bool):
+                if 'exclusiveMinimum' not in schema and self.seed == 0:
+                    return float(minimum)
+                return float(minimum + span * self._dyadic_fraction(self.seed + 1))
             value = minimum + self.seed % span
             if value == schema.get('exclusiveMinimum'):
                 value = minimum + span / 2
@@ -1295,6 +1312,50 @@ class _JsonSchemaTestData:
         generated = self._array_item(schema, unique_items)
         if generated is _RECURSIVE_REF:
             return False
+        if unique_items and generated in data:
+            for _ in range(16):
+                candidate = self._array_item(schema, unique_items)
+                if candidate is _RECURSIVE_REF:
+                    return False
+                if candidate not in data:
+                    generated = candidate
+                    break
+            else:
+                # Bounded `number` schema with `span > 1` (e.g. 1..3 with minItems=3) wraps modulo `span`;
+                # pick a distinct interior float via dyadic subdivision when no `multipleOf` constrains it.
+                if isinstance(schema, dict) and schema.get('type') == 'number':
+                    minimum = self._tightest_bound(
+                        self._finite_bound(schema, 'minimum'),
+                        self._finite_bound(schema, 'exclusiveMinimum'),
+                        max,
+                    )
+                    maximum = self._tightest_bound(
+                        self._finite_bound(schema, 'maximum'),
+                        self._finite_bound(schema, 'exclusiveMaximum'),
+                        min,
+                    )
+                    step = self._finite_bound(schema, 'multipleOf')
+                    if minimum is not None and maximum is not None and maximum > minimum:
+                        if (
+                            step is not None
+                            and step > 0
+                            and math.isfinite(minimum / step)
+                            and math.isfinite(maximum / step)
+                        ):
+                            first = math.ceil(minimum / step)
+                            last = math.floor(maximum / step)
+                            for m in range(first, min(last + 1, first + 32)):
+                                candidate = float(m * step)
+                                if candidate not in data:
+                                    generated = candidate
+                                    break
+                        elif step is None:
+                            span = maximum - minimum
+                            for k in range(1, 32):
+                                candidate = float(minimum + span * self._dyadic_fraction(k))
+                                if candidate not in data:
+                                    generated = candidate
+                                    break
         data.append(generated)
         return True
 
