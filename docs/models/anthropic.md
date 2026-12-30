@@ -181,6 +181,9 @@ With either client, a failed refresh of temporary AWS credentials raises a [`Mod
 !!! note "Tool search on the legacy `AsyncAnthropicBedrock` client"
     On the `AsyncAnthropicBedrock` client, [`ToolSearch`][pydantic_ai.capabilities.ToolSearch] with no `strategy` uses the `'regex'` [tool search](../tools-advanced.md#tool-search) variant instead of `'bm25'`. Pass `ToolSearch(strategy='bm25')` to use BM25, which the legacy `InvokeModel` API also accepts. Claude Sonnet 4.5 needs the `tool-search-tool-2025-10-19` beta for either variant on this client: add it with `anthropic_betas=['tool-search-tool-2025-10-19']` in [`AnthropicModelSettings`][pydantic_ai.models.anthropic.AnthropicModelSettings]. A `bm25` search recorded in message history replays as `regex` on this client unless the run uses `ToolSearch(strategy='bm25')`.
 
+!!! note "Client-wide betas on the legacy `AsyncAnthropicBedrock` client"
+    With `anthropic` 2.23 or newer, the `anthropic-beta` values in this client's `default_headers` are sent in the request body, together with those from `anthropic_betas`. Older versions of the SDK don't apply them. Bedrock may reject a beta it doesn't support, so remove any you don't want sent from `default_headers`.
+
 !!! note "Token counting on the legacy `AsyncAnthropicBedrock` client"
     The Anthropic SDK blocks its high-level token-counting method on Bedrock, so `count_tokens()` (and `count_tokens_before_request`) instead call Bedrock's own `/model/{model}/count-tokens` endpoint. That endpoint only accepts **base** foundation-model IDs (e.g. `anthropic.claude-sonnet-4-20250514-v1:0`); cross-region inference profile IDs (`us.`/`eu.`/`global.` prefixes) and end-of-life model versions are rejected by Bedrock.
 
@@ -852,6 +855,10 @@ warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)
 ```
 
 On Claude Opus 5.6 and Sonnet 5.6, a structured-output or strict-tool response can also end with the `schema_enforcement_failed` stop reason and output that doesn't match your schema. Anthropic's [guidance](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches) is to discard that response: don't run its tool calls, and leave it out of the conversation history. Pydantic AI keeps the response in the conversation history with all of its parts dropped — text, tool calls, and thinking alike — and it surfaces as `finish_reason='error'` (with the raw reason in `provider_details`), so a non-streaming run retries it, even when the output type allows `None`. Streaming is different: streamed events may already have yielded the broken output as partials before the stop reason arrives, and `get_output()` then raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] naming the finish reason instead of retrying, since `run_stream()` cannot retry a discarded response. Anthropic's [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-checks) recommends the same discard-and-retry, a limited number of times.
+
+## Server timeouts
+
+A response that Anthropic cuts off with the [`server_timeout` stop reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#server-timeout) surfaces as `finish_reason='error'`, with the raw reason in `provider_details`. With a text output, the truncated text comes back like a complete answer, so check `finish_reason` if a partial answer matters. For a response with no content, a non-streaming run retries it, unless the output type allows `None`, which ends the run with `None`; `run_stream()` raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] instead, since it cannot retry. Pydantic AI doesn't support Anthropic's Resumable Messages, so it can't resume the turn.
 
 ## Thinking block binding
 

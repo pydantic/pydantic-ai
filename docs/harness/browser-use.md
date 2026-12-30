@@ -309,6 +309,86 @@ domain, so add `allowed_domains` to bound where such a request can go.
   `ANONYMIZED_TELEMETRY=false` in the environment to disable browser-use
   telemetry entirely.
 
+## Per-run configuration
+
+To serve multiple users or tenants from one `Agent`, pass a sync callable taking
+`RunContext[Deps]` to `browser_profile`, `allowed_domains`, or `sensitive_data`,
+or a sync or async callable to `cdp_url`:
+
+```python
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import BrowserUse
+
+
+@dataclass
+class TenantDeps:
+    cdp_url: str
+    allowed_domains: list[str]
+    secrets: dict[str, str | dict[str, str]] | None
+
+
+async def tenant_cdp_url(ctx: RunContext[TenantDeps]) -> str:
+    return ctx.deps.cdp_url
+
+
+def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
+    return ctx.deps.allowed_domains
+
+
+def tenant_secrets(ctx: RunContext[TenantDeps]) -> dict[str, str | dict[str, str]] | None:
+    return ctx.deps.secrets
+
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    deps_type=TenantDeps,
+    capabilities=[
+        BrowserUse(
+            cdp_url=tenant_cdp_url,
+            allowed_domains=tenant_domains,
+            sensitive_data=tenant_secrets,
+        )
+    ],
+)
+```
+
+`browser_profile`, `allowed_domains`, and `sensitive_data` are sync-only and
+resolve per run (or when the capability is loaded with `defer_loading=True`),
+building an isolated per-run toolset and secret redactor. Under durable
+execution they may run more than once (for example on replay or per Temporal
+activity), so keep them deterministic given `ctx.deps` with no I/O. Engines
+such as Temporal serialize `ctx.deps` into workflow history, so put only a
+tenant identifier in `deps` and look up secrets from a worker-side store loaded
+at startup (or configure payload encryption if secrets must travel in `deps`).
+`cdp_url` resolves lazily on each `browse_web` call so non-browsing runs never
+provision a remote browser. Calling a provisioning function per call creates
+one browser per `browse_web` call; returning a fixed tenant endpoint
+disconnects rather than kills that browser between calls, keeping cookies,
+tabs, and logins on that remote browser across calls. Tenant separation depends
+on what your callables return (distinct endpoints, profiles, and credentials);
+a shared static `browser_profile`, `user_data_dir`, `cdp_url`, or
+`agent_settings` output path (`file_system_path`, `save_conversation_path`,
+`generate_gif`) is still shared across calls (`file_system_path` is wiped on
+each agent start).
+
+- Requires `session_scope='call'` (combining per-run callables with
+  `session_scope='agent'` raises `UserError`).
+- `cdp_url` and `allowed_domains` callables fail closed with `UserError` on
+  `None` or empty values (`browser-use` treats `allowed_domains=[]` as
+  unrestricted).
+- A `browser_profile` callable may return `None` (or a profile with
+  `allowed_domains=None`), leaving navigation unrestricted unless
+  `allowed_domains` is also set; returning an explicit `allowed_domains=[]`
+  fails closed unless overridden by the capability's `allowed_domains`.
+- Sync `cdp_url` callables run in a worker thread (the one set by
+  [`UseThreadExecutor`][pydantic_ai.capabilities.UseThreadExecutor] or
+  [`Agent.using_thread_executor()`][pydantic_ai.agent.AbstractAgent.using_thread_executor],
+  if any); async `cdp_url` callables run on the event loop. When callable
+  `sensitive_data` is paired with a custom `agent_settings.tools`, `evaluate` is
+  excluded upfront so tool availability does not depend on call order.
+
 ## Session reuse
 
 `session_scope` controls how long a browser lives, in words the three browser capabilities share: `'call'` is
@@ -324,8 +404,10 @@ one tool call, `'run'` is one agent run, and `'agent'` is across the agent's run
 For `BrowserUse`:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
-  when the call ends when cleanup succeeds. No browser state carries over, and
-  batched calls run concurrently.
+  when the call ends when cleanup succeeds. No browser state carries over for
+  browsers `BrowserUse` launches, and batched calls run concurrently. Calls
+  sharing an attached remote `cdp_url` browser keep its cookies, logins, and
+  tabs between calls, so each user needs a separate browser.
 - `'agent'`: one session is kept alive and reused across calls; tabs,
   logins, and page state carry over, and `browse_web` is registered as a
   [sequential tool](../tools-advanced.md#parallel-tool-calls-concurrency) so
@@ -360,9 +442,12 @@ this capability with durable execution, use the default `'call'` scope so each
 tool invocation owns its browser. Under an engine that runs tools in another process, such as
 Temporal or Hatchet, also set `llm`: the tool's unit has no run's model for the
 browser agent, so the capability refuses it otherwise. Under DBOS,
-`browse_web` runs outside a recorded step, so recovering a workflow runs the
-browser agent again ([#14885](https://github.com/pydantic/pydantic-ai/issues/14885)):
-keep its tasks read-only or idempotent.
+`browse_web` runs outside a recorded step unless `browser_profile`,
+`allowed_domains`, or `sensitive_data` is a callable, so recovering a workflow
+runs the browser agent again
+([#14885](https://github.com/pydantic/pydantic-ai/issues/14885)). Even as a
+step, a call interrupted before it is recorded runs again. Keep its tasks
+read-only or idempotent in either case.
 
 The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
 engine such as Temporal names the toolset's activities after it.

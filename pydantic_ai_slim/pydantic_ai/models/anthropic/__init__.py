@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import base64
+import inspect
 import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -19,7 +20,7 @@ from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
 from ..._unsupported_settings import PREPARE_WARNINGS_SUPPRESSED
-from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_str_dict, is_str_mapping
+from ..._utils import guard_tool_call_id as _guard_tool_call_id, is_body_mapping, is_str_dict, is_str_mapping
 from ..._warnings import PydanticAIDeprecationWarning
 from ...capabilities.abstract import AbstractCapability
 from ...computer_use import COMPUTER_KIND
@@ -867,7 +868,8 @@ class AnthropicModelSettings(ModelSettings, total=False):
     Each item can be a known beta name (e.g. 'interleaved-thinking-2025-05-14') or a custom string.
     Merged with auto-added betas (e.g. builtin tools), any betas from an `anthropic-beta` header in
     `extra_headers`, however its name is capitalized, and those in the client's `default_headers`, except on
-    `AsyncAnthropicBedrock`, where Bedrock ignores them. See the Anthropic docs for available beta features.
+    `AsyncAnthropicBedrock` with `anthropic<2.23`, which never sends them to Bedrock. See the Anthropic docs for
+    available beta features.
     """
 
     anthropic_speed: Literal['standard', 'fast']
@@ -1783,7 +1785,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Drop the sampling settings, warning that the model, or the API version if given, rejects them."""
         dropped = {setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in model_settings}
         extra_body = model_settings.get('extra_body')
-        if is_str_dict(extra_body):
+        if is_body_mapping(extra_body):
             dropped |= {setting for setting in ANTHROPIC_SAMPLING_PARAMS if setting in extra_body}
             model_settings['extra_body'] = {
                 key: value for key, value in extra_body.items() if key not in ANTHROPIC_SAMPLING_PARAMS
@@ -1901,7 +1903,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         initial_betas = prepared.initial_betas
         initial_thinking_override = prepared.initial_thinking_override
         retry_container = prepared.container
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(
+                self.model_name,
+                self._provider.model_id_namespace,
+                tool_defs=model_request_parameters.tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 return await self._first_attempt(
                     messages,
@@ -2526,10 +2536,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _client_default_betas(self) -> set[str]:
         """The betas in the client's `default_headers`, which a request's own `anthropic-beta` header replaces.
 
-        The legacy Bedrock API reads betas from the request body alone, and the SDK moves only a request's own betas
-        there, so a beta in that client's headers never applies and isn't added.
+        The legacy Bedrock API reads betas from the request body alone. Before `anthropic` 2.23 the SDK moves only a
+        request's own betas there, so a beta in that client's headers never applies and isn't added. From 2.23 it
+        moves the client's too, but only while no request header replaces them.
         """
-        if isinstance(self.client, AsyncAnthropicBedrock):
+        # `anthropic` 2.23.0 started moving these into the body, in the `_prepare_betas` function it added beside the
+        # client: https://github.com/anthropics/anthropic-sdk-python/blob/main/CHANGELOG.md
+        if isinstance(self.client, AsyncAnthropicBedrock) and not hasattr(
+            inspect.getmodule(AsyncAnthropicBedrock), '_prepare_betas'
+        ):
             return set()
         beta_header = ''
         for name, value in self.client.default_headers.items():

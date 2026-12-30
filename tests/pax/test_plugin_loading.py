@@ -1371,7 +1371,7 @@ def test_forgetting_a_failed_start_keeps_the_plugin_another_load_shared(tmp_path
 async def test_model_loaded_instructions_use_only_the_deferred_group(tmp_path: Path) -> None:
     script, _, loader = await converse(tmp_path, live=True, source=GREETER.replace(', tools=[greet]', ''))
     assert len(set(script.instructions)) == 1
-    assert 'capability:plugin_greeter"' in str(script.requests[-1].parts)
+    assert 'capability:pax_plugin_greeter"' in str(script.requests[-1].parts)
     group, _ = drop_ins(loader)
     assert not callable(group)
     assert isinstance(group, CombinedCapability)

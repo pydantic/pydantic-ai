@@ -3681,9 +3681,13 @@ async def test_a_session_cancelled_while_activating_deactivates_what_had_activat
 
 
 async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_session() -> None:
-    """The cancellation stays what the session leaves with, so the scope that cancelled it catches it."""
+    """The cancellation stays what the session leaves with, so the scope that cancelled it catches it.
+
+    What `on_deactivate` raised is in the cancellation's notes, so its traceback still shows it.
+    """
     log: list[str] = []
     scope = anyio.CancelScope()
+    cancelled: list[BaseException] = []
 
     @dataclass
     class _FailsToDeactivate(_ActivationLog):
@@ -3694,13 +3698,18 @@ async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_se
     agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_FailsToDeactivate(log=log, id='audit')])
 
     with scope:
-        async with agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session():
-            scope.cancel()
-            await anyio.lowlevel.checkpoint()
-            raise NotImplementedError  # pragma: no cover
+        try:
+            async with agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session():
+                scope.cancel()
+                await anyio.lowlevel.checkpoint()
+                raise NotImplementedError  # pragma: no cover
+        except anyio.get_cancelled_exc_class() as error:
+            cancelled.append(error)
+            raise
 
     assert scope.cancelled_caught
     assert log == ['audit: activate', 'audit: deactivate']
+    assert cancelled[0].__notes__ == ["Deactivating the capabilities also failed: RuntimeError('cannot deactivate')"]
 
 
 @pytest.mark.parametrize('fails', [False, True], ids=['closes', 'fails'])

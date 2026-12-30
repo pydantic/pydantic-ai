@@ -255,6 +255,7 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
         capability for capability in cast(Coder[None], coder).capabilities if isinstance(capability, SubAgents)
     ]
     assert delegation.agent_folders == (CoderSettings(agent_folders=folders).folders(home=Path.home()) or None)
+    assert delegation.untrusted_agents == 'ask'
     assert store.plugins() == [declaration]
     await loader.unload('coder')
 

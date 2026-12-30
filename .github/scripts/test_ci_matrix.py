@@ -28,6 +28,7 @@ import yaml
 from pydantic import TypeAdapter, ValidationError
 
 WORKFLOW = Path(__file__).parents[1] / 'workflows' / 'ci.yml'
+EXAMPLES_NIGHTLY = WORKFLOW.with_name('examples-nightly.yml')
 
 # Job-level env vars that put a check on specific legs; each such leg must run on a pull request.
 LANE_VARS = (
@@ -36,10 +37,9 @@ LANE_VARS = (
     'PYTEST_TEST_BUDGET_SECONDS',
     'PYTEST_COLLECT_BUDGET_SECONDS',
     'TYPECHECK_EXAMPLES',
-    'RENDER_LOCAL_RUNTIME',
     'DURABLE_EXEC_MANIFEST_FRESHNESS',
 )
-REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions', 'test-examples')
+REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions')
 # The `classify` outputs of each route a change can take through the test jobs: the full one, and the narrower
 # ones for a change confined to `pydantic-ai-harness` (and `pydantic-ai-pax`) or to `pydantic-ai-pax`.
 ROUTES = {
@@ -72,8 +72,8 @@ def _list(value: object) -> list[object]:
 
 
 @cache
-def _workflow() -> dict[str, object]:
-    loaded = _TOP_LEVEL.validate_python(yaml.safe_load(WORKFLOW.read_text(encoding='utf-8')))
+def _workflow(path: Path = WORKFLOW) -> dict[str, object]:
+    loaded = _TOP_LEVEL.validate_python(yaml.safe_load(path.read_text(encoding='utf-8')))
     # PyYAML reads the bare `on` key as the boolean `True`.
     return {'on' if key is True else str(key): value for key, value in loaded.items()}
 
@@ -320,17 +320,21 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
 def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
     """setup-uv keys the cache by the runner's OS: a restoring job on another image misses it every time.
 
-    Then it downloads the whole environment, torch's CUDA wheels included, which outlasts `test-examples`'s
-    10-minute limit and, in a merge group, cancels the run.
+    Then it downloads the whole environment, which can outlast `test-examples`'s 10-minute limit and, in a
+    merge group, cancel the run.
     """
-    jobs = {name: _mapping(job) for name, job in _mapping(_workflow()['jobs']).items()}
+    jobs = {
+        name: _mapping(job)
+        for path in (WORKFLOW, EXAMPLES_NIGHTLY)
+        for name, job in _mapping(_workflow(path)['jobs']).items()
+    }
     sharing = {
         name
         for name, job in jobs.items()
         for step in _list(job.get('steps', []))
         if _mapping(_mapping(step).get('with') or {}).get('cache-suffix') == 'all-extras'
     }
-    assert {'test-all-extras', 'test-examples', 'quality'} <= sharing
+    assert {'test-all-extras', 'test-examples', 'quality', 'workflow-checks', 'import-examples'} <= sharing
     assert {name: jobs[name]['runs-on'] for name in sharing} == {
         name: jobs['test-all-extras']['runs-on'] for name in sharing
     }
@@ -366,13 +370,12 @@ def test_pull_requests_keep_every_leg_that_carries_a_check(job_name: str, route:
             assert _identity(leg) in reduced, f'{job_name} {leg} sets {lanes} but a pull request skips it'
 
 
-@pytest.mark.parametrize('job_name', ('test', 'test-examples'))
-def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
+def test_pull_requests_test_the_oldest_and_newest_python():
     versions = sorted(
-        {_text(leg['python-version']) for leg in _expand(job_name, 'merge_group')},
+        {_text(leg['python-version']) for leg in _expand('test', 'merge_group')},
         key=lambda v: tuple(map(int, v.split('.'))),
     )
-    reduced = {_text(leg['python-version']) for leg in _expand(job_name, 'pull_request')}
+    reduced = {_text(leg['python-version']) for leg in _expand('test', 'pull_request')}
 
     assert {versions[0], versions[-1]} <= reduced
 
@@ -380,10 +383,12 @@ def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
 def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
-        return 6 if route == 'harness_only' else 16
+        return 6 if route == 'harness_only' else 14
     if version == '3.14':
-        return 4 if route == 'harness_only' else 10
-    return 4 if route == 'harness_only' else 8
+        return 4 if route == 'harness_only' else 8
+    if version == '3.12':
+        return 4 if route == 'harness_only' else 7
+    return 4 if route == 'harness_only' else 6
 
 
 def _all_extras_test_paths(route: str, shard: object) -> str:
@@ -439,6 +444,35 @@ def test_every_dependency_resolution_runs_on_a_pull_request():
     resolutions = {_text(leg['resolution']) for leg in _expand('test-durable-exec', 'pull_request')}
     assert resolutions == {'locked', 'lowest'}
     assert _expand('test-lowest-versions', 'pull_request')
+
+
+@pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
+@pytest.mark.parametrize('route', ('full', 'harness_only'))
+def test_lowest_versions_shards_match_the_partition(event_name: str, route: str):
+    """A leg missing from the matrix would leave its shard's modules untested."""
+    job = _job('test-lowest-versions')
+    env = _mapping(job['env'])
+    splits = env['SPLITS']
+    assert isinstance(splits, int)
+    versions = ('3.14',) if event_name == 'pull_request' else ('3.11', '3.12', '3.13', '3.14')
+    legs = _expand('test-lowest-versions', event_name, route)
+    assert [(leg['python-version'], leg['shard']) for leg in legs] == [
+        (version, shard) for version in versions for shard in range(1, splits + 1)
+    ]
+    for leg in legs:
+        context = {**_context(event_name, route), 'matrix': leg}
+        assert _render(env['SHARD'], context) == leg['shard']
+        expected = f'test on {leg["python-version"]} (lowest-versions, shard {leg["shard"]}/{splits})'
+        assert _render(job['name'], context) == expected
+
+
+def test_render_local_runtime_job_opts_into_its_tests():
+    """Without the variable the module's tests skip, so the job would pass without running them."""
+    step = _mapping(_list(_job('test-render-local-runtime')['steps'])[-1])
+    module = 'tests/harness/render/test_local_runtime_live.py'
+    assert module in str(step['run'])
+    assert (WORKFLOW.parents[2] / module).exists()
+    assert _mapping(step['env'])['PYDANTIC_AI_HARNESS_RENDER_LOCAL_RUNTIME'] == '1'
 
 
 @pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
@@ -536,7 +570,8 @@ def test_check_allows_the_reuse_skips_only_when_reusing():
     assert allowed_skips('true') == gated | dependents | {'docs-only', 'content-checks'}
     for job_name in gated:
         assert "needs.classify.outputs.reuse != 'true'" in str(_job(job_name)['if'])
-    assert not {'quality', 'coverage', 'test', 'test-all-extras'} & allowed_skips('')
-    assert 'quality' not in allowed_skips('true')
-    # These feed later runs, so they run on every `main` push.
-    assert not {'warm-douwebot-tools', 'classify', 'quality', 'test-durations-baseline'} & gated
+    assert not {'quality', 'workflow-checks', 'coverage', 'test', 'test-all-extras'} & allowed_skips('')
+    assert not {'quality', 'workflow-checks'} & allowed_skips('true')
+    # These feed later runs, or check against a file that changes outside this repository, so they run on every
+    # `main` push.
+    assert not {'warm-douwebot-tools', 'classify', 'quality', 'workflow-checks', 'test-durations-baseline'} & gated

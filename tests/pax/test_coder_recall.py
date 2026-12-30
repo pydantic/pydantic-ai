@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
@@ -888,6 +889,216 @@ async def test_cancelling_a_recall_search_stops_waiting_for_the_repository_scan(
             release.set()
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await scan_done.wait()
+
+
+class _SlowSession:
+    """A saved session in a repository whose catalog reads it in a worker thread a cancel waits for.
+
+    As `SqliteSessionStore.get` does. The read blocks until `release` is set; `loads` records each load started.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+        self.catalog = _StoreCatalog(self.store)
+        self.repo = _init_repo(tmp_path / 'repo')
+        self.source = RepoHistorySource(
+            step_store=None, sessions=self.catalog, workspace=lambda: self.repo, conversation_id=lambda: 'conv-now'
+        )
+        self.loading, self.release, self.finished = threading.Event(), threading.Event(), threading.Event()
+        self.loads: list[str] = []
+        monkeypatch.setattr(self.catalog, 'saved', self._saved)
+
+    async def save(self, text: str) -> ConversationSummary:
+        t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+        return await self.store.save(
+            summary=ConversationSummary(
+                id='conv-huge', workspace=str(self.repo), created_at=t0, updated_at=t0, outcome='completed'
+            ),
+            messages=_exchange(text, 'ok'),
+        )
+
+    def _read_row(self) -> None:
+        self.loading.set()
+        self.release.wait()
+
+    async def _saved(self, conversation_id: str) -> SavedConversation:
+        self.loads.append(conversation_id)
+        try:
+            await anyio.to_thread.run_sync(self._read_row)
+            return await self.store.get(conversation_id=conversation_id)
+        finally:
+            self.finished.set()
+
+    async def read(self) -> list[ModelMessage]:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            return await self.source.run_history(run_id='session:conv-huge')
+
+    async def cancel_a_read(self) -> None:
+        """Start a read, cancel it once its load is under way, and check it returned while the load went on."""
+        scope = anyio.CancelScope()
+        loaded: list[list[ModelMessage]] = []
+        read_done = anyio.Event()
+
+        async def read() -> None:
+            with scope:
+                loaded.append(await self.source.run_history(run_id='session:conv-huge'))
+            read_done.set()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(read)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await anyio.to_thread.run_sync(self.loading.wait, abandon_on_cancel=True)
+                    scope.cancel()
+                    # Without abandoning the load, `run_history` would wait here until the session was read.
+                    await read_done.wait()
+                    # Nor does the cancelled read hold one of the event loop's worker threads while the load goes on.
+                    assert anyio.to_thread.current_default_thread_limiter().borrowed_tokens == 0
+            finally:
+                # Released either way, so a read still waiting for the load ends rather than holding the test.
+                self.release.set()
+        assert scope.cancelled_caught
+        assert loaded == []
+
+    async def finish_the_load(self) -> None:
+        self.release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await anyio.to_thread.run_sync(self.finished.wait, abandon_on_cancel=True)
+
+
+async def test_cancelling_the_load_of_a_saved_session_stops_waiting_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled `run_history` returns while a saved session still loads, so the scan's time limit holds (#20065).
+
+    The next read takes that load's result rather than starting another. Not a VCR test: loading a saved session
+    makes no model request.
+    """
+    slow = _SlowSession(tmp_path, monkeypatch)
+    await slow.save('huge-session-detail')
+    assert [run.run_id for run in await slow.source.list_runs()] == ['session:conv-huge']
+    try:
+        await slow.cancel_a_read()
+    finally:
+        await slow.finish_the_load()
+    assert 'huge-session-detail' in str(await slow.read())
+    assert slow.loads == ['conv-huge']
+
+
+async def test_a_session_changed_since_its_load_was_left_running_is_loaded_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load left running for an earlier revision of a session isn't taken for its newer one, which loads afresh.
+
+    Not a VCR test: loading a saved session makes no model request.
+    """
+    slow = _SlowSession(tmp_path, monkeypatch)
+    summary = await slow.save('first-revision-detail')
+    await slow.source.list_runs()
+    try:
+        await slow.cancel_a_read()
+    finally:
+        await slow.finish_the_load()
+    await slow.store.save(summary=summary, messages=_exchange('second-revision-detail', 'ok'))
+    await slow.source.list_runs()
+    assert 'second-revision-detail' in str(await slow.read())
+    assert slow.loads == ['conv-huge', 'conv-huge']
+
+
+async def test_reads_of_a_saved_session_at_the_same_time_share_one_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two scans reading a saved session together wait for the same load, and both get the session.
+
+    Not a VCR test: loading a saved session makes no model request.
+    """
+    slow = _SlowSession(tmp_path, monkeypatch)
+    await slow.save('shared-load-detail')
+    await slow.source.list_runs()
+    read: list[list[ModelMessage]] = []
+
+    async def read_once() -> None:
+        read.append(await slow.read())
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(read_once)
+        tasks.start_soon(read_once)
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await anyio.to_thread.run_sync(slow.loading.wait, abandon_on_cancel=True)
+            await anyio.wait_all_tasks_blocked()
+        finally:
+            await slow.finish_the_load()
+    assert len(read) == 2
+    assert all('shared-load-detail' in str(messages) for messages in read)
+    assert slow.loads == ['conv-huge']
+
+
+async def test_a_load_left_running_for_a_session_no_longer_listed_is_forgotten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once a scan no longer lists a session, the load a cancelled read left running is dropped with what it loaded.
+
+    So a session the user archived doesn't keep its decoded history in memory. Not a VCR test: loading a saved
+    session makes no model request.
+    """
+    slow = _SlowSession(tmp_path, monkeypatch)
+    await slow.save('unlisted-detail')
+    await slow.source.list_runs()
+    try:
+        await slow.cancel_a_read()
+    finally:
+        await slow.finish_the_load()
+    assert 'conv-huge' in slow.source._saved_loads  # pyright: ignore[reportPrivateUsage]
+    await slow.catalog.archive('conv-huge')
+    assert await slow.source.list_runs() == []
+    assert slow.source._saved_loads == {}  # pyright: ignore[reportPrivateUsage]
+
+
+class _LoadInterrupted(BaseException):
+    """A `BaseException` raised in the thread loading a saved session, as `KeyboardInterrupt` can be."""
+
+
+@pytest.mark.parametrize(
+    'error',
+    [sqlite3.OperationalError('database is locked'), _LoadInterrupted('database is locked')],
+    ids=['exception', 'base-exception'],
+)
+async def test_a_saved_session_whose_load_failed_is_loaded_again_by_the_next_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    """A load that failed, such as on a database another Pax had locked, isn't kept: the next read tries again.
+
+    A `BaseException` reaches the reader too, rather than leaving it waiting for a load that never finishes. Not a VCR
+    test: loading a saved session makes no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    await store.save(
+        summary=ConversationSummary(
+            id='conv-locked', workspace=str(repo), created_at=t0, updated_at=t0, outcome='completed'
+        ),
+        messages=_exchange('locked-session-detail', 'ok'),
+    )
+    source = RepoHistorySource(
+        step_store=None, sessions=catalog, workspace=lambda: repo, conversation_id=lambda: 'conv-now'
+    )
+    assert [run.run_id for run in await source.list_runs()] == ['session:conv-locked']
+    loads: list[str] = []
+
+    async def locked_once(conversation_id: str) -> SavedConversation:
+        loads.append(conversation_id)
+        if len(loads) == 1:
+            raise error
+        return await store.get(conversation_id=conversation_id)
+
+    monkeypatch.setattr(catalog, 'saved', locked_once)
+    with pytest.raises(type(error), match='database is locked'):
+        await source.run_history(run_id='session:conv-locked')
+    assert 'locked-session-detail' in str(await source.run_history(run_id='session:conv-locked'))
+    assert loads == ['conv-locked', 'conv-locked']
 
 
 def _retained_messages(source: RepoHistorySource) -> int:
