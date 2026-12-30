@@ -35,6 +35,9 @@ from .conftest import try_import
 with try_import() as jsonschema_imports_successful:
     from jsonschema.validators import validator_for
 
+with try_import() as handlebars_imports_successful:
+    import pydantic_handlebars  # pyright: ignore[reportUnusedImport]  # noqa: F401
+
 with try_import() as ipython_code_mode_imports_successful:
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode
 
@@ -832,6 +835,7 @@ class TestBuildSchemaTypes:
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
+    @pytest.mark.skipif(not handlebars_imports_successful(), reason='pydantic-handlebars not installed')
     @pytest.mark.parametrize(
         ('arguments', 'error'),
         [
@@ -871,6 +875,7 @@ class TestBuildSchemaTypes:
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
+    @pytest.mark.skipif(not handlebars_imports_successful(), reason='pydantic-handlebars not installed')
     def test_lazy_type_checking_only_hint_renders_a_template_as_a_quoted_hint_does(self):
         """A valid template is rendered for a capability with a lazily evaluated hint, as for a quoted one.
 
