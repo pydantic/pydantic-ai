@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import anyio
 import pytest
@@ -1189,10 +1189,7 @@ async def test_dbos_recovery_leaves_the_state_of_a_call_that_is_running_alone(
     assert state == (['a'], [])
 
 
-ToolsOnly = Literal['wrapped', 'wrapper-around-group', 'wrapper-inside-group', 'not-registered', 'key-shared']
-
-
-def _register(case: ToolsOnly, capability: copy_state.Notes) -> list[AbstractCapability[None]]:
+def _register(case: copy_state.ToolsOnly, capability: copy_state.Notes) -> list[AbstractCapability[None]]:
     if case == 'wrapped':
         return [WrapperCapability(capability)]
     if case == 'wrapper-around-group':
@@ -1201,26 +1198,37 @@ def _register(case: ToolsOnly, capability: copy_state.Notes) -> list[AbstractCap
         return [WrapperCapability(CombinedCapability([WrapperCapability(capability), Hooks[None]()]))]
     if case == 'key-shared':
         return [capability, copy_state.Notes()]
+    if case == 'unregistered-twin':
+        return [copy_state.Notes(id=capability.id)]
     return []
 
 
 @pytest.mark.parametrize(
     'case,expected',
     [
-        pytest.param('wrapped', ['a', 'b'], id='wrapped'),
-        pytest.param('wrapper-around-group', ['a', 'b'], id='wrapper-around-group'),
-        pytest.param('wrapper-inside-group', ['a', 'b'], id='wrapper-inside-group'),
+        pytest.param('wrapped', ['a'], id='wrapped'),
+        pytest.param('wrapper-around-group', ['a'], id='wrapper-around-group'),
+        pytest.param('wrapper-inside-group', ['a'], id='wrapper-inside-group'),
         pytest.param('not-registered', list[str](), id='not-registered'),
         pytest.param('key-shared', list[str](), id='key-shared'),
+        pytest.param('unregistered-twin', list[str](), id='unregistered-twin'),
     ],
 )
-async def test_dbos_recovery_of_state_only_the_tools_read(dbos: DBOS, case: ToolsOnly, expected: list[str]) -> None:
+async def test_dbos_recovery_of_state_only_the_tools_read(
+    dbos: DBOS, case: copy_state.ToolsOnly, expected: list[str]
+) -> None:
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
 
     Nothing but the skipped tools reads the capability before the recovery restores what they changed. It is inside
-    wrappers, not registered, or shares its state's key with another capability of the run.
+    wrappers, not registered, or shares its state's key with another capability of the run. With an unregistered
+    twin, the tools change a capability that isn't registered, and `after_run` reads a registered one with its `id`.
     """
     capability = copy_state.Notes(id=None if case == 'key-shared' else 'wrapped')
+    registered = _register(case, capability)
+    read = capability
+    if case == 'unregistered-twin':
+        assert isinstance(registered[0], copy_state.Notes)
+        read = registered[0]
     crashes: list[bool] = [True]
     ended: list[list[str]] = []
 
@@ -1232,11 +1240,14 @@ async def test_dbos_recovery_of_state_only_the_tools_read(dbos: DBOS, case: Tool
         return ModelResponse(parts=[TextPart('done')])
 
     def change(ctx: RunContext[None], text: str) -> str:
-        capability.notes(ctx).append(text)
+        # Only one of the calls writes: two writing at once would conflict.
+        notes = capability.notes(ctx)
+        if text == 'a':
+            notes.append(text)
         return text
 
-    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
-        ended.append(sorted(capability.notes(ctx)))
+    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
+        ended.append(list(read.notes(ctx)))
         return result
 
     agent = Agent(
@@ -1248,7 +1259,7 @@ async def test_dbos_recovery_of_state_only_the_tools_read(dbos: DBOS, case: Tool
             InMemoryProvider('tools_only', in_unit=lambda: DBOS.step_id is not None).capability(),
             Hooks(after_run=after_run),
             DBOSDurability[None](),
-            *_register(case, capability),
+            *registered,
         ],
     )
 
@@ -1288,7 +1299,7 @@ async def test_dbos_after_run_after_a_recovery_reads_no_activation_state(dbos: D
         capability.notes(ctx).append(text)
         return text
 
-    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
         capability = ctx.capabilities['notes']
         assert isinstance(capability, ActivationNotes)
         ended.append(list(capability.notes(ctx)))

@@ -13,7 +13,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
@@ -47,6 +47,11 @@ from ..workspace_fakes import InMemoryProvider
 
 Kind = Literal['plain', 'step', 'exhaustive']
 """Whether each tool is itself a `@DBOS.step`, or function tools run beside the output tool."""
+
+ToolsOnly = Literal[
+    'wrapped', 'wrapper-around-group', 'wrapper-inside-group', 'not-registered', 'key-shared', 'unregistered-twin'
+]
+"""Where the capability is whose state only the tools of a recovery test change."""
 
 
 @dataclass
@@ -119,7 +124,7 @@ class _WriteFirst(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
-    ) -> Any:
+    ) -> object:
         _, first = _scenario(ctx.prompt)
         if call.tool_call_id not in ('a', 'b'):
             return await handler(args)
@@ -140,7 +145,7 @@ class _WriteFirst(AbstractCapability[None]):
             seen.append((list(notes(ctx, 'notes')), list(notes(ctx, 'other'))))
         return request_context
 
-    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
         ended.append(list(notes(ctx, 'notes')))
         crashes.reached('end')
         return result
@@ -197,7 +202,7 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=calls)
 
 
-def _agent(kind: Kind, tools: dict[str, Callable[..., Any]]) -> Agent[None, str | int]:
+def _agent(kind: Kind, tools: dict[str, Callable[..., object]]) -> Agent[None, str | int]:
     if kind == 'step':
         tools = {name: DBOS.step(name=f'copy_state_{name}')(tool) for name, tool in tools.items()}
     return Agent(

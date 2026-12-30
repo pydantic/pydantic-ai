@@ -700,13 +700,15 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         ran: list[bool] = []
         run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
         assert run_state is not None, 'tool calls are only dispatched from a run'
+        root_capability = ctx.root_capability
+        assert root_capability is not None
 
         async def record() -> CallToolResult:
             ran.append(True)
             # `ctx` is the call's own, which the tool receives, so guarding it records what the tool enqueues.
             with (
                 guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'),
-                run_state.logging_merges() as merged,
+                run_state.logging_merges(root_capability) as merged,
             ):
                 result = await record_tool_call_result(body())
             return with_merged_state(result, merged)

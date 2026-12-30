@@ -460,7 +460,7 @@ Built-in types only, so a recording that holds it loads in a version that doesn'
 """
 
 
-_MERGE_LOG: ContextVar[tuple[CapabilityStateValues, MergedState] | None] = ContextVar(
+_MERGE_LOG: ContextVar[tuple[CapabilityStateValues, MergedState, AbstractCapability[Any]] | None] = ContextVar(
     'pydantic_ai.capability_state_merge_log', default=None
 )
 
@@ -599,15 +599,16 @@ class CapabilityStateValues:
             self._merge(capability, state, write.base, state._load(write.value))  # pyright: ignore[reportPrivateUsage]
 
     @contextmanager
-    def logging_merges(self) -> Generator[MergedState]:
+    def logging_merges(self, root_capability: AbstractCapability[Any]) -> Generator[MergedState]:
         """Collect what tool calls inside this block write back to the run's values, for `hold_merges`.
 
         For a tool call whose recorded result a durable engine returns on recovery without running it again, while the
-        run that gets it starts from values the call never changed.
+        run that gets it starts from values the call never changed. A write is collected only when its key resolves,
+        among `root_capability`'s capabilities, to the capability the call changed, which is the one a replay writes to.
         """
         merged: MergedState = {}
         previous = _MERGE_LOG.get()
-        _MERGE_LOG.set((self, merged))
+        _MERGE_LOG.set((self, merged, root_capability))
         try:
             yield merged
         finally:
@@ -803,7 +804,16 @@ class CapabilityStateValues:
             self._merge(copy.capability, copy.state, copy.base, copy.value)
             # A call made by another call writes to that call's copies, which its own write back covers.
             if log is not None and log[0] is self and self._open_scope() is None:
-                log[1][key] = (time.time_ns(), copy.base, value)
+                if self._replays_to(log[2], key, copy):
+                    log[1][key] = (time.time_ns(), copy.base, value)
+
+    def _replays_to(self, root_capability: AbstractCapability[Any], key: str, copy: _Copy) -> bool:
+        """Whether a replayed write under `key` reaches the value `copy` was written back to."""
+        try:
+            capability, state = self._resolve(root_capability, key, through_wrappers=True)
+        except UserError:
+            return False
+        return self._owner(capability, state) is self._owner(copy.capability, copy.state)
 
     def _resolve(
         self, root_capability: AbstractCapability[Any], key: str, *, through_wrappers: bool = False
