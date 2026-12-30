@@ -636,6 +636,17 @@ emits a `compact_messages` span with the record request's input, cache-read and 
 
 `InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. On Anthropic, a `tool_choice` or thinking setting that differs from the conversation's leaves the cached message history unread. A reply cut off before its `<summary>` closes counts as one without a record, and the error says it was cut off. `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises a `ValueError`, since the record is a text reply.
 
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
+from pydantic_ai_harness.compaction import InContextCompaction
+
+agent = Agent(
+    'anthropic:claude-sonnet-5',
+    capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(model_settings={'timeout': 120})],
+)
+```
+
 ## `RelevanceCompaction`: keep what the task still needs
 
 `RelevanceCompaction` asks a judge model about each older step of the history, then keeps it

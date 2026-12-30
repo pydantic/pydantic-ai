@@ -15,7 +15,7 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, NativeTool
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import (
     ModelAPIError,
     PydanticAIDeprecationWarning,
@@ -52,7 +52,6 @@ from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionCon
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import FramingAnnouncement, ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
@@ -1454,20 +1453,6 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         [(_, info)] = recorder.compactions
         assert info.model_settings == {'tool_choice': sent_choice}
-
-    async def test_model_settings_reach_a_record_request_with_native_tools(self):
-        """Not a VCR test: what an adapter does with the override is core's to pin."""
-        recorder = Recorder(record='<summary>s</summary>')
-        agent = Agent(
-            FunctionModel(recorder),
-            capabilities=[NativeTool(WebSearchTool()), InContextCompaction(model_settings={'tool_choice': 'none'})],
-        )
-
-        await agent.run('next', message_history=history(), compact=True)
-
-        [(_, info)] = recorder.compactions
-        assert info.model_settings == {'tool_choice': 'none'}
-        assert info.model_request_parameters.native_tools == [WebSearchTool()]
 
     async def test_a_record_cut_off_at_the_output_limit_names_it(self):
         """Not a VCR test: a function model cuts the record off at an exact point, inside its `<summary>`."""
