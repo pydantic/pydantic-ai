@@ -14,6 +14,7 @@ from typing import Any, ClassVar, Literal
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, DurableTraits, WrapperCapability, on_event
+from pydantic_ai.durable_exec import BaseDurabilityCapability, UnitRunner
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -37,12 +38,15 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    WindowsWorkspaceBackend,
     Workspace,
     lowest_authority_under,
 )
 from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness._workspace import (
     in_working_dir,
+    innermost_backend,
     require_workspace,
     resolves_symlinks,
     stat_or_none,
@@ -50,7 +54,7 @@ from pydantic_ai_harness._workspace import (
 )
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
-from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace
+from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace, Question, ReserveUnit
 from pydantic_ai_harness.repo_context._loader import (
     ContextFile,
     ContextSource,
@@ -61,8 +65,11 @@ from pydantic_ai_harness.repo_context._loader import (
     dir_context_file_path,
     directories_up_to,
     discover_autoload_files,
+    extra_source_path,
+    file_questions,
     find_dir_context_file,
     find_root,
+    look_ahead_for_files,
     render_context_file,
     resolve_extra_sources,
 )
@@ -132,6 +139,10 @@ load: a run a durable engine recorded before it replays without them, so the cop
 _LOAD_ONCE_PATCH = 'pydantic_ai_harness:repo_context_load_once'
 """The durable replay patch for asking the workspace about each path once while a run's files load: a run a durable
 engine recorded before it replays with the repeated calls it made."""
+_LOOK_AHEAD_PATCH = 'pydantic_ai_harness:repo_context_look_ahead'
+"""The durable replay patch for making a load's independent workspace calls side by side: a run a durable engine recorded
+before it replays with the calls one after another. A run that takes it looks up each path once too, so it isn't asked
+`_LOAD_ONCE_PATCH`."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
@@ -507,16 +518,18 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return DurableTraits(
             deferred_replay_patches=(
                 _PREPARE_ON_ACTIVATE_PATCH,
+                _LOOK_AHEAD_PATCH,
                 _LOAD_ONCE_PATCH,
                 _NESTED_AUTHORITY_PATCH,
                 _GITMODULES_PATCH,
                 _STATE_PATCH,
-            )
+            ),
         )
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        if patch_id == _LOAD_ONCE_PATCH:
-            return self.autoload_instructions or self.nested_traversal
+        if patch_id in (_LOOK_AHEAD_PATCH, _LOAD_ONCE_PATCH):
+            loads = self.autoload_instructions or self.nested_traversal
+            return loads and (patch_id == _LOAD_ONCE_PATCH or not _looking_ahead_only_adds_records(ctx))
         # The nested-traversal patches are only asked with nested traversal on.
         return patch_id == _PREPARE_ON_ACTIVATE_PATCH or self.nested_traversal
 
@@ -533,21 +546,17 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._lowered = ctx.workspace.authority != 'operator'
         return run
 
-    async def _start_nested_traversal(
-        self, ctx: RunContext[AgentDepsT], state: _RunState, workspace: Workspace
-    ) -> None:
-        """Ask the replay patches nested traversal follows, and read the submodules `.gitmodules` records.
+    async def _start_nested_traversal(self, ctx: RunContext[AgentDepsT], state: _RunState) -> bool:
+        """Ask the replay patches nested traversal follows, and return whether the run reads `.gitmodules`.
 
         Asked once, at the same point of every run, before any traversal reads a nested file.
         """
         state.by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
         if not state.by_authority:
-            return
+            return False
         reads_gitmodules = await replay_patched(ctx, _GITMODULES_PATCH)
         state.states_files = await replay_patched(ctx, _STATE_PATCH)
-        if reads_gitmodules:
-            working_dir = await self._working_dir(state, workspace)
-            state.recorded_submodules = await _read_gitmodules(workspace, working_dir)
+        return reads_gitmodules
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
@@ -574,11 +583,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         state.data_parts = []
         state.unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
-        workspace = ctx.workspace
-        if self._needs_replay_patch(ctx, _LOAD_ONCE_PATCH) and await replay_patched(ctx, _LOAD_ONCE_PATCH):
-            workspace = LoadOnceWorkspace(workspace)
+        workspace = await self._load_once(ctx, ctx.workspace)
+        reads_gitmodules = self.nested_traversal and await self._start_nested_traversal(ctx, state)
+        if isinstance(workspace, LoadOnceWorkspace) and workspace.looks_ahead:
+            # After the patches, which mustn't race another durable unit.
+            await self._look_ahead(state, workspace, reads_gitmodules=reads_gitmodules)
+        if reads_gitmodules:
+            state.recorded_submodules = await _read_gitmodules(workspace, await self._working_dir(state, workspace))
         if self.nested_traversal:
-            await self._start_nested_traversal(ctx, state, workspace)
             state.stated_files = _stated_files(ctx.messages)
         state.excluded_files = await self._resolve_excluded_files(workspace)
         if self.nested_traversal and not self._lowered:
@@ -592,6 +604,50 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._loaded_file_labels = ()
         if state.stated_files:
             await self._reconcile_stated_files(state, workspace)
+
+    async def _load_once(self, ctx: RunContext[AgentDepsT], workspace: Workspace) -> Workspace:
+        """`workspace` with its answers kept for one load, or as it is in a run recorded before they were."""
+
+        def ends_run(error: Exception) -> bool:
+            durability = ctx.durability
+            return durability.is_suspension_error(error) or isinstance(error, durability.nondeterminism_error_types)
+
+        if not self._needs_replay_patch(ctx, _LOAD_ONCE_PATCH):
+            return workspace
+        if self._needs_replay_patch(ctx, _LOOK_AHEAD_PATCH) and await replay_patched(ctx, _LOOK_AHEAD_PATCH):
+            # Asked after the patch: the answer can be a recorded step too, which a run from before the patch lacks.
+            looks_ahead, reserve_unit = await _concurrent_calls(ctx)
+            return LoadOnceWorkspace(workspace, looks_ahead=looks_ahead, ends_run=ends_run, reserve_unit=reserve_unit)
+        if await replay_patched(ctx, _LOAD_ONCE_PATCH):
+            return LoadOnceWorkspace(workspace, looks_ahead=False, ends_run=ends_run)
+        return workspace
+
+    async def _look_ahead(self, state: _RunState, workspace: LoadOnceWorkspace, *, reads_gitmodules: bool) -> None:
+        """Ask side by side everything the load asks whatever the other answers are, in the order the load asks it.
+
+        Only following a file's links is asked early: the load asks it once it knows the file is there.
+        """
+        working_dir = await self._working_dir(state, workspace)
+        questions: list[Question] = []
+        if reads_gitmodules:
+            questions.append(('read_bytes', str(working_dir / '.gitmodules')))
+        for path in self.exclude_files:
+            questions.append(('realpath', workspace_path(Path(path))))
+        if self.nested_traversal and not self._lowered:
+            questions.append(('realpath', str(working_dir)))
+        if self.autoload_instructions:
+            if self.home_dir is not None:
+                questions.append(('realpath', workspace_path(Path(self.home_dir))))
+            elif self.walk_up == 'repo_root' and self.root_markers:
+                questions.append(('exists', str(working_dir / self.root_markers[0])))
+            for root in self.autoload_symlink_roots:
+                questions.append(('realpath', workspace_path(Path(root))))
+            for source in self.extra_sources:
+                questions.append(('stat', str(await extra_source_path(workspace, source))))
+            if self.filenames:
+                # A later filename is asked about only once the ones before it are missing.
+                questions += file_questions(working_dir / self.filenames[0])
+        await workspace.ask_together(questions)
 
     async def _autoload(self, state: _RunState, workspace: Workspace) -> None:
         """Load Strategy 1's files: those at `'operator'` for the instructions, the rest as data or named there."""
@@ -673,6 +729,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         elif self.walk_up == 'all':
             top = Path(working_dir.anchor)
         symlink_roots = await _resolve_symlink_roots(workspace, self.autoload_symlink_roots)
+        if isinstance(workspace, LoadOnceWorkspace) and workspace.looks_ahead:
+            directories = directories_up_to(working_dir, top)
+            await look_ahead_for_files(workspace, directories, self.extra_sources, self.filenames)
         resolved_extras = await resolve_extra_sources(
             workspace, working_dir, self.extra_sources, self.filenames, autoload_symlink_roots=symlink_roots
         )
@@ -1413,6 +1472,39 @@ async def _own_git_state(
     if marker is None:
         return 'clone' if recorded_submodules is None else None
     return 'clone' if marker.is_dir else 'submodule'
+
+
+def _looking_ahead_only_adds_records(ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether calls made side by side would add durable records and save no round trip.
+
+    Where the engine records each concurrent unit, as DBOS does, that pays off only when the workspace is on another
+    machine. A replay gets the same answer: the workspace's ref is recorded, and a capability builds the same backend for
+    it.
+    """
+    durability = BaseDurabilityCapability.from_run_context(ctx)
+    return (
+        durability is not None
+        and durability.engine_spec._records_concurrent_units  # pyright: ignore[reportPrivateUsage]
+        and durability.in_durable_context
+        and isinstance(innermost_backend(ctx.workspace), (LocalWorkspaceBackend, WindowsWorkspaceBackend))
+    )
+
+
+async def _concurrent_calls(ctx: RunContext[AgentDepsT]) -> tuple[bool, ReserveUnit | None]:
+    """Whether a load may make calls side by side, and what reserves each such call's durable unit.
+
+    An engine that tells steps apart by the order they start in makes them one at a time unless it can scope them.
+    """
+    durability = BaseDurabilityCapability.from_run_context(ctx)
+    if durability is None or not durability.in_durable_context:
+        return True, None
+
+    async def reserve_unit() -> UnitRunner | None:
+        return await durability.dispatch_concurrent_unit(
+            ctx, durability.next_concurrent_unit_key(ctx, 'repo-context-call')
+        )
+
+    return await durability.can_scope_concurrent_units(ctx), reserve_unit
 
 
 async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset[Path] | None:

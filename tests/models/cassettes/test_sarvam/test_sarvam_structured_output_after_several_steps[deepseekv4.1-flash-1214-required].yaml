@@ -1,0 +1,266 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "749"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: deepseekv4.1-flash-1214
+        stream: false
+        messages:
+        - role: user
+          content: Look up the prices of mango, banana and kiwi. Which is the cheapest?
+        tool_choice: required
+        tools:
+        - type: function
+          function:
+            name: get_price
+            description: Get the price of one fruit, by its singular lowercase name.
+            parameters:
+              additionalProperties: false
+              properties:
+                fruit:
+                  type: string
+              required:
+              - fruit
+              type: object
+            strict: true
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                fruit:
+                  type: string
+                price:
+                  type: integer
+              required:
+              - fruit
+              - price
+              type: object
+              additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "1083"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_347fc86d-2aba-4887-aa8b-ddaa976217d3
+        choices:
+        - index: 0
+          message:
+            content: null
+            refusal: null
+            tool_calls:
+            - id: call-34c8e1b0-ebc7-4969-9c68-fb2511a7ee3e
+              type: function
+              function:
+                name: get_price
+                arguments: "{\"fruit\":\"mango\"}"
+            - id: call-a6ef5255-b28e-418b-bd71-197d755e10b9
+              type: function
+              function:
+                name: get_price
+                arguments: "{\"fruit\":\"banana\"}"
+            - id: call-607c75e1-1769-4394-a87a-0a3b8489f0e6
+              type: function
+              function:
+                name: get_price
+                arguments: "{\"fruit\":\"kiwi\"}"
+            role: assistant
+            reasoning_content: >-
+              We need need call get_price for three fruits in parallel. Then compare. Need
+              final_result fruit cheapest and price integer. Let's call.
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798047264
+        model: deepseekv4.1-flash-1214
+        object: chat.completion
+        usage:
+          prompt_tokens: 391
+          completion_tokens: 125
+          total_tokens: 516
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 48
+  recorded_at: 2026-12-23T17:34:24.919689+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1638"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: deepseekv4.1-flash-1214
+        stream: false
+        messages:
+        - role: user
+          content: Look up the prices of mango, banana and kiwi. Which is the cheapest?
+        - role: assistant
+          reasoning_content: >-
+            We need need call get_price for three fruits in parallel. Then compare. Need
+            final_result fruit cheapest and price integer. Let's call.
+          content: null
+          tool_calls:
+          - id: call-34c8e1b0-ebc7-4969-9c68-fb2511a7ee3e
+            type: function
+            function:
+              name: get_price
+              arguments: "{\"fruit\":\"mango\"}"
+          - id: call-a6ef5255-b28e-418b-bd71-197d755e10b9
+            type: function
+            function:
+              name: get_price
+              arguments: "{\"fruit\":\"banana\"}"
+          - id: call-607c75e1-1769-4394-a87a-0a3b8489f0e6
+            type: function
+            function:
+              name: get_price
+              arguments: "{\"fruit\":\"kiwi\"}"
+        - role: tool
+          tool_call_id: call-34c8e1b0-ebc7-4969-9c68-fb2511a7ee3e
+          content: "80"
+        - role: tool
+          tool_call_id: call-a6ef5255-b28e-418b-bd71-197d755e10b9
+          content: "6"
+        - role: tool
+          tool_call_id: call-607c75e1-1769-4394-a87a-0a3b8489f0e6
+          content: "35"
+        tool_choice: required
+        tools:
+        - type: function
+          function:
+            name: get_price
+            description: Get the price of one fruit, by its singular lowercase name.
+            parameters:
+              additionalProperties: false
+              properties:
+                fruit:
+                  type: string
+              required:
+              - fruit
+              type: object
+            strict: true
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                fruit:
+                  type: string
+                price:
+                  type: integer
+              required:
+              - fruit
+              - price
+              type: object
+              additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "700"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_570da926-16f5-4039-98a9-04c1f36314d2
+        choices:
+        - index: 0
+          message:
+            content: null
+            refusal: null
+            tool_calls:
+            - id: call-06caf664-04e5-478f-9683-17d080e98976
+              type: function
+              function:
+                name: final_result
+                arguments: "{\"fruit\":\"banana\",\"price\":6}"
+            role: assistant
+            reasoning_content: Need final_result banana 6.
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798047264
+        model: deepseekv4.1-flash-1214
+        object: chat.completion
+        usage:
+          prompt_tokens: 547
+          completion_tokens: 62
+          total_tokens: 609
+          prompt_tokens_details:
+            cached_tokens: 384
+          completion_tokens_details:
+            reasoning_tokens: 27
+  recorded_at: 2026-12-23T17:34:25.340851+00:00
