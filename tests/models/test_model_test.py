@@ -1148,6 +1148,32 @@ def test_json_schema_number_generation():
 
 
 @pytest.mark.parametrize(
+    'items_schema,min_items',
+    [
+        pytest.param({'type': 'number', 'minimum': 1, 'maximum': 3}, 3, id='number-1-to-3'),
+        pytest.param({'type': 'number', 'minimum': 1, 'maximum': 3, 'multipleOf': 1}, 3, id='number-1-to-3-mult-1'),
+        pytest.param({'type': 'number', 'minimum': 0, 'maximum': 1}, 3, id='number-0-to-1'),
+        pytest.param({'type': 'number', 'exclusiveMinimum': 0, 'exclusiveMaximum': 1}, 3, id='number-exclusive-0-to-1'),
+        pytest.param(
+            {'type': 'number', 'minimum': 0, 'maximum': 10, 'multipleOf': 2.5}, 3, id='number-0-to-10-mult-2.5'
+        ),
+        pytest.param({'type': 'number', 'multipleOf': 2}, 3, id='number-unbounded-mult-2'),
+        pytest.param({'type': 'integer', 'multipleOf': 2}, 3, id='int-unbounded-mult-2'),
+        pytest.param({'type': 'integer', 'minimum': 0, 'multipleOf': 2}, 3, id='int-min-mult-2'),
+        pytest.param({'type': 'integer', 'maximum': 10, 'multipleOf': 2}, 3, id='int-max-mult-2'),
+    ],
+)
+def test_unique_items_distinct_for_numbers_and_one_sided_int_multiples(
+    items_schema: dict[str, Any], min_items: int
+) -> None:
+    schema = {'type': 'array', 'items': items_schema, 'uniqueItems': True, 'minItems': min_items}
+    for seed in range(5):
+        result = _JsonSchemaTestData(schema, seed=seed).generate()
+        assert len(result) == min_items
+        assert len(set(result)) == min_items
+
+
+@pytest.mark.parametrize(
     ('min_length', 'max_length', 'expected'),
     [
         pytest.param(3, 3, snapshot(['aaa', '~~~', 'aba', 'bcb', '~}~']), id='fixed'),
