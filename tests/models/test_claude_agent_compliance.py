@@ -138,13 +138,18 @@ async def test_claude_code_runs_with_exactly_these_options():
                 'MAX_MCP_OUTPUT_TOKENS': '10000000',
                 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '128000',
             },
-            'hooks': {'PreToolUse': [('^mcp__pydantic_ai__', 1)]},
+            'hooks': {
+                'PreToolUse': [('^mcp__pydantic_ai__', 1)],
+                'PostToolUse': [('^mcp__pydantic_ai__', 1)],
+                'PostToolUseFailure': [('^mcp__pydantic_ai__', 1)],
+            },
             'include_partial_messages': True,
             'verbatim_prompts': True,
             'setting_sources': [],
             'skills': [],
             'client_app': f'pydantic-ai/{__version__}',
             'stderr': '_log_stderr',
+            'max_buffer_size': 268435456,
         }
     )
     # The agent's instructions replace Claude Code's own system prompt, read from a file the user alone can read.

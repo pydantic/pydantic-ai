@@ -17,6 +17,7 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
+from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
@@ -29,6 +30,7 @@ from pydantic_ai.durable_exec._base import (
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
+    UNIT_USAGE_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -40,7 +42,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetKind,
     ToolsetValidateToolArgumentsId,
 )
-from pydantic_ai.durable_exec._toolset import DurableToolsetBase
+from pydantic_ai.durable_exec._toolset import DurableToolsetBase, load_failed_unit_side_effects
 from pydantic_ai.durable_exec._utils import disable_threads, has_retry_on_model_errors, managed_model_scope
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -81,6 +83,7 @@ from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import (
     ChildWorkflowOperationConfig,
     TemporalWrapperToolset,
+    failed_unit_side_effects_from_details,
     is_child_workflow_metadata,
     resolve_tool_activity_config,
     temporalize_toolset as _default_temporalize_toolset,
@@ -123,6 +126,9 @@ _REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_toke
 
 _BATCHED_EVENT_DISPATCH_PATCH = 'pydantic_ai:batched_event_dispatch'
 """`workflow.patched()` ID marking histories in which tool call events that became ready together share one event-handler activity."""
+
+_FAILED_UNIT_SIDE_EFFECTS_PATCH = 'pydantic_ai:failed_unit_side_effects'
+"""`workflow.patched()` ID marking histories in which a unit that failed delivered what its body enqueued and emitted."""
 
 _DEFAULT_NON_RETRYABLE_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
     ModelRequestRejectedError,
@@ -626,6 +632,17 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _bound_operation_registrations(self, *operations: object) -> list[Callable[..., Any]]:
         return [cast(Any, operation).registration for operation in operations]
 
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        # A failure that crossed an activity or child workflow carries them as a detail; any other error, as an
+        # attribute.
+        if (payload := failed_unit_side_effects_from_details(error)) is None:
+            return super()._failed_unit_side_effects(error)
+        # A history recorded by a workflow that didn't deliver them replays without them: a worker that ran the
+        # activity on newer code can have added the detail to a failure the workflow's original run ignored.
+        if workflow.in_workflow() and not workflow.patched(_FAILED_UNIT_SIDE_EFFECTS_PATCH):
+            return None
+        return load_failed_unit_side_effects(payload)
+
     def _tool_call_payload_errors(self, tool_name: str):
         return tool_result_payload_errors(tool_name)
 
@@ -691,6 +708,17 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _rolls_up_child_workflow_usage(self) -> bool:
         return workflow.patched(CHILD_WORKFLOW_USAGE_PATCH)
+
+    # An activity gets its own copy of the run's usage, so what it adds is its own.
+    _records_unit_usage = True
+
+    def _counts_unit_usage(self) -> bool:
+        # `deprecate_patch` writes the marker as deprecated, which a worker without this patch replays, so rolling back
+        # doesn't fail on the marker: it drops the usage, as that release does, and replay diverges only where the extra
+        # usage changed what the run did, such as by making a usage limit fire. `patched` then returns the answer
+        # `deprecate_patch` settled, without a second marker: `False` for a history that got past here without one.
+        workflow.deprecate_patch(UNIT_USAGE_PATCH)
+        return workflow.patched(UNIT_USAGE_PATCH)
 
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(RUN_STREAM_DEFERRED_HANDLERS_PATCH)

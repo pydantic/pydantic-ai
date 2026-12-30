@@ -138,7 +138,7 @@ If the judge raises, or doesn't answer within `timeout` (default `5.0`) seconds,
 
 Pass `agent=` instead of `model=` to use your own judge agent, with its own instructions, settings or fallback models. It runs with the judge's instructions added and its own output type, so it can't have output validators.
 
-The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](../agent.md#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic.
+The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](../agent.md#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic. With `count_tokens_before_request=True`, a judge model that can't count tokens, such as an `openai-codex:` or `openai-chatgpt:` model, is asked without the up-front count, and the token and cost limits are checked against its response instead.
 
 ### Your own detector
 
@@ -180,7 +180,7 @@ The capability enqueues a `LoopNudgePart`, an [`InstructionCapabilityPart`][pyda
 Your last 3 calls to `read_file` used the same arguments and returned the same result, so calling it again will not change the outcome. Change your approach, or explain what is blocking you.
 ```
 
-The text names tools using only letters, digits, and `_`; any other character becomes `_`. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
+The text names only the tools the run offers, using only letters, digits, and `_`; any other character becomes `_`. A name the run doesn't offer is the model's own output, so the text calls that tool "a tool this run doesn't offer" instead. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
 
 ```python {test="skip - fragment: messages is a run's message history" lint="skip"}
 from pydantic_ai_harness.detect_loops import LoopNudgePart

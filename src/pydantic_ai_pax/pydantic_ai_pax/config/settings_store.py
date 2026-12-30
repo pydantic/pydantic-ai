@@ -82,6 +82,8 @@ _SCHEMA: dict[str, str] = {
     # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
     # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
     'applied_migrations': 'CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)',
+    # One-time notices already shown, by name; older builds never read this table.
+    'shown_notices': 'CREATE TABLE IF NOT EXISTS shown_notices (name TEXT PRIMARY KEY)',
 }
 """Every settings table by name; a database missing any is behind and gets the schema transaction."""
 _PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
@@ -178,7 +180,7 @@ class StoredAccount:
     label: str | None = None
     """A name the user gave it; the profile is shown when there is none."""
     plugin_login: str | None = None
-    """The plugin `/login` name that signed it in, such as `claude`; `None` when Pax keeps its credentials."""
+    """The plugin `/login` name that signed it in, such as `claude`, or `claude-agent`; `None` when Pax keeps its credentials."""
 
 
 def _approved_key(path: Path, scope: str | None) -> str:
@@ -718,6 +720,11 @@ class SettingsStore:
         """Remove any persisted quota cooldown for `model`."""
         with self._connect() as connection:
             connection.execute('DELETE FROM model_cooldowns WHERE model = ?', (model,))
+
+    def first_notice(self, name: str) -> bool:
+        """Record the one-time notice `name` as shown; whether this is its first time."""
+        with self._connect() as connection:
+            return connection.execute('INSERT OR IGNORE INTO shown_notices VALUES (?)', (name,)).rowcount == 1
 
     @property
     def plugins_dir(self) -> Path:

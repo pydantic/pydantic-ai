@@ -6,10 +6,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import anyio
-import pytest
 from rich.console import Console
 
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -156,14 +154,3 @@ def test_shell_status_row_follows_its_tasks(tmp_path: Path) -> None:
         headless=True,
     )
     assert shell.status.sub_agent == shell.tasks.focused
-
-
-def test_status_subagent_is_a_deprecated_alias_of_sub_agent() -> None:
-    """A local attribute alias; no model request, so no VCR."""
-    child = Status(model='child')
-    status = Status(model='main')
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Status\.subagent` is deprecated, use `Status\.sub_agent`'):
-        status.subagent = lambda: child  # pyright: ignore[reportDeprecated]
-    assert status.sub_agent() is child
-    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Status\.subagent` is deprecated'):
-        assert status.subagent() is child  # pyright: ignore[reportDeprecated]

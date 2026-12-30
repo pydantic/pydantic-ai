@@ -250,6 +250,12 @@ store takes the same connection arguments as the matching step store and can sha
 - `list_conversations(scope=..., limit=...)` lists the most recently saved first.
 - `fork(conversation_id, at=...)` starts a new conversation sharing the kept history. `delete` also removes
   the entries no other conversation's history or branches use on SQLite and Postgres; MongoDB keeps them.
+- Opt-in database search index: pass `search_index=True` to `SqliteConversationStore` (SQLite FTS5) or
+  `PostgresConversationStore` (`GIN (tsv)`, no extensions needed) so `ConversationStoreHistorySource` queries the
+  database index and loads only the winning conversations. Call `await store.reindex_search()` to backfill an
+  existing database and again after upgrading (a release that changes rendering or tokenization marks existing rows
+  stale, and every process sharing the database must run the same release). Every store writing to that database
+  must set `search_index=True`, otherwise searches fall back to the scan path with a `UserWarning`.
 - The browser-oriented store Pax uses is `step_persistence.conversations.SqliteSessionStore`, formerly
   `SqliteConversationStore` there.
 
@@ -601,7 +607,7 @@ Gotchas: a run raises `UserError` unless its workspace is a writable `LocalWorks
 authored code executes in your process and would bypass a sandbox. A run also raises `UserError` unless
 `ctx.workspace.authority_of(directory)` is `'operator'`, so point `directory` at code the operator controls, not
 a clone or an upload; a directory outside the working directory needs `authority={path: 'operator'}`.
-With `defer_loading=True` these checks refuse each authoring tool call instead. `creation.load_active(workspace)`
+They run in `before_run`, or with `defer_loading=True` in `on_activate` when the capability loads, and again before each authoring tool call. `creation.load_active(workspace)`
 makes them against `workspace` before loading, and only against it, so pass the same workspace as `agent.run(workspace=...)`
 instead of a `LocalWorkspace` capability (for a directory outside the working directory,
 `AuthorityWorkspace(Workspace(LocalWorkspaceBackend('.')), authority={'/abs/path': 'operator'})`); `creation.store.load_active()` has no workspace and skips them, so only

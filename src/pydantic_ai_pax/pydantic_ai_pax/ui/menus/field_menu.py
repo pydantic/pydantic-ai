@@ -354,7 +354,7 @@ async def run_flow_async(
 ) -> list[str]:
     """List, edit, back to the list, until Esc or Save & close. Returns the messages to show afterwards.
 
-    Submenus may be async, such as `prompt_api_key`.
+    Submenus may be async, such as `choose_key`.
 
     Each widget runs in its own `run_worker`, so a submenu can open its own worker without nesting one
     terminal owner inside another. A submenu that returns `CloseMenu` closes the list too.

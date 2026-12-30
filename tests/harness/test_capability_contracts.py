@@ -525,50 +525,74 @@ def _assert_not_exempt(contract: Contract, name: str, why: str) -> None:
     assert name not in contract.exempt, f'{name} {why}: remove its `{contract.name}` exemption'
 
 
-@pytest.mark.parametrize('name', _cases(UNSET_ID))
-def test_an_unset_id_is_every_toolset_id(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('name', sorted(CASES))
+def test_capability_static_contracts(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shipped: dict[str, type[AbstractCapability[None]]],
+) -> None:
+    """Run every non-executing contract for `name` against a single built capability instance."""
+    case = CASES[name]
+    if DEFAULT_ID_MATCHES_COMBINE.applies(name, case):
+        if name in shipped:  # pragma: lax no cover
+            _assert_holds(DEFAULT_ID_MATCHES_COMBINE, name, _default_id_breaks(shipped[name], case.combine))
+    if name in PUBLIC and DECLARES_STREAMS.applies(name, case):
+        declared = case.streams is not None
+        _assert_holds(DECLARES_STREAMS, name, [] if declared else ['it declares no `streams`'])
+    build_contracts = (UNSET_ID, CUSTOM_ID, TOOLSET_ID, DECLARES_CALLS)
+    if name not in PUBLIC or not any(contract.applies(name, case) for contract in build_contracts):
+        return
     capability = _built(name, tmp_path, monkeypatch)
-    if _toolset_ids(capability) is None:
-        _assert_not_exempt(UNSET_ID, name, 'builds no toolset of its own')
-        return
-    _assert_holds(UNSET_ID, name, _unset_id_breaks(capability))
-
-
-@pytest.mark.parametrize('name', _cases(CUSTOM_ID))
-def test_a_custom_id_reaches_every_toolset(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    capability = _built(name, tmp_path, monkeypatch)
-    if _toolset_ids(capability) is None:
-        _assert_not_exempt(CUSTOM_ID, name, 'builds no toolset of its own')
-        return
-    custom = _with_id(capability, 'custom')
-    if custom is None:
-        _assert_holds(CUSTOM_ID, name, ["its `__init__` takes no `id`, so `id='custom'` cannot be set"])
-        return
-    ids = _toolset_ids(custom)
-    reached = ids is None or all(toolset_id == 'custom' for toolset_id in ids)
-    _assert_holds(CUSTOM_ID, name, [] if reached else [f"with `id='custom'`, its toolset ids are {ids}"])
-
-
-@pytest.mark.parametrize('name', _cases(TOOLSET_ID))
-def test_every_toolset_has_an_id(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    ids = _toolset_ids(_built(name, tmp_path, monkeypatch), chosen=True)
-    if ids is None:
-        _assert_not_exempt(TOOLSET_ID, name, 'builds no toolset of its own')
-        return
-    _assert_holds(TOOLSET_ID, name, [f'its toolset ids are {ids}'] if None in ids else [])
+    ids = _toolset_ids(capability)
+    if UNSET_ID.applies(name, case):  # pragma: no branch
+        if ids is None:
+            _assert_not_exempt(UNSET_ID, name, 'builds no toolset of its own')
+        else:
+            _assert_holds(UNSET_ID, name, _unset_id_breaks(capability))
+    if CUSTOM_ID.applies(name, case):  # pragma: no branch
+        if ids is None:
+            _assert_not_exempt(CUSTOM_ID, name, 'builds no toolset of its own')
+        else:
+            custom = _with_id(capability, 'custom')
+            if custom is None:
+                _assert_holds(CUSTOM_ID, name, ["its `__init__` takes no `id`, so `id='custom'` cannot be set"])
+            else:
+                custom_ids = _toolset_ids(custom)
+                reached = custom_ids is None or all(toolset_id == 'custom' for toolset_id in custom_ids)
+                _assert_holds(
+                    CUSTOM_ID, name, [] if reached else [f"with `id='custom'`, its toolset ids are {custom_ids}"]
+                )
+    if TOOLSET_ID.applies(name, case):  # pragma: no branch
+        chosen_ids = _toolset_ids(capability, chosen=True)
+        if chosen_ids is None:
+            _assert_not_exempt(TOOLSET_ID, name, 'builds no toolset of its own')
+        else:
+            _assert_holds(TOOLSET_ID, name, [f'its toolset ids are {chosen_ids}'] if None in chosen_ids else [])
+    if DECLARES_CALLS.applies(name, case):  # pragma: no branch
+        contributes = _tool_contributions(capability)
+        if not contributes:
+            _assert_not_exempt(DECLARES_CALLS, name, 'contributes no toolset or tool hook')
+        else:
+            declared = case.calls is not None
+            _assert_holds(
+                DECLARES_CALLS, name, [] if declared else [f'it contributes {contributes} but declares no `calls`']
+            )
 
 
 def _through_client(cls: Callable[..., AbstractCapability[DepsT]], *, auth: str) -> AbstractCapability[DepsT]:
     return cls(client=hosted_server(), auth=auth)
 
 
-@pytest.mark.parametrize('name', _cases(HOSTED_MCP_CONNECTION))
-def test_a_hosted_connection_takes_a_client_or_auth(name: str) -> None:
-    cls = PUBLIC[name].load()
-    with pytest.raises(UserError, match='`client` owns the connection'):
-        _through_client(cls, auth='key')
-    capability = _through_client(cls, auth='')
-    assert _toolset_ids(capability) == [capability.id]
+def test_a_hosted_connection_takes_a_client_or_auth() -> None:
+    for name in sorted(
+        name for name, case in CASES.items() if name in PUBLIC and HOSTED_MCP_CONNECTION.applies(name, case)
+    ):
+        cls = PUBLIC[name].load()
+        with pytest.raises(UserError, match='`client` owns the connection'):
+            _through_client(cls, auth='key')
+        capability = _through_client(cls, auth='')
+        assert _toolset_ids(capability) == [capability.id], name
 
 
 def _supplies_workspace(capabilities: Sequence[AgentCapability[None]]) -> bool:
@@ -684,18 +708,6 @@ def _tool_contributions(capability: AbstractCapability[DepsT]) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize('name', _cases(DECLARES_CALLS))
-def test_a_capability_that_runs_with_tools_declares_calls(
-    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    contributes = _tool_contributions(_built(name, tmp_path, monkeypatch))
-    if not contributes:
-        _assert_not_exempt(DECLARES_CALLS, name, 'contributes no toolset or tool hook')
-        return
-    declared = CASES[name].calls is not None
-    _assert_holds(DECLARES_CALLS, name, [] if declared else [f'it contributes {contributes} but declares no `calls`'])
-
-
 @pytest.mark.parametrize(
     'name',
     [
@@ -729,11 +741,15 @@ def _declares_default_id_under(policy: Policy) -> bool:
             assert_never(policy)
 
 
-@cache
-def _shipped() -> dict[str, type[AbstractCapability[None]]]:
-    """Every installed capability class, private ones included, which `PUBLIC` leaves out."""
-    shipped, _ = shipped_capability_types((*CORE_CAPABILITY_PACKAGES, *HARNESS_CAPABILITY_PACKAGES))
-    return shipped
+@pytest.fixture(scope='module')
+def shipped() -> dict[str, type[AbstractCapability[None]]]:
+    """Every installed capability class, private ones included, which `PUBLIC` leaves out.
+
+    A module fixture, because finding them imports every core and Harness module: as setup shared beyond one test,
+    that's paid once per worker outside the per-test budget, rather than by whichever test asks first.
+    """
+    found, _ = shipped_capability_types((*CORE_CAPABILITY_PACKAGES, *HARNESS_CAPABILITY_PACKAGES))
+    return found
 
 
 def _default_id_breaks(capability_type: type[AbstractCapability[None]], policy: Policy) -> list[str]:
@@ -743,15 +759,6 @@ def _default_id_breaks(capability_type: type[AbstractCapability[None]], policy: 
         return []
     declares = f'the default id {capability_type.id!r}, so two of it merge' if declared else 'no default id'
     return [f'it is declared `{type(policy).__name__}`, but its class declares {declares}']
-
-
-@pytest.mark.parametrize(
-    'name', sorted(name for name, case in CASES.items() if DEFAULT_ID_MATCHES_COMBINE.applies(name, case))
-)
-def test_a_default_id_matches_the_combine_policy(name: str) -> None:
-    if name not in _shipped():  # pragma: lax no cover
-        pytest.skip(f'{name} needs an optional dependency group that is not installed')
-    _assert_holds(DEFAULT_ID_MATCHES_COMBINE, name, _default_id_breaks(_shipped()[name], CASES[name].combine))
 
 
 def test_a_default_id_that_contradicts_the_policy_breaks_it() -> None:
@@ -804,13 +811,6 @@ def test_effective_authority_reads_retry_feedback_from_its_source() -> None:
     fixed = RetryFeedbackPart(content='Please return text.', retry=RetryInfo(cause='no_output'))
     other = RetryFeedbackPart(content='Answer in French.', retry=RetryInfo(cause='no_output'))
     assert (effective_authority(fixed), effective_authority(other)) == ('operator', 'none')
-
-
-@pytest.mark.parametrize('name', _cases(DECLARES_STREAMS))
-def test_a_capability_declares_its_streams(name: str) -> None:
-    """Not a VCR test: reads the cases table, with no provider request."""
-    declared = CASES[name].streams is not None
-    _assert_holds(DECLARES_STREAMS, name, [] if declared else ['it declares no `streams`'])
 
 
 def test_pending_streams_backfill() -> None:
@@ -1355,9 +1355,11 @@ KEYWORD_ONLY_AFTER_THE_SUBJECT = (
 """The most-used capabilities whose constructors #12986 made keyword-only except for their subject."""
 
 
-@pytest.mark.parametrize('name', KEYWORD_ONLY_AFTER_THE_SUBJECT)
-def test_a_capability_takes_at_most_its_subject_positionally(name: str) -> None:
+def test_a_capability_takes_at_most_its_subject_positionally(
+    shipped: dict[str, type[AbstractCapability[None]]],
+) -> None:
     """Any more positional parameters would freeze the field order at 1.0, and a later field could shift onto them."""
-    parameters = inspect.signature(_shipped()[name]).parameters.values()
-    positional = [p.name for p in parameters if p.kind is not p.KEYWORD_ONLY]
-    assert len(positional) <= 1, positional
+    for name in KEYWORD_ONLY_AFTER_THE_SUBJECT:
+        parameters = inspect.signature(shipped[name]).parameters.values()
+        positional = [p.name for p in parameters if p.kind is not p.KEYWORD_ONLY]
+        assert len(positional) <= 1, (name, positional)

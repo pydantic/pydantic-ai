@@ -53,7 +53,6 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness._workspace import READ_ONLY_FAILURE
 from pydantic_ai_harness.file_system import (
     FILE_SYSTEM_TOOL_NAMES,
@@ -1347,6 +1346,22 @@ class TestWriteFile:
         with pytest.raises(ModelRetry, match="Parent directory 'deep/nested' does not exist"):
             await toolset.write_file('deep/nested/file.txt', 'deep\n', workspace=ws)
 
+    @pytest.mark.parametrize('root_dir', ['/', '..'])
+    async def test_write_missing_parent_outside_the_working_directory_names_a_path_that_reaches_it(
+        self, tmp_path: Path, root_dir: str
+    ) -> None:
+        (tmp_path / 'project').mkdir()
+        ws = LocalWorkspaceBackend(tmp_path / 'project')
+        toolset = FileSystem[None](root_dir=root_dir).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        target = str(tmp_path / 'new' / 'file.txt')
+        with pytest.raises(ModelRetry) as error:
+            await toolset.write_file(target, 'x\n', workspace=ws)
+        assert str(error.value) == "Parent directory '../new' does not exist. Create the parent directory first."
+        await toolset.create_directory('../new', workspace=ws)
+        await toolset.write_file(target, 'x\n', workspace=ws)
+        assert (tmp_path / 'new' / 'file.txt').read_text() == 'x\n'
+
     async def test_write_overwrite(
         self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
     ) -> None:
@@ -1928,6 +1943,31 @@ class TestSearchFiles:
             'good.txt:1:needle',
             '[2 files skipped (too large or unreadable): large.txt, unreadable.txt]',
             '[3 hidden entries omitted; name a hidden path explicitly to include it]',
+        ]
+        assert await toolset.search_files('needle', path='large.txt', workspace=workspace) == (
+            '[1 files skipped (too large or unreadable): large.txt]'
+        )
+
+    async def test_skips_a_large_file_whose_size_is_not_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A workspace that reports no file sizes, as `FileEntry.size` allows, has its large files measured once read,
+        so they are skipped and reported as a sized one is (#13532)."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 10)
+        (tmp_path / 'large.txt').write_text('needle' * 2)
+        (tmp_path / 'small.txt').write_text('needle')
+
+        class SizelessWorkspace(FilesystemOnlyWorkspace):
+            async def stat(self, path: str) -> FileEntry:
+                return replace(await super().stat(path), size=None)
+
+        toolset = FileSystem[None](root_dir=tmp_path).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        workspace = SizelessWorkspace(tmp_path)
+        assert (await toolset.search_files('needle', workspace=workspace)).splitlines() == [
+            '[1 matching line in 1 file]',
+            'small.txt:1:needle',
+            '[1 files skipped (too large or unreadable): large.txt]',
         ]
         assert await toolset.search_files('needle', path='large.txt', workspace=workspace) == (
             '[1 files skipped (too large or unreadable): large.txt]'
@@ -2556,13 +2596,26 @@ class TestFileInfo:
         self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
     ) -> None:
         # The link target is stored as an absolute path; the tool must report
-        # it relative to the root, never as the absolute host path.
+        # it relative to the working directory, never as the absolute host path.
         link = fs_root / 'link.txt'
         link.symlink_to(fs_root / 'hello.txt')
         result = await toolset.file_info('link.txt', workspace=ws)
         assert 'type: file' in result
         assert 'symlink_target: hello.txt' in result
         _assert_no_host_root(result, fs_root)
+
+    @pytest.mark.parametrize('root_dir', ['/', '..'])
+    async def test_info_symlink_outside_the_working_directory_names_a_path_that_reaches_it(
+        self, tmp_path: Path, root_dir: str
+    ) -> None:
+        (tmp_path / 'project').mkdir()
+        (tmp_path / 'shared.txt').write_text('shared\n')
+        (tmp_path / 'project' / 'link.txt').symlink_to(tmp_path / 'shared.txt')
+        ws = LocalWorkspaceBackend(tmp_path / 'project')
+        toolset = FileSystem[None](root_dir=root_dir).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        assert 'symlink_target: ../shared.txt' in (await toolset.file_info('link.txt', workspace=ws)).splitlines()
+        assert 'shared' in await toolset.read_file('../shared.txt', workspace=ws)
 
     async def test_info_symlink_through_a_wrapped_workspace(
         self, toolset: FileSystemToolset[None], fs_root: Path, ws: LocalWorkspaceBackend
@@ -2933,32 +2986,10 @@ class TestFileSystemCapability:
         assert FileSystem().max_read_chars == 50_000
         assert FileSystem(max_read_chars=None).max_read_chars is None
 
-    def test_deprecated_cwd_is_ignored(self) -> None:
-        with pytest.warns(Warning, match='cwd'):
-            assert FileSystem(cwd='elsewhere').root_dir is None
-
     def test_read_only_defaults(self) -> None:
         fs = FileSystem()
         assert '**/.git' in fs.read_only_patterns
         assert '**/.env' in fs.read_only_patterns
-
-    def test_protected_patterns_is_a_deprecated_alias(self) -> None:
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`FileSystem\(protected_patterns=\.\.\.\)` has been renamed'
-        ):
-            fs = FileSystem(protected_patterns=['*.lock'])
-        assert fs.read_only_patterns == ['*.lock']
-        assert replace(fs, read_only_patterns=[]).read_only_patterns == []
-
-    def test_protected_patterns_with_read_only_patterns_rejected(self) -> None:
-        with pytest.raises(TypeError, match='`protected_patterns` is its deprecated name'):
-            FileSystem(read_only_patterns=['*.lock'], protected_patterns=['*.lock'])
-
-    def test_toolset_protected_patterns_is_a_deprecated_alias(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match=r'`FileSystemToolset\(protected_patterns=\.\.\.\)`'):
-            _toolset_with_patterns(None, ['*.lock'])
-        with pytest.raises(TypeError, match='`protected_patterns` is its deprecated name'):
-            _toolset_with_patterns([], ['*.lock'])
 
     def test_non_positive_max_read_lines_rejected(self) -> None:
         with pytest.raises(ValueError, match='max_read_lines must be a positive integer'):
@@ -3071,32 +3102,45 @@ class TestModelSafeRecoverableErrors:
             await toolset.write_file('hello.txt/nested', 'x', workspace=ws)
         _assert_no_host_root(str(exc_info.value), fs_root)
 
+    @pytest.mark.parametrize('root_dir', ['/', '..'])
+    async def test_path_outside_the_working_directory_is_named_from_it(self, tmp_path: Path, root_dir: str) -> None:
+        (tmp_path / 'project').mkdir()
+        locked = tmp_path / 'locked.txt'
+        locked.write_text('x\n')
+        denied = PermissionError(errno.EACCES, 'Permission denied', str(locked))
+        ws = FailingWorkspace(tmp_path / 'project', {'read_bytes': denied}, where='locked.txt')
+        toolset = FileSystem[None](root_dir=root_dir).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        with pytest.raises(ModelRetry) as error:
+            await toolset.read_file(str(locked), workspace=ws)
+        assert str(error.value) == f"[Errno {errno.EACCES}] Permission denied: '../locked.txt'"
+
     def test_outside_root_path_is_redacted(self, fs_root: Path) -> None:
         real_root = str(fs_root)
         outside = fs_root.parent / 'private' / 'secret.txt'
         error = FileNotFoundError(errno.ENOENT, 'No such file or directory', str(outside))
-        message = _sanitize_recoverable_error(error, real_root)
+        message = _sanitize_recoverable_error(error, real_root, cwd=real_root)
         assert str(outside) not in message
         assert _OUTSIDE_WORKSPACE in message
 
     def test_relative_filename_is_preserved(self, fs_root: Path) -> None:
         real_root = str(fs_root)
         error = PermissionError(errno.EACCES, 'Permission denied', 'hello.txt')
-        message = _sanitize_recoverable_error(error, real_root)
+        message = _sanitize_recoverable_error(error, real_root, cwd=real_root)
         assert message == f"[Errno {errno.EACCES}] Permission denied: 'hello.txt'"
 
     def test_non_path_filename_is_labeled(self, fs_root: Path) -> None:
         real_root = str(fs_root)
         error = OSError(errno.ENOENT, 'No such file or directory')
         error.filename = object()
-        message = _sanitize_recoverable_error(error, real_root)
+        message = _sanitize_recoverable_error(error, real_root, cwd=real_root)
         assert _NOT_A_PATH in message
 
     def test_dot_segments_are_normalized(self, fs_root: Path) -> None:
         # Containment is textual, so a path spelled with `..` is normalized before it is compared.
         spelled = f'{fs_root}/subdir/../hello.txt'
         error = FileNotFoundError(errno.ENOENT, 'No such file or directory', spelled)
-        message = _sanitize_recoverable_error(error, str(fs_root))
+        message = _sanitize_recoverable_error(error, str(fs_root), cwd=str(fs_root))
         assert str(fs_root) not in message
         assert "'hello.txt'" in message
 
@@ -3358,19 +3402,6 @@ class TestWalkBounds:
                 workspace=FilesystemOnlyWorkspace(loop_root),
             )
         assert [event.truncated for event in seen] == [True]
-
-
-def _toolset_with_patterns(read_only: list[str] | None, protected: list[str]) -> FileSystemToolset[None]:
-    return FileSystemToolset[None](
-        allowed_patterns=[],
-        denied_patterns=[],
-        read_only_patterns=read_only,
-        protected_patterns=protected,
-        max_read_lines=1,
-        max_list_results=1,
-        max_search_results=1,
-        max_find_results=1,
-    )
 
 
 class TestUsedAsAToolset:

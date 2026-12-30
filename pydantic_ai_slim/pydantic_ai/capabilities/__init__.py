@@ -56,7 +56,7 @@ from .image_generation import ImageGeneration
 from .include_return_schemas import IncludeToolReturnSchemas
 from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
-from .mcp import MCP, MCPAuthorizationTokenFunc
+from .mcp import MCP, MCPAuthorizationTokenFunc, MCPSkillsOptions
 from .model_fallback import ModelFallback
 from .model_from_credentials import ModelFromCredentials
 from .model_instructions import ModelInstructions, ModelInstructionsFunc
@@ -176,6 +176,7 @@ __all__ = [
     'LocalWorkspace',
     'MCP',
     'MCPAuthorizationTokenFunc',
+    'MCPSkillsOptions',
     'PrefixTools',
     'PrepareOutputTools',
     'PrepareTools',

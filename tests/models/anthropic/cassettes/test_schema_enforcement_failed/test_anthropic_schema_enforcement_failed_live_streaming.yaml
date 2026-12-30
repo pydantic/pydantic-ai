@@ -1,0 +1,94 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "323"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 1024
+        messages:
+        - role: user
+          content:
+          - text: Extract anything you like as JSON.
+            type: text
+        model: claude-sonnet-5-6
+        output_config:
+          format:
+            type: json_schema
+            schema:
+              type: object
+              properties:
+                next:
+                  $ref: '#'
+              additionalProperties: false
+              required:
+              - next
+        stream: true
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=129
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-f6d7985196253a39cb04649d879df9a6-82dfffc04c78e4e6-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-6","id":"msg_011CiFexUfpgasnJW1Vpzw48","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":206,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":3,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}  }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}   }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}     }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQSrQkKEAgkGAI4AUIIdGhpbmtpbmcSDOwUBY7+PVgTIuKSQBoMEDzG/jouY9QQofqtIjChVfFITXErea9dIaUGg87nuzvni83cwjb6NNCkFhp8UcImYTY9xKwtpz2P1YtR3zgqygittdA8tdnv9Mgx6UYwhPmp/Oo71halA/8f0ZKHj631cK0vOrue0i0F1oftyF9Tt+79vgFkYMA+HgoHnQfqp5J04v5pOaFmPV5z4NXC0cHX+dlgoFPzIEQst8pDpRADsQuB7iBREFWuZ0ASeC/L49eeoI1IwODm7pJRCk/L7nXxv9L0LX7sGgOxQo1XVcIZnioecJ45QnFoJib0X1j2UCSKbJHwiqYuY8u1ecaDqmapwnHOjY40PGTtFk+vC+0ndqCtzmWbxCfzva3dhz015Rv7xCR9/LkkO/oAk9bTv5qtRqKHR0ueIbem3u0Sr0m4SVQ5ycFKwHVN1Rvw1pWeIfiwD1YD0EM6VWY2DZQQ0pBB6LIUNnAmoDJCI/egA5dfbkH3sY6+7HtP+ppQgbV305YnLrdqbZL5SvzuKKjkbg8/Yr9442Fdk81dhxXBOQCxzXnyGYELXAhXpvA1IRHJyu347pEGAp6JL/8kbSrYgw0xp1rbIxaevpGTTuxfilPzedfjcOueoD4nodw9cKd0FhzomhpOHH6cQ9z1M7wMknLZYLPdyA6piTjON7WFjYn4xyz2JDMErbGGAei1aI53pDOBTfs4sMTx/wrAbDwG1sl4QB86kXUR9QQHYy5DS2Jr3ywYtq4EIjiLglPgQtvotCqLBcP007ENWSZ8ZtZLNe1QwyQZdSV3Bnhr9NGuNDol+IalcX4zzK0gxJli4m3lRd0KnmkxzsecU6IjhKo+55q91R+7cAayFOYHJCCB+7rmfUMS+6RNgrlf302e5/Q6JK66TYKY9N+G2ivIoHQ/tXtwedfrUWT62BldPcvu98gL3enT689Fa6a1FPKmMOiWK0BBGtNnBZQflCDv/AlKhH8qvuhUcZCc65yZ3f6r1cLxkm1R6YsYdmMiX7FXULCnQPZE9uAB6S56m6q/oCaO+bBzXD+U12pMAMC+W2BoHavD7sZmHS4UblKigvA2UtfvhBWgwQYGJHuZINliJWmHXghdXHL72gvbRJE2i56NrEB+uwJ44lcok13hWkC+CunkG0vBZrRHE97hayGPHdZHCPMChE93qwH2HJTYT0CYuPwyY1WMI3TizHQvSzE/ydBXNogFaKdN/ZeC3PKZ4kx2+3+Pj59A/VTOcBjbMQ/G6uYQH8HqlMU5Vx1fBMifbdeNuF69VfevbUfSYNTXJhsveI9CPnzg6MP4Pns6k8yLyz7nV2JrHRKYx8S1of0O3Qo4ayX2h4lPMmqfhLeoLpqgFjhRY5/YCMlt05aPJhGHpwOD560wrHkI2hiY7i+vmqY3YKPtplcHxWdvuWarqqGc/TY7dFxIms1faYHi3cDGud2pfuj8731xL0BB7Z0lcpwXlYrQVpeAR3JMJAjAw4KeJgMtGn+0ZR7SeIMRQYk92RSbSd/v7LpL1+Oco63Vhh0eWOLQoA9d5ebDNBkhUGkumE3d2456aUhoGttBAiIYAQ=="}     }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0               }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":206,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":193,"output_tokens_details":{"thinking_tokens":188}}        }
+
+        event: message_stop
+        data: {"type":"message_stop"             }
+
+  recorded_at: 2026-12-21T22:24:58.023587+00:00

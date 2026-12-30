@@ -30,9 +30,10 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness import CodeMode, PruneToolResults
+from pydantic_ai_harness import ClearToolResults, CodeMode, PruneToolResults
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness.compaction._compact import compacted
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
@@ -259,6 +260,27 @@ class TestPruneToolResults:
         )
         # The result is kept as it was; this agent has no deferred tools, so the run records `search_tools` as withdrawn.
         assert result.all_messages()[2].parts == [search, ToolAvailabilityDeltaPart(tools_removed=['search_tools'])]
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_a_summary_replacing_a_placeholder_can_be_cleared_later(self) -> None:
+        """The summary drops the placeholder clear's mark, so `ClearToolResults` doesn't take it for its own clear."""
+        marks = {
+            'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+            'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+        }
+        placeholder = '[superseded: a newer search for the same pattern follows]'
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('find the TODOs')]),
+            GREP,
+            ModelRequest(parts=[ToolReturnPart('grep', placeholder, tool_call_id='g1', metadata=marks)]),
+        ]
+        script = Script([_prune('g1', 'stale'), DONE])
+
+        result = await _agent(script, PruneToolResults()).run(message_history=history)
+
+        assert _returns(result.all_messages())['g1'] == '[tool result pruned] stale'
+        cleared = await compacted(ClearToolResults[None](keep_pairs=1), result.all_messages())
+        assert _returns(cleared)['g1'] == '[tool result cleared]'
 
     async def test_refuses_a_summary_not_shorter_than_the_result(self) -> None:
         script = Script([GREP, _prune('g1', JUNK), DONE])

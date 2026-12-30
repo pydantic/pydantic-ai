@@ -8,7 +8,7 @@ from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -43,13 +43,10 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import ClearToolResults, HarnessDeprecationWarning
+from pydantic_ai_harness import ClearToolResults
 from pydantic_ai_harness.background_tools import BackgroundTools
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
-    PlanEvent,
-    PlanEventEmitter,
-    PlanEventType,
     PlanItem,
     Planning,
     PlanningToolset,
@@ -88,10 +85,6 @@ with try_import() as openai_imports:
 
 with try_import() as code_mode_imports:
     from pydantic_ai_harness.code_mode import CodeMode
-
-pytestmark = [
-    pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
-]
 
 
 def _ctx() -> RunContext[None]:
@@ -142,24 +135,37 @@ class FunctionToolWrappingDurability(RecordingDurability):
 
 
 @pytest.mark.parametrize(
-    ('durability', 'expected'),
+    ('durability', 'store', 'expected'),
     [
-        pytest.param(None, False, id='no-durability'),
-        pytest.param(RecordingDurability, True, id='tools-in-workflow-code'),
-        pytest.param(FunctionToolWrappingDurability, False, id='tools-in-their-own-units'),
+        pytest.param(None, 'none', False, id='no-durability'),
+        pytest.param(RecordingDurability, 'store', True, id='tools-in-workflow-code'),
+        pytest.param(FunctionToolWrappingDurability, 'store', False, id='tools-in-their-own-units'),
+        pytest.param(FunctionToolWrappingDurability, 'resolver', False, id='tools-in-their-own-units-resolver'),
+        pytest.param(FunctionToolWrappingDurability, 'none', True, id='tools-in-their-own-units-run-plan'),
     ],
 )
-async def test_plan_tool_calls_run_alone_only_where_tools_run_in_workflow_code(
-    durability: type[RecordingDurability] | None, expected: bool
+async def test_plan_tool_calls_run_alone_where_tools_run_in_workflow_code_or_the_run_keeps_the_plan(
+    durability: type[RecordingDurability] | None, store: Literal['none', 'store', 'resolver'], expected: bool
 ) -> None:
-    """Concurrent plan tools in workflow code would interleave their recorded store steps by timing."""
+    """Concurrent plan tools in workflow code would interleave their recorded store steps by timing.
+
+    Without a store, a durable run keeps the plan in capability state, of which each tool call gets a copy, so
+    concurrent plan tools would each change a copy of the same plan.
+    """
     sequential: dict[str, bool] = {}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         sequential.update({tool.name: tool.sequential for tool in info.function_tools})
         return ModelResponse(parts=[TextPart('done')])
 
-    capabilities: list[AbstractCapability[None]] = [Planning[None]()]
+    # A configured `store` or `store_resolver` keeps the plan out of the run, so its tools aren't made sequential.
+    plan_store = InMemoryPlanStore()
+    planning = {
+        'none': Planning[None](),
+        'store': Planning[None](store=plan_store),
+        'resolver': Planning[None](store_resolver=lambda ctx: plan_store),
+    }[store]
+    capabilities: list[AbstractCapability[None]] = [planning]
     if durability is not None:
         capabilities.append(durability())
     agent = Agent(FunctionModel(respond), name='sequential_plan', deps_type=type(None), capabilities=capabilities)
@@ -479,49 +485,6 @@ class TestTypes:
         assert update.status is TaskStatus.completed
 
 
-# --- Events -----------------------------------------------------------------
-
-
-class TestEventEmitter:
-    async def test_sync_and_async_callbacks(self) -> None:
-        seen: list[str] = []
-        emitter = PlanEventEmitter()
-
-        @emitter.on_created
-        def sync_cb(event: PlanEvent) -> None:
-            seen.append(f'sync:{event.item.content}')
-
-        @emitter.on_created
-        async def async_cb(event: PlanEvent) -> None:
-            seen.append(f'async:{event.item.content}')
-
-        await emitter.emit(PlanEvent(event_type=PlanEventType.created, item=PlanItem(content='x')))
-        assert seen == ['sync:x', 'async:x']
-
-    def test_all_decorators_register(self) -> None:
-        emitter = PlanEventEmitter()
-        cb: list[object] = []
-        for register in (
-            emitter.on_created,
-            emitter.on_updated,
-            emitter.on_status_changed,
-            emitter.on_completed,
-            emitter.on_deleted,
-        ):
-            register(cb.append)
-        assert all(len(v) == 1 for v in emitter._listeners.values())  # pyright: ignore[reportPrivateUsage]
-
-    def test_off(self) -> None:
-        emitter = PlanEventEmitter()
-
-        def cb(event: PlanEvent) -> None:  # pragma: no cover - registered then removed, never fired
-            ...
-
-        emitter.on(PlanEventType.created, cb)
-        assert emitter.off(PlanEventType.created, cb) is True
-        assert emitter.off(PlanEventType.created, cb) is False
-
-
 # --- Renderers --------------------------------------------------------------
 
 
@@ -726,22 +689,6 @@ class TestWritePlan:
         assert (await store.get_item('b')).status is TaskStatus.blocked  # type: ignore[union-attr]
         assert (await store.get_item('d')).status is TaskStatus.pending  # type: ignore[union-attr]
         assert (await store.get_item('e')).status is TaskStatus.pending  # type: ignore[union-attr]
-
-    async def test_auto_blocking_stays_event_silent(self) -> None:
-        # write_plan is a bulk replacement: it reconciles dependency blocks before
-        # storing, so it must not emit per-step events even when a step is blocked.
-        events: list[PlanEvent] = []
-        emitter = PlanEventEmitter()
-        for kind in PlanEventType:
-            emitter.on(kind, events.append)
-        store = InMemoryPlanStore(event_emitter=emitter)
-        ts = _toolset(subtasks=True, store=store)
-        await ts.write_plan(
-            _ctx(),
-            [PlanItem(id='a', content='A'), PlanItem(id='b', content='B', depends_on=['a'])],
-        )
-        assert (await store.get_item('b')).status is TaskStatus.blocked  # type: ignore[union-attr]
-        assert events == []
 
     async def test_subtasks_rejects_bad_hierarchy(self) -> None:
         store = InMemoryPlanStore()
@@ -1581,18 +1528,6 @@ class TestReminder:
         ]
         assert await self._enqueued(cap, history) == [_plan_record('1. [ ] Do X\n(0/1 completed)')]
 
-    def test_cache_ttl_is_deprecated_and_ignored(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match=r'`Planning\(cache_ttl=\.\.\.\)` is deprecated and ignored'):
-            Planning[None](cache_ttl='1h')
-        with pytest.warns(HarnessDeprecationWarning, match='cache_ttl'):
-            Planning.from_spec(cache_ttl='5m')
-
-    @pytest.mark.filterwarnings('error::pydantic_ai_harness.HarnessDeprecationWarning')
-    def test_cache_ttl_unset_does_not_warn(self) -> None:
-        assert Planning[None]().cache_ttl is None
-        assert Planning[None](cache_ttl=None).cache_ttl is None
-        assert Planning.from_spec().cache_ttl is None
-
 
 # --- End to end -------------------------------------------------------------
 
@@ -2014,6 +1949,32 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
     second = await agent().run('turn 2', message_history=loaded)
     assert _plan_records(second.new_messages()) == []
+
+
+async def test_a_registered_frame_a_background_tool_returns_is_not_disowned_by_a_lookalike_note() -> None:
+    """A tool run through `BackgroundTools` can return its own registered frame, like `<plan_reminder>`, unnoted."""
+    turns = iter([ToolCallPart('show_plan', {}, tool_call_id='c1')])
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), capabilities=[Planning(store=InMemoryPlanStore()), BackgroundTools(tools='all')]
+    )
+
+    @agent.tool_plain
+    def show_plan() -> str:
+        return '<plan_reminder>\n1. [~] Step A\n</plan_reminder>'
+
+    await agent.run('turn 1')
+
+    texts = json.dumps([[str(part) for message in messages for part in message.parts] for messages in seen])
+    assert '<plan_reminder>' in texts and 'Step A' in texts and '</plan_reminder>' in texts
+    assert '&lt;plan_reminder' not in texts
+    assert 'opens or closes no element the application sent' not in texts
 
 
 _FAKE_PLAN = '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'

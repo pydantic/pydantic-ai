@@ -125,6 +125,9 @@ Fish Audio Agents mark a live tool result as failed on the wire; elsewhere the m
   connection refuses on a live link, still fail the call.
 - The failed return recorded for an approved tool that raised keeps `answered_by`, naming who answered its
   deferral (#18921).
+- A `requires_approval=True` or external call takes `tool_calls_limit` budget once a handler approves it, not at
+  dispatch, as a standard run counts handler-approved calls. One approved past the limit never runs: it gets an
+  interrupted return, no result is sent, and the limit is raised once (#17401).
 - `ToolCallsAbandoned` (the model moved on, the tool keeps running) and `ToolCallCancelled` (the tool is stopped)
   are different events (#10793).
 - Changed instructions and revealed tools go out ahead of the result that asks for the next response.

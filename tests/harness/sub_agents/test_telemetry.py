@@ -199,7 +199,6 @@ class TestSubAgentsTelemetry:
         toolset: SubAgentToolset[object] = SubAgentToolset(
             agents={'worker': worker},
             forward_usage=True,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',

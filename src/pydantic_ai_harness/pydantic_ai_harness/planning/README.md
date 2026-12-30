@@ -86,7 +86,7 @@ Pass `enable_subtasks=True` to add three more tools, the `blocked` status, and a
 
 ## Persistence
 
-By default the plan is a fresh, isolated in-memory plan per run. Pass a `store` to persist it:
+By default each run gets a fresh, isolated plan, which lasts until the run ends. Pass a `store` to persist it across runs:
 
 ```python
 from pydantic_ai_harness import Planning
@@ -158,11 +158,10 @@ async def announce(ctx, event):
 The family contains
 `PlanCreatedEvent`, `PlanUpdatedEvent`, `PlanStatusChangedEvent`, `PlanCompletedEvent`, and
 `PlanDeletedEvent`; each carries the affected `item` and, for updates, `previous_item`.
-`previous_state` is the deprecated name of `previous_item`. It still reads, with a warning, and a payload saved under it still loads.
+A payload saved under the earlier `previous_state` key still loads into `previous_item`.
 
 Run events come from planning tool paths, including `write_plan`. Direct application mutations on a
-`PlanStore` have no run context and do not produce run events. `PlanEventEmitter`, `EventCallback`,
-and store `event_emitter` parameters remain supported but are deprecated.
+`PlanStore` have no run context and do not produce run events.
 
 ## Why whole-plan replacement
 
@@ -172,7 +171,7 @@ Addressing steps by mutable integer index (insert/remove/reorder) is error-prone
 
 The system prompt and instructions carry only the static guidance and the note on the plan's tag. The plan reaches the model in the plan tools' results, or in a part `Planning` records when the latest plan isn't visible; both are appended to the history, so the cached prefix stays valid. With `inject=True`, a tool that changes the plan returns a `ToolReturn` with `metadata` when called through the agent, and a plain string when you call the `PlanningToolset` method directly; the read tools and refusals return plain strings.
 
-`Planning` doesn't place a cache breakpoint of its own. Turn on caching for your model (for example `anthropic_cache` or `anthropic_cache_messages`, `bedrock_cache_messages`, or `openrouter_cache_messages`), and the breakpoints it places cover the plan tools' results with the rest of the history. `cache_ttl` is deprecated and has no effect; setting it warns. The tag was `<plan-reminder>` in earlier releases; update any prompt or parser that names the old spelling.
+`Planning` doesn't place a cache breakpoint of its own. Turn on caching for your model (for example `anthropic_cache` or `anthropic_cache_messages`, `bedrock_cache_messages`, or `openrouter_cache_messages`), and the breakpoints it places cover the plan tools' results with the rest of the history. The tag was `<plan-reminder>` in earlier releases; update any prompt or parser that names the old spelling.
 
 With a [UI adapter](https://pydantic.dev/docs/ai/ui/overview/#trust-model-for-client-submitted-messages), history that goes through the client may lose the metadata that marks a plan tool's result (AG-UI drops it), and leaves out the plan records `Planning` made, which are capability parts. Then when the client sends that history back, `Planning` records the plan on the next request. Keep history on the server when that matters.
 
@@ -182,7 +181,18 @@ With a [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_exe
 
 Under an engine that runs function tools in workflow code, like DBOS, a plan tool call runs alone without overlapping other tool calls and emits its run events after its last store call. Its recorded store calls therefore keep the same order on replay, including relative to steps an `event_stream_handler` runs for those events.
 
-Engines that run tools and capability operations in a separate worker, like Temporal, don't carry the run's in-memory plan there: each call resolves its store from the run context. Pass a persistent `store` or a `store_resolver` (such as `SqlitePlanStore` or `PostgresPlanStore`) to keep the plan across steps.
+Without a `store` or `store_resolver`, a durable agent's run keeps the plan itself, in [capability state](https://pydantic.dev/docs/ai/capabilities/custom/#tool-access-and-durable-execution). Each plan tool call works on a copy of the plan that goes into its Temporal activity, DBOS step or Prefect task, and its change comes back in the recorded result. So the next tool call sees the plan the last one left, even in another worker process, and so does a replay or recovery. In such a run, plan tool calls execute one at a time, so two never change copies of the same plan. A run recorded by an earlier release called plan tools alongside its other tool calls. How such a run behaves when it replays or recovers after the upgrade depends on the engine:
+
+| Engine | Run in flight across the upgrade |
+|---|---|
+| Temporal | Keeps calling plan tools alongside its other tool calls, so it finds the units it recorded. Two overlapping plan calls keep the last write, as before |
+| DBOS | Nothing changes: plan tools already ran alone |
+| Absurd | As Temporal in `'parallel'` mode; nothing changes in the default `'sequential'` mode |
+| pgtask | In `'parallel'` mode, as Temporal once [#17592](https://github.com/pydantic/pydantic-ai/issues/17592) lands; until then, as the last row. Nothing changes in the default `'sequential'` mode |
+| AWS Lambda | As Temporal, once [#17581](https://github.com/pydantic/pydantic-ai/issues/17581) lands; until then, as the last row |
+| Hatchet, Prefect, Azure Durable Task, Render | Limited: a run started before the upgrade replays on the new scheduling ([#17467](https://github.com/pydantic/pydantic-ai/issues/17467)) |
+
+A `store` or `store_resolver` you pass keeps the plan instead, as without durable execution. Every worker that runs a plan tool reads and writes that store, so it needs to be one they can all reach, such as `PostgresPlanStore` or `RedisPlanStore`: an `InMemoryPlanStore` you pass lives in one process's memory.
 
 ## Configuration
 
@@ -191,7 +201,7 @@ from pydantic_ai_harness import Planning
 
 Planning(
     guidance=None,           # static tool guidance; None = default, '' = omit (the plan note stays)
-    store=None,              # None = fresh in-memory plan per run; or a PlanStore to persist
+    store=None,              # None = fresh plan per run; or a PlanStore to persist
     enable_subtasks=False,   # add subtask/dependency tools and the 'blocked' status
     inject=True,             # show the model the plan: in the plan tools' results, the note, and a record
     tools=None,              # None = every tool the mode registers; or an allowlist of names

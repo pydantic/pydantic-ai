@@ -5,14 +5,17 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from typing_extensions import TypedDict
 
-from ._http import legacy_httpx
+from ._http import httpx_module
 
 if TYPE_CHECKING:
+    # TODO(v3): type `timeout` as `float | httpx2.Timeout`. Without legacy `httpx`, type checkers resolve this
+    # import to `Any`, so `ModelSettings['timeout']` accepts any value (#16378). Before v3, a fix would break code
+    # that passes or reads an `httpx.Timeout`, or make `httpx` a required dependency again.
     from httpx import Timeout
 else:
-    # Legacy HTTPX is optional: without it no `Timeout` instance can reach `ModelSettings`, so the
-    # union member collapses onto the numeric one it already allows.
-    Timeout = legacy_httpx.Timeout if legacy_httpx is not None else float
+    # Without `httpx` installed no `Timeout` instance can reach `ModelSettings`, so the union member
+    # collapses onto the numeric one it already allows.
+    Timeout = httpx_module.Timeout if httpx_module is not None else float
 
 ThinkingEffort: TypeAlias = Literal['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 """The string effort levels for thinking/reasoning configuration."""
@@ -386,8 +389,14 @@ class ModelSettings(TypedDict, total=False):
       text added. Models then follow a `<system>`-tagged change less reliably. The lookalike notes are still added.
 
     A model with a native mid-conversation system role gets a shorter announcement as a system message in the
-    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`. The
-    setting is applied by Pydantic AI for every model and is not sent to the provider. See
+    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`.
+
+    When [another provider's native tool calls](../message-history.md#sending-history-to-another-provider)
+    are sent as function tool calls, both `'when_needed'` and `'always'` announce them before
+    the first such response. Models with a native mid-conversation system role get a system message. Other
+    models get a `<system>` block in a user message. `'never'` omits this announcement too.
+
+    Pydantic AI applies this setting for every model without sending it to the provider. See
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
     """
 
