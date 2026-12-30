@@ -24,7 +24,7 @@ from pydantic import TypeAdapter
 from pydantic_core import to_json
 from typing_extensions import TypedDict
 
-from ..._utils import is_str_dict
+from ..._utils import is_body_mapping, is_str_dict
 from ...exceptions import UserError
 from ...messages import ModelResponse
 from .. import check_allow_model_requests, get_user_agent
@@ -40,6 +40,7 @@ from .._batch_codec import (
     unrun_error,
 )
 from ..batch import Batch, BatchRequest, BatchResult, BatchStatus, EncodedBatchRequest
+from ._citations import fetched_pages_from_history
 from ._errors import ERROR_TYPE_STATUS_CODES, api_error
 from ._native_tools import open_turn_has_code_execution
 
@@ -96,7 +97,7 @@ async def batch_encode(model: AnthropicModel, request: BatchRequest) -> EncodedB
         prepared.initial_thinking_override,
     )
     body = {name: value for name, value in params.items() if name != 'extra_body' and not isinstance(value, Omit)}
-    if is_str_dict(extra_body := params['extra_body']):
+    if is_body_mapping(extra_body := params['extra_body']):
         body.update(extra_body)
 
     if 'speed' in body or body.get('stream') is True or body.get('max_tokens') == 0:
@@ -181,6 +182,8 @@ def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchReque
             model_request_parameters,
             cast('AnthropicModelSettings', prepared_settings or {}),
             code_execution_in_open_turn=open_turn_has_code_execution(request.messages, model.system),
+            # This result's own pages are matched first, so an earlier page with the same quote doesn't hide them.
+            fallback_fetched_pages=fetched_pages_from_history(request.messages),
         )
         return batch_priced(response)
     if result.status == 'errored':

@@ -2068,6 +2068,51 @@ def test_include_tool_args_span_attributes(
             )
 
 
+class _NoJsonForm:
+    def __str__(self) -> str:
+        return 'no JSON form'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    'data,recorded',
+    [
+        (b'hello', snapshot('{"data":"hello"}')),
+        (b'\x89PNG\xff', snapshot('{"data":"iVBOR_8="}')),
+        ('\udc80', snapshot('{"data":"\\udc80"}')),
+        ([b'\xff', '\udc80'], snapshot('{"data":["_w==","\\udc80"]}')),
+        (_NoJsonForm(), snapshot('{"data":"no JSON form"}')),
+    ],
+    ids=['utf8', 'non-utf8', 'lone-surrogate', 'both', 'no-json-form'],
+)
+def test_unencodable_tool_args_span_attributes(
+    get_logfire_summary: Callable[[], LogfireSummary], data: object, recorded: str
+) -> None:
+    """Arguments that can't be written as JSON are recorded as base64, escapes or their `str()`, not raised."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Explicit usage: estimating it fails on every one of these arguments but the UTF-8 one (#20418).
+        usage = RequestUsage(input_tokens=1, output_tokens=1)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('decode_data', {'data': data})], usage=usage)
+        return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+    agent = Agent(FunctionModel(model_function), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def decode_data(data: object) -> str:
+        return 'decoded'
+
+    assert agent.run_sync('Decode the data.').output == 'done'
+
+    tool_attributes = next(
+        attributes
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.tool.name') == 'decode_data'
+    )
+    assert tool_attributes['gen_ai.tool.call.arguments'] == recorded
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 @pytest.mark.parametrize('failure_source', ['schema', 'validator'])
