@@ -101,6 +101,7 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from .revalidation_errors import assert_holds_no_input
 
 with try_import() as imports_successful:
     import grpc
@@ -2039,14 +2040,17 @@ async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
 
     # Arguments the schema rejects for anything but a computed field fail the task as they did, as do ones of a call
     # whose task input didn't carry the tool's definition.
+    # Neither way does the error hold or chain the arguments.
     for args, call_tool in [
-        ({'order': {'qty': 'many', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret'}}, tool),
         ({'order': {'qty': 2, 'doubled': 4}}, None),
     ]:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc_info:
             await transports.prepare_function_call(
                 toolset, ToolsetCallToolParams('place', tool_args=args, ctx=ctx, tool=call_tool)
             )
+        assert_holds_no_input(exc_info.value)
 
 
 async def test_file_shaped_tool_data_comes_back_as_data(app: App):
