@@ -78,6 +78,9 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
         # An opaque configured credential (e.g. an Azure key) with no recognizable prefix: caught by
         # exact-value redaction of the configured environment credentials, not by pattern.
         'note': 'the key is 0paque-azure-key-value-42 here',
+        # Account identifiers a live session echoes, replaced with fixed placeholders.
+        'user': 'user-1234',
+        'prompt_cache_key': 'live:project:abc123',
     }
     received_frame = {
         'type': 'session.updated',
@@ -110,6 +113,8 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
         '0paque-azure-key-value-42',
         'internal.service:443',
         'internal-model',
+        'user-1234',
+        'live:project:abc123',
     ):
         assert secret not in persisted
     assert RealtimeCassette.load(path).interactions == [
@@ -127,6 +132,8 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
                 'client_secret': '<scrubbed>',
                 'jwt_token': '<scrubbed>',
                 'note': 'the key is <scrubbed> here',
+                'user': 'user-scrubbed',
+                'prompt_cache_key': 'live:project:scrubbed',
             },
         ),
         CassetteMessage(

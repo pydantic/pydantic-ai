@@ -16,6 +16,7 @@ from collections.abc import (
     Callable,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -35,7 +36,7 @@ from typing_extensions import TypeAliasType
 
 from .. import _agent_graph, _instructions, _run_user, _system_prompt
 from .._capability_activation import activate_capabilities
-from .._capability_parts import render_capability_parts_for_live_channel
+from .._capability_parts import LookalikeNaming, neutralized_structured_body, render_capability_part
 from .._deferred import ToolApproved
 from .._deferred_capabilities import (
     LoadCapabilityCallPart,
@@ -48,7 +49,15 @@ from .._enqueue import (
     PendingMessagePriority,
     PendingMessageQueue,
 )
-from .._framing import SYSTEM_TAG, frame
+from .._file_input import text_file_content
+from .._framing import (
+    SYSTEM_TAG,
+    LookalikeSource,
+    frame,
+    lookalike_frame_note,
+    lookalike_note_announcement,
+    lookalike_tags,
+)
 from .._instrumentation import annotate_tool_call_otel_metadata
 from .._parts_manager import tool_def_ui_visibility
 from .._run_context import (
@@ -171,6 +180,7 @@ from ._lifecycle import LifecycleEvent, RealtimeFrame, ResponseStarted, StaleEve
 from ._retained_audio import RetainedAudioBudget
 from ._utils import (
     InstructionChangeContext,
+    NoteContext,
     SystemPromptContext,
     SystemPromptText,
     pcm_from_wav,
@@ -554,23 +564,38 @@ def _build_session_tool_return(
     return result_part, user_content, user_parts, list(dict.fromkeys(tools_added)), list(carried_private)
 
 
-def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserContent]:
+def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> _LiveContent:
     """The user content a tool's result is sent with: `user_parts` rendered for the live channel.
 
     A capability's content keeps its frame, and the note naming the capability goes ahead of it, `<system>`-tagged as
-    in `_pending_message_text`.
+    in `_pending_message_text`. The text in its body that resembles an application frame is returned with who wrote
+    it, so the session puts a note ahead of the result, as for an enqueued message.
     """
     content: list[UserContent] = []
-    for message in render_capability_parts_for_live_channel(
-        [ModelRequest(parts=list(user_parts))] if user_parts else []
-    ):
-        for part in message.parts:
-            if isinstance(part, UserPromptPart):
-                content.extend([part.content] if isinstance(part.content, str) else part.content)
-            else:
-                assert isinstance(part, SystemPromptPart)
-                content.append(frame(SYSTEM_TAG, part.content))
-    return content
+    lookalikes: _LiveLookalikes = []
+    framed = False
+    for part, user_written in _rendered_parts(user_parts, lookalikes):
+        framed = framed or not user_written
+        if isinstance(part, UserPromptPart):
+            content.extend([part.content] if isinstance(part.content, str) else part.content)
+        else:
+            assert isinstance(part, SystemPromptPart)
+            content.append(frame(SYSTEM_TAG, part.content))
+    return _LiveContent(content, lookalikes, framed)
+
+
+@dataclass(frozen=True)
+class _LiveContent:
+    """The user content a tool's result goes out with on the live channel."""
+
+    content: list[UserContent]
+    """The content, a capability's with its note ahead of its framed body."""
+
+    lookalikes: _LiveLookalikes
+    """The text in a capability's body that resembles an application frame, with who wrote it."""
+
+    framed: bool
+    """Whether it holds a capability part's framed body, which the announcement is for even with no lookalike."""
 
 
 def _check_image_retention(retain_images_every_n: int, retain_images_max: int | None) -> None:
@@ -684,16 +709,71 @@ def _user_prompt_text(part: UserPromptPart) -> str | None:
     return '\n'.join(texts) if texts else None
 
 
-def _pending_message_text(pending: PendingMessage) -> str:
+_LiveLookalikes: TypeAlias = 'list[tuple[LookalikeSource, list[str], LookalikeNaming]]'
+
+
+def _tool_lookalikes(
+    call_part: ToolCallPart, result_part: ToolReturnPart, user_content: str | Sequence[UserContent] | None
+) -> _LiveLookalikes:
+    """The text in a tool's result that resembles an application frame, as a standard run finds it.
+
+    The tool's own text is the tool's, named by its tool and call; the content it returns for the model beside the
+    result (`ToolReturn.content`) is a user prompt in a standard run, so the user's. Read from what the tool returned,
+    not from the wire content, which holds the frames the session itself wraps a file in.
+    """
+    tool_items = result_part.content_items(mode='str', wrap_if_error=False)
+    user_items = [user_content] if isinstance(user_content, str) else user_content or []
+    # The frame the session wraps a tool's file in names it by identifier, which the tool wrote.
+    tool_texts = [*_item_texts(tool_items), *(file.identifier for file in result_part.files)]
+    found: _LiveLookalikes = []
+    if tags := lookalike_tags('\n\n'.join([*tool_texts, *_file_item_texts(tool_items)])):
+        found.append(('tool', tags, LookalikeNaming(tool_name=call_part.tool_name)))
+    if tags := lookalike_tags('\n\n'.join(_item_texts(user_items))):
+        found.append(('user', tags, LookalikeNaming()))
+    if tags := lookalike_tags('\n\n'.join(_file_item_texts(user_items))):
+        found.append(('file', tags, LookalikeNaming()))
+    return found
+
+
+def _item_texts(items: Sequence[object]) -> list[str]:
+    """The text of the `str` and `TextContent` items, which is all a lookalike can be in."""
+    return [
+        item.content if isinstance(item, TextContent) else item
+        for item in items
+        if isinstance(item, (str, TextContent))
+    ]
+
+
+def _file_item_texts(items: Sequence[object]) -> list[str]:
+    """The text of the text files among `items`, as a standard run checks them (`text_file_content`)."""
+    texts = (text_file_content(item, inlines_text_file=lambda _: False) for item in items)
+    return [text for text in texts if text is not None]
+
+
+@dataclass(frozen=True)
+class _LiveText:
+    """What an enqueued message goes out as on the live channel."""
+
+    text: str
+    """The text to send: a `SystemPromptText` for system prompts alone."""
+
+    lookalikes: _LiveLookalikes
+    """The text in it that resembles an application frame, with who wrote it: a note goes ahead of it for each."""
+
+    framed: bool
+    """Whether it holds a capability part's framed body, which the announcement is for even with no lookalike."""
+
+
+def _pending_message_text(pending: PendingMessage) -> _LiveText:
     """Render enqueued messages down to the text a realtime session can deliver.
 
     Text-only parts join across messages. System prompts alone become a `SystemPromptText`, which the
     connection delivers on its channel for the operator's own text, as `send(SystemPromptPart(...))` does;
     next to user text they're `<system>`-tagged within the user turn, as `Model.prepare_messages` does for a
     standard run's non-leading system prompts on a model without a system role. A
-    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] goes as the parts it renders to, with no lookalike
-    notes, as the live channel has neither those nor their announcement for any text. Anything else can't cross the
-    live input channel.
+    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] goes as the parts it renders to, as written, and the
+    text in a body that resembles an application frame is returned with who wrote it, so the session puts a note
+    ahead of it, as a standard run does. Anything else can't cross the live input channel.
     """
     error = UserError(
         '`RealtimeSession.enqueue()` and `RunContext.enqueue()` in a realtime session support text prompts '
@@ -701,24 +781,66 @@ def _pending_message_text(pending: PendingMessage) -> str:
         'be delivered over the live input channel.'
     )
     texts: list[str] = []
+    user_texts: list[str] = []
     system_prompts: list[str] = []
+    lookalikes: _LiveLookalikes = []
     from_user = False
-    for message in render_capability_parts_for_live_channel(list(pending.messages)):
-        if not isinstance(message, ModelRequest):
+    framed = False
+    for part, user_written in _rendered_pending_parts(pending, error, lookalikes):
+        if isinstance(part, SystemPromptPart):
+            texts.append(frame(SYSTEM_TAG, part.content))
+            system_prompts.append(part.content)
+            continue
+        text = _user_prompt_text(part) if isinstance(part, UserPromptPart) else None
+        if text is None:
             raise error
-        for part in message.parts:
-            if isinstance(part, UserPromptPart) and (text := _user_prompt_text(part)) is not None:
-                texts.append(text)
-                # User-channel text, including content a capability added such as a task report: never system voice.
-                from_user = True
-            elif isinstance(part, SystemPromptPart):
-                texts.append(frame(SYSTEM_TAG, part.content))
-                system_prompts.append(part.content)
-            else:
-                raise error
+        texts.append(text)
+        # User-channel text, including content a capability added such as a task report: never system voice.
+        from_user = True
+        framed = framed or not user_written
+        if user_written:
+            user_texts.append(text)
+    # Scanned as they're joined below, so a tag split across two of the user's parts is found too.
+    if user_texts and (tags := lookalike_tags('\n\n'.join(user_texts))):
+        lookalikes.append(('user', tags, LookalikeNaming()))
     if not texts:
         raise error
-    return '\n\n'.join(texts) if from_user else SystemPromptText('\n\n'.join(system_prompts))
+    text = '\n\n'.join(texts) if from_user else SystemPromptText('\n\n'.join(system_prompts))
+    return _LiveText(text, lookalikes, framed)
+
+
+def _rendered_pending_parts(
+    pending: PendingMessage, error: UserError, lookalikes: _LiveLookalikes
+) -> Iterator[tuple[ModelRequestPart, bool]]:
+    """The parts of enqueued messages as the live channel gets them, each with whether the user wrote it.
+
+    A capability part is rendered to the parts it stands for, which aren't the user's text, and the text in its body
+    that resembles an application frame is added to `lookalikes` with who wrote it.
+    """
+    for message in pending.messages:
+        if not isinstance(message, ModelRequest):
+            raise error
+        yield from _rendered_parts(message.parts, lookalikes)
+
+
+def _rendered_parts(
+    parts: Sequence[ModelRequestPart], lookalikes: _LiveLookalikes
+) -> Iterator[tuple[ModelRequestPart, bool]]:
+    """`parts` as the live channel gets them, each with whether the user wrote it.
+
+    A capability part is rendered to the parts it stands for, which aren't the user's text, and the text in its body
+    that resembles an application frame is added to `lookalikes` with who wrote it.
+    """
+    for part in parts:
+        if not isinstance(part, CapabilityPart):
+            yield part, True
+            continue
+        # A structured body's tags can't be named in a note, so they're neutralized as on the other live paths. The
+        # live channel sends every mid-conversation system message as a `<system>` block in the user turn.
+        rendered = render_capability_part(neutralized_structured_body(part), inline_system=False)
+        lookalikes.extend((source, found.tags, rendered.naming) for source, found in rendered.lookalikes)
+        for rendered_part in rendered.parts:
+            yield rendered_part, False
 
 
 def _pending_message_record(pending: PendingMessage) -> list[ModelRequestPart] | None:
@@ -903,6 +1025,7 @@ class RealtimeSession:
         output_modality: Literal['audio', 'text'] = 'audio',
         model_request_parameters: ModelRequestParameters | None = None,
         model_settings: RealtimeModelSettings | None = None,
+        _announced_at_connect: bool = False,
         wrap_event_stream: Callable[[AsyncIterable[AgentStreamEvent]], AsyncIterable[AgentStreamEvent]] | None = None,
         _resolve_instructions: Callable[[RunContext[Any], AbstractToolset[Any]], Awaitable[list[InstructionPart]]]
         | None = None,
@@ -953,6 +1076,12 @@ class RealtimeSession:
         # `model_request_parameters` is what makes the session's configured native tools inspectable.
         self._model_request_parameters = model_request_parameters
         self._model_settings = model_settings
+        # Whether the model has been told what lookalike notes mean (see `_announcement`): `'always'` puts it in the
+        # instructions the agent opens the connection with, if it has any, and otherwise it's sent with the first note
+        # or frame.
+        self._framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
+        self._announced_at_connect = _announced_at_connect
+        self._announced = _announced_at_connect
         # The function tools the model can call: the ones the connection opened with, then each revealed since (see
         # `_reveal_tools`). Only grows, and only by a reveal: the tools of each turn otherwise change only locally.
         self._advertised_tools: list[ToolDefinition] = list(
@@ -1309,9 +1438,10 @@ class RealtimeSession:
                 return
             request = self._new_request([*statements, *update.parts])
             text = self._render_instruction_change(history, request)
+            system_role = self._profile.get('supports_system_messages', False)
             instruction_frame: RealtimeInput = (
                 InstructionChangeContext(frame(SYSTEM_TAG, text), system_prompt=text)
-                if self._profile.get('supports_system_messages', False)
+                if system_role
                 else TextContext(frame(SYSTEM_TAG, text))
             )
             await self._send_frame(instruction_frame, request=request)
@@ -2129,15 +2259,30 @@ class RealtimeSession:
                 await self.send(item, respond=respond if index == len(content) - 1 else False)
 
     async def _send_text(
-        self, content: str, *, respond: bool, parts: list[ModelRequestPart] | None = None
+        self,
+        content: str,
+        *,
+        respond: bool,
+        parts: list[ModelRequestPart] | None = None,
+        lookalikes: _LiveLookalikes | None = None,
+        framed: bool = False,
     ) -> ModelRequest:
-        """Send *content* as a text turn, recording *parts* for it when given, else one `UserPromptPart`."""
+        """Send *content* as a text turn, recording *parts* for it when given, else one `UserPromptPart`.
+
+        Text in it that resembles an application frame gets a note ahead of it, and the model is told what the notes
+        mean before the first one or the first framed body (see `_announcement`). `lookalikes` is what the caller already
+        found, with who wrote it; without it, the text is the user's own. History records the text as it is: a standard
+        run that continues the conversation adds its own notes.
+        """
         if not respond and not self._profile.get('supports_context_input', True):
             raise UserError(
                 'This model does not support non-responding context (`respond=False`); send text with `respond=True` instead.'
             )
         # (History records plain text, not what marks it for the connection.)
         request = self._new_request(parts if parts is not None else [UserPromptPart(content=str(content))])
+        if lookalikes is None:
+            tags = [] if isinstance(content, SystemPromptText) else lookalike_tags(content)
+            lookalikes = [('user', tags, LookalikeNaming())] if tags else []
         if isinstance(content, SystemPromptText) and not self._profile.get('supports_system_messages', False):
             # A model without a channel for the operator's own text gets the `<system>`-tagged text as any other.
             content = str(content)
@@ -2148,8 +2293,65 @@ class RealtimeSession:
             frame = SystemPromptContext(content, system_prompt=content.system_prompt)
         else:
             frame = TextContext(content)
-        await self._send_frame(frame, request=request)
+        # Decided under the send lock (see `_send_frame`), so a send that fails leaves the announcement to the next one
+        # rather than to a send that was already built without it.
+        await self._send_frame(
+            frame,
+            request=request,
+            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes) or framed),
+        )
         return request
+
+    def _notes_ahead(
+        self, lookalikes: _LiveLookalikes, *, needs_announcement: bool
+    ) -> tuple[list[RealtimeInput], bool]:
+        """The inputs that go ahead of a text turn, and whether they carry the announcement.
+
+        The announcement if it's due, then a note for each lookalike. It counts as announced once they are sent.
+        """
+        ahead: list[RealtimeInput] = []
+        announcing = False
+        if needs_announcement and (announcement := self._announcement()) is not None:
+            ahead.append(announcement)
+            announcing = True
+        # The notes go out ahead of the text they describe.
+        ahead.extend(self._system_voice_context(note) for note in self._lookalike_notes(lookalikes, preceding=False))
+        return ahead, announcing
+
+    def _lookalike_notes(self, lookalikes: _LiveLookalikes, *, preceding: bool) -> list[str]:
+        """The note for each lookalike, `preceding` saying whether it comes after the text it describes."""
+        system_role = self._profile.get('supports_system_messages', False)
+        return [
+            lookalike_frame_note(
+                source,
+                preceding=preceding,
+                tags=tags,
+                system_role=system_role,
+                tool_name=naming.get('tool_name'),
+                author_name=naming.get('author_name'),
+            )
+            for source, tags, naming in lookalikes
+        ]
+
+    def _announcement(self) -> RealtimeInput | None:
+        """The announcement of what lookalike notes mean, if the model hasn't had it and the setting allows it.
+
+        `framing_announcement='always'` is in the instructions the agent opens the connection with, and `'never'` sends
+        none; `'when_needed'` (the default), and `'always'` for a session opened with no instructions, send it here
+        once, as a system-voice message, just ahead of the first note or frame, since a session can't rewrite its
+        instructions. A reconnect that starts a fresh conversation takes it back (see `_handle_reconnected`), so the
+        next one carries it again.
+        """
+        if self._announced or self._framing_announcement == 'never':
+            return None
+        system_role = self._profile.get('supports_system_messages', False)
+        return self._system_voice_context(lookalike_note_announcement(system_role=system_role))
+
+    def _system_voice_context(self, text: str) -> RealtimeInput:
+        """*text* as context in the system voice: on the provider's operator channel, else a `<system>` block, as a standard run does."""
+        if self._profile.get('supports_system_messages', False):
+            return NoteContext(frame(SYSTEM_TAG, text), system_prompt=text)
+        return TextContext(frame(SYSTEM_TAG, text))
 
     def enqueue(
         self,
@@ -2631,7 +2833,13 @@ class RealtimeSession:
             self._flush_tap(tap)
             self._interrupted_audio_part_index = self._audio_part_index
 
-    async def _send_frame(self, *contents: RealtimeInput, request: ModelRequest | None = None) -> None:
+    async def _send_frame(
+        self,
+        *contents: RealtimeInput,
+        request: ModelRequest | None = None,
+        request_at: int = 0,
+        ahead: Callable[[], tuple[list[RealtimeInput], bool]] | None = None,
+    ) -> None:
         """Send inputs to the provider as one group, serialized against every other outbound frame.
 
         A single input can expand to several protocol frames (a `ToolResult` creates the conversation
@@ -2639,8 +2847,12 @@ class RealtimeSession:
         wire, not just ordered. Passing several inputs extends that indivisibility across them, for
         the cases where an interleaved frame would change what they mean.
 
-        `request` is the history entry recording the first input, taken back if the provider later
-        reports that input's content as refused (see `_handle_input_rejected`).
+        `request` is the history entry recording the input at `request_at` (the first, unless notes go ahead of a text
+        turn), taken back if the provider later reports that input's content as refused (see `_handle_input_rejected`).
+
+        `ahead` builds the inputs that go ahead of `contents`, under the lock, together with whether they carry the
+        announcement of what lookalike notes mean; that counts as made only once they've been sent, so a failed send
+        leaves it to the next one.
 
         An input that asks for a response (a text turn, a `CreateResponse`, a tool's result) is checked against
         `request_limit` first, under the lock: what the core counts ahead then includes every input sent before it.
@@ -2656,6 +2868,7 @@ class RealtimeSession:
         # parked failure out of `_send_tool_result` and the teardown `CancelResponse`, neither of
         # which is a caller that asked to send.
         async with self._send_lock:
+            contents, request_at, announcing = self._with_notes_ahead(ahead, contents, request_at)
             if replies := sum(self._asks_reply(content) for content in contents):
                 self._check_request_limit(extra=replies)
             first_input = self._inputs_sent
@@ -2666,12 +2879,12 @@ class RealtimeSession:
                     # the pump can read the refusal while a later input of this group is still sending.
                     input_index = self._inputs_sent
                     self._inputs_sent += 1
-                    if position == 0 and request is not None:
+                    if position == request_at and request is not None:
                         self._input_requests[input_index] = request
                     self._apply_core(
                         InputSent(
                             input_id=input_index,
-                            request=request if position == 0 else None,
+                            request=request if position == request_at else None,
                             solicits=isinstance(content, (str, CreateResponse, ToolResult)),
                             tool_call_id=content.tool_call_id if isinstance(content, ToolResult) else None,
                         )
@@ -2683,6 +2896,8 @@ class RealtimeSession:
                         # gone out, as a turn the provider ended while it was on its way (which the pump can
                         # record meanwhile) was ended without it, and a chunk whose send fails is in no turn.
                         self._apply_core(AudioSent(data=bytes(content.data)))
+                if announcing:
+                    self._announced = True
             except BaseException as e:
                 # The caller takes back what it sent, so the core does too.
                 self._apply_core(InputWithdrawn(input_ids=tuple(range(first_input, self._inputs_sent))))
@@ -2695,6 +2910,18 @@ class RealtimeSession:
                     model_name=self._error_model_name,
                     message=f'Realtime connection failed while sending: {e}',
                 ) from e
+
+    def _with_notes_ahead(
+        self,
+        ahead: Callable[[], tuple[list[RealtimeInput], bool]] | None,
+        contents: tuple[RealtimeInput, ...],
+        request_at: int,
+    ) -> tuple[tuple[RealtimeInput, ...], int, bool]:
+        """`contents` with the inputs `ahead` builds in front, where the request now sits, and whether they announce."""
+        if ahead is None:
+            return contents, request_at, False
+        notes, announcing = ahead()
+        return (*notes, *contents), request_at + len(notes), announcing
 
     def _apply_settled(self, settled: Sequence[LifecycleEvent]) -> None:
         """Apply what a send itself settled (where the input joined the conversation, say).
@@ -2876,8 +3103,11 @@ class RealtimeSession:
         """
         if event.state_restored and self._connection.reconnect_restores_in_flight_state:
             return [event]
-        # The fresh conversation holds what came before only as replayed text, which a barge-in can't truncate.
+        # The fresh conversation holds what came before only as replayed text, which a barge-in can't truncate, and
+        # the announcement of what lookalike notes mean only if the instructions it opens with carry it, so otherwise
+        # the next note carries it again.
         self._connection_audio_start_bytes = self._emitted_audio_bytes
+        self._announced = self._announced_at_connect
         # The response the provider was cancelling on speech onset went with the old connection, so interrupting
         # whatever comes next is the client's job again.
         self._server_cancelled_the_response_on_speech = False
@@ -3150,12 +3380,20 @@ class RealtimeSession:
 
         result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
-        wire_content.extend(_wire_user_content(user_parts))
+        wire_user = _wire_user_content(user_parts)
+        wire_content.extend(wire_user.content)
         if self._closed:
             # The session closed while the tool ran: it hung up with `close()` and then swallowed the
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
             return result_part, user_content, user_parts, [], []
+        # Content a capability lowered goes out framed, after the note naming that capability, with its own lookalikes
+        # (`_wire_user_content`), so only content no capability lowered is the user's to scan.
+        lowered = any(isinstance(part, CapabilityPart) for part in user_parts)
+        lookalikes = [
+            *_tool_lookalikes(call_part, result_part, None if lowered else user_content),
+            *wire_user.lookalikes,
+        ]
         try:
             recorded, tools_private = await self._deliver_tool_result(
                 call_part,
@@ -3163,6 +3401,8 @@ class RealtimeSession:
                 output,
                 wire_content,
                 tool_manager,
+                lookalikes=lookalikes,
+                framed=wire_user.framed,
                 tools_added=tools_added,
                 carried_private=carried_private,
                 response_usage_follows=response_usage_follows,
@@ -3183,6 +3423,8 @@ class RealtimeSession:
         wire_content: list[UserContent],
         tool_manager: ToolManager[Any],
         *,
+        lookalikes: _LiveLookalikes,
+        framed: bool,
         tools_added: list[str],
         carried_private: list[str],
         response_usage_follows: bool,
@@ -3205,7 +3447,9 @@ class RealtimeSession:
             # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
             await self._refresh_instructions()
             if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
-                await self._send_tool_result(call_part, output, wire_content, failed=failed)
+                await self._send_tool_result(
+                    call_part, output, wire_content, failed=failed, lookalikes=lookalikes, framed=framed
+                )
                 return [], []
         except _UNDELIVERABLE as e:
             raise _DeliveryFailed(e, [], []) from e
@@ -3216,7 +3460,9 @@ class RealtimeSession:
                 call_part, result_part, tools_added, carried_private, tool_manager
             )
             try:
-                await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
+                await self._send_tool_result(
+                    call_part, output, wire_content, failed=failed, update=update, lookalikes=lookalikes, framed=framed
+                )
             except _UNDELIVERABLE as e:
                 # The session already counts these as revealed, so history records them, as a standard run continuing
                 # it needs them.
@@ -3346,14 +3592,32 @@ class RealtimeSession:
         *,
         failed: bool = False,
         update: UpdateTools | None = None,
+        lookalikes: _LiveLookalikes | None = None,
+        framed: bool = False,
     ) -> None:
+        """Send a tool's result, with a note ahead of it for each lookalike in it, and the announcement if it's due.
+
+        `framed` is whether its content holds a capability part's framed body, which the announcement is for even with
+        no lookalike.
+        """
+        lookalikes = lookalikes or []
+        if lookalikes and not self._profile.get('context_reaches_tool_result_reply', True):
+            # Context sent ahead of the result wouldn't reach the response it asks for, and would wait for the next
+            # turn instead, so the note goes inside the result, after the text it describes. The announcement waits
+            # for the next note sent as context: inside a tool's result, it would be the tool's text.
+            wire_content = [*wire_content, *self._lookalike_notes(lookalikes, preceding=True)]
+            lookalikes = []
+            framed = False
         result = ToolResult(
             tool_call_id=call_part.tool_call_id, output=output, content=wire_content or None, failed=failed
         )
-        if update is not None:
-            await self._send_frame(update, result)
-        else:
-            await self._send_frame(result)
+        # The result asks for the next response, so its note goes ahead of it (a standard run puts it after, which
+        # the live channel can't: nothing sent after the result reaches the response it asks for), in the same send.
+        await self._send_frame(
+            *([update] if update is not None else []),
+            result,
+            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes) or framed),
+        )
 
     async def _send_failed_result(
         self, call_part: ToolCallPart, result_part: ToolReturnPart, error: BaseException
@@ -3420,8 +3684,13 @@ class RealtimeSession:
             # One dequeued, or given another priority, while an earlier one was sent is no longer taken.
             for enqueue_id in self._pending_messages.enqueue_ids(priority):
                 for pending in self._pending_messages.pop_priority(priority, (enqueue_id,)):
+                    live = _pending_message_text(pending)
                     request = await self._send_text(
-                        _pending_message_text(pending), respond=True, parts=_pending_message_record(pending)
+                        live.text,
+                        respond=True,
+                        parts=_pending_message_record(pending),
+                        lookalikes=live.lookalikes,
+                        framed=live.framed,
                     )
                     self._queue_put(EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(request,)))
             if priority == 'asap':
