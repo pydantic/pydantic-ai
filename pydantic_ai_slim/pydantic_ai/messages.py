@@ -61,6 +61,7 @@ from ._event_registry import (
     inject_tag_field as _inject_tag_field,
     is_redefinition as _is_redefinition,
     keeps_canonical_registration as _keeps_canonical_registration,
+    record_source as _record_source,
     shadowed_envelope_fields as _shadowed_envelope_fields,
     undecorated_field_base as _undecorated_field_base,
 )
@@ -2306,6 +2307,9 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
         self._args = args
         self._content = content
         self._metadata = metadata
+        for shape in (args, content, metadata):
+            if isinstance(shape, type):
+                _record_source(shape)
         existing = _TOOL_KINDS.get(self._id)
         if existing is not None and not (
             _same_shape(existing._args, args)
@@ -2486,6 +2490,7 @@ def _register_typed_tool_part(
     else:
         _check_declared_shape(cls, base, kind, payload_field)
     _check_no_added_fields(cls, base, payload_field)
+    _record_source(cls)
     key = (base.part_kind, kind.id)
     existing = registry.get(key)
     if existing is not None and recreated is None and not _is_redefinition(existing, cls):
@@ -6256,6 +6261,7 @@ class CapabilityPart:
                 cls, tag=tag, attributes=attributes, note=note, attribution_only=attribution_only
             )
             compaction_survival = _class_compaction_survival(cls, compaction_survival=compaction_survival)
+        _record_source(cls)
         existing = CAPABILITY_PART_TYPES.get(part_kind)
         if existing is not None and not recreated and not _is_redefinition(existing, cls):
             raise UserError(
@@ -11583,6 +11589,7 @@ class CustomEvent:
             )
         if event_name in _RESERVED_EVENT_TAGS:
             raise UserError(f'Custom event name {event_name!r} is reserved.')
+        _record_source(cls)
         existing = CUSTOM_EVENT_TYPES.get(event_name)
         if existing is not None and recreated_name is None and not _is_redefinition(existing, cls):
             raise UserError(
@@ -11702,6 +11709,7 @@ def _new_capability_event_kind(cls: type[CapabilityEvent], namespace: str | None
             f'Capability event {cls.__qualname__} derives an empty name from its class name; pass an explicit `name`.'
         )
     event_kind = f'{namespace}.{event_name}'
+    _record_source(cls)
     existing = CAPABILITY_EVENT_TYPES.get(event_kind)
     if existing is not None and not _is_redefinition(existing, cls):
         raise UserError(

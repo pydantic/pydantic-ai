@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import os
 import sys
 import warnings
 import weakref
@@ -101,14 +102,35 @@ def event_registry_version() -> int:
     return _registry_version
 
 
+_SOURCE_FILES: weakref.WeakKeyDictionary[type, str] = weakref.WeakKeyDictionary()
+
+
+def record_source(cls: type) -> str | None:
+    """Return `cls`'s resolved source file, recording it while its module is still in `sys.modules`."""
+    if (recorded := _SOURCE_FILES.get(cls)) is not None:
+        return recorded
+    module = sys.modules.get(cls.__module__)
+    filename = getattr(module, '__file__', None)
+    if not isinstance(filename, str) or not filename or (filename.startswith('<') and filename.endswith('>')):
+        return None
+    resolved = os.path.realpath(filename)
+    _SOURCE_FILES[cls] = resolved
+    return resolved
+
+
 def is_redefinition(existing: type, cls: type) -> bool:
     """Whether `cls` is the same class as `existing` being defined again.
 
-    A re-run notebook cell, `importlib.reload`, a re-executed docs example, or the class recreation
-    `@dataclass(slots=True)` performs replaces its registration; only genuinely distinct classes
-    conflict.
+    A re-run notebook cell, `importlib.reload`, a re-executed docs example, the class recreation
+    `@dataclass(slots=True)` performs, or re-importing the same source file under another module name
+    replaces its registration; only genuinely distinct classes conflict.
     """
-    return existing.__module__ == cls.__module__ and existing.__qualname__ == cls.__qualname__
+    if existing.__qualname__ != cls.__qualname__:
+        return False
+    if existing.__module__ == cls.__module__:
+        return True
+    existing_file = record_source(existing)
+    return existing_file is not None and existing_file == record_source(cls)
 
 
 _replay_isolation_guard: Callable[[], bool] | None = None

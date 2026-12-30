@@ -15,6 +15,7 @@ import copy
 import json
 import pickle
 import re
+import sys
 import threading
 import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -22,7 +23,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import MappingProxyType, new_class
+from types import MappingProxyType, ModuleType, new_class
 from typing import Any, ClassVar, Generic, Literal, LiteralString, TypeVar, cast, get_args, get_origin
 
 import pytest
@@ -53,7 +54,7 @@ from pydantic_ai._enqueue import (
     snapshot_messages,
     stamp_capability_parts,
 )
-from pydantic_ai._event_registry import set_replay_isolation_guard
+from pydantic_ai._event_registry import is_redefinition, set_replay_isolation_guard
 from pydantic_ai._tool_search import ToolSearchReturnPart
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
@@ -390,6 +391,56 @@ def test_a_redefinition_during_replay_keeps_the_registered_kind() -> None:
     finally:
         set_replay_isolation_guard(lambda: False)
         CAPABILITY_PART_TYPES.pop('test_replay.replayed', None)
+
+
+def test_reloading_same_source_file_under_another_module_name_replaces_registration(tmp_path: Path) -> None:
+    """Re-executing a source file under a new module name replaces the part registration even after the first unloads."""
+    source_path = tmp_path / 'plugin_part.py'
+    other_path = tmp_path / 'other_part.py'
+    code = (
+        'from dataclasses import dataclass\n'
+        'from pydantic_ai.messages import DataCapabilityPart\n\n'
+        '@dataclass(kw_only=True)\n'
+        "class SourcePart(DataCapabilityPart[str], namespace='test_source_reload', name='report', tag='report'):\n"
+        '    value: str\n'
+    )
+    source_path.write_text(code)
+    other_path.write_text(code)
+
+    def load(mod_name: str, path: Path) -> ModuleType:
+        module = ModuleType(mod_name)
+        module.__file__ = str(path)
+        sys.modules[mod_name] = module
+        exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), module.__dict__)
+        return module
+
+    first = load('_test_source_reload_0', source_path)
+    first_cls = first.SourcePart
+    first_part = first_cls(content='c', source=OperatorSource(), value='v1')
+    sys.modules.pop(first.__name__, None)
+
+    second = load('_test_source_reload_1', source_path)
+    try:
+        assert second.SourcePart is not first_cls
+        assert is_redefinition(first_cls, second.SourcePart)
+        assert CAPABILITY_PART_TYPES['test_source_reload.report'] is second.SourcePart
+
+        adapter = TypeAdapter(list[ModelMessage])
+        wire = adapter.dump_python([ModelRequest(parts=[first_part])], mode='json')
+        [request] = adapter.validate_python(wire)
+        assert type(request.parts[0]) is second.SourcePart
+
+        with pytest.raises(UserError, match=r"^Duplicate capability part kind 'test_source_reload\.report'"):
+            load('_test_source_reload_other', other_path)
+
+        synth_a = type('SameName', (), {'__module__': '_synth_a', '__qualname__': 'SameName'})
+        synth_b = type('SameName', (), {'__module__': '_synth_b', '__qualname__': 'SameName'})
+        assert not is_redefinition(synth_a, synth_b)
+    finally:
+        sys.modules.pop('_test_source_reload_0', None)
+        sys.modules.pop('_test_source_reload_1', None)
+        sys.modules.pop('_test_source_reload_other', None)
+        CAPABILITY_PART_TYPES.pop('test_source_reload.report', None)
 
 
 def _define_report_part(fields: dict[str, type], namespace: dict[str, object]) -> type[DataCapabilityPart[Any]]:

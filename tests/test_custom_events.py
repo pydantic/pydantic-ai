@@ -8,6 +8,7 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import ModuleType, new_class
 from typing import Any, ClassVar
 
@@ -1316,3 +1317,40 @@ async def test_output_function_emission_is_delivered():
     )
     events = await _collect_events(agent)
     assert any(isinstance(event, ProgressEvent) and event.payload == 'from output' for event in events)
+
+
+def test_redefined_custom_event_from_same_source_under_other_module_name(tmp_path: Path) -> None:
+    """Re-executing a file defining a `CustomEvent` under another module name replaces its registration."""
+    source_path = tmp_path / 'custom_event.py'
+    other_path = tmp_path / 'other_custom_event.py'
+    code = (
+        'from dataclasses import dataclass\n'
+        'from pydantic_ai.messages import CustomEvent\n\n'
+        '@dataclass(kw_only=True)\n'
+        "class SourceCustomEvent(CustomEvent, name='test_custom_source.ping'):\n"
+        '    seq: int\n'
+    )
+    source_path.write_text(code)
+    other_path.write_text(code)
+
+    def load(mod_name: str, path: Path) -> ModuleType:
+        module = ModuleType(mod_name)
+        module.__file__ = str(path)
+        sys.modules[mod_name] = module
+        exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), module.__dict__)
+        return module
+
+    first = load('_test_custom_ev_0', source_path)
+    first_cls = first.SourceCustomEvent
+    sys.modules.pop(first.__name__, None)
+    second = load('_test_custom_ev_1', source_path)
+    try:
+        assert second.SourceCustomEvent is not first_cls
+        assert CUSTOM_EVENT_TYPES['test_custom_source.ping'] is second.SourceCustomEvent
+        with pytest.raises(UserError, match=r"^Duplicate custom event name 'test_custom_source\.ping'"):
+            load('_test_custom_ev_other', other_path)
+    finally:
+        sys.modules.pop('_test_custom_ev_0', None)
+        sys.modules.pop('_test_custom_ev_1', None)
+        sys.modules.pop('_test_custom_ev_other', None)
+        CUSTOM_EVENT_TYPES.pop('test_custom_source.ping', None)

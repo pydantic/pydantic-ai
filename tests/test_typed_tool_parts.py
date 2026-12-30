@@ -12,6 +12,8 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import KW_ONLY, dataclass, replace
+from pathlib import Path
+from types import ModuleType
 from typing import Any, ClassVar, Generic, Literal, NotRequired, TypeVar
 
 import pytest
@@ -1351,3 +1353,59 @@ async def test_output_tool_call_from_a_capability_supplied_response_is_marked():
         ('tool-call', 'submit_report', 'output', ''),
         ('tool-return', 'submit_report', 'output', 'success'),
     ]
+
+
+def test_redefined_typed_tool_part_from_same_source_under_other_module_name(tmp_path: Path) -> None:
+    """Re-executing a file defining typed tool parts under another module name replaces their registration."""
+    from pydantic_ai.messages import _TOOL_KINDS, _TYPED_CALL_PARTS  # pyright: ignore[reportPrivateUsage]
+
+    source_path = tmp_path / 'typed_part.py'
+    other_path = tmp_path / 'other_typed_part.py'
+    code = (
+        'from typing_extensions import TypedDict\n'
+        'from pydantic_ai import ToolKind\n'
+        'from pydantic_ai.messages import ToolCallPart\n\n'
+        'class PingArgs(TypedDict):\n'
+        '    target: str\n\n'
+        "_kind = ToolKind('test_source_tool', 'ping', args=PingArgs)\n\n"
+        'class PingCallPart(ToolCallPart[PingArgs], kind=_kind):\n'
+        '    pass\n'
+    )
+    source_path.write_text(code)
+    other_path.write_text(code)
+
+    def load(mod_name: str, path: Path) -> ModuleType:
+        module = ModuleType(mod_name)
+        module.__file__ = str(path)
+        sys.modules[mod_name] = module
+        exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), module.__dict__)
+        return module
+
+    first = load('_test_typed_part_0', source_path)
+    first_cls = first.PingCallPart
+    sys.modules.pop(first.__name__, None)
+    second = load('_test_typed_part_1', source_path)
+    try:
+        assert second.PingCallPart is not first_cls
+        assert _TYPED_CALL_PARTS[('tool-call', 'test_source_tool.ping')] is second.PingCallPart
+        with pytest.raises(UserError, match=r"Tool kind 'test_source_tool\.ping' is already defined"):
+            load('_test_typed_part_other', other_path)
+        dup_path = tmp_path / 'dup_typed_part.py'
+        dup_path.write_text(
+            'from pydantic_ai.messages import ToolCallPart\n'
+            'import sys\n'
+            "second = sys.modules['_test_typed_part_1']\n"
+            'class DuplicateCallPart(ToolCallPart[second.PingArgs], kind=second._kind):\n'
+            '    pass\n'
+        )
+        with pytest.raises(
+            UserError, match=r"Tool kind 'test_source_tool\.ping' already has a typed ToolCallPart subclass"
+        ):
+            load('_test_typed_part_dup', dup_path)
+    finally:
+        sys.modules.pop('_test_typed_part_0', None)
+        sys.modules.pop('_test_typed_part_1', None)
+        sys.modules.pop('_test_typed_part_other', None)
+        sys.modules.pop('_test_typed_part_dup', None)
+        _TYPED_CALL_PARTS.pop(('tool-call', 'test_source_tool.ping'), None)
+        _TOOL_KINDS.pop('test_source_tool.ping', None)

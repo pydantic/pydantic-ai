@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
+import sys
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pydantic
@@ -140,6 +143,43 @@ def test_an_unknown_event_dumps_the_bytes_its_class_wrote():
         unknown = adapter.validate_json(wire)
     assert isinstance(unknown, UnknownCapabilityEvent)
     assert adapter.dump_json(unknown) == wire
+
+
+def test_redefined_event_from_same_source_under_other_module_name(tmp_path: Path) -> None:
+    """Re-executing a file defining a `CapabilityEvent` under another module name replaces its registration."""
+    source_path = tmp_path / 'cap_event.py'
+    other_path = tmp_path / 'other_cap_event.py'
+    code = (
+        'from dataclasses import dataclass\n'
+        'from pydantic_ai import CapabilityEvent\n\n'
+        '@dataclass(kw_only=True)\n'
+        "class ReloadedEvent(CapabilityEvent, namespace='test_cap_event_source'):\n"
+        '    value: int\n'
+    )
+    source_path.write_text(code)
+    other_path.write_text(code)
+
+    def load(mod_name: str, path: Path) -> ModuleType:
+        module = ModuleType(mod_name)
+        module.__file__ = str(path)
+        sys.modules[mod_name] = module
+        exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), module.__dict__)
+        return module
+
+    first = load('_test_cap_ev_0', source_path)
+    first_cls = first.ReloadedEvent
+    sys.modules.pop(first.__name__, None)
+    second = load('_test_cap_ev_1', source_path)
+    try:
+        assert second.ReloadedEvent is not first_cls
+        assert CAPABILITY_EVENT_TYPES['test_cap_event_source.reloaded'] is second.ReloadedEvent
+        with pytest.raises(UserError, match=r"^Duplicate capability event kind 'test_cap_event_source\.reloaded'"):
+            load('_test_cap_ev_other', other_path)
+    finally:
+        sys.modules.pop('_test_cap_ev_0', None)
+        sys.modules.pop('_test_cap_ev_1', None)
+        sys.modules.pop('_test_cap_ev_other', None)
+        CAPABILITY_EVENT_TYPES.pop('test_cap_event_source.reloaded', None)
 
 
 def test_base_instantiation_rejected():

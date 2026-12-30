@@ -4,7 +4,6 @@ import dataclasses
 import hashlib
 import importlib.util
 import inspect
-import re
 import sys
 from collections.abc import Sequence
 from itertools import count
@@ -16,7 +15,6 @@ from pydantic import BaseModel
 
 from pydantic_ai._utils import get_signature
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CAPABILITY_EVENT_TYPES, CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, PluginScope
@@ -31,22 +29,10 @@ _holders: dict[str, list[ModuleType]] = {}
 """The live imports of each single-file drop-in by its stable name, oldest first; the newest holds the name."""
 _KIND_REGISTRIES: tuple[dict[str, type[Any]], ...] = (CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES, CAPABILITY_EVENT_TYPES)
 """Core's registries of part and event kinds, whose redefinitions core canonicalizes when it serializes them."""
-_DUPLICATE_KIND = re.compile(r"^Duplicate (capability part kind|custom event name|capability event kind) '([^']*)': ")
-"""How core's `UserError` starts when a class claims a part or event kind another class registered, naming the kind."""
-_REGISTRY_OF = {
-    'capability part kind': CAPABILITY_PART_TYPES,
-    'custom event name': CUSTOM_EVENT_TYPES,
-    'capability event kind': CAPABILITY_EVENT_TYPES,
-}
-"""The registry each of core's duplicate-kind errors refers to."""
 
 
 class ChangedKindError(ImportError):
     """A reloaded drop-in changes the fields of a part or event kind this process already registered."""
-
-
-class RedefinedKindError(ImportError):
-    """A drop-in loaded again defines a part or event kind in a module that keeps its per-import name."""
 
 
 class CapabilitySettingsError(TypeError):
@@ -67,10 +53,10 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
     raise a duplicate-kind `UserError` (#19094). `__spec__` and `__package__` keep the per-import private name,
     so relative imports and submodules stay isolated to this import (#17952, #18013).
 
-    Known limitation: a drop-in *package* keeps the per-import name, for its `__init__.py` and its submodules alike.
-    A package's `__name__` is how `from . import helper` finds a submodule (Python imports `<__name__>.helper`), so a
-    stable one would import submodules outside this import's private package. Loading such a drop-in again, when it
-    defines a part or event kind there or in a module it imports, raises `RedefinedKindError`, saying to restart Pax.
+    Note: a drop-in *package* keeps the per-import name for its `__init__.py` and submodules alike because a package's
+    `__name__` is how `from . import helper` resolves submodules (`<__name__>.helper`). Core matches kind
+    redefinitions by source file and `__qualname__` (#19737), so reloading package drop-ins and imported sibling
+    modules still succeeds cleanly.
     """
     is_package = path.name == '__init__.py'
     root = path.parent.parent if is_package else path.parent
@@ -101,37 +87,15 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
         sys.modules[stable] = module
     try:
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
-    except BaseException as exc:
+    except BaseException:
         if stable != qualified:
             # A class the file defined before it raised took over its kind's registration: give it back.
             _restore_kinds(stable, before)
         forget_file(module)
-        if _kind_of_an_earlier_import(exc, folder, namespace):
-            raise RedefinedKindError(
-                f'Restart Pax to load {name} again: it defines part or event kinds in a package or a module it '
-                "imports, which can't be redefined in a running process."
-            ) from exc
         raise
     if stable != qualified:
         _refuse_changed_kinds(stable, before, module)
     return module
-
-
-def _kind_of_an_earlier_import(exc: BaseException, folder: str, namespace: str) -> bool:
-    """Whether `exc` is core refusing a kind because an earlier import of a drop-in in this folder registered it.
-
-    A package drop-in, and a module a single-file drop-in imports, keep their per-import names (see `import_file`),
-    so core takes the class an import defines again as a distinct class claiming the same kind, not a redefinition,
-    and says to pass another name, which would change the kind saved histories hold (#19737). Core raises a plain
-    `UserError`, so its message is matched, for the kind it names: only when the class registered for that kind came
-    from another import's private package of this folder is it this case, not a name two drop-ins both claim. Two
-    different packages of one folder claiming a kind also match, which this can't tell apart from a reload. Until
-    core matches a redefinition by its file (#19094), loading such a drop-in again needs a restart.
-    """
-    if not isinstance(exc, UserError) or (found := _DUPLICATE_KIND.match(str(exc))) is None:
-        return False
-    module: str = getattr(_REGISTRY_OF[found[1]].get(found[2]), '__module__', '')
-    return module.startswith(f'{_FOLDER_PACKAGE}_{folder}_') and module.partition('.')[0] != namespace
 
 
 def _registered_kinds(stable: str) -> dict[tuple[int, str], type[Any]]:

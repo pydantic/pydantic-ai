@@ -61,7 +61,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
-from pydantic_ai_pax.plugins.factories import ChangedKindError, RedefinedKindError, forget_file, import_file
+from pydantic_ai_pax.plugins.factories import ChangedKindError, forget_file, import_file
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
@@ -1665,23 +1665,21 @@ class ReportPart(DataCapabilityPart[str], namespace='dropin_package', name='repo
 """
 
 
-def test_loading_a_drop_in_whose_kind_keeps_a_per_import_name_again_waits_for_a_restart(tmp_path: Path) -> None:
-    """Loading a drop-in again is refused, saying to restart Pax, when a part kind it defines keeps a per-import name.
+def test_reloading_a_package_drop_in_or_sibling_module_kind_succeeds(tmp_path: Path) -> None:
+    """Reloading a package drop-in or sibling-imported module replaces its part registration instead of failing (#19737).
 
-    A package drop-in's modules and a module a single-file drop-in imports keep their per-import names, so core takes
-    the class the second import defines as another class claiming the kind and says to pass another name, which would
-    change the kind saved histories hold (#19737). The earlier import keeps the kind. A kind two classes claim, even in
-    a folder that also holds such a package, still gets core's error.
+    Even when the earlier import has already been removed from `sys.modules`, core matches the class by its
+    recorded source file and `__qualname__`. Two different files claiming one kind, or two classes in one file,
+    still raise core's `UserError`.
 
     Not a VCR test: importing a drop-in file makes no model request.
     """
-    restart = (
-        r'^Restart Pax to load {} again: it defines part or event kinds in a package or a module it imports, '
-        r"which can't be redefined in a running process\.$"
-    )
     package = tmp_path / 'packages' / 'reporting'
     package.mkdir(parents=True)
     (package / '__init__.py').write_text(PACKAGE_KIND)
+    conflict = tmp_path / 'packages' / 'conflict'
+    conflict.mkdir(parents=True)
+    (conflict / '__init__.py').write_text(PACKAGE_KIND)
     files = tmp_path / 'files'
     files.mkdir()
     (files / 'kinds.py').write_text(PACKAGE_KIND.replace("'dropin_package'", "'dropin_sibling'"))
@@ -1695,20 +1693,29 @@ def test_loading_a_drop_in_whose_kind_keeps_a_per_import_name_again_waits_for_a_
         + '    pass\n'
     )
     first = import_file('reporting', package / '__init__.py')
+    first_part = first.ReportPart
+    forget_file(first)
+    reloaded = import_file('reporting', package / '__init__.py')
+    second_session = import_file('reporting', package / '__init__.py')
     sibling = import_file('main', files / 'main.py')
+    sibling_again = import_file('main', files / 'main.py')
     try:
-        with pytest.raises(RedefinedKindError, match=restart.format('reporting')):
-            import_file('reporting', package / '__init__.py')
-        assert CAPABILITY_PART_TYPES['dropin_package.report'] is first.ReportPart
-        with pytest.raises(RedefinedKindError, match=restart.format('main')):
-            import_file('main', files / 'main.py')
-        assert CAPABILITY_PART_TYPES['dropin_sibling.report'] is sibling.ReportPart
+        assert reloaded.ReportPart is not first_part
+        assert second_session.ReportPart is not reloaded.ReportPart
+        assert CAPABILITY_PART_TYPES['dropin_package.report'] is second_session.ReportPart
+        assert sibling_again.ReportPart is not sibling.ReportPart
+        assert CAPABILITY_PART_TYPES['dropin_sibling.report'] is sibling_again.ReportPart
+        with pytest.raises(UserError, match=r"^Duplicate capability part kind 'dropin_package\.report'"):
+            import_file('conflict', conflict / '__init__.py')
+        assert CAPABILITY_PART_TYPES['dropin_package.report'] is second_session.ReportPart
         with pytest.raises(UserError, match=r"^Duplicate capability part kind 'dropin_twice\.report'"):
             import_file('twice', twice)
         assert 'dropin_twice.report' not in CAPABILITY_PART_TYPES
     finally:
-        forget_file(first)
+        forget_file(reloaded)
+        forget_file(second_session)
         forget_file(sibling)
+        forget_file(sibling_again)
         for kind in ('dropin_package.report', 'dropin_sibling.report', 'dropin_twice.report'):
             CAPABILITY_PART_TYPES.pop(kind, None)
 
@@ -1739,13 +1746,12 @@ KIND_SOURCES = [
 
 
 @pytest.mark.parametrize(('source', 'registry', 'duplicate'), KIND_SOURCES)
-def test_each_kind_a_package_loaded_again_defines_waits_for_a_restart(
+def test_each_kind_a_package_loaded_again_defines_replaces_registration(
     tmp_path: Path, source: str, registry: dict[str, type[Any]], duplicate: str
 ) -> None:
-    """A part kind, a custom event and a capability event a package defines each get the restart notice (#19737).
+    """A part kind, a custom event, and a capability event in a package each replace their registration on reload (#19737).
 
-    Two classes claiming one kind within a single import of a package still get core's error: the earlier class is
-    from that same import, not an earlier one.
+    Two classes claiming one kind within a single import of a package still get core's duplicate error.
 
     Not a VCR test: importing a drop-in file makes no model request.
     """
@@ -1759,14 +1765,23 @@ def test_each_kind_a_package_loaded_again_defines_waits_for_a_restart(
         header + source.format(cls='Kind', ns='dropin_twice') + source.format(cls='Other', ns='dropin_twice')
     )
     first = import_file('reloaded', reloaded / '__init__.py')
+    second: ModuleType | None = None
+    third: ModuleType | None = None
     try:
-        with pytest.raises(RedefinedKindError, match=r'^Restart Pax to load reloaded again: '):
-            import_file('reloaded', reloaded / '__init__.py')
-        assert registry['dropin_reloaded.kind'] is first.Kind
+        second = import_file('reloaded', reloaded / '__init__.py')
+        assert second.Kind is not first.Kind
+        assert registry['dropin_reloaded.kind'] is second.Kind
+        forget_file(first)
+        forget_file(second)
+        third = import_file('reloaded', reloaded / '__init__.py')
+        assert third.Kind is not second.Kind
+        assert registry['dropin_reloaded.kind'] is third.Kind
         with pytest.raises(UserError, match=f"^{duplicate} 'dropin_twice.kind'"):
             import_file('twice', twice / '__init__.py')
     finally:
         forget_file(first)
+        forget_file(second)
+        forget_file(third)
         registry.pop('dropin_reloaded.kind', None)
         registry.pop('dropin_twice.kind', None)
 
