@@ -692,16 +692,12 @@ async def test_dbos_replay_exports_no_spans_for_a_repo_context_load(
 def _instructed_agent(name: str, workspace: LoggedLocalWorkspace, seen: list[str]) -> Agent[None, str]:
     """An agent that loads `workspace`'s instruction files and appends the instructions each request has to `seen`."""
 
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen.append(info.instructions or '')
-        return ModelResponse(parts=[TextPart(info.instructions or '')])
-
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         seen.append(info.instructions or '')
         yield info.instructions or ''
 
     return Agent(
-        FunctionModel(respond, stream_function=stream),
+        FunctionModel(stream_function=stream),
         name=name,
         deps_type=type(None),
         capabilities=[workspace, RepoContext[None](), DBOSDurability[None]()],

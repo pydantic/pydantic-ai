@@ -2110,7 +2110,7 @@ async def test_repo_context_makes_its_calls_one_at_a_time(app: App, monkeypatch:
     """
     patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
 
-    async def before_the_patch(self: HatchetDurability[Any], patch_id: str) -> bool:
+    async def before_the_patch(self: HatchetDurability[object], patch_id: str) -> bool:
         return patch_id != 'pydantic_ai_harness:repo_context_look_ahead' and await patched(self, patch_id)
 
     calls = app.scenarios['repo_context'].calls
