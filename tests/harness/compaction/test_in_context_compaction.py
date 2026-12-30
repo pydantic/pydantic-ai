@@ -16,7 +16,12 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, NativeTool
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    PydanticAIDeprecationWarning,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
@@ -1381,6 +1386,21 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         }
         assert info.model_settings == merged
         assert counted.counted_settings == [merged, conversation]
+
+    async def test_credential_header_in_model_settings_does_not_warn_without_a_durable_unit(self):
+        """Not a VCR test: the warning is about what a durable unit records, not what a provider is sent."""
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(
+            FunctionModel(recorder),
+            capabilities=[InContextCompaction(model_settings={'extra_headers': {'Authorization': 'a'}})],
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', PydanticAIDeprecationWarning)
+            await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.model_settings == {'extra_headers': {'Authorization': 'a'}}
 
     async def test_resolved_settings_win_over_model_settings(self):
         """Not a VCR test: the order settings are merged in is the same for every provider."""
