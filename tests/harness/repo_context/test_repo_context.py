@@ -5304,6 +5304,21 @@ class TestLoadOnce:
         assert data == snapshot([('AGENTS.md', 'Root rules.', 'none')])
         assert len(lowered.waits) == snapshot(2)
 
+    async def test_no_filenames_asks_about_no_file_in_the_directories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With `filenames` empty, only the extra sources load, side by side or not."""
+        root = tmp_path.resolve()
+        (root / '.git').mkdir()
+        _write(root / 'AGENTS.md', 'Root rules.')
+        _write(root / 'team.md', 'Team rules.')
+        workspace = _LoadLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
+        repo = RepoContext[object](filenames=[], extra_sources=['team.md'])
+        before = await self._load(monkeypatch, workspace, repo, before=[self._LOOK_AHEAD])
+        assert await self._load(monkeypatch, workspace, repo) == before
+        assert before[0] is not None and 'Team rules.' in before[0] and 'Root rules.' not in before[0]
+        assert not [call for call in workspace.calls if call[1] == './AGENTS.md']
+
     async def test_a_refused_link_target_is_never_read(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         root = tmp_path.resolve()
         _write(root / 'secrets.txt', 'Not instructions.')
