@@ -204,12 +204,12 @@ async def drain_pending_messages_at_end(
     # Either way the queue is closed, so `enqueue` raises once the run has ended.
     if isinstance(result.data.output, PendingModelResponse):
         queue = run_queue(ctx)
-        queue.drain_incoming_on_pause(ctx)
+        await queue.drain_incoming_on_pause(ctx)
         queue.close()
         return result
     if isinstance(result.data.output, DeferredToolRequests):
         queue = run_queue(ctx)
-        queue.drain_incoming_on_pause(ctx)
+        await queue.drain_incoming_on_pause(ctx)
         recorded = skip_already_held(ctx, queue.drain_at_pause() or [])
         _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=True)
         _record_at_pause(ctx, recorded)
@@ -218,7 +218,7 @@ async def drain_pending_messages_at_end(
     queue = run_queue(ctx)
     if not can_continue:
         # The redirect would never run, so the messages stay queued rather than being lost. The run ends.
-        queue.drain_incoming_on_pause(ctx)
+        await queue.drain_incoming_on_pause(ctx)
         queue.close()
         _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
         return result
@@ -243,21 +243,44 @@ async def _drain_end_loop(
     empty_drains = 0
     while True:
         read_count = await queue.collect_incoming(ctx, at_end=True)
+        # Drain locally queued items first (including `when_idle`) so async inbox transports like DBOS
+        # are never closed while a local message is about to continue the run.
+        leftover_asap, when_idle = queue.drain_at_end(close_if_empty=False)
+        drained = [*leftover_asap, *when_idle]
+        if drained:
+            redirect = await _resolve_end_redirect(ctx, drained, leftover_asap, when_idle)
+            if redirect is not None:
+                return redirect
+            empty_drains += 1
+            continue
+
         close_if_empty = read_count == 0 or empty_drains >= _MAX_EMPTY_END_DRAINS
+        if not close_if_empty:
+            empty_drains += 1
+            continue
+
+        # Run async transport close handshakes (e.g. DBOS closing-flag barrier) before taking the queue lock.
+        async_leftovers = await queue.close_incoming_if_empty_async(ctx)
+        if async_leftovers > 0:
+            leftover_asap, when_idle = queue.drain_at_end(close_if_empty=False)
+            drained = [*leftover_asap, *when_idle]
+            if drained:
+                redirect = await _resolve_end_redirect(ctx, drained, leftover_asap, when_idle)
+                if redirect is not None:
+                    return redirect
+            if empty_drains < _MAX_EMPTY_END_DRAINS:
+                empty_drains += 1
+                continue
+
         leftover_asap, when_idle = queue.drain_at_end(
-            close_if_empty=close_if_empty,
+            close_if_empty=True,
             on_empty=lambda: queue.close_incoming_if_empty(ctx),
         )
         drained = [*leftover_asap, *when_idle]
         if not drained:
-            if queue.is_closed or empty_drains >= _MAX_EMPTY_END_DRAINS:
-                if not queue.is_closed:
-                    queue.close()
-                # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
-                _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
-                return result
-            empty_drains += 1
-            continue
+            # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
+            _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
+            return result
         redirect = await _resolve_end_redirect(ctx, drained, leftover_asap, when_idle)
         if redirect is not None:
             return redirect

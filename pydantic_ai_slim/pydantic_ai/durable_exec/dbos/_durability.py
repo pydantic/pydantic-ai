@@ -88,7 +88,7 @@ from ._function_toolset import (
     refuses_output_while_pending,
     rolls_up_child_workflow_usage,
 )
-from ._incoming_messages import DBOSIncomingMessageTransport
+from ._inbox import DBOSInboxTransport
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
 from ._spec import DBOS_ENGINE_SPEC
@@ -96,6 +96,9 @@ from ._utils import ChildWorkflowConfig, StepConfig, guard_enqueue_in_workflow, 
 
 if TYPE_CHECKING:
     from dbos import StepReservation
+
+
+_DBOS_INBOX_TRANSPORT = DBOSInboxTransport()
 
 
 _child_workflow_executions: WeakKeyDictionary[DBOSContext, dict[tuple[str | None, int, str | None], int]] = (
@@ -754,9 +757,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         """Wait for external events durably, with a DBOS message the workflow receives with `DBOS.recv_async`."""
         return DBOSExternalEventWaiter(self.name)
 
-    def incoming_message_transport(self) -> DBOSIncomingMessageTransport:
-        """Receive incoming messages durably via bounded zero-timeout `DBOS.recv_async`."""
-        return DBOSIncomingMessageTransport()
+    def inbox_transport(self) -> DBOSInboxTransport:
+        """Receive inbox messages durably via DBOS notifications and a closing-flag handshake."""
+        return _DBOS_INBOX_TRANSPORT
 
 
 _child_workflow_config_adapter = TypeAdapter(ChildWorkflowConfig)

@@ -1002,7 +1002,7 @@ Alternatively, run each agent run in a [child workflow](https://docs.temporal.io
 
 ### Sending messages to a running workflow
 
-Attach [`IncomingMessages`][pydantic_ai.capabilities.IncomingMessages] (without a `source`) alongside
+Attach [`Inbox`][pydantic_ai.capabilities.Inbox] (without a `source`) alongside
 [`TemporalDurability`][pydantic_ai_harness.temporal.TemporalDurability] to let external callers fold
 mid-run messages into an active workflow via
 [`send_to_run`][pydantic_ai_harness.temporal.send_to_run]:
@@ -1012,13 +1012,13 @@ from temporalio import workflow
 from temporalio.client import Client
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import IncomingMessages
+from pydantic_ai.capabilities import Inbox
 from pydantic_ai_harness.temporal import PydanticAIWorkflow, TemporalDurability, send_to_run
 
 agent = Agent(
     '{{ openai:medium }}',
     name='assistant',
-    capabilities=[TemporalDurability(), IncomingMessages()],
+    capabilities=[TemporalDurability(), Inbox()],
 )
 
 
@@ -1040,17 +1040,18 @@ async def steer(client: Client, workflow_id: str) -> None:
         message_id='steer-1',
     )
     if status == 'not_running':
-        # The run already ended (or hasn't entered IncomingMessages yet); start a follow-up workflow instead.
+        # The run already ended (or hasn't entered Inbox yet); start a follow-up workflow instead.
         ...
 ```
 
 `send_to_run` invokes a run-scoped Temporal Workflow Update so callers learn synchronously whether
 an active run buffered the message (`'accepted'`) or no matching run is currently accepting
 messages (`'not_running'`). Idle runs incur zero Update history events. When running multiple
-concurrent agents inside one workflow, pass `address=` to both `IncomingMessages(address=...)` and
-`send_to_run(..., address=...)`. For application-owned authorization or cross-engine mailbox
-transactions, pass a custom [`IncomingMessageSource`][pydantic_ai.capabilities.IncomingMessageSource]
-instead (see [Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
+concurrent agents inside one workflow, pass `address=` to both `Inbox(address=...)` and
+`send_to_run(..., address=...)`. For application-owned authorization, typed parts (such as
+`PeerMessagePart`), or cross-engine mailbox transactions, pass a custom
+[`InboxSource`][pydantic_ai.capabilities.InboxSource] instead (see
+[Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
 
 ### Responses WebSocket connections
 

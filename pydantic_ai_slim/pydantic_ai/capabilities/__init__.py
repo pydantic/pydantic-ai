@@ -52,8 +52,8 @@ from .durable_operation import durable_operation
 from .file_understanding import FileUnderstanding
 from .hooks import Hooks, HookTimeoutError
 from .image_generation import ImageGeneration
+from .inbox import Inbox, InboxMessage, InboxSource
 from .include_return_schemas import IncludeToolReturnSchemas
-from .incoming_messages import IncomingMessage, IncomingMessages, IncomingMessageSource
 from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
 from .mcp import MCP, MCPAuthorizationTokenFunc, MCPSkillsOptions
@@ -170,9 +170,9 @@ __all__ = [
     'TRANSIENT_MODEL_ERRORS',
     'FileUnderstanding',
     'ImageGeneration',
-    'IncomingMessage',
-    'IncomingMessages',
-    'IncomingMessageSource',
+    'Inbox',
+    'InboxMessage',
+    'InboxSource',
     'Instrumentation',
     'IncludeToolReturnSchemas',
     'LocalWorkspace',

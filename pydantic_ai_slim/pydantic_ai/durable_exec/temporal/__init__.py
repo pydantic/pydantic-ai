@@ -38,7 +38,7 @@ from ._event_stream import (
     workflow_stream_event_handler,
 )
 from ._external_events import fail_external_event, resolve_external_event
-from ._incoming_messages import SendToRunStatus, send_to_run
+from ._inbox import SendToRunStatus, send_to_run
 from ._keep_partial import KeepPartialInterceptor
 from ._logfire import LogfirePlugin
 from ._operation_names import TemporalOperationNamer

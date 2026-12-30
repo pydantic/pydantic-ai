@@ -8,29 +8,29 @@ from typing import Any, ClassVar, Protocol, Self, runtime_checkable
 
 from pydantic_ai._capability_state import CapabilityState
 from pydantic_ai._enqueue import run_queue
-from pydantic_ai._incoming_messages import IncomingMessage, IncomingMessageTransport
+from pydantic_ai._inbox import InboxMessage, InboxTransport
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.durable_operation import durable_operation
 from pydantic_ai.exceptions import UserError
 
 __all__ = (
-    'IncomingMessage',
-    'IncomingMessageSource',
-    'IncomingMessages',
+    'Inbox',
+    'InboxMessage',
+    'InboxSource',
 )
 
 
 @runtime_checkable
-class IncomingMessageSource(Protocol[AgentDepsT]):
-    """Application-owned source of external messages for [`IncomingMessages`][pydantic_ai.capabilities.IncomingMessages].
+class InboxSource(Protocol[AgentDepsT]):
+    """Application-owned source of external messages for [`Inbox`][pydantic_ai.capabilities.Inbox].
 
     Use a custom source when your application owns the queue or mailbox table (for example, Postgres)
     so message insertion, consumption, authorization, and end-of-run handoff share your application's
     transactions and work identically across every durable execution engine.
 
-    `IncomingMessages` invokes `read` inside a `@durable_operation`, so under durable execution each
-    checkpoint records its batch in the engine's journal.
+    `Inbox` invokes `read` inside a `@durable_operation`, so under durable execution each checkpoint
+    records its batch in the engine's journal.
     """
 
     async def read(
@@ -40,20 +40,20 @@ class IncomingMessageSource(Protocol[AgentDepsT]):
         address: str,
         read_key: str,
         at_end: bool,
-    ) -> Sequence[IncomingMessage]:
+    ) -> Sequence[InboxMessage]:
         """Return messages waiting for `address` at this checkpoint, oldest first.
 
         Implementations must be idempotent per `(address, read_key)`: retrying the same `read_key`
         after a crash between committing the read and recording the durable step must return the
         exact same ordered batch (including an empty batch). `read_key` includes the run ID so
         sequential runs sharing an `address` never collide. When mounting multiple sources or
-        accepting sender-supplied IDs from untrusted channels, prefix `IncomingMessage.id` per
+        accepting sender-supplied IDs from untrusted channels, prefix `InboxMessage.id` per
         channel (for example `f'{channel}:{row_id}'`) so channels cannot collide in the run's
         `enqueue_id` deduplication set.
 
         Args:
             ctx: The current run context.
-            address: Resolved run address (from `IncomingMessages.address` or `ctx.run_id`).
+            address: Resolved run address (from `Inbox.address` or `ctx.run_id`).
             read_key: Deterministic per-run key identifying this checkpoint.
             at_end: `True` during the final check right before the run would otherwise exit,
                 `False` before a model request. Sources may skip low-priority notifications when
@@ -63,21 +63,21 @@ class IncomingMessageSource(Protocol[AgentDepsT]):
 
 
 @dataclass
-class _IncomingState:
+class _InboxState:
     read_seq: int = 0
     unregister: Callable[[], None] | None = field(default=None, repr=False, compare=False)
-    transport: IncomingMessageTransport | None = field(default=None, repr=False, compare=False)
+    transport: InboxTransport | None = field(default=None, repr=False, compare=False)
     run_id: str | None = None
     address: str | None = None
 
 
 @dataclass
-class IncomingMessages(AbstractCapability[AgentDepsT]):
+class Inbox(AbstractCapability[AgentDepsT]):
     """Fold external messages into an active agent run at deterministic checkpoints.
 
     Checked automatically at two points:
     1. Right before each model request's pending-message drain (so already-queued local `'asap'`
-       content comes first, and history processors and input guards see incoming messages).
+       content comes first, and history processors and input guards see inbox messages).
     2. Right before a run would otherwise terminate (looping until a read returns no messages, and
        skipping custom-source reads on `DeferredToolRequests` pauses, `PendingModelResponse` pauses,
        and finalized `run_stream()` runs), so messages that arrived while the model wrote its final
@@ -89,16 +89,16 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
     `pydantic_ai.durable_exec.dbos.send_to_run`).
     """
 
-    source: IncomingMessageSource[AgentDepsT] | None = None
+    source: InboxSource[AgentDepsT] | None = None
     """Optional custom message source. When `None`, uses the active durable engine's native transport."""
     _: KW_ONLY
     address: Callable[[RunContext[AgentDepsT]], str] | None = None
     """Optional resolver returning the run's address string in workflow code. Defaults to `ctx.run_id`."""
     max_per_read: int = 20
     """Maximum number of messages read per checkpoint when using a native engine transport."""
-    id: str | None = 'incoming-messages'
+    id: str | None = 'inbox'
 
-    _state: ClassVar[CapabilityState[_IncomingState]] = CapabilityState(_IncomingState)
+    _state: ClassVar[CapabilityState[_InboxState]] = CapabilityState(_InboxState)
 
     def __post_init__(self) -> None:
         if self.max_per_read < 1:
@@ -106,12 +106,12 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
-        """One `IncomingMessages` per `id`; pass distinct `id=` values to mount multiple sources."""
+        """One `Inbox` per `id`; pass distinct `id=` values to mount multiple sources."""
         first = capabilities[0]
         for other in capabilities[1:]:
             if other != first:
                 raise UserError(
-                    f'Multiple `IncomingMessages` capabilities with id {first.id!r} disagree on configuration; '
+                    f'Multiple `Inbox` capabilities with id {first.id!r} disagree on configuration; '
                     'pass distinct `id=` values to attach more than one.'
                 )
         return first
@@ -127,7 +127,7 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
         if self.address is not None:
             resolved = self.address(ctx)
             if not resolved:
-                raise UserError('`IncomingMessages(address=...)` resolver returned an empty address.')
+                raise UserError('`Inbox(address=...)` resolver returned an empty address.')
             return resolved
         if default_to_run_id:
             assert ctx.run_id is not None
@@ -141,11 +141,11 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
         address: str,
         read_key: str,
         at_end: bool,
-    ) -> list[IncomingMessage]:
+    ) -> list[InboxMessage]:
         assert self.source is not None
         return list(await self.source.read(ctx, address=address, read_key=read_key, at_end=at_end))
 
-    def _enqueue_batch(self, ctx: RunContext[Any], batch: Sequence[IncomingMessage]) -> None:
+    def _enqueue_batch(self, ctx: RunContext[Any], batch: Sequence[InboxMessage]) -> None:
         # Preserve lowered authority ceilings (e.g. `.with_authority('none')`); at full operator
         # authority, enqueue as application content so incoming user/app messages aren't warned as
         # hand-built capability speech.
@@ -161,7 +161,7 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
                 enqueue_ctx.enqueue(*message.content, priority='asap', enqueue_id=message.id)
 
     async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Register the incoming-message collector when active at run start or loaded mid-run."""
+        """Register the inbox collector when active at run start or loaded mid-run."""
         state = self._state(ctx)
         if state.unregister is not None:  # pragma: no cover
             return
@@ -191,22 +191,22 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
             state.unregister = queue.register_incoming_collector(collect_source)
             return
 
-        transport = ctx.durability._incoming_message_transport()  # pyright: ignore[reportPrivateUsage]
+        transport = ctx.durability._inbox_transport()  # pyright: ignore[reportPrivateUsage]
         if transport is None:
             if ctx.durability.active:
                 engine = ctx.durability.name or 'this durable engine'
                 raise UserError(
-                    f'`IncomingMessages()` without a `source` is not supported under {engine}. '
-                    'Pass a custom `IncomingMessageSource` via `IncomingMessages(source=...)` instead.'
+                    f'`Inbox()` without a `source` is not supported under {engine}. '
+                    'Pass a custom `InboxSource` via `Inbox(source=...)` instead.'
                 )
             raise UserError(
-                '`IncomingMessages()` without a `source` requires a supported durable execution engine '
+                '`Inbox()` without a `source` requires a supported durable execution engine '
                 '(such as Temporal or DBOS). Outside durable execution, use `AgentRun.enqueue()` or '
                 'pass a custom `source=`.'
             )
 
         resolved_address = self._resolve_address(ctx, default_to_run_id=False)
-        transport.open_run(run_id, address=resolved_address)
+        await transport.open_run(run_id, address=resolved_address)
 
         async def collect_native(run_ctx: RunContext[Any], at_end: bool) -> int:
             batch = await transport.read(
@@ -218,13 +218,20 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
             self._enqueue_batch(run_ctx, batch)
             return len(batch)
 
-        def on_pause(run_ctx: RunContext[Any]) -> None:
-            leftovers = transport.drain_on_pause(run_id, address=resolved_address)
+        async def on_pause(run_ctx: RunContext[Any]) -> None:
+            leftovers = await transport.drain_on_pause(run_id, address=resolved_address)
             if leftovers:
                 self._enqueue_batch(run_ctx, leftovers)
 
-        def close_if_empty(run_ctx: RunContext[Any]) -> int:
-            leftovers = transport.close_if_empty(run_id, address=resolved_address)
+        def close_if_empty_sync(run_ctx: RunContext[Any]) -> int:
+            leftovers = transport.close_if_empty_sync(run_id, address=resolved_address)
+            if leftovers:
+                self._enqueue_batch(run_ctx, leftovers)
+                return len(leftovers)
+            return 0
+
+        async def close_if_empty_async(run_ctx: RunContext[Any]) -> int:
+            leftovers = await transport.close_if_empty(run_id, address=resolved_address)
             if leftovers:
                 self._enqueue_batch(run_ctx, leftovers)
                 return len(leftovers)
@@ -234,7 +241,10 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
         state.run_id = run_id
         state.address = resolved_address
         state.unregister = queue.register_incoming_collector(
-            collect_native, on_close_if_empty=close_if_empty, on_pause=on_pause
+            collect_native,
+            on_close_if_empty=close_if_empty_sync,
+            on_close_if_empty_async=close_if_empty_async,
+            on_pause=on_pause,
         )
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -244,7 +254,13 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
             state.unregister()
             state.unregister = None
         if state.transport is not None and state.run_id is not None:
-            leftovers = state.transport.drain_on_pause(state.run_id, address=state.address)
+            transport = state.transport
             state.transport = None
+            if ctx.run_error is not None and not isinstance(ctx.run_error, Exception):
+                # Do not record durable engine I/O when a BaseException (e.g. crash/cancellation) unwinds the run,
+                # so crash recovery replays the step log cleanly.
+                transport.abort_run(state.run_id, address=state.address)
+                return
+            leftovers = await transport.drain_on_pause(state.run_id, address=state.address)
             if leftovers and not run_queue(ctx).is_closed:
                 self._enqueue_batch(ctx, leftovers)

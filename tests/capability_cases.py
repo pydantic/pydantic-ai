@@ -53,8 +53,8 @@ from pydantic_ai.capabilities import (
     FileUnderstanding,
     HandleDeferredToolCalls,
     ImageGeneration,
-    IncomingMessage,
-    IncomingMessages,
+    Inbox,
+    InboxMessage,
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
@@ -514,7 +514,7 @@ def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
     return messages
 
 
-class _EmptyIncomingSource:
+class _EmptyInboxSource:
     async def read(
         self,
         ctx: RunContext[Any],
@@ -522,7 +522,7 @@ class _EmptyIncomingSource:
         address: str,
         read_key: str,
         at_end: bool,
-    ) -> Sequence[IncomingMessage]:
+    ) -> Sequence[InboxMessage]:
         return ()
 
 
@@ -837,15 +837,15 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=ECHO_STEPS,
     ),
     'Hooks': CapabilityCase(Anonymous('several hook bundles compose')),
-    'IncomingMessages': CapabilityCase(
+    'Inbox': CapabilityCase(
         Narrows(
-            'one incoming-message source per id; pass distinct `id=` values to mount multiple sources',
+            'one inbox per id; pass distinct `id=` values to mount multiple sources',
             lambda cls: (
-                cls(source=_EmptyIncomingSource(), max_per_read=5),
-                cls(source=_EmptyIncomingSource(), max_per_read=10),
+                cls(source=_EmptyInboxSource(), max_per_read=5),
+                cls(source=_EmptyInboxSource(), max_per_read=10),
             ),
         ),
-        build=lambda _: IncomingMessages(source=_EmptyIncomingSource()),
+        build=lambda _: Inbox(source=_EmptyInboxSource()),
         streams=(),
     ),
     'HandleDeferredToolCalls': CapabilityCase(

@@ -1,10 +1,11 @@
-"""Tests for `enqueue_id` deduplication and the `IncomingMessages` capability."""
+"""Tests for `enqueue_id` deduplication and the `Inbox` capability."""
 
 from __future__ import annotations
 
 import asyncio
 import pickle
 import threading
+import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -22,16 +23,18 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai._enqueue import PendingMessage, PendingMessageQueue
+from pydantic_ai._inbox import InboxTransport
 from pydantic_ai.capabilities import (
     AbstractCapability,
-    IncomingMessage,
-    IncomingMessages,
+    Inbox,
+    InboxMessage,
     ProcessHistory,
     on_event,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, SystemPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import DeferredToolRequests
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
@@ -42,9 +45,9 @@ if TYPE_CHECKING:
 
 @dataclass
 class _ScriptedSource:
-    """In-memory `IncomingMessageSource` recording reads and returning scripted batches per read index."""
+    """In-memory `InboxSource` recording reads and returning scripted batches per read index."""
 
-    batches: dict[int, list[IncomingMessage]] = field(default_factory=dict[int, list[IncomingMessage]])
+    batches: dict[int, list[InboxMessage]] = field(default_factory=dict[int, list[InboxMessage]])
     calls: list[tuple[str, str, bool]] = field(default_factory=list[tuple[str, str, bool]])
     skip_at_end: bool = False
 
@@ -55,7 +58,7 @@ class _ScriptedSource:
         address: str,
         read_key: str,
         at_end: bool,
-    ) -> Sequence[IncomingMessage]:
+    ) -> Sequence[InboxMessage]:
         self.calls.append((address, read_key, at_end))
         if at_end and self.skip_at_end:
             return []
@@ -228,14 +231,14 @@ async def test_parallel_durable_tools_duplicate_enqueue_id_deterministic_order()
     assert 'from-second' not in replay_texts
 
 
-async def test_incoming_messages_ordering_redaction_and_dedup():
-    """Local `'asap'` comes first, then incoming batch, and history processors see incoming content."""
+async def test_inbox_ordering_redaction_and_dedup():
+    """Local `'asap'` comes first, then inbox batch, and history processors see inbox content."""
     source = _ScriptedSource(
         batches={
             2: [
-                IncomingMessage(id='m-1', content='SECRET-1 first'),
-                IncomingMessage(id='m-2', content=[UserPromptPart('SECRET-2 second'), SystemPromptPart('note')]),
-                IncomingMessage(id='m-1', content='duplicate ignored'),
+                InboxMessage(id='m-1', content='SECRET-1 first'),
+                InboxMessage(id='m-2', content=[UserPromptPart('SECRET-2 second'), SystemPromptPart('note')]),
+                InboxMessage(id='m-1', content='duplicate ignored'),
             ]
         }
     )
@@ -281,7 +284,7 @@ async def test_incoming_messages_ordering_redaction_and_dedup():
     agent = Agent(
         FunctionModel(model_fn),
         capabilities=[
-            IncomingMessages(source=source),
+            Inbox(source=source),
             _LocalHook(),
             ProcessHistory(redact),
         ],
@@ -304,17 +307,17 @@ async def test_incoming_messages_ordering_redaction_and_dedup():
     assert all('duplicate ignored' not in t for turn in seen_per_turn for t in turn)
 
 
-async def test_incoming_messages_authority_ceiling_is_enforced():
+async def test_inbox_authority_ceiling_is_enforced():
     """Lowering authority with `.with_authority('none')` prevents `SystemPromptPart` from reaching the model as operator `<system>`, both via returned batches and direct `ctx.enqueue()` inside `read()`."""
 
     class _SideChannelSource:
         async def read(
             self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
-        ) -> Sequence[IncomingMessage]:
+        ) -> Sequence[InboxMessage]:
             if at_end:
                 return ()
             ctx.enqueue(SystemPromptPart('side-channel-escalated'))
-            return [IncomingMessage(id='auth-1', content=[SystemPromptPart('escalated'), UserPromptPart('user text')])]
+            return [InboxMessage(id='auth-1', content=[SystemPromptPart('escalated'), UserPromptPart('user text')])]
 
     captured: list[ModelMessage] = []
 
@@ -324,7 +327,7 @@ async def test_incoming_messages_authority_ceiling_is_enforced():
 
     agent = Agent(
         FunctionModel(model_fn),
-        capabilities=[IncomingMessages(source=_SideChannelSource()).with_authority('none')],
+        capabilities=[Inbox(source=_SideChannelSource()).with_authority('none')],
     )
     with pytest.warns(UserWarning):
         await agent.run('start')
@@ -340,15 +343,15 @@ async def test_incoming_messages_authority_ceiling_is_enforced():
     assert '<system>side-channel-escalated</system>' not in user_texts
 
 
-async def test_incoming_messages_at_end_continues_loops_past_duplicates_and_can_skip():
+async def test_inbox_at_end_continues_loops_past_duplicates_and_can_skip():
     # Batch 1 (before turn 1): delivers 'm-1'
     # Batch 2 (at_end turn 1): returns ONLY duplicate 'm-1' (raw count = 1, queued = 0)
     # Batch 3 (at_end turn 1 retry loop): returns new 'm-2' -> MUST still be read and continue the run!
     source = _ScriptedSource(
         batches={
-            1: [IncomingMessage(id='m-1', content='first')],
-            2: [IncomingMessage(id='m-1', content='dup-only-batch')],
-            3: [IncomingMessage(id='m-2', content='second-after-dup')],
+            1: [InboxMessage(id='m-1', content='first')],
+            2: [InboxMessage(id='m-1', content='dup-only-batch')],
+            3: [InboxMessage(id='m-2', content='second-after-dup')],
         }
     )
 
@@ -365,35 +368,35 @@ async def test_incoming_messages_at_end_continues_loops_past_duplicates_and_can_
         turns.append(texts)
         return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[IncomingMessages(source=source)])
+    agent = Agent(FunctionModel(model_fn), capabilities=[Inbox(source=source)])
     result = await agent.run('hello')
     assert result.output == 'reply-2'
     assert turns == [['hello', 'first'], ['hello', 'first', 'second-after-dup']]
 
     # When source skips at_end=True, the run exits without an extra turn.
     skip_source = _ScriptedSource(
-        batches={2: [IncomingMessage(id='bg-1', content='low priority')]},
+        batches={2: [InboxMessage(id='bg-1', content='low priority')]},
         skip_at_end=True,
     )
-    agent2 = Agent(FunctionModel(model_fn), capabilities=[IncomingMessages(source=skip_source)])
+    agent2 = Agent(FunctionModel(model_fn), capabilities=[Inbox(source=skip_source)])
     turns.clear()
     result2 = await agent2.run('hello')
     assert result2.output == 'reply-1'
     assert [at_end for _, _, at_end in skip_source.calls] == [False, True]
 
 
-async def test_incoming_messages_sequential_runs_same_address_distinct_read_keys():
+async def test_inbox_sequential_runs_same_address_distinct_read_keys():
     """Two sequential runs sharing an `address` produce distinct `read_key`s so keyed stores don't replay run 1's batch."""
-    frozen: dict[tuple[str, str], list[IncomingMessage]] = {}
+    frozen: dict[tuple[str, str], list[InboxMessage]] = {}
     pending = [
-        [IncomingMessage(id='r1-msg', content='from-run-1')],
-        [IncomingMessage(id='r2-msg', content='from-run-2')],
+        [InboxMessage(id='r1-msg', content='from-run-1')],
+        [InboxMessage(id='r2-msg', content='from-run-2')],
     ]
 
     class _KeyedStore:
         async def read(
             self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
-        ) -> Sequence[IncomingMessage]:
+        ) -> Sequence[InboxMessage]:
             key = (address, read_key)
             if key not in frozen:
                 frozen[key] = pending.pop(0) if (not at_end and pending) else []
@@ -415,7 +418,7 @@ async def test_incoming_messages_sequential_runs_same_address_distinct_read_keys
 
     agent = Agent(
         FunctionModel(model_fn),
-        capabilities=[IncomingMessages(source=_KeyedStore(), address=lambda ctx: 'shared-room')],
+        capabilities=[Inbox(source=_KeyedStore(), address=lambda ctx: 'shared-room')],
     )
     await agent.run('turn-a')
     await agent.run('turn-b')
@@ -423,12 +426,12 @@ async def test_incoming_messages_sequential_runs_same_address_distinct_read_keys
     assert len(frozen) == 4  # 2 runs * (before + end), all distinct keys
 
 
-async def test_incoming_messages_deferred_loading_activates_and_deactivates():
-    """Loading `IncomingMessages` mid-run starts reading on the next request, and unloading stops subsequent reads."""
+async def test_inbox_deferred_loading_activates_and_deactivates():
+    """Loading `Inbox` mid-run starts reading on the next request, and unloading stops subsequent reads."""
     source = _ScriptedSource(
         batches={
-            1: [IncomingMessage(id='def-1', content='loaded-mid-run')],
-            2: [IncomingMessage(id='def-2', content='should-not-read-after-unload')],
+            1: [InboxMessage(id='def-1', content='loaded-mid-run')],
+            2: [InboxMessage(id='def-2', content='should-not-read-after-unload')],
         }
     )
     seen: list[list[str]] = []
@@ -443,12 +446,12 @@ async def test_incoming_messages_deferred_loading_activates_and_deactivates():
         ]
         seen.append(texts)
         if len(seen) == 1:
-            return ModelResponse(parts=[ToolCallPart('enable_incoming', {})])
+            return ModelResponse(parts=[ToolCallPart('enable_inbox', {})])
         if len(seen) == 2:
-            return ModelResponse(parts=[ToolCallPart('disable_incoming', {})])
+            return ModelResponse(parts=[ToolCallPart('disable_inbox', {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    deferred = IncomingMessages(source=source, id='inc')
+    deferred = Inbox(source=source, id='inc')
     deferred.defer_loading = True
 
     agent = Agent(
@@ -457,12 +460,12 @@ async def test_incoming_messages_deferred_loading_activates_and_deactivates():
     )
 
     @agent.tool
-    async def enable_incoming(ctx: RunContext[Any]) -> str:
+    async def enable_inbox(ctx: RunContext[Any]) -> str:
         assert ctx.load_capability('inc') is True
         return 'enabled'
 
     @agent.tool
-    async def disable_incoming(ctx: RunContext[Any]) -> str:
+    async def disable_inbox(ctx: RunContext[Any]) -> str:
         assert ctx.unload_capability('inc') is True
         return 'disabled'
 
@@ -475,21 +478,21 @@ async def test_incoming_messages_deferred_loading_activates_and_deactivates():
     assert len(source.calls) == 1
 
 
-async def test_incoming_messages_stuck_duplicate_source_at_end_terminates():
+async def test_inbox_stuck_duplicate_source_at_end_terminates():
     """A source that repeatedly returns an already-delivered message at run end hits the retry cap and exits."""
     reads = 0
 
     class _StuckDuplicateSource:
         async def read(
             self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
-        ) -> Sequence[IncomingMessage]:
+        ) -> Sequence[InboxMessage]:
             nonlocal reads
             reads += 1
-            return [IncomingMessage(id='stuck-id', content='same-message')]
+            return [InboxMessage(id='stuck-id', content='same-message')]
 
     agent = Agent(
         FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('done')])),
-        capabilities=[IncomingMessages(source=_StuckDuplicateSource())],
+        capabilities=[Inbox(source=_StuckDuplicateSource())],
     )
     result = await agent.run('hello')
     assert result.output == 'done'
@@ -497,8 +500,8 @@ async def test_incoming_messages_stuck_duplicate_source_at_end_terminates():
     assert 2 < reads <= 12
 
 
-async def test_incoming_messages_skips_end_check_on_deferred_pause_and_run_stream():
-    source = _ScriptedSource(batches={2: [IncomingMessage(id='m-end', content='should not read at end')]})
+async def test_inbox_skips_end_check_on_deferred_pause_pending_response_and_run_stream():
+    source = _ScriptedSource(batches={2: [InboxMessage(id='m-end', content='should not read at end')]})
 
     def approval_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('danger', {})])
@@ -506,7 +509,7 @@ async def test_incoming_messages_skips_end_check_on_deferred_pause_and_run_strea
     agent = Agent(
         FunctionModel(approval_model),
         output_type=[str, DeferredToolRequests],
-        capabilities=[IncomingMessages(source=source)],
+        capabilities=[Inbox(source=source)],
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -517,7 +520,55 @@ async def test_incoming_messages_skips_end_check_on_deferred_pause_and_run_strea
     assert isinstance(result.output, DeferredToolRequests)
     assert [at_end for _, _, at_end in source.calls] == [False]
 
-    stream_source = _ScriptedSource(batches={2: [IncomingMessage(id='m-stream', content='late')]})
+    # PendingModelResponse pause: skips custom source at_end read and invokes `on_pause` collectors,
+    # keeping drained messages in `run.pending_messages` rather than extending the suspended history.
+    pending_source = _ScriptedSource(batches={2: [InboxMessage(id='m-pend', content='should not read at end')]})
+    pause_called = False
+
+    class _SuspendingFunctionModel(FunctionModel):
+        def continuation_delay(self, response: ModelResponse) -> float | None:
+            return 1.0 if response.state == 'suspended' else None
+
+    class _RegisterPauseCollector(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            queue = ctx.pending_messages
+            assert isinstance(queue, PendingMessageQueue)
+
+            async def _on_pause(run_ctx: RunContext[Any]) -> None:
+                nonlocal pause_called
+                pause_called = True
+                run_ctx.enqueue('buffered-before-pause', enqueue_id='pause-1')
+
+            queue.register_incoming_collector(
+                lambda _c, _at_end: asyncio.sleep(0, result=0),
+                on_pause=_on_pause,
+            )
+
+    def suspend_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('working')], state='suspended', provider_response_id='job-1')
+
+    pending_agent = Agent(
+        _SuspendingFunctionModel(suspend_model),
+        output_type=[str, PendingModelResponse],
+        capabilities=[Inbox(source=pending_source), _RegisterPauseCollector()],
+    )
+    async with pending_agent.iter('go') as paused_run:
+        async for _ in paused_run:
+            pass
+    assert paused_run.result is not None
+    assert isinstance(paused_run.result.output, PendingModelResponse)
+    assert pause_called is True
+    assert [at_end for _, _, at_end in pending_source.calls] == [False]
+    assert [
+        part.content
+        for pending in paused_run.pending_messages
+        for msg in pending.messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart)
+    ] == ['buffered-before-pause']
+
+    stream_source = _ScriptedSource(batches={2: [InboxMessage(id='m-stream', content='late')]})
 
     async def stream_model(
         messages: list[ModelMessage], info: AgentInfo
@@ -526,7 +577,7 @@ async def test_incoming_messages_skips_end_check_on_deferred_pause_and_run_strea
 
     stream_agent = Agent(
         FunctionModel(stream_function=stream_model),
-        capabilities=[IncomingMessages(source=stream_source)],
+        capabilities=[Inbox(source=stream_source)],
     )
     async with stream_agent.run_stream('hi') as response:
         text = await response.get_output()
@@ -534,33 +585,100 @@ async def test_incoming_messages_skips_end_check_on_deferred_pause_and_run_strea
     assert [at_end for _, _, at_end in stream_source.calls] == [False]
 
 
-async def test_incoming_messages_validation_and_unsupported_durable_engine():
-    with pytest.raises(UserError, match='max_per_read'):
-        IncomingMessages(max_per_read=0)
-    assert IncomingMessages.get_serialization_name() is None
+async def test_inbox_async_closer_reopen_and_dedup_loop():
+    """Verify async end-of-run closer both redirects on fresh leftovers and retries cleanly on duplicate leftovers."""
+    turns: list[list[str]] = []
+    close_attempts = 0
 
-    # IncomingMessage validation at construction.
+    class _AsyncCloserCap(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            queue = ctx.pending_messages
+            assert isinstance(queue, PendingMessageQueue)
+
+            async def _async_close(run_ctx: RunContext[Any]) -> int:
+                nonlocal close_attempts
+                close_attempts += 1
+                if close_attempts == 1:
+                    run_ctx.enqueue('late-async', enqueue_id='async-1')
+                    return 1
+                if close_attempts == 2:
+                    # Returns count > 0 for an already-seen ID; loop retries closing cleanly without spinning.
+                    run_ctx.enqueue('dup-async', enqueue_id='async-1')
+                    return 1
+                return 0
+
+            queue.register_incoming_collector(
+                lambda _c, _at_end: asyncio.sleep(0, result=0),
+                on_close_if_empty_async=_async_close,
+            )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        turns.append(
+            [
+                part.content
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            ]
+        )
+        return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_AsyncCloserCap()])
+    res = await agent.run('hello')
+    assert res.output == 'reply-2'
+    assert turns == [['hello'], ['hello', 'late-async']]
+    assert close_attempts == 3
+
+
+async def test_inbox_transport_default_methods():
+    """Verify `InboxTransport` base defaults for minimal engine subclasses.
+
+    Not a VCR test: exercises the abstract base class's default no-op hook implementations directly.
+    """
+
+    class _MinimalTransport(InboxTransport):
+        async def read(
+            self, run_id: str, *, address: str | None, max_messages: int, at_end: bool
+        ) -> Sequence[InboxMessage]:
+            return ()
+
+    transport = _MinimalTransport()
+    await transport.open_run('r1', address=None)
+    assert await transport.read('r1', address=None, max_messages=5, at_end=False) == ()
+    assert await transport.drain_on_pause('r1', address=None) == ()
+    transport.abort_run('r1', address=None)
+    assert transport.close_if_empty_sync('r1', address=None) is None
+    assert await transport.close_if_empty('r1', address=None) == ()
+
+
+async def test_inbox_validation_and_unsupported_durable_engine():
+    with pytest.raises(UserError, match='max_per_read'):
+        Inbox(max_per_read=0)
+    assert Inbox.get_serialization_name() is None
+
+    # InboxMessage validation at construction.
     with pytest.raises(UserError, match='non-empty string'):
-        IncomingMessage(id='', content='oops')
+        InboxMessage(id='', content='oops')
     with pytest.raises(UserError, match='must not be empty'):
-        IncomingMessage(id='m', content='')
+        InboxMessage(id='m', content='')
     with pytest.raises(UserError, match='must not be empty'):
-        IncomingMessage(id='m', content=[])
+        InboxMessage(id='m', content=[])
     with pytest.raises(UserError, match=r'str.*non-empty sequence'):
-        IncomingMessage(id='m', content=b'raw-bytes')  # type: ignore[arg-type]
+        InboxMessage(id='m', content=b'raw-bytes')  # type: ignore[arg-type]
     with pytest.raises(UserError, match='`ModelRequest` or `ModelResponse`'):
-        IncomingMessage(id='m', content=[ModelResponse(parts=[TextPart('spoofed')])])  # type: ignore[list-item]
+        InboxMessage(id='m', content=[ModelResponse(parts=[TextPart('spoofed')])])  # type: ignore[list-item]
 
     # Combine: identical copies deduplicate, conflicting copies under same id raise UserError.
-    same = IncomingMessages()
-    assert IncomingMessages.combine([same, same]) is same
+    same = Inbox()
+    assert Inbox.combine([same, same]) is same
     with pytest.raises(UserError, match='disagree on'):
-        IncomingMessages.combine([IncomingMessages(max_per_read=1), IncomingMessages(max_per_read=2)])
+        Inbox.combine([Inbox(max_per_read=1), Inbox(max_per_read=2)])
 
     # No source and no durable engine -> clear UserError pointing to AgentRun.enqueue().
     agent_no_source = Agent(
         FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        capabilities=[IncomingMessages()],
+        capabilities=[Inbox()],
     )
     with pytest.raises(UserError, match=r'AgentRun\.enqueue'):
         await agent_no_source.run('hi')
@@ -570,7 +688,7 @@ async def test_incoming_messages_validation_and_unsupported_durable_engine():
     agent_unsupported = Agent(
         FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
         name='unsupported-engine',
-        capabilities=[durability, IncomingMessages()],
+        capabilities=[durability, Inbox()],
     )
     with pytest.raises(UserError, match='not supported under'):
         await agent_unsupported.run('hi')
@@ -579,7 +697,7 @@ async def test_incoming_messages_validation_and_unsupported_durable_engine():
     source = _ScriptedSource()
     agent_empty_addr = Agent(
         FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        capabilities=[IncomingMessages(source=source, address=lambda ctx: '')],
+        capabilities=[Inbox(source=source, address=lambda ctx: '')],
     )
     with pytest.raises(UserError, match='empty address'):
         await agent_empty_addr.run('hi')
@@ -587,19 +705,13 @@ async def test_incoming_messages_validation_and_unsupported_durable_engine():
     # Custom address is passed to source.read.
     agent_addr = Agent(
         FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        capabilities=[IncomingMessages(source=source, address=lambda ctx: 'tenant-42:run-1')],
+        capabilities=[Inbox(source=source, address=lambda ctx: 'tenant-42:run-1')],
     )
     await agent_addr.run('hi')
     assert source.calls[0][0] == 'tenant-42:run-1'
 
     # Calling on_deactivate twice inside a run is idempotent.
-    cap = IncomingMessages(source=source)
-
-    @agent_addr.tool
-    async def check_deactivate(ctx: RunContext[Any]) -> str:
-        await cap.on_deactivate(ctx)
-        return 'ok'
-
+    cap = Inbox(source=source)
     agent_deact = Agent(
         FunctionModel(
             lambda m, i: (
@@ -620,9 +732,8 @@ async def test_incoming_messages_validation_and_unsupported_durable_engine():
     await agent_deact.run('hi')
 
 
-async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbuster: BlockBuster | None):
-    """A concurrent thread calling `run.enqueue()` at run end either continues the run or raises `UserError`."""
-    # Case 1: Thread enqueues while the end-of-run incoming collector is running -> message continues the run.
+async def test_thread_enqueue_during_end_of_run_collector_continues():
+    """A concurrent thread calling `run.enqueue()` while the end-of-run inbox collector runs continues the run."""
     turns: list[list[str]] = []
     run_holder: list[Any] = []
     thread_result: list[str] = []
@@ -633,7 +744,7 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
 
         async def read(
             self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
-        ) -> Sequence[IncomingMessage]:
+        ) -> Sequence[InboxMessage]:
             if at_end and not self.enqueued_once:
                 self.enqueued_once = True
                 done = threading.Event()
@@ -660,7 +771,7 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
         )
         return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[IncomingMessages(source=_CoordinatedSource())])
+    agent = Agent(FunctionModel(model_fn), capabilities=[Inbox(source=_CoordinatedSource())])
     async with agent.iter('hello') as run:
         run_holder.append(run)
         async for _ in run:
@@ -670,19 +781,74 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
     assert thread_result == ['thread-msg']
     assert turns == [['hello'], ['hello', 'from-thread']]
 
-    # Case 2: Thread calls `run.enqueue()` while `close_incoming_if_empty` runs inside `drain_at_end` ->
-    # because `drain_at_end` holds the queue lock across `on_empty` and `_closed = True`, the thread blocks
-    # until the queue closes and raises `UserError` rather than returning an ID for an undelivered message.
+
+class _TrackedLock:
+    """Thin `RLock` wrapper proving a concurrent thread contends on `queue._lock` while `drain_at_end` holds it."""
+
+    def __init__(
+        self,
+        inner: threading.RLock,
+        *,
+        in_closer: threading.Event,
+        lock_attempt: threading.Event,
+        late_thread_id: list[int],
+        events: list[str],
+    ) -> None:
+        self._inner = inner
+        self._in_closer = in_closer
+        self._lock_attempt = lock_attempt
+        self._late_thread_id = late_thread_id
+        self._events = events
+
+    def _is_late(self) -> bool:
+        return bool(self._late_thread_id) and threading.get_ident() == self._late_thread_id[0]
+
+    def __enter__(self) -> bool:
+        is_late = self._is_late()
+        if is_late:
+            if self._inner.acquire(blocking=False):  # pragma: no cover
+                self._inner.release()
+                raise AssertionError('Expected `drain_at_end` to hold `queue._lock` across `on_empty`.')
+            self._events.append('late_attempt')
+            self._lock_attempt.set()
+        acquired = self._inner.acquire()
+        if is_late:
+            self._events.append('late_acquired')
+        return acquired
+
+    def __exit__(self, *args: object) -> None:
+        if self._in_closer.is_set() and 'closer_released' not in self._events and not self._is_late():
+            self._events.append('closer_released')
+        self._inner.release()
+
+
+async def test_thread_enqueue_during_end_of_run_close_raises_user_error(blockbuster: BlockBuster | None):
+    """A concurrent thread calling `run.enqueue()` while `drain_at_end` closes blocks on `_lock` and raises `UserError`."""
     # The test callback intentionally blocks on a `threading.Event` inside the synchronous closer to hold
-    # the concurrency window open, so deactivate blockbuster for this phase.
+    # the concurrency window open, so deactivate blockbuster for this test.
     if blockbuster is not None:
         blockbuster.deactivate()
+    turns: list[list[str]] = []
     in_closer = threading.Event()
-    enqueue_entered = threading.Event()
+    lock_attempt = threading.Event()
     release_closer = threading.Event()
+    lock_events: list[str] = []
     close_err: list[Exception] = []
     close_returned: list[str] = []
-    run_holder_2: list[Any] = []
+    run_holder: list[Any] = []
+    late_thread_id: list[int] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        turns.append(
+            [
+                part.content
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            ]
+        )
+        return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
 
     def _blocking_closer(_ctx: RunContext[Any]) -> int:
         in_closer.set()
@@ -693,30 +859,32 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
         async def before_run(self, ctx: RunContext[Any]) -> None:
             queue = ctx.pending_messages
             assert isinstance(queue, PendingMessageQueue)
-            orig_append = queue.append
-
-            def _tracked_append(pending: PendingMessage) -> None:
-                enqueue_entered.set()
-                orig_append(pending)
-
-            queue.append = _tracked_append
+            queue._lock = _TrackedLock(  # type: ignore[assignment]
+                queue._lock,  # pyright: ignore[reportPrivateUsage]
+                in_closer=in_closer,
+                lock_attempt=lock_attempt,
+                late_thread_id=late_thread_id,
+                events=lock_events,
+            )
             queue.register_incoming_collector(
                 lambda _c, _at_end: asyncio.sleep(0, result=0),
                 on_close_if_empty=_blocking_closer,
             )
 
-    turns.clear()
-    agent2 = Agent(FunctionModel(model_fn), capabilities=[_RegisterCloser()])
+    agent = Agent(FunctionModel(model_fn), capabilities=[_RegisterCloser()])
 
     def _late_enqueue() -> None:
+        late_thread_id.append(threading.get_ident())
         assert in_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
         try:
-            close_returned.append(run_holder_2[0].enqueue('too-late', enqueue_id='late-id'))
+            close_returned.append(run_holder[0].enqueue('too-late', enqueue_id='late-id'))
         except Exception as exc:
             close_err.append(exc)
 
     def _releaser() -> None:
-        assert enqueue_entered.wait(timeout=READINESS_WAIT_TIMEOUT)
+        assert lock_attempt.wait(timeout=READINESS_WAIT_TIMEOUT)
+        # Brief yield so `_late_enqueue` enters `self._inner.acquire()` before the closer releases `_lock`.
+        time.sleep(0.01)
         release_closer.set()
 
     t_enq = threading.Thread(target=_late_enqueue)
@@ -724,12 +892,12 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
     t_enq.start()
     t_rel.start()
     try:
-        async with agent2.iter('hello') as run2:
-            run_holder_2.append(run2)
-            async for _ in run2:
+        async with agent.iter('hello') as run:
+            run_holder.append(run)
+            async for _ in run:
                 pass
-            assert run2.result is not None
-            assert run2.result.output == 'reply-1'
+            assert run.result is not None
+            assert run.result.output == 'reply-1'
     finally:
         release_closer.set()
         t_enq.join(timeout=READINESS_WAIT_TIMEOUT)
@@ -739,4 +907,5 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
     assert len(close_err) == 1
     assert isinstance(close_err[0], UserError)
     assert 'ended' in str(close_err[0])
+    assert lock_events == ['late_attempt', 'closer_released', 'late_acquired']
     assert turns == [['hello']]

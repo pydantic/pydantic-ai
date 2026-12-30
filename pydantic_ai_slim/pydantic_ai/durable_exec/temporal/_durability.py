@@ -71,7 +71,7 @@ from ._event_stream import (
 )
 from ._external_events import TemporalExternalEventWaiter, ask_activity
 from ._function_toolset import gate_tool_instance_defaults
-from ._incoming_messages import TemporalIncomingMessageTransport
+from ._inbox import TemporalInboxTransport
 from ._keep_partial import keeps_partial_on_cancel
 from ._operation_backend import (
     TemporalBoundOperation,
@@ -789,9 +789,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         assert waiter is not None
         return waiter
 
-    def incoming_message_transport(self) -> TemporalIncomingMessageTransport:
-        """Receive incoming messages durably via a run-scoped Temporal Workflow Update."""
-        return TemporalIncomingMessageTransport()
+    def inbox_transport(self) -> TemporalInboxTransport:
+        """Receive inbox messages durably via a run-scoped Temporal Workflow Update."""
+        return TemporalInboxTransport()
 
     def _companion_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """Pair with the terminal-event publisher when a topic is set; it wraps outside the base's companions."""

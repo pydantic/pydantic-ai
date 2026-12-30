@@ -528,12 +528,13 @@ class PendingMessageQueue(list[PendingMessage]):
         self._lock = threading.RLock()
         self._on_append: list[Callable[[], None]] = []
         self._seen_enqueue_ids: set[str] = {pending.enqueue_id for pending in self} | set(seen_enqueue_ids)
-        # Active `IncomingMessages` collectors for this run: `(collect, on_close_if_empty, on_pause)` triples.
+        # Active `Inbox` collectors for this run: `(collect, on_close_if_empty, on_close_if_empty_async, on_pause)`.
         self._incoming_collectors: list[
             tuple[
                 Callable[[RunContext[Any], bool], Any],
                 Callable[[RunContext[Any]], int],
-                Callable[[RunContext[Any]], None],
+                Callable[[RunContext[Any]], Any] | None,
+                Callable[[RunContext[Any]], Any],
             ]
         ] = []
         # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
@@ -583,10 +584,11 @@ class PendingMessageQueue(list[PendingMessage]):
         collect: Callable[[RunContext[Any], bool], Any],
         *,
         on_close_if_empty: Callable[[RunContext[Any]], int] = lambda _ctx: 0,
-        on_pause: Callable[[RunContext[Any]], None] = lambda _ctx: None,
+        on_close_if_empty_async: Callable[[RunContext[Any]], Any] | None = None,
+        on_pause: Callable[[RunContext[Any]], Any] = lambda _ctx: None,
     ) -> Callable[[], None]:
-        """Register an incoming-message collector and return a callback that unregisters it."""
-        entry = (collect, on_close_if_empty, on_pause)
+        """Register an inbox collector and return a callback that unregisters it."""
+        entry = (collect, on_close_if_empty, on_close_if_empty_async, on_pause)
         with self._lock:
             self._incoming_collectors.append(entry)
 
@@ -598,28 +600,41 @@ class PendingMessageQueue(list[PendingMessage]):
         return unregister
 
     async def collect_incoming(self, ctx: RunContext[Any], *, at_end: bool) -> int:
-        """Run registered incoming-message collectors in registration order, returning raw messages read."""
+        """Run registered inbox collectors in registration order, returning raw messages read."""
         with self._lock:
-            collectors = [collect for collect, _, _ in self._incoming_collectors]
+            collectors = [collect for collect, _, _, _ in self._incoming_collectors]
         total = 0
         for collect in collectors:
             total += int(await collect(ctx, at_end))
         return total
 
-    def drain_incoming_on_pause(self, ctx: RunContext[Any]) -> None:
-        """Drain buffered native incoming messages before pausing or ending a stream so accepted items aren't lost."""
+    async def drain_incoming_on_pause(self, ctx: RunContext[Any]) -> None:
+        """Drain buffered native inbox messages before pausing or ending a stream so accepted items aren't lost."""
         with self._lock:
-            handlers = [on_pause for _, _, on_pause in self._incoming_collectors]
+            handlers = [on_pause for _, _, _, on_pause in self._incoming_collectors]
         for on_pause in handlers:
-            on_pause(ctx)
+            maybe_coro = on_pause(ctx)
+            if maybe_coro is not None:
+                await maybe_coro
 
     def close_incoming_if_empty(self, ctx: RunContext[Any]) -> int:
         """Synchronously close empty native receivers, or drain and return count if late messages arrived."""
         with self._lock:
-            closers = [on_close for _, on_close, _ in self._incoming_collectors]
+            closers = [on_close for _, on_close, _, _ in self._incoming_collectors]
         drained = 0
         for on_close in closers:
             drained += on_close(ctx)
+        return drained
+
+    async def close_incoming_if_empty_async(self, ctx: RunContext[Any]) -> int:
+        """Asynchronously close empty native receivers that require engine I/O, returning any late arrivals."""
+        with self._lock:
+            closers = [
+                on_close_async for _, _, on_close_async, _ in self._incoming_collectors if on_close_async is not None
+            ]
+        drained = 0
+        for on_close_async in closers:
+            drained += int(await on_close_async(ctx))
         return drained
 
     @contextmanager

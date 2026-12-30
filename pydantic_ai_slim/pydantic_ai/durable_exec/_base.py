@@ -38,7 +38,7 @@ from pydantic_core import PydanticSerializationError
 from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
 from pydantic_ai._enqueue import UnitSideEffects, unit_bodies_run_here
-from pydantic_ai._incoming_messages import IncomingMessageTransport
+from pydantic_ai._inbox import InboxTransport
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
@@ -2285,10 +2285,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         return None
 
-    def incoming_message_transport(self) -> IncomingMessageTransport | None:
-        """The native transport for [`IncomingMessages`][pydantic_ai.capabilities.IncomingMessages] in this engine's durable runs, or `None`.
+    def inbox_transport(self) -> InboxTransport | None:
+        """The native transport for [`Inbox`][pydantic_ai.capabilities.Inbox] in this engine's durable runs, or `None`.
 
-        When `None`, `IncomingMessages()` without a custom `source=` raises a
+        When `None`, `Inbox()` without a custom `source=` raises a
         [`UserError`][pydantic_ai.exceptions.UserError].
         """
         return None

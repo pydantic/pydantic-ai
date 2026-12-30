@@ -572,7 +572,7 @@ Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.Abst
 
 ### Sending messages to a running workflow
 
-Attach [`IncomingMessages`][pydantic_ai.capabilities.IncomingMessages] (without a `source`) alongside
+Attach [`Inbox`][pydantic_ai.capabilities.Inbox] (without a `source`) alongside
 [`DBOSDurability`][pydantic_ai_harness.dbos.DBOSDurability] to let external callers send mid-run
 messages via [`send_to_run`][pydantic_ai_harness.dbos.send_to_run]:
 
@@ -580,13 +580,13 @@ messages via [`send_to_run`][pydantic_ai_harness.dbos.send_to_run]:
 from dbos import DBOS
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import IncomingMessages
+from pydantic_ai.capabilities import Inbox
 from pydantic_ai_harness.dbos import DBOSDurability, send_to_run
 
 agent = Agent(
     '{{ openai:medium }}',
     name='assistant',
-    capabilities=[DBOSDurability(), IncomingMessages()],
+    capabilities=[DBOSDurability(), Inbox()],
 )
 
 
@@ -597,21 +597,24 @@ async def assistant_workflow(prompt: str) -> str:
 
 
 async def steer(workflow_id: str) -> None:
-    await send_to_run(
+    status = await send_to_run(
         workflow_id,
         'Focus only on the EU region.',
         message_id='steer-1',
     )
+    if status == 'not_running':
+        # The run already ended (or hasn't entered Inbox yet); start a follow-up workflow instead.
+        ...
 ```
 
-Each checkpoint drains up to `max_per_read` portable-JSON notifications via zero-timeout
-`DBOS.recv_async`, deduplicated by `(topic, message_id)`. Note that `dbos.send_to_run` returns
-`None` and is best-effort with respect to run completion: a message submitted after the run's final
-read may remain unread in DBOS's notifications table. Applications that need atomic handoff into a
-follow-up run, UI inspection, cancellation, or tenant checks should pass an application-owned
-[`IncomingMessageSource`][pydantic_ai.capabilities.IncomingMessageSource] instead (see
+Each run opens a per-run notification topic and uses a closing-flag handshake over DBOS events so
+`send_to_run` returns `'accepted'` or `'not_running'` without blocking on in-flight model or tool
+steps. Rejected messages stay isolated on the finished run's topic and never leak into a later run.
+For application-owned authorization, typed parts (such as `PeerMessagePart`), UI inspection, or
+cross-engine mailbox transactions, pass an application-owned
+[`InboxSource`][pydantic_ai.capabilities.InboxSource] instead (see
 [Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
-When nesting multiple agents in one DBOS workflow, give each a distinct `IncomingMessages(address=...)`.
+When nesting multiple agents in one DBOS workflow, give each a distinct `Inbox(address=...)`.
 
 
 ## Step Configuration
