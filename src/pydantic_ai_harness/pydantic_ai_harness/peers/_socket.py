@@ -46,6 +46,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 
 from pydantic_ai._utils import gather
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai_harness.peers._network import (
     _UNSET,  # pyright: ignore[reportPrivateUsage]
     InMemoryPeerNetwork,
@@ -1260,6 +1261,7 @@ class LocalSocketPeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         """Deliver a host-authenticated message into this process's local mailbox for `recipient`.
 
@@ -1293,6 +1295,7 @@ class LocalSocketPeerNetwork:
             text=text,
             sent_at=datetime.now(UTC),
             reply_to=reply_to,
+            priority=priority,
         )
         return await self._receive_local(recipient, message, create=True)
 

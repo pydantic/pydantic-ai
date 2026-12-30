@@ -17,7 +17,7 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 
 from ...conftest import message, try_import
-from ..test_anthropic import MockAnthropic, completion_message
+from ..mock_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic.types.beta import (

@@ -25,7 +25,13 @@ Parse `$ARGUMENTS`:
 Inspect the codebase to understand the problem:
 - For issues: read all comments to understand discussion, decisions, maintainer guidance
 - Identify key files, affected areas, related tests
-- Search for prior attempts or related PRs if relevant
+- Check that the target is free before you plan. A target is taken when an open PR already addresses
+  it, when someone commented that they will take it, or when its branch or PR shows recent pushes.
+  Search open PRs and issues three ways: by the closing issue, by the core files, symbols, failing test
+  or CI job name, and through the PRs and issues that the issue links. When the target is taken, stop
+  and report it to whoever gave you the task. Do not build a parallel fix.
+- Read the closed PRs and issues the same search returns. A closed one can name the cause or the fix
+  shape.
 
 Be thorough — this research informs everything downstream.
 

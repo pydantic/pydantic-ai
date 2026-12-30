@@ -25,12 +25,14 @@ from typing import Any
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
 from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
@@ -39,8 +41,11 @@ from pydantic_ai_harness.planning import (
     Planning,
     PlanStatusChangedEvent,
 )
+from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import Instrumented
 from tests.harness._recording_durability import RecordingDurability
 
 from ..capability_cases import DURABLE_DBOS, engine_table
@@ -51,15 +56,14 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 
 def _launch(directory: Path, name: str) -> DBOS:
     config: DBOSConfig = {'name': name, 'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}'}
-    instance = DBOS(config=config)
-    DBOS.launch()
-    return instance
+    return launch_dbos(config)
 
 
 @pytest.fixture
@@ -137,11 +141,13 @@ async def _recorded_steps(workflow_id: str) -> list[StepInfo]:
     return [step for step in steps if step['function_name'] != 'DBOS.patch-pydantic_ai:concurrent_units']
 
 
+@pytest.mark.xdist_group(name='harness-dbos-tool-io')
 class TestDBOS(BuiltInEngineSuite):
     support = engine_table('dbos').support
     recovery = engine_table('dbos').recovery
-    cases = suite_cases(DURABLE_DBOS, 'dbos')
+    cases = suite_cases(DURABLE_DBOS)
     durable_steps = 'dbos'
+    background_in_foreground = True
     model_request_units = ('model.request', 'model.request_stream')
 
     @pytest.fixture(scope='class')
@@ -280,8 +286,61 @@ async def test_dbos_recovery_reports_the_same_shell_job(dbos: DBOS) -> None:
     first, recovered = _shell_returns
     assert recovered == first
     status = next(line for line in first.splitlines() if line.startswith('Status: '))
-    assert Path(status.removeprefix('Status: ')).exists()
+    status_path = Path(status.removeprefix('Status: '))
+    assert status_path.exists()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: detached shell job writes side-effects.txt asynchronously
+        while json.loads(status_path.read_text(encoding='utf-8')).get('exit_code') is None:
+            await anyio.sleep(0.01)  # pragma: lax no cover
     assert (_SHELL_DIRECTORY / 'side-effects.txt').read_text().splitlines() == ['one']
+
+
+@pytest.fixture
+def docs_agent(tmp_path: Path) -> Agent[None, str]:
+    """Reads one page from a local docs directory. Not async, since it writes the page."""
+    (tmp_path / 'hooks.md').write_text('# Hooks', encoding='utf-8')
+    return Agent(
+        _call_tools(('read_pyai_docs', {'topic': 'hooks'})),
+        name='docs_agent',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace[None](tmp_path),
+            PydanticAIDocs[None](local_docs_path=tmp_path),
+            DBOSDurability[None](),
+        ],
+    )
+
+
+async def test_dbos_recovers_a_docs_read_recorded_before_it_was_confined(
+    dbos: DBOS, docs_agent: Agent[None, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before `PydanticAIDocs` looked up real paths recovers without the steps it never recorded.
+
+    Answering `False` for the patch stands in for the code before the upgrade, which never asked it.
+    """
+    engine = DBOSEngine()
+    marker = 'pydantic_ai_harness.pydantic_ai_docs.confined_reads'
+    patch = DBOS.patch_async
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return patch_name != marker and await patch(patch_name)
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
+        recorded = await engine.run(docs_agent, 'go')
+    assert recorded.output == 'done'
+    # One workspace call for the page, and none for real paths.
+    assert recorded.units == [
+        'capability__workspace.call',
+        'model.request',
+        'capability__workspace.call',
+        'model.request',
+    ]
+
+    # After every step, before the last model request, and before the page read.
+    for after in (None, 3, 2):
+        recovered = await engine.recover(recorded, after=after)
+        assert (recovered.output, recovered.units) == ('done', recorded.units)
 
 
 class _SlowReadPlanStore(InMemoryPlanStore):
@@ -512,3 +571,88 @@ async def test_the_suite_fails_a_start_order_engine_that_does_not_say_so(dbos: D
         await TestDBOS().test_concurrent_units_keep_their_results(_UndeclaredDBOSEngine())
     with pytest.raises(pytest.skip.Exception, match='sets `steps_identified_by_start_order`'):
         await TestDBOS().test_concurrent_units_keep_their_results(DBOSEngine())
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    """A repository with one `AGENTS.md` at its root. Not async, since it writes the file."""
+    root = tmp_path / 'repo'
+    (root / '.git').mkdir(parents=True)
+    (root / 'AGENTS.md').write_text('Root rules.', encoding='utf-8')
+    return root
+
+
+async def test_dbos_recovers_a_repo_context_load_recorded_before_it_looked_up_each_path_once(
+    dbos: DBOS, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before `RepoContext` looked up each path once recovers with the repeated calls it recorded.
+
+    Answering `False` for the patch stands in for the code before the upgrade, which never asked it. Not a VCR test:
+    it pins the steps DBOS records as a run starts, not a model's behavior.
+    """
+    repo_agent = Agent(
+        TestModel(custom_output_text='done'),
+        name='repo_agent',
+        deps_type=type(None),
+        capabilities=[LocalWorkspace[None](repo), RepoContext[None](), DBOSDurability[None]()],
+    )
+    engine = DBOSEngine()
+    marker = 'pydantic_ai_harness:repo_context_load_once'
+    patch = DBOS.patch_async
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return patch_name != marker and await patch(patch_name)
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
+        recorded = await engine.run(repo_agent, 'go')
+    assert recorded.output == 'done'
+    assert recorded.units.count('capability__workspace.call') == snapshot(12)
+
+    # After every step, before the model request, and in the middle of the load.
+    last = len(recorded.units)
+    for after in (None, last - 1, last - 4):
+        recovered = await engine.recover(recorded, after=after)
+        assert (recovered.output, recovered.units) == ('done', recorded.units)
+
+    upgraded = await engine.run(repo_agent, 'go')
+    assert upgraded.output == 'done'
+    assert upgraded.units.count('capability__workspace.call') == snapshot(7)
+
+
+async def test_dbos_replay_exports_no_spans_for_a_repo_context_load(
+    dbos: DBOS, repo: Path, instrumented: Instrumented
+) -> None:
+    """Each workspace call of a load is traced in the step that makes it, so replaying the steps traces none again.
+
+    Not a VCR test: it checks spans, which no provider response shows.
+    """
+    instrumentation, exporter = instrumented(False)
+    agent = Agent(
+        TestModel(custom_output_text='done'),
+        name='traced_repo_agent',
+        deps_type=type(None),
+        capabilities=[LocalWorkspace[None](repo), RepoContext[None](), DBOSDurability[None](), instrumentation],
+    )
+
+    def workspace_spans() -> list[str]:
+        return [span.name for span in exporter.get_finished_spans() if span.name.startswith('workspace ')]
+
+    engine = DBOSEngine()
+    recorded = await engine.run(agent, 'go')
+    assert recorded.output == 'done'
+    assert workspace_spans() == snapshot(
+        [
+            'workspace read_bytes',
+            'workspace realpath',
+            'workspace exists',
+            'workspace stat',
+            'workspace realpath',
+            'workspace read_bytes',
+        ]
+    )
+
+    exporter.clear()
+    recovered = await engine.recover(recorded)
+    assert recovered.output == 'done'
+    assert workspace_spans() == []

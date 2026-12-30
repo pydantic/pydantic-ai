@@ -35,7 +35,6 @@ from pydantic_ai_pax import chat
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.monty_cells import MontyCell, MontyCellPart
-from pydantic_ai_pax.runtime.peer_input import peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
@@ -43,6 +42,7 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.history import render_history, turn_starts
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_live_send import peer_part
 
 
 def turn(index: int) -> list[ModelMessage]:
@@ -388,9 +388,9 @@ async def test_resumed_peer_messages_show_with_their_sender() -> None:
     """Not a VCR test: renders synthetic saved history and makes no model request."""
     messages: list[ModelMessage] = [
         *turn(0),
-        ModelRequest(parts=[peer_message('look at\nthis', sender='reviewer', recipient='x')], run_id='peer'),
+        ModelRequest(parts=[peer_part('look at\nthis', sender='reviewer')], run_id='peer'),
         ModelResponse(parts=[TextPart('looked')], run_id='peer'),
-        ModelRequest(parts=[peer_message('and this', sender='bob', recipient='x')], run_id='peer'),
+        ModelRequest(parts=[peer_part('and this', sender='bob')], run_id='peer'),
     ]
     text = await rendered(messages)
     assert 'message from reviewer: look at this\n\nlooked' in text

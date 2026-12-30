@@ -151,7 +151,8 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
 
     attributes: Mapping[str, Any] | Callable[[RunContext[AgentDepsT]], Mapping[str, Any] | None] | None = None
     """Attributes for condition-based targeting rules, or a callable that derives them
-    from the [`RunContext`][pydantic_ai.tools.RunContext]."""
+    from the [`RunContext`][pydantic_ai.tools.RunContext]. Under durable execution, they are arguments to the
+    resolution's durable operation, so the engine must be able to serialize each value."""
 
     render_template: bool = False
     """When `True`, render the resolved prompt as a Handlebars template against the agent's

@@ -13,8 +13,9 @@ from typing import Any
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai import Agent, ModelRequest, ModelResponse, RequestUsage, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.capabilities import BatchModelRequests, NativeTool
+from pydantic_ai.direct import model_request, model_request_batch
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -565,6 +566,61 @@ async def test_anthropic_batch_result_reports_inference_geo(allow_model_requests
     unreported = model.batch_decode(results['unset'], requests['unset']).provider_details
     assert unreported is not None
     assert 'inference_geo' not in unreported
+
+
+async def test_anthropic_batch_schema_enforcement_failure_keeps_the_other_responses(allow_model_requests: None) -> None:
+    """A batched `schema_enforcement_failed` result is read as the same message is outside a batch.
+
+    The SDK's stop-reason literal doesn't list it, so validating the result would fail the whole batch. A fake API,
+    because the test needs one successful and one failed result with the same nested content in one batch.
+    """
+    content: list[dict[str, Any]] = [
+        {'type': 'text', 'text': '{"x": 1}'},
+        {'type': 'tool_use', 'id': 'toolu_1', 'name': 'lookup', 'input': {'value': 'x'}},
+    ]
+    usage = {
+        'input_tokens': 10,
+        'output_tokens': 5,
+        'cache_read_input_tokens': 3,
+        'cache_creation': {'ephemeral_5m_input_tokens': 2, 'ephemeral_1h_input_tokens': 0},
+        'server_tool_use': {'web_search_requests': 1, 'web_fetch_requests': 0},
+    }
+    good = _message(content, stop_reason='tool_use', usage=usage)
+    failed = _message(content, stop_reason='schema_enforcement_failed', usage=usage)
+    api = _FakeBatchAPI(
+        results=[{'good': {'type': 'succeeded', 'message': good}, 'failed': {'type': 'succeeded', 'message': failed}}],
+        message=failed,
+    )
+    model = _fake_model(api)
+
+    responses = await model_request_batch(
+        model,
+        [_request('good'), _request('failed')],
+        poll_interval=timedelta(milliseconds=1),
+        max_poll_interval=timedelta(milliseconds=1),
+    )
+    good_response, failed_response = responses
+    assert isinstance(good_response, ModelResponse)
+    assert isinstance(failed_response, ModelResponse)
+    live = await model_request(model, [ModelRequest.user_text_prompt('hello')], model_settings={'max_tokens': 1024})
+
+    assert good_response.parts == snapshot(
+        [TextPart(content='{"x": 1}'), ToolCallPart(tool_name='lookup', args={'value': 'x'}, tool_call_id='toolu_1')]
+    )
+    assert good_response.finish_reason == 'tool_call'
+    assert failed_response.parts == live.parts == []
+    assert failed_response.finish_reason == live.finish_reason == 'error'
+    assert failed_response.provider_details == {**(live.provider_details or {}), 'processing': 'batch'}
+    assert failed_response.usage == good_response.usage == live.usage
+    assert failed_response.usage == snapshot(
+        RequestUsage(
+            details={'input_tokens': 10, 'output_tokens': 5, 'cache_read_input_tokens': 3, 'web_search_requests': 1},
+            input_tokens=13,
+            cache_read_tokens=3,
+            web_searches=1,
+            output_tokens=5,
+        )
+    )
 
 
 async def test_anthropic_batch_status_of_an_unknown_status_keeps_waiting(allow_model_requests: None) -> None:

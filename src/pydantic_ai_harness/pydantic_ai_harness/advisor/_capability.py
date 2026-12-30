@@ -25,7 +25,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
 from pydantic_ai.native_tools import AdvisorTool
 from pydantic_ai.output import OutputSpec
-from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings
+from pydantic_ai.settings import CacheConfig, CacheRetention, CacheSetting, ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
@@ -208,6 +208,12 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     Local-only: native execution keeps the provider's transcript behavior unchanged.
     """
 
+    model_settings: ModelSettings | None
+    """Settings for local consultations, over the advisor model's own and beneath `max_tokens`.
+
+    Local-only: the native advisor takes only `max_uses`, `max_tokens` and `caching`.
+    """
+
     id: str | None = 'advisor'
     """The capability id, `'advisor'` by default.
 
@@ -238,6 +244,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         max_tokens: int | None = None,
         caching: CacheSetting | None = None,
         forward_history: bool = False,
+        model_settings: ModelSettings | None = None,
         id: str | None = None,
         defer_loading: bool = False,
         description: str | None = None,
@@ -253,8 +260,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             local: The local fallback: `True` (the default) or `None` builds the `advisor` tool from
                 the fields, `False` disables it, and a `Tool` or function replaces it. Like the built
                 tool, a replacement is left out of requests where the native advisor applies, and it
-                keeps its own tool name. `output_type` and `forward_history` apply only to the
-                built tool, so they are rejected with a replacement, as is `max_uses` on OpenRouter,
+                keeps its own tool name. `output_type`, `forward_history` and `model_settings` apply only
+                to the built tool, so they are rejected with a replacement, as is `max_uses` on OpenRouter,
                 where it would leave only the unlimited replacement. Otherwise `max_uses`,
                 `max_tokens` and `caching` still shape the native advisor. `None` is stored as
                 `True`, so that a later default `Advisor` in a merge restores the built local
@@ -265,6 +272,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             caching: Prompt caching for the native advisor's transcript, as for `ModelSettings.cache`: a
                 retention snaps down to `'5m'` or `'1h'`, `True` is `'5m'`, and `False` turns it off.
             forward_history: Whether local consultations receive the executor's message history.
+            model_settings: Settings for local consultations, over the advisor model's own and beneath `max_tokens`.
             id: The capability id. Defaults to the class-level `id`: `'advisor'`, or a subclass's own.
             defer_loading: Whether to make this an on-demand capability, whose tools the model loads by `id`.
             description: The capability description.
@@ -282,6 +290,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         self.max_tokens = max_tokens
         self.caching = caching
         self.forward_history = forward_history
+        self.model_settings = model_settings
         super().__init__(native=native, local=local, id=id, defer_loading=defer_loading, description=description)
 
     @classmethod
@@ -295,6 +304,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         max_tokens: int | None = None,
         caching: CacheSetting | None = None,
         forward_history: bool = False,
+        model_settings: ModelSettings | None = None,
         id: str | None = None,
         defer_loading: bool = False,
         description: str | None = None,
@@ -315,6 +325,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             max_tokens=max_tokens,
             caching=caching,
             forward_history=forward_history,
+            model_settings=model_settings,
             id=id,
             defer_loading=defer_loading,
             description=description,
@@ -356,10 +367,10 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
 
     def _check_local_replacement(self) -> None:
         """Reject options that only the built `advisor` tool applies, which a `local=` replacement would drop."""
-        if self.output_type is not str or self.forward_history:
+        if self.output_type is not str or self.forward_history or self.model_settings is not None:
             raise UserError(
-                '`Advisor.output_type` and `Advisor.forward_history` apply only to the built `advisor` tool, '
-                'not to a `local=` replacement'
+                '`Advisor.output_type`, `Advisor.forward_history` and `Advisor.model_settings` apply only to the '
+                'built `advisor` tool, not to a `local=` replacement'
             )
         if self.max_uses is not None and self._parse_native_model(self.model)[0] == 'openrouter':
             raise UserError(
@@ -422,7 +433,9 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
                 )
                 + 'Do not address the end user.'
             ),
-            model_settings=ModelSettings(max_tokens=self.max_tokens) if self.max_tokens is not None else None,
+            model_settings=merge_model_settings(
+                self.model_settings, ModelSettings(max_tokens=self.max_tokens) if self.max_tokens is not None else None
+            ),
         )
         try:
             result = await run_with_count_tokens_fallback(

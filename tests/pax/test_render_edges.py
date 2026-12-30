@@ -362,10 +362,11 @@ async def test_echo_prompt_preserves_list_numbering(surface_output: bool, thinki
 
 
 # Joined emoji, Persian with a non-joiner, and Hebrew and Arabic with direction marks show as written. The bidi
-# override and isolate that could reorder a span, and a real control, stay escaped.
+# override and isolate that could reorder a span, a real control, and an invisible tag beyond U+FFFF stay escaped,
+# each at its full width, so `\u202e` can't read as the escape `\x20` and the text `2e`.
 _JOINED = '👨\u200d👩\u200d👧 می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا'
-_HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07'
-_HOSTILE_ESCAPED = '\\x202eevil\\x202c \\x2066x\\x2069 \\x07'
+_HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07 \U000e0001'
+_HOSTILE_ESCAPED = '\\u202eevil\\u202c \\u2066x\\u2069 \\x07 \\U000e0001'
 
 
 @pytest.mark.parametrize('path', ['streamed answer', 'replayed answer'])
@@ -387,9 +388,9 @@ async def test_code_in_an_answer_still_escapes_joiners_and_direction_marks(path:
     else:
         raw = render_markdown(source=text, width=200, thinking=False, colors=None)
     shown = Text.from_ansi(raw).plain
-    assert 'rm\\x200f -r' in shown
-    assert './build\\x200f/cache' in shown
-    assert 'https://example.com/a\\x200f/b' in shown
+    assert 'rm\\u200f -r' in shown
+    assert './build\\u200f/cache' in shown
+    assert 'https://example.com/a\\u200f/b' in shown
     assert '\u200eשלום' in shown
     assert '👨\u200d👩\u200d👧 docs' in shown, 'a link label is prose'
     assert '\u200f' not in raw, 'no mark reaches the screen or a link target'
@@ -425,5 +426,5 @@ async def test_tool_arguments_still_escape_joiners_and_direction_marks() -> None
     await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'a\u200cb\u200fc'})))
     await renderer.finish()
     shown = output.getvalue()
-    assert 'a\\x200cb\\x200fc' in shown
+    assert 'a\\u200cb\\u200fc' in shown
     assert '\u200c' not in shown and '\u200f' not in shown

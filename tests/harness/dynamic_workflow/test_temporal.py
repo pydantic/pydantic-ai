@@ -43,7 +43,11 @@ from tests.harness.code_mode.grpc_relay import serve_monty_relay
 from tests.harness.sub_agents._sent import sent_texts
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), ignore_source_reads_left_open]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-dynamic-workflow'),
+    ignore_source_reads_left_open,
+]
 
 TEMPORAL_PORT = 7247  # avoid conflict with the code_mode and spend suites
 MONTY_RELAY_PORT = 7276  # not code_mode's 7275

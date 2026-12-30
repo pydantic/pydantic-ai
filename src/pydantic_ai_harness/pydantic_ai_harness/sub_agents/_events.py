@@ -18,6 +18,7 @@ As with any capability event, a listener that raises aborts the parent run.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Annotated, ClassVar, Literal, TypeAlias
 
 from pydantic import AliasChoices, Field, model_validator
@@ -231,7 +232,17 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
     """Whether the sub-agent's stream events are forwarded as `TaskProgressEvent`s."""
 
     usage_limits: UsageLimits | None = None
-    """The delegating run's usage limits, which a worker in another process applies to the sub-agent's own usage."""
+    """The delegating run's usage limits, which a worker in another process applies to the sub-agent's own usage.
+
+    With `SubAgents(forward_usage=True)`, the default, it's what's left of them when the task is sent, as the worker's
+    usage starts from zero and is added to the delegating run's only when the task settles."""
+
+    deadline: datetime | None = None
+    """When the delegating run must finish by (its `RunContext.deadline`), which a worker in another process applies
+    to the sub-agent's run, or `None` if it has none.
+
+    The worker turns it into a timeout with its own clock, so clock skew between the two machines moves it. A worker that
+    reaches it reports the task as failed."""
 
     trace_context: dict[str, str] = field(default_factory=dict[str, str])
     """W3C trace context of the delegation, so a worker in another process continues the delegating run's trace."""

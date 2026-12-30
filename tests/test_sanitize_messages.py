@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
 import typing
 import warnings
 from collections.abc import Collection, Mapping, Sequence
@@ -592,6 +593,7 @@ def _sanitize_at(
         allowed_file_url_schemes=('http', 'https'),
         allowed_file_url_force_download=(),
         allow_uploaded_files=False,
+        rejected_files='drop',
         strip_workspace_refs=True,
         strip_provider_part_state=strip_provider_part_state,
         resolved_tool_call_ids=(),
@@ -968,6 +970,203 @@ def test_public_file_urls_are_kept(url: str, position: str):
     assert _file_urls(sanitized) == [url]
 
 
+_REJECTED_FILES = [
+    pytest.param(ImageUrl('s3://bucket/key.png'), id='non-http-scheme'),
+    pytest.param(DocumentUrl('files/abc123', media_type='application/pdf'), id='provider-file-url'),
+    pytest.param(UploadedFile('file-1', provider_name='openai', media_type='image/png'), id='uploaded-file'),
+]
+
+
+def _tool_return_history(content: object) -> list[ModelMessage]:
+    return [
+        _response(ToolCallPart('read', tool_call_id='call-1')),
+        _request(ToolReturnPart('read', content, tool_call_id='call-1', timestamp=_T)),
+        _LAST,
+    ]
+
+
+def _rejected_history(position: str, item: UserContent) -> list[ModelMessage]:
+    """A history with `item` among the content of a user prompt, a tool return or a native tool return, nested in a
+    tool return, or as the whole content of a tool return."""
+    if position == 'user_prompt':
+        return [_request(_prompt('look', item, 'after'))]
+    if position == 'tool_return':
+        return _tool_return_history([item, 'after'])
+    if position == 'tool_return_scalar':
+        return _tool_return_history(item)
+    if position == 'native_tool_return':
+        return [
+            _response(
+                NativeToolCallPart('read', tool_call_id='call-1', provider_name='google'),
+                NativeToolReturnPart(
+                    'read', [item, 'after'], tool_call_id='call-1', provider_name='google', timestamp=_T
+                ),
+            ),
+            _LAST,
+        ]
+    return _tool_return_history({'files': [{'file': item}], 'note': 'after'})
+
+
+def _rejected_content(messages: Sequence[ModelMessage], position: str) -> object:
+    """The content `_rejected_history(position, ...)` put the item in, after sanitizing."""
+    if position == 'native_tool_return':
+        part = messages[0].parts[1]
+    else:
+        part = messages[0 if position == 'user_prompt' else 1].parts[0]
+    assert isinstance(part, UserPromptPart | ToolReturnPart | NativeToolReturnPart)
+    return part.content
+
+
+_REJECTED_POSITIONS = ['user_prompt', 'tool_return', 'nested_tool_return', 'tool_return_scalar', 'native_tool_return']
+
+
+@pytest.mark.parametrize('position', _REJECTED_POSITIONS)
+@pytest.mark.parametrize('item', _REJECTED_FILES)
+def test_rejected_files_are_dropped_by_default(item: UserContent, position: str):
+    history = _rejected_history(position, item)
+
+    with pytest.warns(UserWarning, match='were dropped'):
+        default = sanitize_messages(history)
+    with pytest.warns(UserWarning, match='were dropped'):
+        explicit = sanitize_messages(history, rejected_files='drop')
+
+    assert default == explicit
+    assert (
+        _rejected_content(default, position)
+        == {
+            'user_prompt': ['look', 'after'],
+            'tool_return': ['after'],
+            'native_tool_return': ['after'],
+            'nested_tool_return': {'files': [{}], 'note': 'after'},
+            'tool_return_scalar': None,
+        }[position]
+    )
+
+
+def _kept_dict(item: UserContent) -> dict[str, object]:
+    return ModelMessagesTypeAdapter.dump_python(
+        [_request(ToolReturnPart('read', [item], tool_call_id='call-1', timestamp=_T))], mode='json'
+    )[0]['parts'][0]['content'][0]
+
+
+@pytest.mark.parametrize('item', _REJECTED_FILES)
+def test_rejected_files_are_kept_as_data_in_a_user_prompt(item: UserContent):
+    history = _rejected_history('user_prompt', item)
+
+    with pytest.warns(UserWarning, match='were kept as plain data'):
+        sanitized = sanitize_messages(history, rejected_files='keep_as_data')
+
+    content = _rejected_content(sanitized, 'user_prompt')
+    assert _is_sequence(content)
+    assert content[0] == 'look' and content[2] == 'after'
+    text = content[1]
+    assert isinstance(text, str)
+    assert json.loads(text) == _kept_dict(item)
+    assert text == json.dumps(_kept_dict(item), separators=(',', ':'))
+
+
+@pytest.mark.parametrize('position', ['tool_return', 'nested_tool_return', 'tool_return_scalar', 'native_tool_return'])
+@pytest.mark.parametrize('item', _REJECTED_FILES)
+def test_rejected_files_are_kept_as_data_in_a_tool_return(item: UserContent, position: str):
+    history = _rejected_history(position, item)
+
+    with pytest.warns(UserWarning, match='were kept as plain data'):
+        sanitized = sanitize_messages(history, rejected_files='keep_as_data')
+
+    data = _kept_dict(item)
+    assert (
+        _rejected_content(sanitized, position)
+        == {
+            'tool_return': [data, 'after'],
+            'native_tool_return': [data, 'after'],
+            'nested_tool_return': {'files': [{'file': data}], 'note': 'after'},
+            'tool_return_scalar': data,
+        }[position]
+    )
+
+
+def test_rejected_files_kept_as_data_snapshot():
+    history = _tool_return_history(
+        [ImageUrl('s3://bucket/key.png', force_download=True), UploadedFile('file-1', provider_name='openai')]
+    )
+
+    with pytest.warns(UserWarning):
+        sanitized = sanitize_messages(history, rejected_files='keep_as_data')
+
+    assert _rejected_content(sanitized, 'tool_return') == snapshot(
+        [
+            {
+                'url': 's3://bucket/key.png',
+                'force_download': True,
+                'vendor_metadata': None,
+                'kind': 'image-url',
+                'media_type': 'image/png',
+                'identifier': '35568a',
+            },
+            {
+                'file_id': 'file-1',
+                'provider_name': 'openai',
+                'vendor_metadata': None,
+                'kind': 'uploaded-file',
+                'media_type': 'application/octet-stream',
+                'identifier': 'c86d26',
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize('position', _REJECTED_POSITIONS)
+def test_allowed_files_stay_files_in_both_modes(position: str):
+    item = ImageUrl('https://example.com/ok.png')
+    history = _rejected_history(position, item)
+
+    for mode in ('drop', 'keep_as_data'):
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = sanitize_messages(history, rejected_files=mode)
+        assert _file_urls(sanitized) == ['https://example.com/ok.png']
+
+
+@pytest.mark.parametrize('position', _REJECTED_POSITIONS)
+@pytest.mark.parametrize('item', _REJECTED_FILES)
+def test_rejected_files_kept_as_data_round_trip_as_data(item: UserContent, position: str):
+    with pytest.warns(UserWarning):
+        sanitized = sanitize_messages(_rejected_history(position, item), rejected_files='keep_as_data')
+
+    dumped = ModelMessagesTypeAdapter.dump_python(sanitized, mode='json')
+    loaded = ModelMessagesTypeAdapter.validate_python(dumped)
+
+    assert _file_urls(loaded) == []
+    assert not any(isinstance(value, UploadedFile) for value in _all_values(loaded))
+    assert loaded == sanitized
+
+
+def _all_values(value: object) -> list[object]:
+    values: list[object] = [value]
+    if _is_mapping(value):
+        values += [nested for item in value.values() for nested in _all_values(item)]
+    elif _is_sequence(value):
+        values += [nested for item in value for nested in _all_values(item)]
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        values += [
+            nested
+            for class_field in dataclasses.fields(value)
+            for nested in _all_values(getattr(value, class_field.name))
+        ]
+    return values
+
+
+def test_rejected_files_kept_as_data_still_reset_force_download_on_allowed_files():
+    allowed = ImageUrl('https://example.com/ok.png', force_download=True)
+    history = [_request(_prompt('look', ImageUrl('s3://bucket/key.png'), allowed))]
+
+    with pytest.warns(UserWarning):
+        sanitized = sanitize_messages(history, rejected_files='keep_as_data')
+
+    assert _file_urls(sanitized) == ['https://example.com/ok.png']
+    assert [value.force_download for value in _all_values(sanitized) if isinstance(value, FileUrl)] == [False]
+
+
 def test_provider_file_url_drop_keeps_force_download_reset():
     """A provider file URL is dropped even when its `force_download` would be reset, and a public one next to it keeps
     the reset."""
@@ -1011,6 +1210,7 @@ class SanitizeOptions(TypedDict, total=False):
     allowed_file_url_schemes: Collection[str]
     allowed_file_url_force_download: Collection[ForceDownloadMode]
     allow_uploaded_files: bool
+    rejected_files: Literal['drop', 'keep_as_data']
     strip_workspace_refs: bool
     strip_provider_part_state: bool
     resolved_tool_call_ids: Collection[str]
@@ -1896,6 +2096,21 @@ POLICY: dict[type, Fields | Dropped] = {
                 "Data for the application, not sent to the model. Harness's `SummarizingCompaction` marks its "
                 'summaries here; the summary itself is client content, kept as `content` says.'
             ),
+            'own_model': Rewrite(
+                'reset',
+                'Only the server knows which model wrote a summary, so a client could forge it. Reset to `False`, '
+                'the default, until a note reads it.',
+                (
+                    Sentinel(
+                        before=[_request(CompactionPart('Summary.', own_model=True)), _LAST],
+                        after=[_request(CompactionPart('Summary.')), _LAST],
+                    ),
+                    Sentinel(
+                        before=[_response(CompactionPart('Summary.', own_model=True)), _LAST],
+                        after=[_response(CompactionPart('Summary.')), _LAST],
+                    ),
+                ),
+            ),
             'part_kind': _KIND,
         }
     ),
@@ -2365,6 +2580,7 @@ def test_client_capability_unload_is_reset_at_every_ceiling(
         allowed_file_url_schemes=('http', 'https'),
         allowed_file_url_force_download=(),
         allow_uploaded_files=False,
+        rejected_files='drop',
         strip_workspace_refs=True,
         strip_provider_part_state=False,
         resolved_tool_call_ids=(),

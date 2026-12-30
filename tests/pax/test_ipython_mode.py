@@ -28,7 +28,14 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    UnavailableWorkspace,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
@@ -135,6 +142,23 @@ class _BubblewrapWorkspacePlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
         return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(self.root)))
+
+
+class _ReadOnlyBubblewrapPlugin(AbstractCapability[object]):
+    """A capability that wraps a read-only local workspace in `BubblewrapWorkspace`."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
+        return BubblewrapWorkspace(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(self.root))))
+
+
+class _UnavailableWorkspacePlugin(AbstractCapability[object]):
+    """A capability that refuses workspace access with a reason."""
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return UnavailableWorkspace('No workspace for this run.')
 
 
 def _guidance(messages: list[ModelMessage], info: AgentInfo) -> str:
@@ -710,6 +734,52 @@ class TestIPythonCodeModeBehavior:
             assert isinstance(ended.error, UserError)
             assert 'read-only workspace' in str(ended.error)
             assert 'run.code_mode_backend monty' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_read_only_bubblewrapped_workspace_is_refused_as_read_only_first(self, tmp_path: Path) -> None:
+        """Pax refuses a workspace for the same reason, in the same order, as the harness's own check (#19749)."""
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(_ReadOnlyBubblewrapPlugin(tmp_path),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'read-only workspace' in str(ended.error)
+            assert 'bubblewrap' not in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_workspace_the_harness_refuses_starts_no_kernel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit `UnavailableWorkspace` is refused before any kernel is created for the run (#19749)."""
+
+        def no_kernel(**kwargs: object) -> IPythonKernel:  # pragma: no cover -- called only if the refusal regresses
+            raise AssertionError('a kernel was created for a refused workspace')
+
+        monkeypatch.setattr('pydantic_ai_pax.runtime.ipython_mode.IPythonKernel', no_kernel)
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(_UnavailableWorkspacePlugin(),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'No workspace for this run.' in str(ended.error)
         finally:
             await shell.close('exit')
 

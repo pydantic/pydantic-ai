@@ -114,8 +114,9 @@ class AWSLambdaEngine:
 class TestAWSLambda(BuiltInEngineSuite):
     support = engine_table('aws_lambda').support
     recovery = engine_table('aws_lambda').recovery
-    cases = suite_cases(DURABLE_AWS_LAMBDA, 'aws_lambda')
+    cases = suite_cases(DURABLE_AWS_LAMBDA)
     durable_steps = 'aws_lambda'
+    background_in_foreground = True
     model_request_units = ('model.request', 'model.request_stream')
 
     @pytest.fixture(scope='class')

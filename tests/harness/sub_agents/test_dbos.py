@@ -58,6 +58,7 @@ with try_import() as imports_successful:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 
 pytestmark = [
     pytest.mark.xdist_group(name='harness-dbos'),
@@ -71,8 +72,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         'name': 'subagents_dynamic',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:

@@ -10,7 +10,6 @@ Recorded once against the live API with `--record-mode=rewrite`, then replayed o
 
 from __future__ import annotations as _annotations
 
-import asyncio
 import io
 import json
 import os
@@ -383,14 +382,16 @@ async def test_web_search_turn(gemini_ws_cassette: tuple[Provider[Any], Realtime
     )
 
 
-async def test_text_context_waits_for_next_turn(gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette]) -> None:
+async def test_text_context_waits_for_next_turn(
+    gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], realtime_recording: bool
+) -> None:
     provider, _ = gemini_ws_cassette
     model = GoogleRealtimeModel(_MODEL, provider=provider)
     agent = Agent(instructions='Answer in one short sentence.')
 
     async with agent.realtime(model).session() as session:
         await session.send('The visitor is called Ada.', respond=False)
-        await asyncio.sleep(1)
+        await anyio.sleep(1 if realtime_recording else 0)
         assert not [message for message in session.new_messages() if isinstance(message, ModelResponse)]
         await session.send('What is the visitor called?')
         with anyio.fail_after(30):

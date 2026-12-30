@@ -150,7 +150,9 @@ def _busts(record: pytest.WarningsRecorder) -> list[CacheBustWarning]:
 
 
 def _run_context(*, run_id: str, conversation_id: str | None) -> RunContext[None]:
-    return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, conversation_id=conversation_id)
+    return RunContext(
+        deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, conversation_id=conversation_id
+    ).with_capability_state()  # The run's capability state, which the hook counts its requests in.
 
 
 def _request_context() -> ModelRequestContext:
@@ -403,8 +405,12 @@ async def test_run_without_conversation_id_is_judged_alone() -> None:
         )
 
 
-async def test_hook_on_an_unbound_instance_uses_private_marks() -> None:
-    """A hook called on the instance the agent was built with, rather than a `for_run` copy, still judges."""
+async def test_hook_on_an_unbound_instance_still_judges() -> None:
+    """A hook called on the instance the agent was built with, rather than a `for_run` copy, still judges.
+
+    It counts the run's requests in the run's capability state, so a second run through the same instance counts
+    from its own first request rather than continuing the first run's count.
+    """
     monitor = WarnOnCacheBusts[None]()
 
     class _UnboundForwarder(AbstractCapability[None]):
@@ -432,11 +438,16 @@ async def test_hook_on_an_unbound_instance_uses_private_marks() -> None:
     async def record(ctx: RunContext[None], event: CacheBustDetectedEvent) -> None:
         events.append(event)
 
-    agent = Agent(ReplayModel(responses), deps_type=type(None), capabilities=[_UnboundForwarder(), hooks], tools=[noop])
-    with pytest.warns(CacheBustWarning, match='request 2: .* a prior request established ~8000'):
-        await agent.run('hi')
-    assert len(events) == 1
-    assert (events[0].step, events[0].established_tokens, events[0].cache_read_tokens) == (2, 8000, 100)
+    agent = Agent(
+        ReplayModel(responses * 2), deps_type=type(None), capabilities=[_UnboundForwarder(), hooks], tools=[noop]
+    )
+    for _ in range(2):
+        with pytest.warns(CacheBustWarning, match='request 2: .* a prior request established ~8000'):
+            await agent.run('hi')
+    assert [(event.step, event.established_tokens, event.cache_read_tokens) for event in events] == [
+        (2, 8000, 100),
+        (2, 8000, 100),
+    ]
 
 
 async def test_model_failover_does_not_warn() -> None:
@@ -831,8 +842,6 @@ def test_bust_warning_constructed_directly_carries_its_fields() -> None:
 
 def test_observation_state_is_not_constructor_surface() -> None:
     """Marks live in non-init state, so they can't be seeded through the constructor."""
-    with pytest.raises(TypeError):
-        WarnOnCacheBusts[None](_state=None)  # pyright: ignore[reportCallIssue]
     with pytest.raises(TypeError):
         WarnOnCacheBusts[None](_store=None)  # pyright: ignore[reportCallIssue]
 

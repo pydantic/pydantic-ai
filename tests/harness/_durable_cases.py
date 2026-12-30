@@ -26,7 +26,7 @@ from pydantic_ai_harness.conformance import HarnessDurableEngineSuite
 from pydantic_ai_harness.spend_limits import InMemorySpendStore
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import TEST_SCENARIO_RUNS, Contract, Engine, refusing_file_downloads
+from ..capability_cases import TEST_SCENARIO_RUNS, Contract, refusing_file_downloads
 from ._contracts import CASES, PUBLIC, case_marks
 from ._counting_clients import AWS_CLI_COUNT_VARIABLE, REQUESTS
 from .computer_use.display_fakes import ScreenBackend
@@ -55,14 +55,13 @@ def _suite_build(name: str, directory: Path) -> list[AbstractCapability[None]]:
     return build_case(name, directory)
 
 
-def suite_cases(contract: Contract, engine: Engine) -> dict[str, Calls]:
-    """The public cases `contract` applies to, for the suite to run under `engine`: the public `CALLS` and the
-    test-only ones."""
+def suite_cases(contract: Contract) -> dict[str, Calls]:
+    """The public cases `contract` applies to, for the suite to run: the public `CALLS` and the test-only ones."""
     return {
         name: Calls(
             case.calls.made,
             build=partial(_suite_build, name),
-            follow_ups=case.follow_ups_under(engine),
+            follow_ups=case.calls.follow_ups,
             model_profile=case.calls.model_profile,
         )
         for name, case in CASES.items()
@@ -119,8 +118,14 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
     """The `DurableSteps` field that pins the units each case records under the engine."""
     model_request_units: ClassVar[tuple[str, str]]
     """The engine's unit for a model request, and for a streamed one."""
+    background_in_foreground: ClassVar[bool] = False
+    """What the `runs_background_in_foreground` fixture returns, which `marks` reads too."""
     scenarios: ClassVar[Mapping[str, ScenarioRun]] = {**SCENARIO_RUNS, **TEST_SCENARIO_RUNS}
     """The public scenarios, and the ones that check this repository's own tool-result handling."""
+
+    @pytest.fixture
+    def runs_background_in_foreground(self) -> bool:
+        return self.background_in_foreground
 
     @pytest.fixture
     def count_requests(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], Mapping[str, int]]:
@@ -156,7 +161,7 @@ class BuiltInEngineSuite(HarnessDurableEngineSuite):
         if case is None or case.calls is None:
             return ()
         marks = case_marks(case, runs_calls=True)
-        if self.durable_steps in case.foreground_under:
-            # The calls run in the foreground, and each run, the first and the recovered one, says so.
+        if self.background_in_foreground and case.calls.follow_ups:
+            # The backgrounded calls run in the foreground, and each run, the first and the recovered one, says so.
             marks.append(pytest.mark.filterwarnings(r'ignore:.* in the foreground:UserWarning'))
         return marks

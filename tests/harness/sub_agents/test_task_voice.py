@@ -1534,7 +1534,10 @@ class TestCreatedAgentInstructionsAcrossCompaction:
         seen: list[bool] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen.append('4411' in str(messages))
+            # The parts' content only: generated ids and timestamps elsewhere in `str(messages)` can hold `4411`.
+            seen.append(
+                any('4411' in str(getattr(part, 'content', '')) for message in messages for part in message.parts)
+            )
             if (name := next(calls)) is not None:
                 return ModelResponse(parts=[ToolCallPart(tool_name=name, args={})])
             return ModelResponse(parts=[TextPart('done')])

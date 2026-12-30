@@ -57,8 +57,6 @@ from pydantic_ai_harness.file_system import READ_FILE_KIND
 if TYPE_CHECKING:
     from opentelemetry.util.types import AttributeValue
 
-    from pydantic_ai.models import ModelRequestContext
-
 # ---------------------------------------------------------------------------
 # Token estimation
 # ---------------------------------------------------------------------------
@@ -93,26 +91,6 @@ def validate_token_trigger(
         raise ValueError('fallback_context_window must be positive.')
     if context_window is not None and context_window < 1:
         raise ValueError('context_window must be positive.')
-
-
-def context_for_request(
-    ctx: RunContext[AgentDepsT],
-    request_context: ModelRequestContext,
-) -> RunContext[AgentDepsT]:
-    """The run context as it applies to *this* request.
-
-    A capability may replace `ModelRequestContext.model` before the request leaves, so a
-    strategy driven from `before_model_request` has to see the model the request is going to
-    rather than the one the run started with. Everything a strategy reads off the context
-    follows: the window a fraction resolves against, the model a summarizing tier calls, and
-    the same for a `TieredCompaction` nested inside another one. The request's model settings
-    follow too, both when they come with a replaced model and when a capability changed them.
-
-    Returns `ctx` itself when no capability replaced the model or its settings, which is the common case.
-    """
-    if request_context.model is ctx.model and request_context.model_settings is ctx.model_settings:
-        return ctx
-    return replace(ctx, model=request_context.model, model_settings=request_context.model_settings)
 
 
 def is_realtime_model(model: AbstractModel | str) -> bool:
