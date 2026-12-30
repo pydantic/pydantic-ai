@@ -5253,7 +5253,10 @@ class TestLoadMCPToolsets:
     async def test_load_mcp_toolsets_expands_env_vars(self, monkeypatch: pytest.MonkeyPatch):
         """`${VAR_NAME}` references in the config are resolved from `os.environ`; default-syntax
         (`${VAR_NAME:-fallback}`) returns the fallback when unset; missing required vars raise. A reference that's
-        never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding."""
+        never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding.
+        A default ends at its first `}`, so what follows a brace inside it is kept as text.
+
+        Not a VCR test: expansion happens while the config file is loaded, and no request is made."""
         monkeypatch.setenv('MCP_TEST_TOKEN', 'secret-value')
         config = {
             'mcpServers': {
@@ -5267,6 +5270,8 @@ class TestLoadMCPToolsets:
                         'X-Empty-Default': '${MCP_TEST_HOST:-}',
                         'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} ${MCP_TEST_TOKEN}',
                         'X-Default-Then-Unclosed': '${MCP_TEST_UNSET:-$5} ${MCP_TEST_TOKEN',
+                        'X-Set-Braces': '${MCP_TEST_TOKEN:-http://localhost/{tenant}}',
+                        'X-Unset-Braces': '${MCP_TEST_UNSET:-http://localhost/{tenant}}',
                     },
                 },
                 # `args` is the list-valued field, so it covers expansion inside a list.
@@ -5289,6 +5294,8 @@ class TestLoadMCPToolsets:
             'X-Empty-Default': '',
             'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} secret-value',
             'X-Default-Then-Unclosed': '$5 ${MCP_TEST_TOKEN',
+            'X-Set-Braces': 'secret-value}',
+            'X-Unset-Braces': 'http://localhost/{tenant}',
         }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
 
