@@ -32,6 +32,10 @@ FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'max_tokens': 'length',
     'model_context_window_exceeded': 'length',
     'schema_enforcement_failed': 'error',
+    # Sent only with Resumable Messages, when a request reaches the server timeout, and the response is truncated:
+    # https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#server-timeout. `'error'`, as for
+    # Cohere's `TIMEOUT`: `'length'` means the token limit, and its errors say to raise `max_tokens`.
+    'server_timeout': 'error',
     'stop_sequence': 'stop',
     'tool_use': 'tool_call',
     'pause_turn': None,

@@ -655,6 +655,8 @@ ROUTE_CASES: list[tuple[str, str, str, bool]] = [
     ('fireworks', 'FireworksProvider', 'accounts/fireworks/models/deepseek-v4', False),
     ('moonshotai', 'MoonshotAIProvider', 'kimi-k3', False),
     ('deepseek', 'DeepSeekProvider', 'deepseek-v4-pro', False),
+    ('sarvam', 'SarvamProvider', 'sarvam-105b', False),
+    ('sarvam', 'SarvamProvider', 'qwen38-27b', False),
     ('groq', 'GroqProvider', 'qwen/qwen3.8-27b', True),
     ('huggingface', 'HuggingFaceProvider', 'qwen/qwen3.8-27b', True),
     ('huggingface', 'HuggingFaceProvider', 'zai-org/glm-5.3', True),

@@ -101,6 +101,7 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from .revalidation_errors import assert_holds_no_input
 
 with try_import() as imports_successful:
     import grpc
@@ -151,8 +152,10 @@ with try_import() as imports_successful:
         _sort_sets,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.mcp import MCPToolset
+    from pydantic_ai_harness.repo_context import RepoContext
     from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
+    from tests.workspace_fakes import LoggedWorkspace
 
     from .hatchet_worker import (
         OutputT,
@@ -882,6 +885,24 @@ def _build_workspace(hatchet: Hatchet, workspace_dir: Path) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+def _build_repo_context(hatchet: Hatchet, directory: Path) -> Scenario:
+    """`RepoContext` loading the one instruction file in `directory`, logging the workspace calls it makes."""
+    (directory / '.git').mkdir(parents=True)
+    (directory / 'CLAUDE.md').write_text('Rules.', encoding='utf-8')
+    calls: list[str] = []
+
+    async def log(call: tuple[str, str]) -> None:
+        calls.append(' '.join(call))
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        TestModel(),
+        name='repo_context',
+        capabilities=[LoggedWorkspace(directory, log), RepoContext(), durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_capability_operation(hatchet: Hatchet) -> Scenario:
     """A capability whose `@durable_operation` method runs in a task of its own."""
     calls: list[str] = []
@@ -1362,6 +1383,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'dynamic_toolset_replay': _build_dynamic_toolset_replay(hatchet),
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
+        'repo_context': _build_repo_context(hatchet, workspace_dir / 'repo'),
         'capability_operation': _build_capability_operation(hatchet),
         'reroute': _build_reroute(hatchet, 'reroute', 'rerouted'),
         'reroute_to_instance': _build_reroute(
@@ -2039,14 +2061,17 @@ async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
 
     # Arguments the schema rejects for anything but a computed field fail the task as they did, as do ones of a call
     # whose task input didn't carry the tool's definition.
+    # Neither way does the error hold or chain the arguments.
     for args, call_tool in [
-        ({'order': {'qty': 'many', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret'}}, tool),
         ({'order': {'qty': 2, 'doubled': 4}}, None),
     ]:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc_info:
             await transports.prepare_function_call(
                 toolset, ToolsetCallToolParams('place', tool_args=args, ctx=ctx, tool=call_tool)
             )
+        assert_holds_no_input(exc_info.value)
 
 
 async def test_file_shaped_tool_data_comes_back_as_data(app: App):
@@ -2080,6 +2105,27 @@ async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.M
 async def test_workspace_calls_run_in_tasks(app: App):
     """A tool's calls on the agent's workspace cross into tasks and back."""
     assert await _run(app, 'workspace') == {'output': '{"round_trip":"workspace content"}'}
+
+
+async def test_repo_context_makes_its_calls_one_at_a_time(app: App, monkeypatch: pytest.MonkeyPatch):
+    """Hatchet can't scope concurrent tasks, so a load makes the calls it made before it could make them together.
+
+    Without `AGENTS.md`, asking ahead would also ask where it leads. Not a VCR test: it counts workspace calls.
+    """
+    patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def before_the_patch(self: HatchetDurability[object], patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai_harness:repo_context_look_ahead' and await patched(self, patch_id)
+
+    calls = app.scenarios['repo_context'].calls
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(HatchetDurability, '_patched', before_the_patch)
+        await _run(app, 'repo_context')
+    before = list(calls)
+    calls.clear()
+    await _run(app, 'repo_context')
+    assert calls == before
+    assert 'stat AGENTS.md' in before and 'realpath AGENTS.md' not in before
 
 
 async def test_capability_durable_operation_runs_in_a_task(app: App):
