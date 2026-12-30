@@ -432,6 +432,7 @@ _SAMPLING_PARAM_IGNORING_MODEL_PREFIXES = (
     'gemini-3.7-flash',
     'gemini-3.8-flash',
     'gemini-4',
+    'gemini-helium',
 )
 """Model name prefixes whose generation config Google documents as ignoring `temperature`, `top_p` and `top_k`.
 

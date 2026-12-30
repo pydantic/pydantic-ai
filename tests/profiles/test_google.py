@@ -402,9 +402,11 @@ def test_gemma_thinking_support(model_name: str, supports_thinking: bool):
         'gemini-3.8-flash',
         'gemini-4',
         'gemini-4-argon',
+        'gemini-helium',
         # Resource-name spellings of a documented model are the same model.
         'models/gemini-3.8-flash',
         'publishers/google/models/gemini-3.6-flash',
+        'publishers/google/models/gemini-helium',
     ],
 )
 def test_google_sampling_params_ignored_on_documented_models(model_name: str):
@@ -435,6 +437,7 @@ def test_google_sampling_params_sent_on_uncovered_models(model_name: str):
     ('model_name', 'ignores_sampling_params'),
     [
         ('gemini-3.8-flash', True),
+        ('gemini-helium', True),
         ('models/gemini-3.8-flash', True),
         ('gemini-2.5-flash', False),
     ],

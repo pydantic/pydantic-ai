@@ -1109,6 +1109,8 @@ def test_google_cloud_penalty_support_by_model(model_name: str, supports_penalti
         ('gemini-3.5-flash', False, True),
         ('gemini-3.6-flash', True, True),
         ('gemini-3.6-flash', False, True),
+        ('gemini-helium', True, True),
+        ('gemini-helium', False, True),
     ],
 )
 def test_google_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
