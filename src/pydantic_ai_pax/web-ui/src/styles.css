@@ -201,6 +201,14 @@ pre {
   gap: 2px;
 }
 
+.sidebar-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
+  background: color-mix(in srgb, #0a0007 45%, transparent);
+  animation: appear 0.12s ease both;
+}
+
 .sidebar-top {
   display: flex;
   align-items: center;
@@ -2123,7 +2131,7 @@ pre {
   .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
-    width: 280px;
+    width: min(280px, calc(100vw - 48px));
     z-index: 40;
     box-shadow: var(--shadow);
   }

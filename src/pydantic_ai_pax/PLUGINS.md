@@ -2125,7 +2125,9 @@ watches the session it
 shows (`LiveSession.watch`), so that one is never closed for being idle; any other live session
 closes after an idle hour, and clicking it again resumes it. The sidebar marks each live session
 that runs a turn, has input queued behind one, or waits for an answer, from the `live` message. Esc
-and the stop button interrupt the shown session only. Alt+Enter in the composer steers the running
+and the stop button interrupt the shown session only. On a viewport 760 pixels wide or narrower the
+sidebar starts closed and opens over the page as a drawer with a scrim, and Esc closes that drawer
+before it can interrupt the turn. Alt+Enter in the composer steers the running
 turn (`LiveSession.steer`), as at the terminal's prompt, and the input queued behind it is listed
 above the composer from
 `LiveSession.queue`, which the terminal's own queue is: the page edits or removes an entry with
