@@ -261,16 +261,9 @@ async def _drain_end_loop(
 
         # Run async transport close handshakes (e.g. DBOS closing-flag barrier) before taking the queue lock.
         async_leftovers = await queue.close_incoming_if_empty_async(ctx)
-        if async_leftovers > 0:
-            leftover_asap, when_idle = queue.drain_at_end(close_if_empty=False)
-            drained = [*leftover_asap, *when_idle]
-            if drained:
-                redirect = await _resolve_end_redirect(ctx, drained, leftover_asap, when_idle)
-                if redirect is not None:
-                    return redirect
-            if empty_drains < _MAX_EMPTY_END_DRAINS:
-                empty_drains += 1
-                continue
+        if async_leftovers > 0 and empty_drains < _MAX_EMPTY_END_DRAINS:
+            empty_drains += 1
+            continue
 
         leftover_asap, when_idle = queue.drain_at_end(
             close_if_empty=True,
@@ -283,8 +276,9 @@ async def _drain_end_loop(
             return result
         redirect = await _resolve_end_redirect(ctx, drained, leftover_asap, when_idle)
         if redirect is not None:
+            await queue.reopen_incoming_async(ctx)
             return redirect
-        empty_drains += 1
+        empty_drains += 1  # pragma: no cover  # only if a late on_empty arrival is already held in starting history
 
 
 async def _resolve_end_redirect(

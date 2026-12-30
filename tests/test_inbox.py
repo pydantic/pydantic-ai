@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 import pickle
 import threading
-import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
 from pydantic_ai import (
     Agent,
+    AgentRun,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -53,7 +53,7 @@ class _ScriptedSource:
 
     async def read(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[object],
         *,
         address: str,
         read_key: str,
@@ -69,18 +69,18 @@ async def test_enqueue_id_deduplication_in_run_and_after_delivery():
     delivered_events: list[EnqueuedMessagesEvent] = []
     seen_texts: list[str] = []
 
-    class _Tracker(AbstractCapability[Any]):
+    class _Tracker(AbstractCapability[object]):
         def __init__(self) -> None:
             self.calls = 0
 
-        async def before_model_request(self, ctx: RunContext[Any], request_context: object):  # type: ignore[override]
+        async def before_model_request(self, ctx: RunContext[object], request_context: object):  # type: ignore[override]
             self.calls += 1
             if self.calls == 1:
                 first = ctx.enqueue('first-msg', enqueue_id='dup-1')
                 second = ctx.enqueue('duplicate-before-delivery', enqueue_id='dup-1')
                 assert first == 'dup-1'
                 assert second == 'dup-1'
-            elif self.calls == 2:
+            else:
                 # Already delivered in turn 1: idempotently returns the ID, ignored on delivery.
                 third = ctx.enqueue('duplicate-after-delivery', enqueue_id='dup-1')
                 assert third == 'dup-1'
@@ -89,7 +89,7 @@ async def test_enqueue_id_deduplication_in_run_and_after_delivery():
             return request_context
 
         @on_event(EnqueuedMessagesEvent)
-        async def _on_enqueued(self, ctx: RunContext[Any], event: EnqueuedMessagesEvent) -> None:
+        async def _on_enqueued(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
             delivered_events.append(event)
 
     async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
@@ -192,13 +192,14 @@ async def test_parallel_durable_tools_duplicate_enqueue_id_deterministic_order()
         agent = Agent(FunctionModel(model_fn), name='parallel-dedup', capabilities=[durability])
 
         @agent.tool
-        async def first_tool(ctx: RunContext[Any]) -> str:
+        async def first_tool(ctx: RunContext[object]) -> str:
             await second_done.wait()
             ctx.enqueue('from-first', enqueue_id='shared-id')
+            ctx.enqueue('dup-in-first-tool', enqueue_id='shared-id')
             return 'r1'
 
         @agent.tool
-        async def second_tool(ctx: RunContext[Any]) -> str:
+        async def second_tool(ctx: RunContext[object]) -> str:
             ctx.enqueue('from-second', enqueue_id='shared-id')
             second_done.set()
             return 'r2'
@@ -243,9 +244,9 @@ async def test_inbox_ordering_redaction_and_dedup():
         }
     )
 
-    class _LocalHook(AbstractCapability[Any]):
+    class _LocalHook(AbstractCapability[object]):
         async def after_tool_execute(
-            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: object, args: object, result: object
+            self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: object, args: object, result: object
         ):
             ctx.enqueue('local-asap', priority='asap', enqueue_id='local-1')
             ctx.enqueue('local-idle', priority='when_idle', enqueue_id='idle-1')
@@ -312,7 +313,7 @@ async def test_inbox_authority_ceiling_is_enforced():
 
     class _SideChannelSource:
         async def read(
-            self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
+            self, ctx: RunContext[object], *, address: str, read_key: str, at_end: bool
         ) -> Sequence[InboxMessage]:
             if at_end:
                 return ()
@@ -395,11 +396,11 @@ async def test_inbox_sequential_runs_same_address_distinct_read_keys():
 
     class _KeyedStore:
         async def read(
-            self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
+            self, ctx: RunContext[object], *, address: str, read_key: str, at_end: bool
         ) -> Sequence[InboxMessage]:
             key = (address, read_key)
-            if key not in frozen:
-                frozen[key] = pending.pop(0) if (not at_end and pending) else []
+            assert key not in frozen
+            frozen[key] = pending.pop(0) if (not at_end and pending) else []
             return frozen[key]
 
     seen: list[list[str]] = []
@@ -460,12 +461,12 @@ async def test_inbox_deferred_loading_activates_and_deactivates():
     )
 
     @agent.tool
-    async def enable_inbox(ctx: RunContext[Any]) -> str:
+    async def enable_inbox(ctx: RunContext[object]) -> str:
         assert ctx.load_capability('inc') is True
         return 'enabled'
 
     @agent.tool
-    async def disable_inbox(ctx: RunContext[Any]) -> str:
+    async def disable_inbox(ctx: RunContext[object]) -> str:
         assert ctx.unload_capability('inc') is True
         return 'disabled'
 
@@ -484,7 +485,7 @@ async def test_inbox_stuck_duplicate_source_at_end_terminates():
 
     class _StuckDuplicateSource:
         async def read(
-            self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
+            self, ctx: RunContext[object], *, address: str, read_key: str, at_end: bool
         ) -> Sequence[InboxMessage]:
             nonlocal reads
             reads += 1
@@ -514,7 +515,7 @@ async def test_inbox_skips_end_check_on_deferred_pause_pending_response_and_run_
 
     @agent.tool_plain(requires_approval=True)
     def danger() -> str:
-        return 'boom'
+        return 'boom'  # pragma: no cover
 
     result = await agent.run('go')
     assert isinstance(result.output, DeferredToolRequests)
@@ -529,12 +530,12 @@ async def test_inbox_skips_end_check_on_deferred_pause_pending_response_and_run_
         def continuation_delay(self, response: ModelResponse) -> float | None:
             return 1.0 if response.state == 'suspended' else None
 
-    class _RegisterPauseCollector(AbstractCapability[Any]):
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+    class _RegisterPauseCollector(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
             queue = ctx.pending_messages
             assert isinstance(queue, PendingMessageQueue)
 
-            async def _on_pause(run_ctx: RunContext[Any]) -> None:
+            async def _on_pause(run_ctx: RunContext[object]) -> None:
                 nonlocal pause_called
                 pause_called = True
                 run_ctx.enqueue('buffered-before-pause', enqueue_id='pause-1')
@@ -586,16 +587,17 @@ async def test_inbox_skips_end_check_on_deferred_pause_pending_response_and_run_
 
 
 async def test_inbox_async_closer_reopen_and_dedup_loop():
-    """Verify async end-of-run closer both redirects on fresh leftovers and retries cleanly on duplicate leftovers."""
+    """Verify async end-of-run closer redirects on fresh leftovers, handles duplicate leftovers, and reopens on concurrent local redirect."""
     turns: list[list[str]] = []
     close_attempts = 0
+    reopen_calls = 0
 
-    class _AsyncCloserCap(AbstractCapability[Any]):
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+    class _AsyncCloserCap(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
             queue = ctx.pending_messages
             assert isinstance(queue, PendingMessageQueue)
 
-            async def _async_close(run_ctx: RunContext[Any]) -> int:
+            async def _async_close(run_ctx: RunContext[object]) -> int:
                 nonlocal close_attempts
                 close_attempts += 1
                 if close_attempts == 1:
@@ -605,11 +607,26 @@ async def test_inbox_async_closer_reopen_and_dedup_loop():
                     # Returns count > 0 for an already-seen ID; loop retries closing cleanly without spinning.
                     run_ctx.enqueue('dup-async', enqueue_id='async-1')
                     return 1
+                if close_attempts == 3:
+                    # Simulate a local enqueue arriving while async close returns 0 -> redirect triggers reopen!
+                    run_ctx.enqueue('concurrent-local', enqueue_id='local-during-close')
+                    return 0
                 return 0
+
+            async def _reopen(_run_ctx: RunContext[object]) -> None:
+                nonlocal reopen_calls
+                reopen_calls += 1
+
+            def _dup_sync_close(run_ctx: RunContext[object]) -> int:
+                # Duplicate-only arrival in on_empty() must still close the queue atomically.
+                run_ctx.enqueue('dup-sync', enqueue_id='async-1')
+                return 1
 
             queue.register_incoming_collector(
                 lambda _c, _at_end: asyncio.sleep(0, result=0),
+                on_close_if_empty=_dup_sync_close,
                 on_close_if_empty_async=_async_close,
+                on_reopen_async=_reopen,
             )
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -625,10 +642,20 @@ async def test_inbox_async_closer_reopen_and_dedup_loop():
         return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
 
     agent = Agent(FunctionModel(model_fn), capabilities=[_AsyncCloserCap()])
-    res = await agent.run('hello')
-    assert res.output == 'reply-2'
-    assert turns == [['hello'], ['hello', 'late-async']]
-    assert close_attempts == 3
+    async with agent.iter('hello') as run:
+        async for _ in run:
+            pass
+        assert run.result is not None
+        assert run.result.output == 'reply-3'
+        with pytest.raises(UserError, match='ended'):
+            run.enqueue('after-dup-sync-close', enqueue_id='post-close')
+    assert turns == [
+        ['hello'],
+        ['hello', 'late-async'],
+        ['hello', 'late-async', 'concurrent-local'],
+    ]
+    assert close_attempts == 4
+    assert reopen_calls == 1
 
 
 async def test_inbox_transport_default_methods():
@@ -650,6 +677,7 @@ async def test_inbox_transport_default_methods():
     transport.abort_run('r1', address=None)
     assert transport.close_if_empty_sync('r1', address=None) is None
     assert await transport.close_if_empty('r1', address=None) == ()
+    await transport.reopen_run('r1', address=None)
 
 
 async def test_inbox_validation_and_unsupported_durable_engine():
@@ -724,7 +752,7 @@ async def test_inbox_validation_and_unsupported_durable_engine():
     )
 
     @agent_deact.tool
-    async def do_deact(ctx: RunContext[Any]) -> str:
+    async def do_deact(ctx: RunContext[object]) -> str:
         await cap.on_deactivate(ctx)
         await cap.on_deactivate(ctx)
         return 'ok'
@@ -735,15 +763,15 @@ async def test_inbox_validation_and_unsupported_durable_engine():
 async def test_thread_enqueue_during_end_of_run_collector_continues():
     """A concurrent thread calling `run.enqueue()` while the end-of-run inbox collector runs continues the run."""
     turns: list[list[str]] = []
-    run_holder: list[Any] = []
-    thread_result: list[str] = []
+    run_holder: list[AgentRun[object, str]] = []
+    thread_result: list[str | None] = []
 
     class _CoordinatedSource:
         def __init__(self) -> None:
             self.enqueued_once = False
 
         async def read(
-            self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
+            self, ctx: RunContext[object], *, address: str, read_key: str, at_end: bool
         ) -> Sequence[InboxMessage]:
             if at_end and not self.enqueued_once:
                 self.enqueued_once = True
@@ -826,7 +854,7 @@ async def test_thread_enqueue_during_end_of_run_close_raises_user_error(blockbus
     """A concurrent thread calling `run.enqueue()` while `drain_at_end` closes blocks on `_lock` and raises `UserError`."""
     # The test callback intentionally blocks on a `threading.Event` inside the synchronous closer to hold
     # the concurrency window open, so deactivate blockbuster for this test.
-    if blockbuster is not None:
+    if blockbuster is not None:  # pragma: no branch
         blockbuster.deactivate()
     turns: list[list[str]] = []
     in_closer = threading.Event()
@@ -834,8 +862,8 @@ async def test_thread_enqueue_during_end_of_run_close_raises_user_error(blockbus
     release_closer = threading.Event()
     lock_events: list[str] = []
     close_err: list[Exception] = []
-    close_returned: list[str] = []
-    run_holder: list[Any] = []
+    close_returned: list[str | None] = []
+    run_holder: list[AgentRun[object, str]] = []
     late_thread_id: list[int] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -850,13 +878,13 @@ async def test_thread_enqueue_during_end_of_run_close_raises_user_error(blockbus
         )
         return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
 
-    def _blocking_closer(_ctx: RunContext[Any]) -> int:
+    def _blocking_closer(_ctx: RunContext[object]) -> int:
         in_closer.set()
         assert release_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
         return 0
 
-    class _RegisterCloser(AbstractCapability[Any]):
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+    class _RegisterCloser(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
             queue = ctx.pending_messages
             assert isinstance(queue, PendingMessageQueue)
             queue._lock = _TrackedLock(  # type: ignore[assignment]
@@ -883,8 +911,6 @@ async def test_thread_enqueue_during_end_of_run_close_raises_user_error(blockbus
 
     def _releaser() -> None:
         assert lock_attempt.wait(timeout=READINESS_WAIT_TIMEOUT)
-        # Brief yield so `_late_enqueue` enters `self._inner.acquire()` before the closer releases `_lock`.
-        time.sleep(0.01)
         release_closer.set()
 
     t_enq = threading.Thread(target=_late_enqueue)

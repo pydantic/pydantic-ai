@@ -189,7 +189,7 @@ _pause_agent: Agent[None, str | DeferredToolRequests] = Agent(
 
 @_pause_agent.tool_plain(requires_approval=True)
 def approve_me() -> str:
-    return 'approved'
+    return 'approved'  # pragma: no cover
 
 
 @workflow.defn
@@ -310,19 +310,34 @@ class ConcurrentRunsWorkflow:
 class CancelledRunWorkflow:
     def __init__(self) -> None:
         self._cancel = False
+        self._cancel_sent = False
+        self._cancelled = False
+        self._finish = False
+
+    @workflow.update
+    async def request_cancel(self) -> None:
+        self._cancel = True
+        await workflow.wait_condition(lambda: self._cancel_sent)
+
+    @workflow.update
+    async def wait_cancelled(self) -> None:
+        await workflow.wait_condition(lambda: self._cancelled)
 
     @workflow.signal
-    def cancel_now(self) -> None:
-        self._cancel = True
+    def finish(self) -> None:
+        self._finish = True
 
     @workflow.run
     async def run(self) -> str:
         task = asyncio.create_task(_native_agent.run('cancelled'))
         await workflow.wait_condition(lambda: self._cancel)
         task.cancel()
+        self._cancel_sent = True
         try:
             await task
         except asyncio.CancelledError:
+            self._cancelled = True
+            await workflow.wait_condition(lambda: self._finish)
             return 'cancelled-ok'
         return 'unexpected'  # pragma: no cover
 
@@ -356,9 +371,9 @@ class _TemporalCustomSource:
     ) -> Sequence[InboxMessage]:
         s = _state()
         s.source_reads.append((address, read_key, at_end))
-        if read_key not in s.source_batches:
-            s.source_batches[read_key] = list(s.source_queue)
-            s.source_queue.clear()
+        assert read_key not in s.source_batches
+        s.source_batches[read_key] = list(s.source_queue)
+        s.source_queue.clear()
         return s.source_batches[read_key]
 
 
@@ -467,7 +482,8 @@ class _ToggleTempInc(AbstractCapability[None]):
     ) -> object:
         if call.tool_name == 'load_inc':
             assert ctx.load_capability('temp-inc') is True
-        elif call.tool_name == 'unload_inc':
+        else:
+            assert call.tool_name == 'unload_inc'
             assert ctx.unload_capability('temp-inc') is True
         return result
 
@@ -598,7 +614,7 @@ async def test_temporal_native_end_of_run_arrival_and_early_send(
         shared.release_final.set()
         assert await handle.result() == 'start|just-in-time'
 
-        # Cancelling an in-flight agent run task unwinds via `abort_run` and closes acceptance cleanly.
+        # Cancelling an in-flight agent run task unwinds via `abort_run` and closes acceptance while workflow stays alive.
         shared.seen_turns.clear()
         shared.tool_started.clear()
         shared.release_tool.clear()
@@ -607,10 +623,12 @@ async def test_temporal_native_end_of_run_arrival_and_early_send(
             CancelledRunWorkflow.run, id=cancel_id, task_queue='inbox-tq'
         )
         await asyncio.wait_for(shared.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        await cancel_handle.signal(CancelledRunWorkflow.cancel_now)
+        await cancel_handle.execute_update(CancelledRunWorkflow.request_cancel)  # pyright: ignore[reportUnknownMemberType]
         shared.release_tool.set()
-        assert await cancel_handle.result() == 'cancelled-ok'
+        await cancel_handle.execute_update(CancelledRunWorkflow.wait_cancelled)  # pyright: ignore[reportUnknownMemberType]
         assert await send_to_run(temporal_env.client, cancel_id, 'after-cancel', message_id='c1') == 'not_running'
+        await cancel_handle.signal(CancelledRunWorkflow.finish)
+        assert await cancel_handle.result() == 'cancelled-ok'
 
         # Early send while DelayedStartWorkflow waits on its signal (before entering Inbox) returns 'not_running'.
         shared.seen_turns.clear()
@@ -767,10 +785,6 @@ class _SideEnqueueSource:
 
 
 async def _capture_parts_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    s = _state()
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            s.enqueued_parts.extend(msg.parts)
     return ModelResponse(parts=[TextPart('ok')])
 
 

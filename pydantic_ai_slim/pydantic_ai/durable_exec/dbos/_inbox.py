@@ -91,6 +91,7 @@ class _DBOSRunState:
     state_key: str
     closed_key: str
     close_seq: int = 0
+    closed: bool = False
     accepted_ids: list[str] = field(default_factory=list[str])
     accepted_set: set[str] = field(default_factory=set[str])
 
@@ -139,11 +140,12 @@ class DBOSInboxTransport(InboxTransport):
 
     async def _recv_batch(self, run: _DBOSRunState, *, max_messages: int | None) -> list[InboxMessage]:
         messages: list[InboxMessage] = []
-        # Bound malformed-payload skips so a flood of stray DBOS messages cannot loop indefinitely,
-        # while ensuring malformed rows ahead of valid messages do not starve the `max_messages` budget.
+        # Bound malformed-payload skips during mid-run reads so stray payloads cannot stall a turn.
+        # When draining to close (`max_messages is None`), drain until empty so valid messages behind
+        # malformed payloads are never stranded after closing.
         max_malformed = 16
         malformed = 0
-        while (max_messages is None or len(messages) < max_messages) and malformed <= max_malformed:
+        while max_messages is None or (len(messages) < max_messages and malformed <= max_malformed):
             raw: object = await DBOS.recv_async(run.topic, timeout_seconds=0)
             if raw is None:
                 break
@@ -173,13 +175,13 @@ class DBOSInboxTransport(InboxTransport):
         at_end: bool,
     ) -> Sequence[InboxMessage]:
         run = self._get_run(run_id)
-        if run is None:
+        if run is None or run.closed:
             return ()
         return await self._recv_batch(run, max_messages=max_messages)
 
     async def close_if_empty(self, run_id: str, *, address: str | None) -> Sequence[InboxMessage]:
         run = self._get_run(run_id)
-        if run is None:
+        if run is None or run.closed:
             return ()
         run.close_seq += 1
         seq = run.close_seq
@@ -203,12 +205,25 @@ class DBOSInboxTransport(InboxTransport):
             run.state_key,
             {'phase': 'closed', 'run_id': run_id, 'ids': ids},
         )
-        self._pop_run(run_id)
+        run.closed = True
         return ()
+
+    async def reopen_run(self, run_id: str, *, address: str | None) -> None:
+        run = self._get_run(run_id)
+        if run is None or not run.closed:
+            return
+        run.closed = False
+        await DBOS.set_event_async(
+            run.state_key,
+            {'phase': 'open', 'run_id': run_id, 'topic': run.topic},
+        )
 
     async def drain_on_pause(self, run_id: str, *, address: str | None) -> Sequence[InboxMessage]:
         run = self._get_run(run_id)
         if run is None:
+            return ()
+        if run.closed:
+            self._pop_run(run_id)
             return ()
         run.close_seq += 1
         seq = run.close_seq

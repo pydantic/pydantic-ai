@@ -35,7 +35,9 @@ from dbos._error import DBOSNonExistentWorkflowError
 from pydantic_ai.durable_exec.dbos import DBOSDurability, send_to_run
 from pydantic_ai.durable_exec.dbos._durability import _DBOS_INBOX_TRANSPORT  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.durable_exec.dbos._inbox import (
+    _VERDICT_PREFIX,  # pyright: ignore[reportPrivateUsage]
     DBOSInboxTransport,
+    _DBOSRunState,  # pyright: ignore[reportPrivateUsage]
     _run_topic,  # pyright: ignore[reportPrivateUsage]
     _state_key,  # pyright: ignore[reportPrivateUsage]
 )
@@ -206,7 +208,7 @@ _pause_agent: Agent[None, str | DeferredToolRequests] = Agent(
 
 @_pause_agent.tool_plain(requires_approval=True)
 def approve_me() -> str:
-    return 'approved'
+    return 'approved'  # pragma: no cover
 
 
 @DBOS.workflow()
@@ -509,14 +511,18 @@ async def test_dbos_native_early_send_and_mid_run_crash_replay(dbos: DBOS, recor
 async def test_dbos_native_closing_window_races_reopen_and_reject(
     dbos: DBOS, records: _Records, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from pydantic_ai.durable_exec.dbos import _inbox as dbos_inbox_mod  # pyright: ignore[reportPrivateUsage]
+
     # Race 1: send lands AFTER workflow writes phase='closing' and BEFORE final recv -> workflow reopens & delivers!
     records.release_tool.set()
     in_closing = asyncio.Event()
+    send_committed = asyncio.Event()
     resume_closing = asyncio.Event()
     orig_recv = _DBOS_INBOX_TRANSPORT._recv_batch  # pyright: ignore[reportPrivateUsage]
+    orig_send_async = DBOS.send_async
     intercepted = False
 
-    async def _pause_before_close_recv(run: Any, *, max_messages: int | None) -> list[InboxMessage]:
+    async def _pause_before_close_recv(run: _DBOSRunState, *, max_messages: int | None) -> list[InboxMessage]:
         nonlocal intercepted
         if max_messages is None and not intercepted:
             intercepted = True
@@ -524,14 +530,20 @@ async def test_dbos_native_closing_window_races_reopen_and_reject(
             await resume_closing.wait()
         return await orig_recv(run, max_messages=max_messages)
 
+    async def _signal_after_send(*args: Any, **kwargs: Any) -> Any:
+        res = await orig_send_async(*args, **kwargs)
+        send_committed.set()
+        return res
+
     monkeypatch.setattr(_DBOS_INBOX_TRANSPORT, '_recv_batch', _pause_before_close_recv)
+    monkeypatch.setattr(dbos_inbox_mod.DBOS, 'send_async', _signal_after_send)
     wf1 = f'dbos-race-reopen-{uuid.uuid4()}'
     with SetWorkflowID(wf1):
         h1 = await DBOS.start_workflow_async(native_inbox_workflow, 'start')
     await asyncio.wait_for(in_closing.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
     send_task = asyncio.create_task(send_to_run(wf1, 'just-in-time', message_id='jit-1'))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(send_committed.wait(), timeout=READINESS_WAIT_TIMEOUT)
     resume_closing.set()
     assert await send_task == 'accepted'
     assert await h1.get_result() == 'start|just-in-time'
@@ -540,10 +552,11 @@ async def test_dbos_native_closing_window_races_reopen_and_reject(
     _records.append(_Records())
     _current().release_tool.set()
     after_empty_recv = asyncio.Event()
+    send_committed.clear()
     resume_verdict = asyncio.Event()
     intercepted_2 = False
 
-    async def _pause_after_close_recv(run: Any, *, max_messages: int | None) -> list[InboxMessage]:
+    async def _pause_after_close_recv(run: _DBOSRunState, *, max_messages: int | None) -> list[InboxMessage]:
         nonlocal intercepted_2
         res = await orig_recv(run, max_messages=max_messages)
         if max_messages is None and not intercepted_2:
@@ -559,15 +572,14 @@ async def test_dbos_native_closing_window_races_reopen_and_reject(
     await asyncio.wait_for(after_empty_recv.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
     send_task_2 = asyncio.create_task(send_to_run(wf2, 'missed-window', message_id='miss-1'))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(send_committed.wait(), timeout=READINESS_WAIT_TIMEOUT)
     resume_verdict.set()
     assert await send_task_2 == 'not_running'
     assert await h2.get_result() == 'start'
 
     # Race 3: workflow closes completely between sender's first state read and second state read (same run_id,
     # phase=='closed') -> sender sees phase=='closed' and returns 'not_running' without waiting for a verdict.
-    from pydantic_ai.durable_exec.dbos import _inbox as dbos_inbox_mod  # pyright: ignore[reportPrivateUsage]
-
+    monkeypatch.setattr(_DBOS_INBOX_TRANSPORT, '_recv_batch', orig_recv)
     _records.append(_Records())
     r3 = _current()
     wf3 = f'dbos-race-closed-{uuid.uuid4()}'
@@ -575,20 +587,14 @@ async def test_dbos_native_closing_window_races_reopen_and_reject(
         h3 = await DBOS.start_workflow_async(native_inbox_workflow, 'start')
     await asyncio.wait_for(r3.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
-    orig_send_async = DBOS.send_async
-    intercepted_3 = False
-
     async def _finish_before_second_read(*args: Any, **kwargs: Any) -> Any:
-        nonlocal intercepted_3
-        if not intercepted_3:
-            intercepted_3 = True
-            r3.release_tool.set()
-            assert await h3.get_result() == 'start'
+        monkeypatch.setattr(dbos_inbox_mod.DBOS, 'send_async', orig_send_async)
+        r3.release_tool.set()
+        assert await h3.get_result() == 'start'
         return await orig_send_async(*args, **kwargs)
 
     monkeypatch.setattr(dbos_inbox_mod.DBOS, 'send_async', _finish_before_second_read)
     assert await send_to_run(wf3, 'after-close-mid-send', message_id='late-mid-1') == 'not_running'
-    monkeypatch.setattr(dbos_inbox_mod.DBOS, 'send_async', orig_send_async)
 
 
 async def test_dbos_native_sequential_runs_isolation_and_closed_key_fallback(
@@ -609,19 +615,15 @@ async def test_dbos_native_sequential_runs_isolation_and_closed_key_fallback(
     from pydantic_ai.durable_exec.dbos import _inbox as dbos_inbox_mod  # pyright: ignore[reportPrivateUsage]
 
     orig_send_async = DBOS.send_async
-    intercepted = False
 
     async def _advance_to_run2(*args: Any, **kwargs: Any) -> Any:
-        nonlocal intercepted
-        if not intercepted:
-            intercepted = True
-            r1_rel.set()
-            await asyncio.wait_for(r2_start.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        monkeypatch.setattr(dbos_inbox_mod.DBOS, 'send_async', orig_send_async)
+        r1_rel.set()
+        await asyncio.wait_for(r2_start.wait(), timeout=READINESS_WAIT_TIMEOUT)
         return await orig_send_async(*args, **kwargs)
 
     monkeypatch.setattr(dbos_inbox_mod.DBOS, 'send_async', _advance_to_run2)
     assert await send_to_run(wf_id, 'stray-for-run1', message_id='stray-1') == 'not_running'
-    monkeypatch.setattr(dbos_inbox_mod.DBOS, 'send_async', orig_send_async)
 
     assert await send_to_run(wf_id, 'for-run2', message_id='s2') == 'accepted'
     r2_rel.set()
@@ -673,10 +675,11 @@ async def test_dbos_native_address_client_unambiguous_keys_and_malformed_payload
     await asyncio.wait_for(records.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
     assert records.captured_run_id is not None
 
-    # Inject a stray malformed payload AHEAD of the valid message with max_per_read=1,
-    # and a duplicate raw payload with the same message ID (bypassing idempotency_key) to verify in-run dedup.
+    # Inject 17 malformed payloads AHEAD of the valid message with max_per_read=1:
+    # mid-run reads stay bounded, and closing still drains past all malformed rows without stranding the valid message!
     topic = _run_topic(wf_id, records.captured_run_id, 'a:b')
-    await DBOS.send_async(wf_id, {'not': 'valid'}, topic)
+    for i in range(17):
+        await DBOS.send_async(wf_id, {'not': f'valid-{i}'}, topic)
     # Distinct `(address, message_id)` pairs with overlapping colons do not collide.
     client = DBOSClient(system_database_url=dbos_url)
     try:
@@ -693,8 +696,10 @@ async def test_dbos_native_address_client_unambiguous_keys_and_malformed_payload
 
 
 async def test_dbos_native_duplicate_address_terminal_failures_and_timeout(
-    dbos: DBOS, dbos_url: str, records: _Records
+    dbos: DBOS, dbos_url: str, records: _Records, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from pydantic_ai.durable_exec.dbos import _inbox as dbos_inbox_mod  # pyright: ignore[reportPrivateUsage]
+
     # Nested Inbox runs in the same workflow sharing the same address raise UserError.
     nested_wf = f'dbos-nested-{uuid.uuid4()}'
     with SetWorkflowID(nested_wf), pytest.raises(UserError, match='already uses the same address'):
@@ -723,8 +728,19 @@ async def test_dbos_native_duplicate_address_terminal_failures_and_timeout(
         await send_to_run(wait_dead_wf, 'will-timeout', message_id='t1', timeout_seconds=0.05)
 
     # Now let the workflow fail while sender is polling -> returns 'not_running'.
+    polling_verdict = asyncio.Event()
+    orig_get_event = dbos_inbox_mod._get_event  # pyright: ignore[reportPrivateUsage]
+
+    async def _signal_on_verdict_poll(
+        workflow_id: str, key: str, timeout_seconds: float, *, client: DBOSClient | None
+    ) -> Any:
+        if key.startswith(_VERDICT_PREFIX):
+            polling_verdict.set()
+        return await orig_get_event(workflow_id, key, timeout_seconds, client=client)
+
+    monkeypatch.setattr(dbos_inbox_mod, '_get_event', _signal_on_verdict_poll)
     poll_task = asyncio.create_task(send_to_run(wait_dead_wf, 'during-crash', message_id='t2', timeout_seconds=5.0))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(polling_verdict.wait(), timeout=READINESS_WAIT_TIMEOUT)
     records.release_gate.set()
     with pytest.raises(RuntimeError, match='simulated crash during verdict wait'):
         await wait_handle.get_result()
@@ -738,12 +754,33 @@ async def test_dbos_native_duplicate_address_terminal_failures_and_timeout(
         client.destroy()
 
 
+@DBOS.workflow()
+async def reopen_transport_workflow() -> str:
+    transport = DBOSInboxTransport()
+    await transport.open_run('r-reopen', address=None)
+    # Calling reopen_run while already open is a no-op.
+    await transport.reopen_run('r-reopen', address=None)
+    assert await transport.close_if_empty('r-reopen', address=None) == ()
+    # Calling close_if_empty / read while closed is a no-op.
+    assert await transport.read('r-reopen', address=None, max_messages=5, at_end=False) == ()
+    assert await transport.close_if_empty('r-reopen', address=None) == ()
+    # Reopen preserves run state and returns to phase='open'.
+    await transport.reopen_run('r-reopen', address=None)
+    assert await transport.drain_on_pause('r-reopen', address=None) == []
+    return 'reopened-ok'
+
+
 async def test_dbos_native_validation_and_missing_workflow(dbos: DBOS) -> None:
     transport = DBOSInboxTransport()
     assert await transport.read('r1', address=None, max_messages=5, at_end=False) == ()
     assert await transport.close_if_empty('r1', address=None) == ()
+    await transport.reopen_run('r1', address=None)
     assert await transport.drain_on_pause('r1', address=None) == ()
     transport.abort_run('r1', address=None)
+
+    wf_reopen = f'dbos-reopen-{uuid.uuid4()}'
+    with SetWorkflowID(wf_reopen):
+        assert await reopen_transport_workflow() == 'reopened-ok'
 
     with pytest.raises(UserError, match='non-empty string'):
         await send_to_run('any-wf', 'hi', message_id='')

@@ -100,3 +100,6 @@ class InboxTransport(ABC):
     async def close_if_empty(self, run_id: str, *, address: str | None) -> Sequence[InboxMessage]:
         """Close `run_id` asynchronously if no messages remain, or return late arrivals without closing."""
         return ()
+
+    async def reopen_run(self, run_id: str, *, address: str | None) -> None:
+        """Reopen `run_id` if a local arrival redirected the run after `close_if_empty` closed it."""

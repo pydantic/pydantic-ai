@@ -863,6 +863,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::TemporalInboxTransport.read"
       ]
     },
+    "InboxTransport.reopen_run": {
+      "engines": [
+        "dbos"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport.reopen_run"
+      ]
+    },
     "SendToRunStatus": {
       "engines": [
         "dbos",

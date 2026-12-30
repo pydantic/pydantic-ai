@@ -237,6 +237,9 @@ class Inbox(AbstractCapability[AgentDepsT]):
                 return len(leftovers)
             return 0
 
+        async def reopen_async(run_ctx: RunContext[Any]) -> None:
+            await transport.reopen_run(run_id, address=resolved_address)
+
         state.transport = transport
         state.run_id = run_id
         state.address = resolved_address
@@ -245,6 +248,7 @@ class Inbox(AbstractCapability[AgentDepsT]):
             on_close_if_empty=close_if_empty_sync,
             on_close_if_empty_async=close_if_empty_async,
             on_pause=on_pause,
+            on_reopen_async=reopen_async,
         )
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
