@@ -290,9 +290,8 @@ Each compaction emits a `compact_messages` span with the record's token usage, a
 `compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
 `model_settings` applies to the record request alone, merged over the conversation's settings, which keep
 every setting it doesn't name. On Anthropic, a `tool_choice` or thinking setting that differs from the
-conversation's leaves the cached message history unread. `tool_choice='none'` doesn't stop native tools on
-Anthropic when the request has only native tools. `framing_announcement` in `model_settings` is ignored, and a
-`tool_choice` there that forces a call raises a `ValueError`.
+conversation's leaves the cached message history unread. `framing_announcement` in `model_settings` is ignored,
+and a `tool_choice` there that forces a call raises a `ValueError`.
 
 ### `RelevanceCompaction`
 
