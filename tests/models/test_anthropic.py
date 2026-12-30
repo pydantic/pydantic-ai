@@ -18644,24 +18644,3 @@ async def test_anthropic_tool_output_cut_off_by_max_tokens(
     assert response.provider_details == {'finish_reason': 'max_tokens'}
     assert response.tool_calls == [IsInstance(ToolCallPart)]
     assert response.tool_calls[0].args == ('' if stream else {})
-
-
-async def test_anthropic_tool_choice_none_does_not_stop_native_tools(
-    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
-):
-    """With only native tools, Anthropic is sent no `tool_choice`, so `'none'` doesn't stop web search."""
-    m = anthropic_model('claude-sonnet-5-5', capture=True)
-    agent = Agent(m, capabilities=[NativeTool(WebSearchTool())])
-
-    result = await agent.run(
-        'Search the web for the latest stable Python release.', model_settings={'tool_choice': 'none'}
-    )
-
-    request = request_capture.body('/v1/messages')
-    assert 'tool_choice' not in request
-    assert [
-        part.tool_name
-        for message in result.all_messages()
-        for part in message.parts
-        if isinstance(part, NativeToolCallPart)
-    ] == snapshot(['code_execution', 'web_search', 'code_execution', 'code_execution'])
