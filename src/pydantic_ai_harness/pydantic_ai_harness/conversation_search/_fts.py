@@ -31,9 +31,8 @@ import logging
 import sqlite3
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from itertools import chain
 from typing import TypeVar
 
@@ -44,57 +43,22 @@ from typing_extensions import TypeVarTuple, Unpack
 from pydantic_ai._state_parts import StatementRecord, rewritten_record_ids, statement_record
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
-    AgentInstructionSource,
-    AudioUrl,
-    BinaryContent,
-    CachePoint,
-    CapabilityLoadDeltaPart,
-    CompactionPart,
-    DocumentUrl,
-    FilePart,
-    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
-    InstructionId,
-    LoadCapabilityCallPart,
-    LoadCapabilityReturnPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
-    ModelResponse,
     ModelResponsePart,
-    ModelSettingsDeltaPart,
-    NativeToolCallPart,
-    NativeToolReturnPart,
-    NativeToolSearchCallPart,
-    NativeToolSearchReturnPart,
-    OperatorSource,
-    OperatorText,
-    RetryFeedbackPart,
-    RetryInfo,
-    SpeechPart,
     StatePart,
-    StructuredContent,
-    SystemPromptPart,
-    TextContent,
-    TextPart,
-    ThinkingPart,
-    ToolAvailabilityDeltaPart,
-    ToolCallPart,
-    ToolReturnPart,
-    ToolSearchCallPart,
-    ToolSearchReturnPart,
     UnknownCapabilityPart,
-    UploadedFile,
-    UserPromptPart,
-    VideoUrl,
+)
+from pydantic_ai_harness._conversation_search_index import (
+    FTS5_AVAILABLE as _FTS5_AVAILABLE,
+    index_probe_messages,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
-from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
-from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, ResetNoticePart
-from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     delta_keys,
@@ -124,98 +88,7 @@ def _keys_fingerprint() -> str:
     The keys hash each message's serialization, which a pydantic-ai release can change. Keys derived before and
     after such a change would not match, so inherited history would count as new and be found twice.
     """
-    at = datetime(2000, 1, 1, tzinfo=UTC)
-    data = BinaryContent(data=b'probe', media_type='image/png')
-    probes: list[ModelMessage] = [
-        ModelRequest(
-            parts=[
-                SystemPromptPart(content='probe', timestamp=at),
-                SystemPromptPart(content='probe', timestamp=at, scope='request'),
-                UserPromptPart(
-                    content=[
-                        'probe',
-                        data,
-                        TextContent(content='probe'),
-                        StructuredContent(value=1),
-                        ImageUrl(url='https://example.com/probe.png'),
-                        DocumentUrl(url='https://example.com/probe.pdf'),
-                        AudioUrl(url='https://example.com/probe.wav'),
-                        VideoUrl(url='https://example.com/probe.mp4'),
-                        UploadedFile(file_id='probe.pdf', provider_name='openai'),
-                        CachePoint(),
-                    ],
-                    timestamp=at,
-                ),
-                SpeechPart(speaker='user', transcript='probe'),
-                ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='probe', timestamp=at),
-                LoadCapabilityReturnPart(content={'message': 'probe'}, tool_call_id='probe', timestamp=at),
-                ToolAvailabilityDeltaPart(tools_added=['probe']),
-                CapabilityLoadDeltaPart(loaded=['probe']),
-                ModelSettingsDeltaPart(settings={}),
-                InstructionBaselinePart(instructions=[]),
-                CompactionPart(content='probe'),
-                # With a payload, so a release that dumps an unknown kind's fields in another order rebuilds the index.
-                UnknownCapabilityPart(
-                    kind='probe.event',
-                    source=OperatorSource(),
-                    content='probe',
-                    timestamp=at,
-                    record_id='probe',
-                    data={'probe': 1},
-                ),
-                # Its words are kept apart from its message's, so a release that tells statements apart differently
-                # rebuilds the index.
-                StatePart(key='probe', content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
-                ToolReturnPart(tool_name='probe', content={'probe': 1}, tool_call_id='probe', timestamp=at),
-                RetryFeedbackPart(content='probe', retry=RetryInfo('model_retry'), timestamp=at),
-                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='probe'), content='probe'),
-            ]
-        ),
-        ModelResponse(
-            parts=[
-                TextPart(content='probe'),
-                SpeechPart(speaker='assistant', transcript='probe'),
-                CompactionPart(content='probe'),
-                ToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe'),
-                LoadCapabilityCallPart(args={'id': 'probe'}, tool_call_id='probe'),
-                NativeToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe', provider_name='probe'),
-                NativeToolSearchReturnPart(
-                    content={'discovered_tools': []}, tool_call_id='probe', provider_name='probe', timestamp=at
-                ),
-                ThinkingPart(content='probe', signature='probe'),
-                ToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe'),
-                NativeToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe', provider_name='probe'),
-                NativeToolReturnPart(
-                    tool_name='probe', content={'probe': 1}, tool_call_id='probe', provider_name='probe', timestamp=at
-                ),
-                FilePart(content=data),
-            ],
-            model_name='probe',
-            timestamp=at,
-        ),
-        # What compaction writes, each alone, so a release that tells its parts apart differently rebuilds the index.
-        *(
-            ModelRequest(parts=[part])
-            for part in [
-                CompactionPart(content='probe', metadata={SUMMARY_METADATA_KEY: True}),
-                CompactionPart(content='probe', kind='truncation'),
-                SystemPromptPart(content=f'{SUMMARY_PREFIX}probe', timestamp=at),
-                CompactionReceiptPart(
-                    content=OperatorText('probe'), source=OperatorSource(), timestamp=at, record_id='probe'
-                ),
-                ResetNoticePart(
-                    content=OperatorText('probe'),
-                    source=OperatorSource(),
-                    number=1,
-                    work_log=None,
-                    kept_responses=0,
-                    timestamp=at,
-                    record_id='probe',
-                ),
-                CurrentStatePart(content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
-            ]
-        ),
-    ]
+    probes = index_probe_messages()
     keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
     # Which parts are bookkeeping and which compaction wrote, as the stored keys record them, and the keys the
     # bookkeeping parts' words are kept under.
@@ -432,11 +305,6 @@ _PREPARE_FROM_RUNS = 50
 
 _MEDIA_MARKER = '"__harness_external'
 """Text every externalized-media marker holds, so a message without it skips the media walk."""
-
-
-with closing(sqlite3.connect(':memory:')) as _conn:
-    _FTS5_AVAILABLE = bool(_conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
-"""Read once at import, so building a source inside a running event loop does no SQLite work."""
 
 
 @dataclass(frozen=True, kw_only=True)

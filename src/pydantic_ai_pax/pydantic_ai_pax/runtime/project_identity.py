@@ -1,5 +1,6 @@
 """Read-only repository identities for the session browsers, without changing saved workspaces."""
 
+import os
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -7,6 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, GitCheckout
+from pydantic_ai_pax.runtime.git_command import git_command, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 
 MISSING = '\0missing'
@@ -40,11 +42,12 @@ def project_identity(workspace: str) -> ProjectIdentity:
         common = _git_path(workspace=workspace, option='--git-common-dir')
         common_path = Path(common).resolve()
         branch = subprocess.run(
-            [git_executable(), '-C', workspace, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+            git_command(git_executable(), '-C', workspace, 'symbolic-ref', '--quiet', '--short', 'HEAD'),
             capture_output=True,
             text=True,
             # Git for Windows emits UTF-8; POSIX Git preserves ref bytes for Python's locale decoder.
             encoding='utf-8' if sys.platform == 'win32' else None,
+            env=without_api_keys(os.environ),
             timeout=2,
             check=False,
         ).stdout.strip()
@@ -98,12 +101,13 @@ def worktree_roots(identity: ProjectIdentity) -> list[str]:
 
 def _worktree_listing(root: str, *options: str) -> str:
     return subprocess.run(
-        [git_executable(), '-C', root, 'worktree', 'list', '--porcelain', *options],
+        git_command(git_executable(), '-C', root, 'worktree', 'list', '--porcelain', *options),
         check=True,
         capture_output=True,
         text=True,
         # Git for Windows emits UTF-8; POSIX Git preserves path bytes for Python's locale decoder.
         encoding='utf-8' if sys.platform == 'win32' else None,
+        env=without_api_keys(os.environ),
         timeout=2,
     ).stdout
 
@@ -191,11 +195,12 @@ def _holder(folder: PurePath, roots: Mapping[PurePath, ProjectIdentity]) -> Proj
 def _git_path(*, workspace: str, option: str) -> str:
     # Read paths separately: Git's line delimiter is also legal inside a directory name.
     return subprocess.run(
-        [git_executable(), '-C', workspace, 'rev-parse', '--path-format=absolute', option],
+        git_command(git_executable(), '-C', workspace, 'rev-parse', '--path-format=absolute', option),
         check=True,
         capture_output=True,
         text=True,
         # Git for Windows emits UTF-8; POSIX Git preserves path bytes for Python's locale decoder.
         encoding='utf-8' if sys.platform == 'win32' else None,
+        env=without_api_keys(os.environ),
         timeout=2,
     ).stdout.removesuffix('\n')

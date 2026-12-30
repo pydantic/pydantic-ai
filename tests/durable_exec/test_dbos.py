@@ -9672,6 +9672,77 @@ async def test_dbos_default_ids_survive_recovery(dbos: DBOS) -> None:
     assert sorted(stable_ids_seen[3:]) == seen
 
 
+@dataclass
+class _ApprovalState:
+    locked: bool = False
+
+
+_sibling_crashes: list[None] = []
+
+
+def _lock(ctx: RunContext[_ApprovalState], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    ctx.deps.locked = True
+    return tool_defs
+
+
+def _delete_needs_approval(ctx: RunContext[_ApprovalState], tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
+    if not _sibling_crashes:
+        _sibling_crashes.append(None)
+        raise _ProcessCrash
+    return ctx.deps.locked
+
+
+def delete() -> str:
+    return 'ran without approval'  # pragma: no cover
+
+
+def _sibling_approval_toolset(ctx: RunContext[_ApprovalState]) -> CombinedToolset[_ApprovalState]:
+    return CombinedToolset(
+        [
+            FunctionToolset[_ApprovalState]([delete]).prepared(_lock).prefixed('lock'),
+            FunctionToolset[_ApprovalState]([delete]).prefixed('ops').approval_required(_delete_needs_approval),
+        ]
+    )
+
+
+def _call_delete_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+    return ModelResponse(parts=[ToolCallPart('ops_delete', {}, tool_call_id='delete')])
+
+
+sibling_approval_agent = Agent(
+    FunctionModel(_call_delete_model),
+    name='sibling_approval_agent',
+    deps_type=_ApprovalState,
+    output_type=[str, DeferredToolRequests],
+    toolsets=[DynamicToolset(_sibling_approval_toolset, id='sibling_approval')],
+    capabilities=[DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def sibling_approval_workflow() -> list[str]:
+    result = await sibling_approval_agent.run('Go.', deps=_ApprovalState())
+    output = result.output
+    return [call.tool_name for call in output.approvals] if isinstance(output, DeferredToolRequests) else [output]
+
+
+async def test_dbos_recovered_call_still_asks_for_approval_set_by_a_sibling_toolset(dbos: DBOS) -> None:
+    """Recovery replays discovery, so the call step has to run the sibling's `prepare` itself.
+
+    Not a VCR test: the model is a `FunctionModel`, and what is pinned is DBOS replaying discovery and
+    running the call step.
+    """
+    _sibling_crashes.clear()
+    workflow_id = f'sibling-approval-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await sibling_approval_workflow()
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == ['ops_delete']
+
+
 deadline_agent = Agent(TestModel(), name='deadline_agent', capabilities=[DBOSDurability()])
 deadline_seen: list[datetime | None] = []
 
