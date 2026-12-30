@@ -1723,7 +1723,9 @@ def user_cache_dir() -> Path:
     if os.name == 'nt':
         base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
     else:
-        base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+        # The XDG specification treats relative paths as unset.
+        xdg = os.environ.get('XDG_CACHE_HOME')
+        base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / '.cache'
     return base / 'pydantic-ai'
 
 

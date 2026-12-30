@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib.metadata import distributions
+from pathlib import Path
 from types import AsyncGeneratorType, ModuleType, SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -1674,6 +1675,16 @@ def test_format_inlined_text_file() -> None:
     )
     assert 'text/plain' in result
     assert 'abc123' in result
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows uses LOCALAPPDATA')
+def test_relative_xdg_cache_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('XDG_CACHE_HOME', 'cache')
+    assert utils_module.user_cache_dir() == tmp_path / '.cache' / 'pydantic-ai'
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'custom'))
+    assert utils_module.user_cache_dir() == tmp_path / 'custom' / 'pydantic-ai'
 
 
 def test_has_yaml_structured_suffix() -> None:
