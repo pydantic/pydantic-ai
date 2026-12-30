@@ -2262,7 +2262,10 @@ def test_inline_defs_numbers_clashing_as_written_names_without_restarting_the_co
 
 
 def test_inline_defs_transform_can_read_the_input_definitions_from_self_schema():
-    """While the walk runs, `self.schema` keeps the `$defs` of the schema it was given when no `$ref` dangles."""
+    """While the walk runs, `self.schema` keeps the `$defs` of the schema it was given when no `$ref` dangles.
+
+    Unit test: a transformer's view of `self.schema` while it walks isn't visible in a request.
+    """
 
     class _IndexingTransformer(_DropMinimumTransformer):
         def transform(self, schema: JsonSchema) -> JsonSchema:
