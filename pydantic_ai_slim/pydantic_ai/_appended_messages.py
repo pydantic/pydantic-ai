@@ -48,6 +48,18 @@ class AppendedMessages:
         if given:
             self.new_message_index = len(recorded)
 
+    def insert_before_last(self, history: list[ModelMessage], *messages: ModelMessage) -> None:
+        """Insert `messages` into `history` before its last message, one the run appended or was given, and record them.
+
+        They count as part of the history the run was given if that last message does.
+        """
+        recorded = self.start(history)
+        given = self.new_message_index == len(recorded)
+        history[-1:-1] = messages
+        recorded[-1:-1] = messages
+        if given:
+            self.new_message_index = len(recorded)
+
     def replace(self, message: ModelMessage, replacement: ModelMessage | None) -> None:
         """Record that the run replaced `message` in its history with `replacement`, or removed it when that's `None`."""
         recorded = self.messages or []

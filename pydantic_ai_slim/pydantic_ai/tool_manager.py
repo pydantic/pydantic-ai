@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from . import _run_user, _usage_attribution, _usage_reservations, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
-from ._deferred_capabilities import context_code_unloaded_capability_ids
+from ._deferred_capabilities import context_code_unloaded_capability_ids, is_host_only
 from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
@@ -1154,12 +1154,14 @@ class ToolManager(Generic[AgentDepsT]):
         return self._withdrawn_tool_names
 
     def _unloaded_capability_ids(self) -> list[str]:
-        """The deferred capabilities that aren't loaded yet. Their tools aren't listed, so an unknown name may be theirs."""
+        """The unloaded deferred capabilities the model can load. Their tools aren't listed, so an unknown name may be theirs."""
         assert self.ctx is not None
         return sorted(
             capability_id
             for capability_id, capability in self.ctx.capabilities.items()
-            if capability.defer_loading is True and capability_id not in self.ctx.active_capability_ids
+            if capability.defer_loading is True
+            and not is_host_only(capability)
+            and capability_id not in self.ctx.active_capability_ids
         )
 
     def _unavailable_reason(self, tool_def: ToolDefinition) -> str | None:
@@ -1190,6 +1192,9 @@ class ToolManager(Generic[AgentDepsT]):
                     f'Tool {tool_def.name!r} is not available: its capability {capability_id!r} was unloaded '
                     'and is no longer available.'
                 )
+            if (capability := self.ctx.capabilities.get(capability_id)) is not None and is_host_only(capability):
+                # Only application code can load it, so the model isn't pointed at `load_capability`.
+                return f'Tool {tool_def.name!r} is not available.'
             return (
                 f'Tool {tool_def.name!r} is not available yet: it belongs to capability '
                 f'{capability_id!r}. Call `load_capability` for it first, then call the tool again '

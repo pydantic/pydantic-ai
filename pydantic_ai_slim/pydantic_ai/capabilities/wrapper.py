@@ -120,10 +120,16 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             self._adopted_wrapped_id = True
             self.id = self.wrapped.id
             self.defer_loading = self.wrapped.defer_loading
+            # Adopted only to lower it: a wrapper that leaves loading to the application, by its own field default or
+            # an earlier wrapped capability, keeps that over one the model could load.
+            self.model_loadable = self.model_loadable and self.wrapped.model_loadable
         elif self.wrapped.defer_loading is True:
             # An `id` of its own makes the wrapper its own capability, but its tools are still the
-            # wrapped capability's, so it carries the deferral over rather than revealing them early.
+            # wrapped capability's, so it carries the deferral over rather than revealing them early,
+            # and doesn't let the model load what the wrapped capability left to the application.
             self.defer_loading = True
+            if not self.wrapped.model_loadable:
+                self.model_loadable = False
 
     def _derived_id_source(self) -> str | None:
         # A wrapper that adopted the wrapped capability's `id` is that capability under the same

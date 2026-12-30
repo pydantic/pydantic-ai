@@ -371,6 +371,14 @@ on isn't instrumented, so no agent run span exports the history. A summarizer ru
 agent, which is instrumented as in a run. The span
 measures with the strategy's own `tokenizer`.
 
+A load of an [on-demand capability](#on-demand-capabilities-across-compaction) that the compaction
+removed is recorded again, as in a run. `compact_now` can't know which capabilities the history's
+next run lets only application code load (`model_loadable=False`), so it records a dropped
+`load_capability` exchange again in a request of its own, marked as `sanitize_messages` marks a
+client's load. The next run counts it as loaded, unless only application code can load the
+capability: then it drops the load, as it would the exchange. The tools the model's load revealed
+still count as given to the model, and a load from code is recorded again as a load from code.
+
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
 ...", and `RelevanceCompaction` shows it to its judge with the task and passes it to its summarizer.
 Strategies that drop or blank content ignore it. It reaches every tier of a `TieredCompaction` and

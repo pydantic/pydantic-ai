@@ -8,12 +8,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from pydantic_ai._capability_state import outside_for_run
+from pydantic_ai._deferred_capabilities import registered_beneath, without_client_loads_of_host_only
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
-from pydantic_ai.toolsets._deferred_capability_loader import registered_beneath
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
 from .abstract import (
@@ -497,6 +497,8 @@ def _check_ids(
 async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
     """Call the factory of each `DynamicCapability(per_run_step=True)` in the run for the step `ctx` is on."""
     per_step = [cap for cap in ctx.capabilities.values() if isinstance(cap, PerStepDynamicCapability)]
+    if not per_step:
+        return
     previous = [registered_beneath(capability) for capability in per_step]
     saved = [capability._snapshot() for capability in per_step]  # pyright: ignore[reportPrivateUsage]
     refreshed: list[tuple[PerStepDynamicCapability[AgentDepsT], list[AbstractCapability[Any]]]] = []
@@ -516,6 +518,14 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
         # The step no longer has a capability a factory stopped returning: one that was active stops being active here,
         # before the step's toolsets are prepared without it.
         await deactivate_departed(ctx)
+    # A capability only application code can load can join the registry on any step, so a client's load of it is
+    # dropped from the history here, as the run drops those of the ones registered when it starts, before what's
+    # loaded is read from it. On every step, not only one that changed the registry: a realtime session reads its
+    # history afresh before each. In place: every copy of the context shares the history. Keeping every message in
+    # its place: the run has noted positions in it, like where its new messages start.
+    filtered = without_client_loads_of_host_only(ctx.messages, ctx.capabilities, keep_positions=True)
+    if filtered is not ctx.messages:
+        ctx.messages[:] = filtered
 
 
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:

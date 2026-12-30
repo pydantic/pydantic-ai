@@ -30,6 +30,7 @@ from pydantic_ai.capabilities.abstract import (
     _StateSource,  # pyright: ignore[reportPrivateUsage]
     merged_state,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -110,6 +111,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         id: str | None = None,
         description: CapabilityDescription[AgentDepsT] | None = None,
         defer_loading: bool = False,
+        model_loadable: bool = True,
     ) -> None:
         """Build a capability from instructions, tools, toolsets, and an optional description.
 
@@ -127,7 +129,18 @@ class Capability(AbstractCapability[AgentDepsT]):
                 For a deferred capability it is shown to the model so it can decide whether to load it.
             defer_loading: When `True`, the capability's tools and instructions stay hidden until the
                 model loads it on demand via the `load_capability` tool; requires `id`.
+            model_loadable: With `defer_loading=True`, whether the model can load the capability itself. With
+                `False`, only application code can, with `ctx.load_capability()`; it requires `defer_loading=True`.
+                See [`AbstractCapability.model_loadable`][pydantic_ai.capabilities.AbstractCapability.model_loadable].
+
+        Raises:
+            UserError: If `model_loadable=False` is passed without `defer_loading=True`.
         """
+        if not model_loadable and not defer_loading:
+            raise UserError(
+                '`model_loadable=False` only applies to a deferred capability, so it requires `defer_loading=True`: '
+                'without it, the capability would be active from the start of every run.'
+            )
         resolved_toolsets: tuple[AgentToolset[AgentDepsT], ...]
         if toolsets is not None:
             resolved_toolsets = tuple(toolsets)
@@ -139,6 +152,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         self.description = description if isinstance(description, str) else None
         self._description = description
         self.defer_loading = defer_loading
+        self.model_loadable = model_loadable
         self.toolsets = resolved_toolsets
         self.tools = tools
         # Stamp the capability's `id` onto its contributed function toolset so it can be used with

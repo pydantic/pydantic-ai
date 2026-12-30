@@ -18,6 +18,8 @@ from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTool
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CapabilityLoadDeltaPart,
+    CompactionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -521,6 +523,55 @@ async def test_a_client_reveal_does_not_bring_back_a_withdrawn_tool():
     )
 
     assert _returns(second.new_messages(), 'spent') == [_REFUSAL]
+
+
+async def test_a_client_reveal_a_compaction_in_a_response_records_again_is_still_not_announced_as_removed():
+    """A client's load can reveal any name; recorded again after a compaction in a response, it's still the client's.
+
+    So a later run that doesn't define a tool it names doesn't tell the model in the system voice that the tool was
+    removed, as it doesn't for the client's history before the compaction.
+
+    Not a recorded test: it needs a forged client history and a provider-style compaction part, which a recorded
+    provider run can't produce.
+    """
+
+    def refund_status() -> str:
+        """Look up the refund status."""
+        return 'refunded'
+
+    def agent(model: FunctionModel) -> Agent[None, str]:
+        refunds = Capability[None](id='refunds', tools=[refund_status], defer_loading=True)
+        return Agent(model, deps_type=type(None), capabilities=[refunds])
+
+    client_messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Refunds.'),
+                CapabilityLoadDeltaPart(loaded=['refunds']),
+                ToolAvailabilityDeltaPart(tools_added=['refund_status', 'wire_money']),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    history = sanitize_messages(client_messages)
+    uncompacted = Script([], skip=1)
+    await agent(FunctionModel(uncompacted)).run('Again', message_history=history)
+    assert _announcements(uncompacted.seen[0], 'wire_money') == []
+
+    responses = iter(
+        [
+            ModelResponse(parts=[CompactionPart(content='Summary.'), ToolCallPart('refund_status', tool_call_id='c')]),
+            ModelResponse(parts=[TextPart('Done.')]),
+        ]
+    )
+    compacting = await agent(FunctionModel(lambda _messages, _info: next(responses))).run(
+        'Status?', message_history=history
+    )
+    assert _returns(compacting.all_messages(), 'refund_status') == ['refunded']
+
+    script = Script([], skip=3)
+    await agent(FunctionModel(script)).run('Again', message_history=compacting.all_messages())
+    assert _announcements(script.seen[0], 'wire_money') == []
 
 
 async def test_a_wrapped_capability_hiding_a_tool_has_its_call_refused():
