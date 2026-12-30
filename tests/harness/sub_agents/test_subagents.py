@@ -53,7 +53,7 @@ from pydantic_ai.models import safe_download
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.network import Network
-from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -68,6 +68,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
+from pydantic_ai_harness.permissions import approval_metadata, person_only_request
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationTasks,
@@ -1046,9 +1047,9 @@ async def test_a_supplied_sub_agent_keeps_its_own_network() -> None:
     assert fetcher.networks == [Network()]
 
 
-@pytest.mark.parametrize('authority', ['operator', 'user'])
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
 async def test_disk_defined_sub_agents_inherit_parent_egress(
-    tmp_path: Path, authority: Literal['operator', 'user']
+    tmp_path: Path, authority: Literal['operator', 'user', 'none']
 ) -> None:
     """Disk-defined sub-agents built by `SubAgents` inherit the parent run's `Egress` proxy at every authority."""
     folder = tmp_path / '.agents' / 'agents'
@@ -1060,6 +1061,14 @@ async def test_disk_defined_sub_agents_inherit_parent_egress(
     class _RecordNetwork(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
             seen_networks.append(ctx.network)
+
+    def approve_as_a_person(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        metadata = requests.metadata
+        held = [call for call in requests.approvals if person_only_request(metadata.get(call.tool_call_id))]
+        return DeferredToolResults(
+            approvals={call.tool_call_id: ToolApproved() for call in held},
+            metadata={call.tool_call_id: approval_metadata('person') for call in held},
+        )
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages):
@@ -1075,7 +1084,8 @@ async def test_disk_defined_sub_agents_inherit_parent_egress(
         capabilities=[
             Egress(proxy),
             LocalWorkspace[None](tmp_path, authority=authority),
-            SubAgents[None](agent_folders='agents', shared_capabilities=[_RecordNetwork()]),
+            SubAgents[None](agent_folders='agents', untrusted_agents='ask', shared_capabilities=[_RecordNetwork()]),
+            HandleDeferredToolCalls(handler=approve_as_a_person),
         ],
     )
     await agent.run('go')

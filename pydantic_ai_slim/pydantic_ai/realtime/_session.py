@@ -19,7 +19,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -57,6 +57,7 @@ from .._run_context import (
     RealtimeEventBuffer,
     context_window_fraction,
     run_step_scope,
+    set_current_run_context,
 )
 from .._tool_execution import (
     _reject_unloaded_capability_reveals,  # pyright: ignore[reportPrivateUsage]
@@ -3618,11 +3619,24 @@ class RealtimeSession:
         event: RealtimeCodecEvent,
     ) -> bool:
         """Process one upstream event onto the queue; return `True` to stop the pump (a limit tripped)."""
-        if isinstance(event, ToolCall):
-            if self._core.take_call(event.tool_call_id):
-                await self._dispatch_tool_call(event)
-            return False
-        return await self._handle_non_tool_pump_event(event)
+        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user, and the
+        # hooks and tools it runs see the session's context.
+        with self._bind_session_step():
+            return await self._handle_pump_event_bound(event)
+
+    @contextmanager
+    def _bind_session_context(self) -> Generator[None]:
+        """Bind the session's user and run context without touching `RunStepValues`.
+
+        Used across the pump loop so reconnect history replay inside `frames()` downloads URL parts through the
+        session's `RunContext.network`, while per-event `wrap_run`/`before_run` values stay scoped to each event.
+        """
+        ctx = self._tool_manager.ctx
+        with (
+            _run_user.bind_user_id(ctx.user_id if ctx is not None else None),
+            set_current_run_context(ctx) if ctx is not None else nullcontext(),
+        ):
+            yield
 
     @contextmanager
     def _bind_session_step(self) -> Generator[None]:
@@ -3636,6 +3650,16 @@ class RealtimeSession:
             run_step_scope(ctx, self._step_context_values),
         ):
             yield
+
+    async def _handle_pump_event_bound(
+        self,
+        event: RealtimeCodecEvent,
+    ) -> bool:
+        if isinstance(event, ToolCall):
+            if self._core.take_call(event.tool_call_id):
+                await self._dispatch_tool_call(event)
+            return False
+        return await self._handle_non_tool_pump_event(event)
 
     def _interrupted_return(self, call_part: ToolCallPart) -> ToolReturnPart:
         """The return a call gets when it's stopped before it settled, naming who answered its deferral, if anyone."""
@@ -3783,9 +3807,9 @@ class RealtimeSession:
         token = otel_context.attach(context) if context is not None else None
         core_events = self._core_events(self._core)
         try:
-            # Bound for the whole pump so reconnect history replay (which downloads URL parts inside `frames()`),
-            # as well as the hooks, tools, and child runs each event triggers, see the session's user and context.
-            with self._bind_session_step():
+            # Bind the session's user and run context across `frames()` so reconnect history replay downloads
+            # URL parts through `ctx.network`, while keeping `RunStepValues` scoped per event in `_handle_pump_event`.
+            with self._bind_session_context():
                 await self._drain_core_events(core_events)
         except Exception as e:
             self._pump_error = e

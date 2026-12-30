@@ -598,6 +598,8 @@ async def test_pax_specialists_and_review_inherit_parent_egress(tmp_path: Path) 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages):
             return ModelResponse(parts=[TextPart('done')])
+        if not any(tool.name == 'delegate_task' for tool in info.function_tools):
+            return ModelResponse(parts=[TextPart('ok')])
         return ModelResponse(
             parts=[ToolCallPart('delegate_task', {'agent_name': name, 'task': 'check'}) for name in names]
         )
@@ -615,8 +617,12 @@ async def test_pax_specialists_and_review_inherit_parent_egress(tmp_path: Path) 
             SubAgents[object](agents=built_ins, agent_folders=None, shared_capabilities=[_RecordNetwork()]),
         ],
     )
-    await agent.run('go')
+    result = await agent.run('go')
 
+    assert result.output == 'done'
+    all_parts = [part for msg in result.all_messages() for part in msg.parts]
+    tool_returns = [part for part in all_parts if isinstance(part, ToolReturnPart)]
+    assert [(part.tool_name, part.outcome) for part in tool_returns] == [('delegate_task', 'success')] * 3
     assert seen_networks == [Network(proxy=proxy)] * 3
 
 

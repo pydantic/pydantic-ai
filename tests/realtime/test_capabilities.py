@@ -2478,6 +2478,68 @@ async def test_interleaved_sessions_reconnect_replay_downloads_through_their_own
     assert proxies == [EgressProxy('http://127.0.0.1:4751'), EgressProxy('http://127.0.0.1:4752')]
 
 
+async def test_wrap_run_context_var_updates_in_on_event_survive_pump_teardown() -> None:
+    """Updating a `wrap_run` `ContextVar` in `on_event` stays visible in later tools and after pump teardown.
+
+    The reader task starts `_pump` in a `Context` without the session's `RunStepValues`, so holding
+    `run_step_scope` across `_pump` would leave later tools on stale values and clobber the update on close.
+    """
+    step_state: contextvars.ContextVar[str] = contextvars.ContextVar('test_step_state', default='unset')
+    tool_states: list[str] = []
+    observed: dict[str, str] = {}
+
+    class _TrackState(AbstractCapability[None]):
+        async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> Any:
+            token = step_state.set('initial')
+            try:
+                result = await handler()
+                observed['after_handler'] = step_state.get()
+                return result
+            finally:
+                step_state.reset(token)
+
+        async def after_run(self, ctx: RunContext[None], *, result: Any) -> Any:
+            observed['after_run'] = step_state.get()
+            return result
+
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[None], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            async for event in stream:  # pragma: no branch
+                if isinstance(event, FunctionToolResultEvent):
+                    step_state.set('updated')
+                yield event
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def read_state() -> str:
+        tool_states.append(step_state.get())
+        return 'ok'
+
+    connection = _ScriptedConnection()
+    agent = Agent(deps_type=type(None), capabilities=[_TrackState()], toolsets=[toolset])
+    opened = anyio.Event()
+    sessions: list[RealtimeSession] = []
+
+    async def read_session() -> None:
+        await opened.wait()
+        await _converse(
+            sessions[0],
+            connection,
+            [_call('read_state', call_id='first'), _call('read_state', call_id='second'), _ANSWER],
+        )
+
+    reader = asyncio.create_task(read_session())
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        sessions.append(session)
+        opened.set()
+        await reader
+
+    assert tool_states == ['initial', 'updated']
+    assert observed == {'after_run': 'updated', 'after_handler': 'updated'}
+
+
 async def test_loading_a_capability_reveals_its_tools() -> None:
     """The capability's tools go out ahead of the load's result, in the same send, and the model can call them."""
     connection = _ScriptedConnection()
