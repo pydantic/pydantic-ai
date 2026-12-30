@@ -5196,7 +5196,8 @@ async def test_xai_builtin_tool_failed_in_history(allow_model_requests: None):
                             {
                                 'id': 'code_fail_1',
                                 'type': 'TOOL_CALL_TYPE_CODE_EXECUTION_TOOL',
-                                'status': 'TOOL_CALL_STATUS_COMPLETED',
+                                'status': 'TOOL_CALL_STATUS_FAILED',
+                                'error_message': 'Execution timeout',
                                 'function': {'name': 'code_execution', 'arguments': '{"code":"print(\\"test\\")"}'},
                             }
                         ],
@@ -6520,7 +6521,7 @@ async def test_xai_builtin_tool_failed_without_error_in_history(allow_model_requ
                             {
                                 'id': 'fail_no_error_1',
                                 'type': 'TOOL_CALL_TYPE_CODE_EXECUTION_TOOL',
-                                'status': 'TOOL_CALL_STATUS_COMPLETED',
+                                'status': 'TOOL_CALL_STATUS_FAILED',
                                 'function': {'name': 'code_execution', 'arguments': '{}'},
                             }
                         ],
