@@ -954,6 +954,27 @@ Say more.
         with pytest.raises(ModelAPIError, match='unavailable'):
             await compact_now(compaction, _history('a ', 'b ', 'c ', 'd '), model=TestModel())
 
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    @pytest.mark.parametrize('include_content', [True, False])
+    async def test_a_judge_error_is_recorded_with_its_message_only_with_content(
+        self, capfire: CaptureLogfire, include_content: bool
+    ) -> None:
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('judge', 'private detail')
+
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            capabilities=[CompactionThreshold(tokens=1), RelevanceCompaction(FunctionModel(broken), keep_tokens=10)],
+        )
+        agent.instrument = InstrumentationSettings(include_content=include_content)
+
+        await agent.run('go', message_history=_history('a ', 'b ')[:-1])
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        select = next(span for span in spans if span['name'] == 'select compaction steps')
+        assert select['attributes']['error.type'] == 'pydantic_ai.exceptions.ModelAPIError'
+        assert ('private detail' in str(select)) is include_content
+
     async def test_a_judge_error_skips_an_automatic_compaction(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             raise ModelAPIError('judge', 'unavailable')

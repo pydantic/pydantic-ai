@@ -37,8 +37,8 @@ def model_for(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse])
     return FunctionModel(respond, stream_function=stream)
 
 
-REPAIR_ATTRIBUTES = ('gen_ai.tool.', 'pydantic_ai.repair_tool_arguments.', 'pydantic_ai.capability.namespace')
-"""Prefixes of the attributes `RepairToolArguments` sets on its span, and its namespace (its id is random)."""
+REPAIR_ATTRIBUTES = ('gen_ai.tool.', 'pydantic_ai.repair_tool_arguments.', 'pydantic_ai.capability.')
+"""Prefixes of the attributes `RepairToolArguments` sets on its span, and those naming the capability."""
 
 
 @pytest.fixture(params=['standalone', 'coder'])
@@ -191,6 +191,7 @@ class TestRepairToolArguments:
                     'gen_ai.tool.call.id': 'call-1',
                     'pydantic_ai.repair_tool_arguments.outcome': 'repaired',
                     'pydantic_ai.capability.namespace': 'repair_tool_arguments',
+                    'pydantic_ai.capability.id': 'repair_tool_arguments',
                 }
             ]
             if isinstance(arguments, str) and arguments.endswith(',}')
@@ -229,6 +230,7 @@ class TestRepairToolArguments:
                 'gen_ai.tool.call.id': 'call-1',
                 'pydantic_ai.repair_tool_arguments.outcome': 'failed',
                 'pydantic_ai.capability.namespace': 'repair_tool_arguments',
+                'pydantic_ai.capability.id': 'repair_tool_arguments',
             }
         ]
 
