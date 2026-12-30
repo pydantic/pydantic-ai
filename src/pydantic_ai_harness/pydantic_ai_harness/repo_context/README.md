@@ -253,12 +253,17 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
 - The working directory's own file below `'operator'` is named in the
   instructions, by its configured name, and the model reads it with its file
   tools, so its contents reach it as tool output.
-- An ancestor's or extra source's file below `'operator'` is sent as a
-  `ContextFilePart` with the run's first request: repository data on
-  the user channel, with a note saying who wrote it. It's sent again when its
-  text changed. A compaction during the run puts it back where the compaction
-  records what it dropped, and one in a later run, or a history processor that
-  drops it, has it sent again with the next request.
+- An ancestor's or extra source's file below `'operator'` is stated as a
+  `ContextFileState`, [state](https://pydantic.dev/docs/ai/capabilities/custom/#state)
+  keyed by the file's label, such as `repo_context:file:../AGENTS.md` for an
+  ancestor's: repository data on the user channel, before the prompt of the
+  run's first request, with a note saying
+  what it is and who wrote it. It's stated again when its text changed, as a
+  diff when that's shorter, again in full after a compaction, and withdrawn when
+  the file is gone or moves into the instructions. A label no state key can
+  hold, such as `~/.claude/CLAUDE.md` or one with a space, is keyed
+  `repo_context:file_sha256:` and a digest of the label, and the file is stated
+  without its path: the note can't quote that label either.
 - When the workspace or an `authority` mapping entry puts any file in the working
   directory below `'operator'`, or the walk-up loads an instruction file below
   it, the instructions leave out the sentence on how nested
@@ -284,9 +289,9 @@ file, and of every framing tag Pydantic AI writes (`<system>`, `<pyai:context>`,
 `<pyai:tool_result>` and the rest), is escaped as `&lt;`, and the path is HTML-
 escaped, so a file stays inside its own block.
 
-A `ContextFilePart` sends the file in a `<pyai:data kind="repo_context.context_file" path="...">` frame, with
-the path HTML-escaped. The file goes out as written: an opening or closing
-`<pyai:data>` tag in it, a tag another capability registered with
+A `ContextFileState` below `'operator'` sends the file in a
+`<pyai:data kind="repo_context.context_file_state" key="...">` frame. The file
+goes out as written: an opening or closing `<pyai:data>` tag in it, a tag another capability registered with
 [`register_tag`](https://pydantic.dev/docs/ai/api/pydantic-ai/framing/#pydantic_ai.framing.register_tag),
 such as `<plan_reminder>`, or text that looks like one of Pydantic AI's frames,
 such as a `<system>` tag, gets a note saying the file's author wrote it, so a
@@ -388,6 +393,8 @@ Nested traversal now sends a nested instruction file again when it changed since
 Nested traversal now also skips a directory the working directory's `.gitmodules` lists as a submodule, even when its `.git` entry is a directory or missing; before, such a directory was surfaced as data or, without a `.git` entry, as an ordinary directory. With nested traversal on, each run reads `.gitmodules` once as it starts, one more workspace call. A durable run recorded before the upgrade replays without that read on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
 
 Nested traversal now states a nested file as keyed state, a `ContextFileState` keyed by its directory, rather than enqueueing a `ContextFileInstructionPart` at `'operator'` or a `ContextFilePart` below it. The model reads a `<pyai:context>` element or a `<pyai:data kind="repo_context.context_file_state">` frame in their place, with the file as written: no `<context-file>` block. A change to a stated file is sent as a change, a deleted file is withdrawn, and Pydantic AI states every file again after a compaction, so a compaction no longer frees room under `nested_max_chars`, which now counts the files' text alone. A directory whose path no state key can hold, such as `docs/Design Notes`, is keyed by a digest of the path, with a description naming the directory, and pointed at below `'operator'`. A history saved earlier still loads: a directory its notes inlined is stated once more on its first traversal, and its pointers still count. The instructions' sentence on how instruction files relate now says it doesn't apply to repository files sent in a `<pyai:data>` frame, so the cached prefix changes once. A run whose history states nested files asks the workspace for each one's authority at its start. A durable run recorded before the upgrade replays with the workspace calls it recorded on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch. On Prefect and Azure Durable Task, finish in-flight runs whose history holds a nested note for a directory the model writes to, or whose configured instruction file links into a nested clone, before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
+
+The walk-up now states an ancestor's or extra source's file below `'operator'` as keyed state, a `ContextFileState` keyed by the file's label, such as `repo_context:file:../AGENTS.md`, rather than sending a `ContextFilePart`. The model reads a `<pyai:data kind="repo_context.context_file_state" key="repo_context:file:../AGENTS.md">` frame in place of `<pyai:data kind="repo_context.context_file" path="../AGENTS.md">`, before the run's first prompt rather than after it, with a note saying what the file is. A change is sent as a diff when that's shorter, a file that's gone or now `'operator'` is withdrawn, and Pydantic AI states every file again after a compaction, in any run rather than only the one that loaded it. A label no state key can hold, such as `~/.claude/CLAUDE.md`, is keyed by a digest, and the file is stated without its path. A history saved earlier still loads, and states each such file once more. Look for `ContextFileState` instead of `ContextFilePart` to find these files in history. The workspace calls are unchanged, so a durable run recorded before the upgrade replays as it ran.
 
 A `RepoContext` with `defer_loading=True` now reads its instruction files when it's loaded, as one that's always on does at run start, so a copy loaded mid-run makes the walk-up's workspace calls (and the `.gitmodules` read and authority lookups of nested traversal) at the load, and a deferred copy asks the prepare replay patch as each run starts, plus the three nested-traversal patches when `nested_traversal` is on, whether or not it's loaded. A durable run recorded before the upgrade replays a load without those calls on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch, and so loads no files at it. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use a deferred `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467). A `RepoContext` inside a deferred group, or wrapped by a capability that defers, asks them as each run starts too.
 

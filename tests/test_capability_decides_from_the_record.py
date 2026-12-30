@@ -110,6 +110,11 @@ DECISION_SITES: dict[Site, str] = {
         "`'operator'` in the workspace when it is read; the level comes from `authority_of`, as a `WorkspaceSource` "
         "would record it, not from the file's text (#18167 moves this onto one workspace primitive)"
     ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._state_autoloaded', AUTHORITY_READ): (
+        "caps an autoloaded file's `WorkspaceSource`, looked up after the read, at the level the file was read at, "
+        "below `'operator'` on this path; the level comes from `authority_of`, not from the file's text, and it can "
+        'only lower the record, never lift it'
+    ),
     (HARNESS + 'repo_context/_capability.py', 'RepoContext._inventory_loaded_files', AUTHORITY_READ): (
         'UNVERIFIED: lists the files `before_run` loads, by the same path level, so the label list matches what '
         'was loaded'
