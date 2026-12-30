@@ -2672,10 +2672,10 @@ def test_pydantic_network_format_tool_arguments():
 
     run_result = Agent(TestModel(), tools=[network_formats]).run_sync('generate')
     assert set(received) == set(_NETWORK_FORMAT_ADAPTERS)
+    tool_call_args: list[dict[str, Any]] = []
     for message in run_result.all_messages():
-        if isinstance(message, ModelResponse):
-            for part in message.parts:
-                if isinstance(part, ToolCallPart) and part.tool_name == 'network_formats':
-                    _assert_network_formats_validate(part.args_as_dict())
-                    return
-    raise AssertionError('`TestModel` did not call the `network_formats` tool')
+        for part in message.parts:
+            if isinstance(part, ToolCallPart) and part.tool_name == 'network_formats':
+                tool_call_args.append(part.args_as_dict())
+    assert len(tool_call_args) == 1
+    _assert_network_formats_validate(tool_call_args[0])
