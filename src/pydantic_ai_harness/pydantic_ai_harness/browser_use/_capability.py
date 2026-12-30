@@ -484,6 +484,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         return _copy_sensitive_data(self.sensitive_data)
 
     async def _build_for_run(self, ctx: RunContext[AgentDepsT]) -> BrowserUseToolset[AgentDepsT]:
+        refuse_under_egress(ctx, 'BrowserUse')
         browser_profile, profile_from_callable = await self._resolve_profile(ctx)
         allowed_domains = self._resolve_allowed_domains(ctx)
         sensitive_data = self._resolve_sensitive_data(ctx)

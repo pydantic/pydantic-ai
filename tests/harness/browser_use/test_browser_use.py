@@ -2275,6 +2275,46 @@ async def test_a_browser_use_toolset_passed_as_toolsets_refuses_under_egress() -
         await agent.run('hi')
 
 
+async def test_browser_use_with_callables_refuses_under_egress_before_resolving() -> None:
+    """Per-run callable resolvers do not run under `Egress`, whether eager, deferred, or passed as a toolset."""
+    called: list[str] = []
+
+    def resolve_domains(ctx: RunContext[None]) -> list[str]:  # pragma: no cover
+        called.append('resolved')
+        return ['example.com']
+
+    def load_browser_use(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser_use'})])
+
+    eager_agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Egress('http://127.0.0.1:4750'), BrowserUse(allowed_domains=resolve_domains)],
+    )
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await eager_agent.run('hi')
+
+    deferred_agent = Agent(
+        FunctionModel(load_browser_use),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            BrowserUse(allowed_domains=resolve_domains, defer_loading=True, id='browser_use'),
+        ],
+    )
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await deferred_agent.run('hi')
+
+    toolset = BrowserUse(allowed_domains=resolve_domains).get_toolset()
+    toolset_agent = Agent(
+        TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset]
+    )
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await toolset_agent.run('hi')
+
+    assert called == []
+
+
 @dataclass
 class _TenantDeps:
     tenant_id: str

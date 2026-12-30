@@ -1046,6 +1046,43 @@ async def test_a_supplied_sub_agent_keeps_its_own_network() -> None:
     assert fetcher.networks == [Network()]
 
 
+@pytest.mark.parametrize('authority', ['operator', 'user'])
+async def test_disk_defined_sub_agents_inherit_parent_egress(
+    tmp_path: Path, authority: Literal['operator', 'user']
+) -> None:
+    """Disk-defined sub-agents built by `SubAgents` inherit the parent run's `Egress` proxy at every authority."""
+    folder = tmp_path / '.agents' / 'agents'
+    folder.mkdir(parents=True)
+    (folder / 'helper.md').write_text('---\nname: helper\n---\nFetch the page.\n', encoding='utf-8')
+
+    seen_networks: list[Network] = []
+
+    class _RecordNetwork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen_networks.append(ctx.network)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages):
+            return ModelResponse(parts=[TextPart('done')])
+        if any(tool.name == 'delegate_task' for tool in info.function_tools):
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'helper', 'task': 'check'})])
+        return ModelResponse(parts=[TextPart('child done')])
+
+    proxy = EgressProxy('http://127.0.0.1:4750')
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[
+            Egress(proxy),
+            LocalWorkspace[None](tmp_path, authority=authority),
+            SubAgents[None](agent_folders='agents', shared_capabilities=[_RecordNetwork()]),
+        ],
+    )
+    await agent.run('go')
+
+    assert seen_networks == [Network(proxy=proxy)]
+
+
 async def test_a_parent_without_a_proxy_passes_no_route() -> None:
     fetcher = Fetcher()
 

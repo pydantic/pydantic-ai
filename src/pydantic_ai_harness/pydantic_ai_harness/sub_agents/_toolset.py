@@ -639,7 +639,16 @@ class SubAgent(Generic[AgentDepsT]):
 
 
 @dataclass(frozen=True)
-class _CreatedSubAgent(SubAgent[AgentDepsT]):
+class FrameworkSubAgent(SubAgent[AgentDepsT]):
+    """A sub-agent built by the framework rather than supplied by the application.
+
+    It inherits the parent run's `Egress` route, unlike an application-supplied `SubAgent`, whose own `Agent` is the
+    application's to configure.
+    """
+
+
+@dataclass(frozen=True)
+class _CreatedSubAgent(FrameworkSubAgent[AgentDepsT]):
     """A sub-agent the model created with `create_agent`."""
 
     instructions: str | None = dataclass_field(default=None, kw_only=True)
@@ -648,7 +657,7 @@ class _CreatedSubAgent(SubAgent[AgentDepsT]):
 
 
 @dataclass(frozen=True)
-class UserSubAgent(SubAgent[AgentDepsT]):
+class UserSubAgent(FrameworkSubAgent[AgentDepsT]):
     """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
 
 
@@ -2463,9 +2472,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """The capabilities a child run gets.
 
         The shared ones, the parent run's `DenyUnanswered`, `SpendLimits` and the managed layer of its `Permissions`,
-        task control's, then `serving_model` and the extras. A child the framework builds from the parent, an agent
-        the model created or the running agent itself, also gets the parent's egress route; an agent the application
-        supplied doesn't.
+        task control's, then `serving_model` and the extras. A child the framework builds from the parent -- a
+        disk-defined or built-in delegate, an agent the model created, or the running agent itself -- also gets the
+        parent's egress route; an agent the application supplied doesn't.
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
@@ -2474,7 +2483,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             *([deny] if deny is not None else []),
             *delegated_spend_limits(ctx, sub_agent.agent),
             *inherited_managed_permissions(ctx),
-            *(parent_egress(ctx) if is_self or isinstance(sub_agent, _CreatedSubAgent) else []),
+            *(parent_egress(ctx) if is_self or isinstance(sub_agent, FrameworkSubAgent) else []),
         ]
         if owner is not None and record is not None:
             capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))

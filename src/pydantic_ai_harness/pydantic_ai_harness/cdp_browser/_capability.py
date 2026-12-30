@@ -294,6 +294,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return toolset
 
     async def _build_for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
+        refuse_under_egress(ctx, 'CDPBrowser')
         user_data_dir: str | Path | None = (
             _validate_user_data_dir(await _call_resolver(self.user_data_dir, ctx))
             if callable(self.user_data_dir)

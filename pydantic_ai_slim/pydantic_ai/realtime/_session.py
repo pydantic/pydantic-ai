@@ -3618,10 +3618,11 @@ class RealtimeSession:
         event: RealtimeCodecEvent,
     ) -> bool:
         """Process one upstream event onto the queue; return `True` to stop the pump (a limit tripped)."""
-        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user, and the
-        # hooks and tools it runs see the session's context.
-        with self._bind_session_step():
-            return await self._handle_pump_event_bound(event)
+        if isinstance(event, ToolCall):
+            if self._core.take_call(event.tool_call_id):
+                await self._dispatch_tool_call(event)
+            return False
+        return await self._handle_non_tool_pump_event(event)
 
     @contextmanager
     def _bind_session_step(self) -> Generator[None]:
@@ -3635,16 +3636,6 @@ class RealtimeSession:
             run_step_scope(ctx, self._step_context_values),
         ):
             yield
-
-    async def _handle_pump_event_bound(
-        self,
-        event: RealtimeCodecEvent,
-    ) -> bool:
-        if isinstance(event, ToolCall):
-            if self._core.take_call(event.tool_call_id):
-                await self._dispatch_tool_call(event)
-            return False
-        return await self._handle_non_tool_pump_event(event)
 
     def _interrupted_return(self, call_part: ToolCallPart) -> ToolReturnPart:
         """The return a call gets when it's stopped before it settled, naming who answered its deferral, if anyone."""
@@ -3792,19 +3783,10 @@ class RealtimeSession:
         token = otel_context.attach(context) if context is not None else None
         core_events = self._core_events(self._core)
         try:
-            response_done = response_closed = False
-            async for effects, event in core_events:
-                if isinstance(event, ToolCall):
-                    self._check_tool_call(event)
-                self._emit_effects(effects)
-                response_closed = response_closed or any(isinstance(effect, ResponseClosed) for effect in effects)
-                if event is not None:
-                    response_done = response_done or isinstance(event, ResponseDone)
-                    if await self._handle_pump_event(event):
-                        return  # a usage limit tripped: stop reading the upstream
-                    continue
-                await self._after_frame(response_done=response_done, response_closed=response_closed)
-                response_done = response_closed = False
+            # Bound for the whole pump so reconnect history replay (which downloads URL parts inside `frames()`),
+            # as well as the hooks, tools, and child runs each event triggers, see the session's user and context.
+            with self._bind_session_step():
+                await self._drain_core_events(core_events)
         except Exception as e:
             self._pump_error = e
         finally:
@@ -3819,6 +3801,23 @@ class RealtimeSession:
             self._queue_put(self._queue_changed)
             if token is not None:
                 otel_context.detach(token)
+
+    async def _drain_core_events(
+        self, core_events: AsyncGenerator[tuple[list[Effect], RealtimeCodecEvent | None]]
+    ) -> None:
+        response_done = response_closed = False
+        async for effects, event in core_events:
+            if isinstance(event, ToolCall):
+                self._check_tool_call(event)
+            self._emit_effects(effects)
+            response_closed = response_closed or any(isinstance(effect, ResponseClosed) for effect in effects)
+            if event is not None:
+                response_done = response_done or isinstance(event, ResponseDone)
+                if await self._handle_pump_event(event):
+                    return  # a usage limit tripped: stop reading the upstream
+                continue
+            await self._after_frame(response_done=response_done, response_closed=response_closed)
+            response_done = response_closed = False
 
     async def _after_frame(self, *, response_done: bool, response_closed: bool) -> None:
         # The frame is handled. What the provider holds of tool rounds that are over can go, and queued

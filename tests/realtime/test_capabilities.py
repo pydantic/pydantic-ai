@@ -2417,6 +2417,67 @@ async def test_interleaved_sessions_download_the_files_their_tools_return_throug
     assert proxies == [EgressProxy('http://127.0.0.1:4751'), EgressProxy('http://127.0.0.1:4752')]
 
 
+class _ReconnectReplayConnection(_ScriptedConnection):
+    """Downloads a history `ImageUrl` from inside `frames()`, matching how providers replay history on reconnect."""
+
+    async def codec_events(self) -> AsyncIterator[RealtimeCodecEvent]:
+        await seed_user_content(
+            part=UserPromptPart(content=[ImageUrl('https://example.com/chart.png')]),
+            provider_name='fake',
+            supports_images=True,
+        )
+        while True:
+            yield await self._queue.get()
+
+
+async def test_reconnect_replay_downloads_through_the_proxy_when_another_task_reads_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """History replay inside `frames()` downloads through the session's proxy even when another task starts the pump.
+
+    Not a VCR test: the session talks to a fake connection, and the download is replaced.
+    """
+    proxies = _record_download_proxies(monkeypatch)
+    connection = _ReconnectReplayConnection()
+    agent = _chart_agent('http://127.0.0.1:4751')
+    opened = anyio.Event()
+    sessions: list[RealtimeSession] = []
+
+    async def read_session() -> None:
+        await opened.wait()
+        await _converse(sessions[0], connection, [_ANSWER])
+
+    reader = asyncio.create_task(read_session())
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        sessions.append(session)
+        opened.set()
+        await reader
+
+    assert proxies == [EgressProxy('http://127.0.0.1:4751')]
+
+
+async def test_interleaved_sessions_reconnect_replay_downloads_through_their_own_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two interleaved sessions each replay history inside `frames()` through their own `Egress` proxy.
+
+    Not a VCR test: the sessions talk to fake connections, and the download is replaced.
+    """
+    proxies = _record_download_proxies(monkeypatch)
+    first_connection, second_connection = _ReconnectReplayConnection(), _ReconnectReplayConnection()
+    first_model = FakeRealtimeModel(first_connection, profile=_UPDATES)
+    second_model = FakeRealtimeModel(second_connection, profile=_UPDATES)
+
+    async with (
+        _chart_agent('http://127.0.0.1:4751').realtime(first_model).session() as first,
+        _chart_agent('http://127.0.0.1:4752').realtime(second_model).session() as second,
+    ):
+        await _converse(first, first_connection, [_ANSWER])
+        await _converse(second, second_connection, [_ANSWER])
+
+    assert proxies == [EgressProxy('http://127.0.0.1:4751'), EgressProxy('http://127.0.0.1:4752')]
+
+
 async def test_loading_a_capability_reveals_its_tools() -> None:
     """The capability's tools go out ahead of the load's result, in the same send, and the model can call them."""
     connection = _ScriptedConnection()

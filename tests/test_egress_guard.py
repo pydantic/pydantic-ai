@@ -139,6 +139,7 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'websockets.client.connect',
         'websockets.sync.client.connect',
         'pydantic_ai.realtime._websocket.RealtimeConnect',
+        'livekit.rtc.Room',
         'grpc.aio.insecure_channel',
         'grpc.aio.secure_channel',
         'anyio.connect_tcp',
@@ -170,6 +171,7 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'anthropic.AsyncAnthropicFoundry',
         'anthropic.AsyncAnthropicVertex',
         'boto3.Session',
+        'claude_agent_sdk.ClaudeSDKClient',
         'cohere.AsyncClient',
         'cohere.AsyncClientV2',
         'google.genai.Client',
@@ -182,6 +184,7 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'openai.AsyncOpenAI',
         'openai.OpenAI',
         'sentence_transformers.SentenceTransformer',
+        'stackone_defender.PromptDefense',
         'tiktoken.encoding_for_model',
         'tiktoken.get_encoding',
         'typesafe_sdk.AsyncTypeSafeClient',
@@ -213,6 +216,8 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'pydantic_ai_pax.mcp.client.SSETransport',
         'pydantic_ai_pax.mcp.client.StreamableHttpTransport',
         # Sandbox SDKs.
+        'azure.containerapps.sandbox.aio.SandboxGroupClient',
+        'azure.identity.aio.DefaultAzureCredential',
         'boxd.AsyncBoxd',
         'boxlite.Boxlite.default',
         'daytona.AsyncDaytona',
@@ -236,6 +241,7 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'playwright.async_api.async_playwright',
         # Telemetry and stores.
         'logfire.configure',
+        'logfire.query_client.AsyncLogfireQueryClient',
         'pymongo.AsyncMongoClient',
     }
 )
@@ -318,6 +324,8 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai/models/__init__.py::create_async_http_client': Site(
         'application', 'The legacy `httpx` client factory for model provider SDKs that still take one.'
     ),
+    'pydantic_ai/providers/_claude_agent_sessions.py::ClaudeCodeSessions._discover_user_mcp_servers': _PROVIDER,
+    'pydantic_ai/providers/_claude_agent_sessions.py::ClaudeCodeSessions._start_session': _PROVIDER,
     'pydantic_ai/providers/_cloudflare_openai.py::CloudflareOpenAIProvider.client': _PROVIDER,
     'pydantic_ai/providers/_github_copilot_oauth.py::GitHubCopilotOAuthFlow._post': Site(
         'application', 'Requests GitHub device-flow tokens for the GitHub Copilot provider.'
@@ -357,6 +365,7 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai/providers/xai.py::_LazyAsyncClient.get_client': _PROVIDER,
     'pydantic_ai/realtime/_openai_protocol.py::connect_openai_protocol.dial': _REALTIME,
     'pydantic_ai/realtime/elevenlabs_agents.py::ElevenLabsAgentsRealtimeModel.connect': _REALTIME,
+    'pydantic_ai/realtime/fishaudio_agents.py::_LiveKitRoomTransport.__init__': _REALTIME,
     'pydantic_ai/realtime/openai.py::OpenAIRealtimeModel.connect_webrtc.dial': _REALTIME,
     'pydantic_ai/realtime/openai_live.py::OpenAILiveModel.connect.open_session': _REALTIME,
     'pydantic_ai/realtime/openai_live.py::OpenAILiveModel.connect_webrtc.attach': _REALTIME,
@@ -404,6 +413,7 @@ CLASSIFIED: dict[str, Site] = {
         'workload', 'Runs the `smolvm` CLI that manages a local VM sandbox.'
     ),
     'pydantic_ai_harness/agent37_sandbox/_api.py::Agent37API._request': _SANDBOX,
+    'pydantic_ai_harness/azure_container_apps_sandbox/_lifecycle.py::_OwnedClient.open': _SANDBOX,
     'pydantic_ai_harness/boxd_sandbox/_backend.py::_new_client': _SANDBOX,
     'pydantic_ai_harness/boxlite_sandbox/_backend.py::runtime': _SANDBOX,
     'pydantic_ai_harness/browser_use/_toolset.py::BrowserUseToolset._build_session': Site(
@@ -420,6 +430,9 @@ CLASSIFIED: dict[str, Site] = {
         'refused',
         'Part of `CDPBrowser`, which raises `UserError` under `Egress`.',
         calls=frozenset({'anyio.open_process'}),
+    ),
+    'pydantic_ai_harness/conversation_search/_logfire.py::_client_from_logfire': Site(
+        'operator', 'Queries the Logfire project the application configured for past agent runs.'
     ),
     'pydantic_ai_harness/conversation_store/_mongo.py::MongoConversationStore.__init__': Site(
         'operator', 'Connects the conversation store to the MongoDB URL the application configures.'
@@ -467,6 +480,11 @@ CLASSIFIED: dict[str, Site] = {
         'refused',
         'Part of `PlaywrightBrowser`, which raises `UserError` under `Egress`.',
         calls=frozenset({'asyncio.create_subprocess_exec'}),
+    ),
+    'pydantic_ai_harness/prompt_injection_defender/_capability.py::PromptInjectionDefender.__post_init__': Site(
+        'application',
+        'Constructs the StackOne Defender classifier configured by the application, which may download its ONNX '
+        'model weights on first use when semantic detection is enabled.',
     ),
     'pydantic_ai_harness/pydantic_ai_docs/_toolset.py::PydanticAIDocsToolset._fetch_remote': Site(
         'direct', '`PydanticAIDocs` fetches the docs file a tool call names from their published URL.'
@@ -654,6 +672,10 @@ UNSCANNED: dict[str, str] = {
     'pydantic_ai/models/openai/_responses_websocket.py::ResponsesWebSocket.connect': (
         "Opens OpenAI's Responses WebSocket with `client.responses.connect(...)`, a call on the provider's `AsyncOpenAI` "
         'client, which the scan can only see as a parameter.'
+    ),
+    'pydantic_ai/realtime/google.py::GoogleRealtimeModel.connect.dial': (
+        "Opens Gemini Live's WebSocket with `client.aio.live.connect(...)`, a call on the provider's `genai.Client`, "
+        'which the scan can only see as a local variable.'
     ),
     'pydantic_ai_harness/bedrock_agentcore_sandbox/_backend.py::new_client': (
         "Builds the AgentCore sandbox's `bedrock-agentcore` client with `(session or boto3).client(...)`, a call on an "
