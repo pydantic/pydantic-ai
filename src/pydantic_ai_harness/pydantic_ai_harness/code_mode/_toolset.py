@@ -1359,6 +1359,13 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     # `get_instructions` in the same step. Empty when there's nothing to surface.
     _last_catalog: str = field(default='', init=False, repr=False)
 
+    # Exposed `run_code` tool name and callable sandboxed tools stashed during `get_tools`,
+    # used by `_unknown_tool_hint` when the model calls a sandboxed tool directly.
+    _last_run_code_name: str = field(default=RUN_CODE_TOOL_NAME, init=False, repr=False)
+    _last_sandboxed_callables: dict[str, tuple[str, bool]] = field(
+        default_factory=dict[str, tuple[str, bool]], init=False, repr=False
+    )
+
     # Tools already named in a `CodeModeReturnSchemaWarning`, so the warning is not repeated every
     # step. Reset on `for_run` because each run gets a fresh instance.
     _warned_missing_return_schema: set[str] = field(default_factory=set[str], init=False, repr=False)
@@ -1400,6 +1407,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         new_self._repl = self._repl
         new_self._warned_missing_return_schema = self._warned_missing_return_schema
         new_self._last_catalog = self._last_catalog
+        new_self._last_run_code_name = self._last_run_code_name
+        new_self._last_sandboxed_callables = self._last_sandboxed_callables
         return new_self
 
     async def __aenter__(self) -> Self:
@@ -1540,6 +1549,20 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if sequential and not await self._renders_sequential_async(ctx):
             inline_names |= sequential
 
+        run_code_name = RUN_CODE_TOOL_NAME
+        for layer in reversed(ctx._tool_name_path):  # pyright: ignore[reportPrivateUsage]
+            run_code_name = f'{layer}_{run_code_name}' if isinstance(layer, str) else layer.get(run_code_name, run_code_name)
+        self._last_run_code_name = run_code_name
+        sandboxed_callables: dict[str, tuple[str, bool]] = {}
+        for func_name in callable_defs:
+            if func_name in output_names:
+                continue
+            entry = (func_name, func_name not in inline_names)
+            sandboxed_callables[func_name] = entry
+            if (original_name := sanitized_to_original.get(func_name)) is not None:
+                sandboxed_callables[original_name] = entry
+        self._last_sandboxed_callables = sandboxed_callables
+
         # `dynamic_catalog` keeps the catalog out of `run_code.description` (cache-stable
         # tool-defs block) and surfaces it via `get_instructions` instead. Stash it for the
         # `get_instructions` call later this step; empty string means "nothing to surface".
@@ -1610,6 +1633,20 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             value_names=value_names,
         )
         return result
+
+    def _unknown_tool_hint(
+        self, name: str, ctx: RunContext[AgentDepsT], available_tools: Sequence[str]
+    ) -> str | None:
+        if self._last_run_code_name in available_tools:
+            entry = self._last_sandboxed_callables.get(name)
+            if entry is not None:
+                func_name, is_async = entry
+                call_expr = f'await {func_name}(...)' if is_async else f'{func_name}(...)'
+                return (
+                    f'Tool {name!r} is a function inside `{self._last_run_code_name}`, not a direct tool call. '
+                    f'Call `{call_expr}` via `{self._last_run_code_name}` instead.'
+                )
+        return super()._unknown_tool_hint(name, ctx, available_tools)
 
     async def _renders_sequential_async(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether `sequential` tools are `async def`, which a durable run recorded before that keeps `def` for its replay.

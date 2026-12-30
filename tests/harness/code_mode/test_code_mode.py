@@ -7776,3 +7776,93 @@ async def test_from_run_context_finds_no_toolset_when_a_wrapper_outside_renames_
     [(names, toolset)] = prefix.found
     assert 'x_run_code' in names and 'run_code' not in names
     assert toolset is None
+
+
+async def test_native_call_to_sandboxed_tool_points_to_run_code_not_load_capability() -> None:
+    """Calling a `CodeMode`-sandboxed tool natively explains how to call it in `run_code` instead of suggesting `load_capability`."""
+    files = FunctionToolset()
+
+    @files.tool_plain
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return f'contents of {path}'
+
+    @files.tool_plain
+    def edit_file(path: str, old: str, new: str) -> str:
+        """Edit a file."""
+        return 'edited'
+
+    later = Capability(id='later', description='Tools for later', defer_loading=True, tools=[])
+
+    script: list[list[Any]] = [
+        [ToolCallPart('run_code', {'code': "await read_file(path='a.txt')"})],
+        [ToolCallPart('read_file', {'path': 'b.txt'})],
+        [ToolCallPart('truly_unknown', {})],
+        [TextPart('done')],
+    ]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=script.pop(0))
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        toolsets=[files],
+        capabilities=[CodeMode(tools=lambda ctx, td: td.name != 'edit_file'), later],
+    )
+    result = await agent.run('go')
+    retries = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.retry is not None
+    ]
+    assert len(retries) == 2
+
+    read_retry = str(retries[0].content)
+    assert "'read_file'" in read_retry
+    assert 'await read_file(...)' in read_retry
+    assert '`run_code`' in read_retry
+    assert 'load_capability' not in read_retry
+    assert retries[0].retry is not None and retries[0].retry.cause == 'unknown_tool'
+
+    unknown_retry = str(retries[1].content)
+    assert "Unknown tool name: 'truly_unknown'" in unknown_retry
+    assert 'load_capability' in unknown_retry
+
+
+async def test_native_call_to_sanitized_and_prefixed_sandboxed_tool_hint() -> None:
+    """Sanitized tool names and outer `PrefixTools` wrappers report the exact sandbox function and `run_code` name."""
+    td = ToolDefinition(
+        name='read-file',
+        description='Read a file.',
+        parameters_json_schema={'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']},
+        return_schema={'type': 'string'},
+    )
+    static = _StaticToolset([td], results={'read-file': 'ok'})
+    prefix = _PrefixOutsideCodeMode()
+
+    script: list[list[Any]] = [
+        [ToolCallPart('read-file', {'path': 'a.txt'})],
+        [TextPart('done')],
+    ]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=script.pop(0))
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=type(None),
+        toolsets=[static],
+        capabilities=[prefix, CodeMode()],
+    )
+    result = await agent.run('go')
+    retries = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.retry is not None
+    ]
+    assert len(retries) == 1
+    msg = str(retries[0].content)
+    assert 'await read_file(...)' in msg
+    assert '`x_run_code`' in msg

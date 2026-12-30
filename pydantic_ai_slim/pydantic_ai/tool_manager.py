@@ -1097,6 +1097,8 @@ class ToolManager(Generic[AgentDepsT]):
             # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of
             # this message.
             available = sorted(n for n, t in self.tools.items() if self.ctx.is_tool_available(t.tool_def))
+            if (hint := self.toolset._unknown_tool_hint(name, self.ctx, available)) is not None:  # pyright: ignore[reportPrivateUsage]
+                raise _UnknownTool(hint, may_be_unloaded=False)
             if available:
                 msg = f'Available tools: {", ".join(f"{n!r}" for n in available)}'
             elif self.tools:

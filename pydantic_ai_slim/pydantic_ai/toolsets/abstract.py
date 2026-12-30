@@ -283,6 +283,15 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
         """Whether `get_tools` runs no user function, such as a `prepare` or filter function."""
         return False
 
+    def _unknown_tool_hint(
+        self, name: str, ctx: RunContext[AgentDepsT], available_tools: Sequence[str]
+    ) -> str | None:
+        """Return a retry message if `name` is callable indirectly through this toolset, else `None`."""
+        for child in self._instruction_children():
+            if (hint := child._unknown_tool_hint(name, ctx, available_tools)) is not None:
+                return hint
+        return None
+
     @abstractmethod
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """The tools that are available in this toolset."""
