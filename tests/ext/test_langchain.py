@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -259,10 +260,41 @@ async def lookup_weather(city: str) -> str:
     return f'sunny in {city}'
 
 
-def test_async_tool_from_langchain_via_agent():
-    from langchain_core.tools import tool  # pyright: ignore[reportUnknownVariableType]
+def lookup_weather_sync(city: str) -> str:
+    """Look up the current weather for a city."""
+    return f'rainy in {city}'
 
-    pydantic_tool = tool_from_langchain(tool(lookup_weather))
+
+@dataclass
+class SimulatedAsyncLangChainTool(SimulatedLangChainTool):
+    """A tool built from a coroutine, like `StructuredTool.from_function(coroutine=...)`.
+
+    `coroutine` and `func` are the attributes LangChain sets, and `tool_from_langchain` reads them to
+    decide whether the sync `run()` is usable.
+    """
+
+    coroutine: Callable[..., Awaitable[str]] = lookup_weather
+    func: Callable[..., str] | None = None
+
+    async def arun(self, tool_input: dict[str, Any], **kwargs: Any) -> str:
+        return await self.coroutine(**tool_input)
+
+
+async_tool = SimulatedAsyncLangChainTool(
+    name='lookup_weather',
+    description='Look up the current weather for a city.',
+    args={
+        'city': {
+            'description': 'The city to look up.',
+            'title': 'City',
+            'type': 'string',
+        },
+    },
+)
+
+
+def test_async_tool_from_langchain_via_agent():
+    pydantic_tool = tool_from_langchain(async_tool)
     agent = Agent('test', tools=[pydantic_tool])
 
     result = agent.run_sync('foobar')
@@ -270,26 +302,27 @@ def test_async_tool_from_langchain_via_agent():
 
 
 def test_async_langchain_toolset_via_agent():
-    from langchain_core.tools import StructuredTool
-
-    langchain_tool = StructuredTool.from_function(  # pyright: ignore[reportUnknownMemberType]
-        coroutine=lookup_weather, name='lookup_weather', description='Look up the current weather for a city.'
-    )
-    agent = Agent('test', toolsets=[LangChainToolset([langchain_tool])])
+    agent = Agent('test', toolsets=[LangChainToolset([async_tool])])
 
     result = agent.run_sync('foobar')
     assert result.output == snapshot('{"lookup_weather":"sunny in a"}')
 
 
 def test_sync_tool_from_langchain_via_agent():
-    from langchain_core.tools import tool  # pyright: ignore[reportUnknownVariableType]
-
-    def sync_lookup_weather(city: str) -> str:
-        """Look up the current weather for a city."""
-        return f'rainy in {city}'
-
-    pydantic_tool = tool_from_langchain(tool(sync_lookup_weather))
+    sync_tool = SimulatedAsyncLangChainTool(
+        name='lookup_weather',
+        description='Look up the current weather for a city.',
+        args={
+            'city': {
+                'description': 'The city to look up.',
+                'title': 'City',
+                'type': 'string',
+            },
+        },
+        func=lookup_weather_sync,
+    )
+    pydantic_tool = tool_from_langchain(sync_tool)
     agent = Agent('test', tools=[pydantic_tool])
 
     result = agent.run_sync('foobar')
-    assert result.output == snapshot('{"sync_lookup_weather":"rainy in a"}')
+    assert result.output == snapshot('{"lookup_weather":"I was called with {\'city\': \'a\'}"}')
