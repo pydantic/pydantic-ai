@@ -1107,8 +1107,16 @@ class _JsonSchemaTestData:
     def _int_gen(self, schema: dict[str, Any]) -> int:
         """Generate an integer from a JSON Schema integer."""
         # Each bound moves to the nearest integer inside it, so fractional bounds still generate integers.
-        minimum = None if (bound := self._finite_bound(schema, 'minimum')) is None else math.ceil(bound)
-        maximum = None if (bound := self._finite_bound(schema, 'maximum')) is None else math.floor(bound)
+        minimum = (
+            None
+            if (bound := self._finite_bound(schema, 'minimum')) is None
+            else (math.floor(bound) + 1 if schema.get('exclusiveMinimum') is True else math.ceil(bound))
+        )
+        maximum = (
+            None
+            if (bound := self._finite_bound(schema, 'maximum')) is None
+            else (math.ceil(bound) - 1 if schema.get('exclusiveMaximum') is True else math.floor(bound))
+        )
         if (exc_min := self._finite_bound(schema, 'exclusiveMinimum')) is not None:
             minimum = self._tightest_bound(minimum, math.floor(exc_min) + 1, max)
         if (exc_max := self._finite_bound(schema, 'exclusiveMaximum')) is not None:
@@ -1116,7 +1124,6 @@ class _JsonSchemaTestData:
 
         if minimum is not None and maximum is not None:
             # A one-sided range keeps its values: moving them can give a unique array with `multipleOf` duplicates.
-            minimum, maximum = self._exclude_draft4_bounds(schema, minimum, maximum)
             step = self._finite_bound(schema, 'multipleOf')
             if step is not None and step > 0:
                 # Pick among the multiples themselves: rounding each value of the range to a multiple afterwards gives
@@ -1128,15 +1135,6 @@ class _JsonSchemaTestData:
                     # Returned without `_multiple_of`, whose float division loses multiples of a step like `0.1`.
                     return (first + self.seed % (last - first + 1)) * unit
         return self._multiple_of(self._seeded_int(minimum, maximum), schema)
-
-    @staticmethod
-    def _exclude_draft4_bounds(schema: dict[str, Any], minimum: int, maximum: int) -> tuple[int, int]:
-        """A two-sided range without the inclusive bounds that a draft-4 boolean `true` excludes."""
-        if schema.get('exclusiveMinimum') is True:
-            minimum = math.floor(schema['minimum']) + 1
-        if schema.get('exclusiveMaximum') is True:
-            maximum = math.ceil(schema['maximum']) - 1
-        return minimum, maximum
 
     def _seeded_int(self, minimum: int | None, maximum: int | None) -> int:
         """The seed's pick from an integer range, before any `multipleOf`."""
@@ -1157,21 +1155,33 @@ class _JsonSchemaTestData:
 
     def _number_gen(self, schema: dict[str, Any]) -> float:
         """Generate a float from a JSON Schema number."""
-        minimum = self._tightest_bound(schema.get('minimum'), schema.get('exclusiveMinimum'), max)
-        maximum = self._tightest_bound(schema.get('maximum'), schema.get('exclusiveMaximum'), min)
+        min_bound = self._finite_bound(schema, 'minimum')
+        exc_min = self._finite_bound(schema, 'exclusiveMinimum')
+        minimum = self._tightest_bound(min_bound, exc_min, max)
+        min_exclusive = (exc_min is not None and minimum == exc_min) or (
+            min_bound is not None and schema.get('exclusiveMinimum') is True and minimum == min_bound
+        )
+
+        max_bound = self._finite_bound(schema, 'maximum')
+        exc_max = self._finite_bound(schema, 'exclusiveMaximum')
+        maximum = self._tightest_bound(max_bound, exc_max, min)
+        max_exclusive = (exc_max is not None and maximum == exc_max) or (
+            max_bound is not None and schema.get('exclusiveMaximum') is True and maximum == max_bound
+        )
+
         if minimum is not None and maximum is not None:
             if minimum == maximum:
                 return float(minimum)
             span = maximum - minimum
             value = minimum + self.seed % span
-            if value == schema.get('exclusiveMinimum'):
+            if value == minimum and min_exclusive:
                 value = minimum + span / 2
             return float(value)
         elif minimum is not None:
-            offset = 1 if 'exclusiveMinimum' in schema else 0
+            offset = 1 if min_exclusive else 0
             return float(minimum + self.seed + offset)
         elif maximum is not None:
-            offset = 1 if 'exclusiveMaximum' in schema else 0
+            offset = 1 if max_exclusive else 0
             return float(maximum - self.seed - offset)
         else:
             return float(self.seed)
@@ -1210,7 +1220,15 @@ class _JsonSchemaTestData:
             and all(
                 not isinstance(bound := schema.get(key), int | float)
                 or isinstance(bound, bool)
-                or within(candidate, bound)
+                or (
+                    candidate > bound
+                    if key == 'minimum' and schema.get('exclusiveMinimum') is True
+                    else (
+                        candidate < bound
+                        if key == 'maximum' and schema.get('exclusiveMaximum') is True
+                        else within(candidate, bound)
+                    )
+                )
                 for key, within in _JsonSchemaTestData._NUMBER_BOUNDS
             )
         )
