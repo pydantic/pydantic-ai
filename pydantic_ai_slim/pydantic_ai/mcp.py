@@ -1748,9 +1748,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 if self._lost_error is None:
                     raise
                 # `_request` raises `_lost_error` where the request is made, so it's handled as that error is.
-                if self._connect_error and self._close_error and isinstance(self._lost_error, McpError):
-                    # A dead session answers with the SDK's error until its task has ended, and from then on raises
-                    # what ended it, which is what closing it raised.
+                # A dead session answers with the SDK's error until its task has ended, and from then on raises
+                # what ended it, which is what closing it raised. Some FastMCP 4 releases, such as 4.1.2, say only
+                # "not connected" through `Client.session` while a request still raises what ended it.
+                disconnected_placeholder = _MCP_SDK_V2 and type(self._lost_error) is RuntimeError
+                if self._close_error and (
+                    disconnected_placeholder or (self._connect_error and isinstance(self._lost_error, McpError))
+                ):
                     self._lost_error = self._close_error
                 self._connect_error = e
                 return

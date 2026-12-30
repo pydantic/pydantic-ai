@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import typing
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
@@ -122,6 +123,7 @@ with try_import() as imports_successful:
         StdioTransport,
         StreamableHttpTransport,
     )
+    from fastmcp.client.transports.base import SessionKwargs
     from fastmcp.client.transports.config import MCPConfigTransport
     from fastmcp.exceptions import McpError, ToolError
     from fastmcp.prompts import Message, Prompt as FastMCPPrompt
@@ -135,7 +137,7 @@ with try_import() as imports_successful:
     from mcp import ClientSession, types as mcp_types
     from mcp.shared import exceptions as mcp_exceptions
     from starlette.responses import Response
-    from starlette.types import ASGIApp, Receive, Scope, Send
+    from starlette.types import ASGIApp, Message as ASGIMessage, Receive, Scope, Send
 
     from pydantic_ai import _mcp, mcp as mcp_module
     from pydantic_ai.models.mcp_sampling import MCPSamplingModel
@@ -1345,10 +1347,10 @@ class TestMCPToolsetIntegration:
         async with server, toolset:
             assert await toolset.direct_call_tool('ping', {}) == 'pong'
             server.down = True
-            with pytest.raises(ModelRetry, match='Connection closed'):
+            with pytest.raises(server.dropped_call_error):
                 await toolset.direct_call_tool('ping', {})
             for _ in range(2):
-                with pytest.raises(server.connect_error) as exc_info:
+                with pytest.raises(server.disconnected_error) as exc_info:
                     await toolset.direct_call_tool('ping', {})
                 assert exc_info.value.__cause__ is not None
             server.down = False
@@ -1356,6 +1358,29 @@ class TestMCPToolsetIntegration:
         assert server.tool_calls == 2
         assert not toolset.is_running
         assert not toolset.client.is_connected()
+
+    async def test_client_whose_session_only_says_it_is_disconnected(self):
+        """FastMCP 4.1.2's `Client.session` doesn't raise what ended the connection, so that's stood in for here."""
+        server = _RestartableServer()
+
+        class TerseClient(Client[StreamableHttpTransport]):
+            @property
+            def session(self) -> ClientSession:
+                if not self.is_connected():
+                    raise RuntimeError('Client is not connected.')
+                return super().session
+
+        transport = StreamableHttpTransport('http://testserver/mcp', httpx_client_factory=server.http_client_factory)
+        toolset = MCPToolset(TerseClient(transport))
+        async with server, toolset:
+            server.down = True
+            with pytest.raises(server.dropped_call_error):
+                await toolset.direct_call_tool('ping', {})
+            for _ in range(2):
+                with pytest.raises(server.disconnected_error):
+                    await toolset.direct_call_tool('ping', {})
+            server.down = False
+            assert await toolset.direct_call_tool('ping', {}) == 'pong'
 
     async def test_failure_from_a_replaced_session_is_not_held_against_the_new_one(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1396,7 +1421,7 @@ class TestMCPToolsetIntegration:
             server.upgraded = True
             await server.restart()
             server.down = True
-            with pytest.raises(ModelRetry):
+            with pytest.raises(server.dropped_call_error):
                 await toolset.direct_call_tool('ping', {})
             server.down = False
             assert await toolset.direct_call_tool('ping', {}) == 'pong'
@@ -1460,9 +1485,10 @@ class TestMCPToolsetIntegration:
         async with server, agent:
             assert (await agent.run('ping')).output == '{"ping":"pong"}'
             server.down = True
-            for _ in range(2):
-                with pytest.raises(server.connect_error, match='All connection attempts failed'):
-                    await agent.run('ping')
+            with pytest.raises(server.connect_error, match='All connection attempts failed'):
+                await agent.run('ping')
+            with pytest.raises(server.disconnected_error):
+                await agent.run('ping')
             server.down = False
             assert (await agent.run('ping')).output == '{"ping":"pong"}'
 
@@ -1526,7 +1552,7 @@ class TestMCPToolsetIntegration:
 
         toolset = MCPToolset(FastMCP('ending', lifespan=lifespan))
 
-        def refuse_to_connect(**kwargs: Any) -> Any:
+        def refuse_to_connect(**kwargs: typing.Unpack[SessionKwargs]) -> typing.NoReturn:
             raise ConnectionError('server is away')
 
         with pytest.raises(ValueError) as exc_info:
@@ -1565,14 +1591,14 @@ class TestMCPToolsetIntegration:
         connect_session = toolset.client.transport.connect_session
         connects: list[None] = []
 
-        def recording_connect_session(**kwargs: Any) -> Any:
+        def recording_connect_session(**kwargs: typing.Unpack[SessionKwargs]):
             connects.append(None)
             return connect_session(**kwargs)
 
         monkeypatch.setattr(toolset.client.transport, 'connect_session', recording_connect_session)
         async with server, agent:
             server.down = True
-            with pytest.raises(ModelRetry):
+            with pytest.raises(server.dropped_call_error):
                 await toolset.direct_call_tool('ping', {})
             server.down = False
             connects.clear()
@@ -1586,7 +1612,7 @@ class TestMCPToolsetIntegration:
         toolset = MCPToolset('http://testserver/mcp', http_client=server.http_client)
         async with server, toolset:
             server.down = True
-            with pytest.raises(ModelRetry):
+            with pytest.raises(server.dropped_call_error):
                 await toolset.direct_call_tool('ping', {})
             server.down = False
             server.stall = anyio.Event()
@@ -1626,7 +1652,7 @@ class TestMCPToolsetIntegration:
         connect_session = toolset.client.transport.connect_session
         opened_in: list[RunContext[object] | None] = []
 
-        def recording_connect_session(**kwargs: Any) -> Any:
+        def recording_connect_session(**kwargs: typing.Unpack[SessionKwargs]):
             opened_in.append(get_current_run_context())
             return connect_session(**kwargs)
 
@@ -4517,15 +4543,19 @@ class _RestartableServer:
         self.upgraded = False
         self.tool_calls = 0
         self.connect_error: type[Exception] = httpx2.ConnectError if MCP_SDK_V2 else httpx.ConnectError
+        # What the first call to a server that dropped raises, and the calls after it: FastMCP 3 raises the
+        # connection's own error first, and then only that the client isn't connected.
+        self.dropped_call_error: type[Exception] = ModelRetry if MCP_SDK_V2 else self.connect_error
+        self.disconnected_error: type[Exception] = self.connect_error if MCP_SDK_V2 else RuntimeError
         self.http_client = _asgi_http_client(self._app)
         self._lifespan: AsyncExitStack | None = None
 
     def http_client_factory(
-        self, headers: dict[str, str] | None = None, timeout: Any = None, auth: Any = None, **kwargs: Any
-    ) -> Any:
+        self, headers: dict[str, str] | None = None, timeout: object = None, auth: object = None, **kwargs: object
+    ) -> httpx2.AsyncClient:
         client = _asgi_http_client(self._app)
         client.headers.update(headers or {})
-        return client
+        return client  # pyright: ignore[reportReturnType]  # FastMCP 3 takes the `httpx` client
 
     async def restart(self) -> None:
         server: FastMCP[None] = FastMCP('restartable')
@@ -4568,7 +4598,7 @@ class _RestartableServer:
         if self.down or (self.refuse_sessions and not has_session):
             raise self.connect_error('All connection attempts failed')
 
-        async def reply(message: Any) -> None:
+        async def reply(message: ASGIMessage) -> None:
             if self.cut_stream:
                 # The request is handled, then its response stream ends without the response.
                 if message['type'] == 'http.response.start':
@@ -4583,7 +4613,7 @@ class _RestartableServer:
         await self.restart()
         return self
 
-    async def __aexit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         await self._stop()
 
 
