@@ -432,6 +432,7 @@ _SAMPLING_PARAM_IGNORING_MODEL_PREFIXES = (
     'gemini-3.7-flash',
     'gemini-3.8-flash',
     'gemini-4',
+    'gemini-helium',
 )
 """Model name prefixes whose generation config Google documents as ignoring `temperature`, `top_p` and `top_k`.
 
@@ -439,8 +440,10 @@ Google lists Gemini 3.5 Flash, Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3
 and all Gemini 4 models: <https://aistudio.google.com/docs/whats-new-gemini-3.6#sampling-parameter-deprecation>,
 also stated in the Gemini 3.8 migration checklist at
 <https://aistudio.google.com/docs/whats-new-gemini-3.8#migrate-to-gemini-3-8-flash>. The `gemini-3.5-flash`
-prefix covers both 3.5 Flash models. The list defaults to sending: any model name outside these prefixes
-keeps `temperature`, `top_p` and `top_k` in the request.
+prefix covers both 3.5 Flash models. Gemini Helium is included because that rule names "Gemini 3.6 Flash and
+newer" rather than a closed list, and Helium succeeds the 3.6 Flash generation; Google does not list it by
+name. The list defaults to sending: any model name outside these prefixes keeps `temperature`, `top_p` and
+`top_k` in the request.
 """
 
 
