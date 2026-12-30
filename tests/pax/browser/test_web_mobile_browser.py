@@ -29,10 +29,6 @@ HOLD = 'run a long shell command'
 @dataclass
 class MobileUI:
     url: str
-    session: str
-    """The launch session, in a folder of its own, whose turns hold while told to."""
-    other: str
-    """A second live session, so picking a row in the drawer changes what the main pane shows."""
     gate: Gate
     """The launch session's model, whose turn waits until `gate.release` is set."""
 
@@ -61,7 +57,7 @@ def mobile_ui(tmp_path_factory: pytest.TempPathFactory, serve: Serve) -> Iterato
                 response = fleet.post(f'/api/sessions/{conversation}/rename', {'title': title})
                 assert response.status_code == 204, response.text
             with serve(fleet) as url:
-                yield MobileUI(url=url, session=session, other=other, gate=gate)
+                yield MobileUI(url=url, gate=gate)
         finally:
             portal.call(gate.release.set)
             fleet.exit()
