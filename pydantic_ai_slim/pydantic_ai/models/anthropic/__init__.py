@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import base64
+import inspect
 import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -867,7 +868,8 @@ class AnthropicModelSettings(ModelSettings, total=False):
     Each item can be a known beta name (e.g. 'interleaved-thinking-2025-05-14') or a custom string.
     Merged with auto-added betas (e.g. builtin tools), any betas from an `anthropic-beta` header in
     `extra_headers`, however its name is capitalized, and those in the client's `default_headers`, except on
-    `AsyncAnthropicBedrock`, where Bedrock ignores them. See the Anthropic docs for available beta features.
+    `AsyncAnthropicBedrock` with `anthropic<2.23`, which never sends them to Bedrock. See the Anthropic docs for
+    available beta features.
     """
 
     anthropic_speed: Literal['standard', 'fast']
@@ -2534,10 +2536,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _client_default_betas(self) -> set[str]:
         """The betas in the client's `default_headers`, which a request's own `anthropic-beta` header replaces.
 
-        The legacy Bedrock API reads betas from the request body alone, and the SDK moves only a request's own betas
-        there, so a beta in that client's headers never applies and isn't added.
+        The legacy Bedrock API reads betas from the request body alone. Before `anthropic` 2.23 the SDK moves only a
+        request's own betas there, so a beta in that client's headers never applies and isn't added. From 2.23 it
+        moves the client's too, but only while no request header replaces them.
         """
-        if isinstance(self.client, AsyncAnthropicBedrock):
+        # `anthropic` 2.23.0 started moving these into the body, in the `_prepare_betas` function it added beside the
+        # client: https://github.com/anthropics/anthropic-sdk-python/blob/main/CHANGELOG.md
+        if isinstance(self.client, AsyncAnthropicBedrock) and not hasattr(
+            inspect.getmodule(AsyncAnthropicBedrock), '_prepare_betas'
+        ):
             return set()
         beta_header = ''
         for name, value in self.client.default_headers.items():
