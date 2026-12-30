@@ -24,6 +24,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai_harness.compaction import CompactOnRequest, SlidingWindowCompaction, SummarizingCompaction
 from tests.conftest import try_import
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 
 from .._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 
@@ -248,7 +249,7 @@ class TestCompactOnRequest:
         ]
 
     async def test_runs_under_a_durable_engine_that_refuses_runtime_function_toolsets(self) -> None:
-        """Each run's copy contributes the toolset the engine registered, and still counts its own requests."""
+        """Each run uses the toolset the engine registered, and still counts its own requests."""
         handler = Tail()
         script = Script(
             [
@@ -273,6 +274,59 @@ class TestCompactOnRequest:
         assert _returns(first.all_messages())[-1] == (
             'Not compacted: the limit of 1 compaction requests for this run has been reached.'
         )
+
+    async def test_recovery_after_tool_units_refuses_the_same_requests(self) -> None:
+        """A recovery replays the journaled `compact_context` calls, and the hooks count the same requests again.
+
+        The worker crashes on the request after the second call was refused for `max_per_run`. The recovered run
+        takes both calls from the journal, and the request the first one made, which its compaction served, still
+        refuses the second.
+        """
+        journal: dict[tuple[str, int], object] = {}
+        requests: list[int] = []
+        crash = True
+        handler = Tail()
+        # One instance for both attempts, as a worker's agent would hold: the recovery must not see the first attempt's
+        # requests.
+        compact_on_request = CompactOnRequest[None](max_per_run=1)
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned = len(_returns(messages))
+            requests.append(returned)
+            if returned < 2:
+                return ModelResponse(parts=[_compact(f'c{returned + 1}')])
+            if crash:
+                raise RuntimeError('worker crashed')
+            return ModelResponse(parts=[TextPart('done')])
+
+        def build() -> Agent[None, str]:
+            return Agent(
+                FunctionModel(model),
+                name='compact_on_request_journal',
+                deps_type=type(None),
+                capabilities=[handler, compact_on_request, JournalDurability(journal)],
+            )
+
+        with pytest.raises(RuntimeError, match='worker crashed'):
+            await build().run('continue', message_history=_history())
+        tool_units = [key for key in journal if key[0].endswith('call_tool:compact_context')]
+        assert len(tool_units) == 2
+
+        crash = False
+        result = await build().run('continue', message_history=_history())
+
+        assert result.output == 'done'
+        assert _returns(result.all_messages()) == [
+            SCHEDULED,
+            'Not compacted: the limit of 1 compaction requests for this run has been reached.',
+        ]
+        # The first request compacted once in each attempt, in the run's own code; the refused second never did.
+        assert handler.calls == [('model_requested', None), ('model_requested', None)]
+        assert [record.reason for record in result.compactions] == ['model_requested']
+        # The recovery took both tool calls and the first two responses from the journal: only the request that
+        # crashed was sent again.
+        assert [key for key in journal if key[0].endswith('call_tool:compact_context')] == tool_units
+        assert requests == [0, 1, 2, 2]
 
     async def test_two_calls_in_one_response_compact_once_with_both_focuses(self) -> None:
         handler = Tail()

@@ -133,8 +133,10 @@ Match spans with specific attributes:
 {'has_attribute_keys': ['user_id', 'request_id']}
 ```
 
-`has_attributes` compares [values](#spannode-properties) with `==`. A dictionary or list query also matches an
-attribute containing its JSON serialization, as emitted by instrumentation such as Logfire.
+`has_attributes` compares [values](#spannode-properties) with `==`, except that a boolean never matches a number:
+`True` does not match `1`, and `False` does not match `0`, including inside dictionaries, lists and tuples. Other
+numbers match by value, so `1` matches `1.0`. A dictionary or list query also matches an attribute containing its JSON
+serialization, as emitted by instrumentation such as Logfire.
 
 ### Status Conditions
 

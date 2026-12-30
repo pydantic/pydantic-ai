@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import httpx2
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
@@ -111,7 +112,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import BackgroundTools, Memory
@@ -123,6 +124,7 @@ from pydantic_ai_harness.compaction import (
     CompactionReceiptPart,
     DeduplicateFileReads,
     FallbackCompaction,
+    InContextCompaction,
     LimitWarningPart,
     PinnedPart,
     RelevanceCompaction,
@@ -172,6 +174,7 @@ from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._nested_settings import nested
 from tests.harness._recording_durability import SerializedContextDurability
 from tests.harness.compaction._compact import CompactPastMessages, compacted, handled
 from tests.harness.conftest import agent_run_names
@@ -181,7 +184,7 @@ with try_import() as anthropic_imports:
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
-    from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from tests.models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as claude_agent_imports:
     from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
@@ -200,8 +203,9 @@ with try_import() as xai_imports:
 with try_import() as google_imports:
     from google.genai.types import HarmBlockThreshold, HarmCategory
 
-    from pydantic_ai.models.google import GoogleModelSettings
+    from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
     from pydantic_ai.models.google_interactions import GoogleInteractionsModelSettings
+    from pydantic_ai.providers.google import GoogleProvider
 
 with try_import() as bedrock_imports:
     from pydantic_ai.models.bedrock import BedrockModelSettings
@@ -266,6 +270,15 @@ def _make_ctx(
             return None
 
     return _FakeCtx(usage=usage, messages=list(messages or ()), usage_limits=usage_limits)
+
+
+async def _process_history(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+) -> ModelRequestContext:
+    """Run the capability's `process_history` the way a request step does: its result is sent and kept."""
+    messages = await capability.process_history(ctx, list(request_context.messages))
+    ctx.messages[:] = messages
+    return dataclasses.replace(request_context, messages=messages)
 
 
 def _make_request_context(messages: list[ModelMessage], model: Model | None = None) -> ModelRequestContext:
@@ -1661,7 +1674,10 @@ class TestCompaction:
         self, summary_settings: ModelSettings | None, run_settings: ModelSettings, expected: ModelSettings | None
     ):
         """Allowlisted data-handling and transport settings reach the summary request while other run settings do not."""
-        assert await _run_summary_settings(run_settings, summary_settings=summary_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings, summary_settings=summary_settings) == [
+            nested(expected),
+            run_settings,
+        ]
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
     async def test_summary_inherits_openai_and_openrouter_allowlisted_settings(self):
@@ -1687,9 +1703,9 @@ class TestCompaction:
             openai_safety_identifier='safe-1',
             openai_moderation={'model': 'omni-moderation-latest'},
         )
-        assert await _run_summary_settings(openai_run) == [openai_expected, openai_run]
+        assert await _run_summary_settings(openai_run) == [nested(openai_expected), openai_run]
 
-        # When `model.settings` carries native tools and the run disables tools, the summary keeps them off.
+        # Native tools carried by `model.settings` stay off the summary, along with a tools-off choice.
         model_observed: list[ModelSettings | None] = []
 
         def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1707,7 +1723,7 @@ class TestCompaction:
             model_settings=ModelSettings(tool_choice=ToolOrOutput(function_tools=[])),
         )
         assert model_observed == [
-            OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}], tool_choice='none'),
+            nested(ModelSettings(tool_choice='none')),
             OpenAIResponsesModelSettings(
                 openai_native_tools=[{'type': 'web_search'}], tool_choice=ToolOrOutput(function_tools=[])
             ),
@@ -1718,7 +1734,7 @@ class TestCompaction:
             openrouter_reasoning={'effort': 'high'},
         )
         openrouter_expected = OpenRouterModelSettings(openrouter_provider={'data_collection': 'deny'})
-        assert await _run_summary_settings(openrouter_run) == [openrouter_expected, openrouter_run]
+        assert await _run_summary_settings(openrouter_run) == [nested(openrouter_expected), openrouter_run]
 
     @pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
     async def test_summary_inherits_anthropic_allowlisted_settings(self):
@@ -1733,7 +1749,7 @@ class TestCompaction:
             anthropic_context_management={'edits': []},
         )
         expected = AnthropicModelSettings(anthropic_inference_geo='us', anthropic_metadata={'user_id': 'user-1'})
-        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings) == [nested(expected), run_settings]
 
     @pytest.mark.skipif(not xai_imports(), reason='xai not installed')
     async def test_summary_inherits_xai_allowlisted_settings(self):
@@ -1745,7 +1761,7 @@ class TestCompaction:
             xai_reasoning_effort='high',
         )
         expected = XaiModelSettings(xai_store_messages=False, xai_user='user-1')
-        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings) == [nested(expected), run_settings]
 
     @pytest.mark.skipif(not google_imports(), reason='google not installed')
     async def test_summary_inherits_google_allowlisted_settings(self):
@@ -1772,7 +1788,7 @@ class TestCompaction:
             ],
             google_model_armor_config={'prompt_template_name': 'projects/p/locations/l/templates/t'},
         )
-        assert await _run_summary_settings(google_run) == [google_expected, google_run]
+        assert await _run_summary_settings(google_run) == [nested(google_expected), google_run]
 
         interactions_run = GoogleInteractionsModelSettings(
             google_labels={'env': 'prod'},
@@ -1785,13 +1801,13 @@ class TestCompaction:
             google_labels={'env': 'prod'},
             google_interactions_safety_settings=[{'type': 'hate_speech', 'threshold': 'block_low_and_above'}],
         )
-        assert await _run_summary_settings(interactions_run) == [interactions_expected, interactions_run]
+        assert await _run_summary_settings(interactions_run) == [nested(interactions_expected), interactions_run]
 
     @pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent not installed')
     async def test_summary_inherits_claude_agent_config_directory(self, tmp_path: Path):
         settings = ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path, claude_agent_inherit_mcp_servers=True)
         assert await _run_summary_settings(settings) == [
-            ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path),
+            nested(ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path)),
             settings,
         ]
 
@@ -1809,7 +1825,7 @@ class TestCompaction:
             bedrock_guardrail_config={'guardrailIdentifier': 'guard-1', 'guardrailVersion': '1'},
             bedrock_inference_profile='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
         )
-        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+        assert await _run_summary_settings(run_settings) == [nested(expected), run_settings]
 
     @pytest.mark.parametrize(
         'run_model_settings',
@@ -1876,7 +1892,7 @@ class TestCompaction:
 
         expected_primary_run = merge_model_settings(primary_defaults, run_model_settings)
         expected_primary_summary = merge_model_settings(expected_primary_run, summary_settings)
-        assert primary_observed == [expected_primary_summary, expected_primary_run]
+        assert primary_observed == [nested(expected_primary_summary), expected_primary_run]
         assert fallback_observed == [expected_fallback]
 
     def test_every_core_model_setting_is_classified_for_summary_inheritance(self):
@@ -1982,7 +1998,7 @@ class TestCompaction:
             model_settings=run_settings,
         )
 
-        assert primary_observed == [expected_primary_summary, expected_primary_run]
+        assert primary_observed == [nested(expected_primary_summary), expected_primary_run]
         assert fallback_observed == [ModelSettings(extra_headers={'X-Route': 'fallback'})]
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -2008,7 +2024,7 @@ class TestCompaction:
         )
 
         assert observed_settings == [
-            OpenAIResponsesModelSettings(openai_store=False, openai_user='user-1'),
+            nested(OpenAIResponsesModelSettings(openai_store=False, openai_user='user-1')),
             run_settings,
         ]
 
@@ -2052,7 +2068,7 @@ class TestCompaction:
             model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
         )
 
-        assert observed_settings == [request_settings, request_settings]
+        assert observed_settings == [nested(request_settings), request_settings]
 
     async def test_compaction_replaces_old_messages(self):
         comp = SummarizingCompaction(model='test:m', keep_messages=1)
@@ -2850,11 +2866,11 @@ class TestIncrementalSummarization:
             [['system-prompt: Be terse.', 'compaction: Summary 3.', 'user-prompt: turn 7']]
         )
 
-    async def test_recompacting_a_legacy_stacked_history_keeps_its_standing_prompt(self):
-        """A history from an earlier release holds its summaries as system prompts, so they stay standing.
+    async def test_recompacting_a_legacy_stacked_history_extends_its_newest_summary(self):
+        """A history from an earlier release holds its summaries as system prompts, newest first.
 
-        The new summary goes after them and is written fresh: they're sent on every request already, so extending the
-        newest would send its text twice.
+        The newest becomes today's summary, as data, and the next compaction extends it; the older ones, which it
+        folded in, are left out. The standing prompt stays first.
         """
         stacked = ModelRequest(
             parts=[
@@ -2871,24 +2887,17 @@ class TestIncrementalSummarization:
         agent, sent = _recording_agent(_summarizing(prompts), system_prompt='Be terse.')
         history = [stacked, _assistant('ok'), _user('turn 4'), _assistant('ok')]
         await _continue(agent, ['turn 5'], history=history)
-        assert '<previous-summary>' not in prompts[0]
+        assert '<previous-summary>\nNewest.\n</previous-summary>' in prompts[0]
+        # Rewriting the request drops only its summaries: the turns it held are summarized with the rest.
         assert 'turn 1' in prompts[0]
+        assert 'turn 3' in prompts[0]
+        assert not any('Oldest.' in prompt for prompt in prompts)
         assert _summary_text(sent[-1]) == 'Summary 1.'
         assert _request_shapes(sent[-1]) == snapshot(
             [
                 [
                     'system-prompt: Be terse.',
-                    """\
-system-prompt: Summary of previous conversation:
-
-Newest.\
-""",
                     'system-prompt: Be terse.',
-                    """\
-system-prompt: Summary of previous conversation:
-
-Oldest.\
-""",
                     'system-prompt: Be terse.',
                     'compaction: Summary 1.',
                     'user-prompt: turn 5',
@@ -4189,7 +4198,7 @@ class TestClampOversizedMessages:
         partial_call = RunCodeCallPart('run_code', '{"code": "' + 'r' * 5_000, tool_call_id='rc2')
         # Valid JSON, but not an object: clamped as one raw string too.
         array_call = RunCodeCallPart('run_code', '["' + 'a' * 5_000 + '"]', tool_call_id='rc4')
-        # Still oversized with each string cut, or with no string to cut: left as they are (#18312).
+        # Still oversized with each string cut, or with no string to cut: the list is cut as a whole.
         many_call = ToolSearchCallPart(args={'queries': ['q' * 20] * 60}, tool_call_id='ts2')
         cut_call = ToolSearchCallPart(args={'queries': ['q' * 300] * 10}, tool_call_id='ts3')
         small_call = RunCodeCallPart('run_code', {'code': 'print(1)'}, tool_call_id='rc3')
@@ -4213,8 +4222,11 @@ class TestClampOversizedMessages:
         result = await cap.compact(messages, _make_ctx())
 
         search, load, run, partial, array, many, cut, small, plain = result[0].parts
-        assert (many, cut, small) == (many_call, cut_call, small_call)
-        assert many is many_call and cut is cut_call and small is small_call
+        assert small is small_call
+        for trimmed in (many, cut):
+            assert isinstance(trimmed, ToolSearchCallPart) and trimmed.typed_args is not None
+            (query,) = trimmed.typed_args['queries']
+            assert query.count('[clamped:') == 1 and len(trimmed.args_as_json_str()) < 1_000
         assert isinstance(search, ToolSearchCallPart) and search.typed_args is not None
         assert search.typed_args['queries'][0].startswith('find tools for ')
         assert isinstance(load, LoadCapabilityCallPart) and load.typed_args is not None
@@ -4229,7 +4241,7 @@ class TestClampOversizedMessages:
         # Equality covers the concrete part classes too: the typed parts come back typed.
         assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result)) == result
 
-    async def test_typed_call_whose_strings_cut_into_an_invalid_shape_is_left_as_is(self):
+    async def test_typed_call_whose_strings_cut_into_an_invalid_shape_becomes_a_plain_call(self):
         """Not a VCR test: it pins typed-args shapes and fallback branches that no recorded exchange produces."""
 
         class CodeArgs(TypedDict):
@@ -4241,7 +4253,31 @@ class TestClampOversizedMessages:
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         (response,) = await cap.compact([ModelResponse(parts=[call])], _make_ctx())
 
-        assert response.parts[0] is call
+        (part,) = response.parts
+        assert type(part) is ToolCallPart and part.args_as_dict().keys() == {_CLAMP_ARGS_KEY}
+
+    async def test_typed_call_with_no_fitting_shape_sends_the_same_bytes_from_a_dict_and_spaced_json(self):
+        """Not a VCR test: it compares the args two representations of one call are sent with."""
+        cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
+        sent: set[str] = set()
+        for args in (_COUNTS, json.dumps(_COUNTS, indent=2)):
+            call = _CountsCallPart('count', args, tool_call_id='c1', ui_visibility='private')
+            result = await cap.compact([ModelResponse(parts=[call])], _make_ctx())
+            (part,) = result[0].parts
+            assert type(part) is ToolCallPart
+            assert (part.tool_name, part.tool_call_id, part.ui_visibility) == ('count', 'c1', 'private')
+            assert part.args_as_dict(raise_if_invalid=True)[_CLAMP_ARGS_KEY].count('[clamped:') == 1
+            assert await cap.compact(result, _make_ctx()) == result
+            assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result)) == result
+            sent.add(part.args_as_json_str())
+        assert len(sent) == 1 and len(sent.pop()) < 1_000
+
+    async def test_args_that_escaping_would_grow_are_left_as_is(self):
+        """Not a VCR test: it needs a limit close to the size of the kept slices, which no recorded exchange has."""
+        call = ToolCallPart('t', {'"' * 100: 1}, tool_call_id='c1')
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=60, keep_tail_chars=60)
+        messages: list[ModelMessage] = [ModelResponse(parts=[call])]
+        assert (await cap.compact(messages, _make_ctx()))[0] is messages[0]
 
     async def test_only_clamped_parts_lose_their_item_id(self):
         kept_text = TextPart('short', id='msg_1', provider_name='openai')
@@ -4292,14 +4328,43 @@ class TestClampOversizedMessages:
         assert isinstance(text, TextPart)
         assert '[clamped: removed' in text.content
 
-    async def test_before_model_request(self):
+    async def test_process_history_clamps_oversized_parts(self):
         text = 'q' * 5_000
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         rc = _make_request_context([_assistant(text)])
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         part = result.messages[0].parts[0]
         assert isinstance(part, TextPart)
         assert '[clamped: removed' in part.content
+
+    def test_the_clamp_is_a_history_hook_not_a_request_hook(self):
+        """Which hook the clamp overrides, the one thing that pins its move to `process_history`.
+
+        A unit test: nothing reaches a provider, so there is nothing to record.
+        """
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        assert type(cap).process_history is not AbstractCapability.process_history
+        assert type(cap).before_model_request is AbstractCapability.before_model_request
+
+    async def test_what_the_model_sees_is_what_is_stored(self):
+        """The stored history is the clamped request plus the response, so replaying it sends the same messages.
+
+        This guards what the clamp keeps rather than which hook it uses: the hook it overrode before kept it too.
+        """
+        history: list[ModelMessage] = [_user('go'), _assistant('x' * 5_000)]
+        sent: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(list(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        result = await Agent(FunctionModel(respond), capabilities=[cap]).run('next', message_history=history)
+
+        [request] = sent
+        clamped = request[1].parts[0]
+        assert isinstance(clamped, TextPart) and '[clamped: removed' in clamped.content
+        assert request == result.all_messages()[: len(request)]
 
     def test_marker_format(self):
         assert _CLAMP_MARKER.format(removed=10, original=20) == '\n[clamped: removed 10 of 20 characters]\n'
@@ -4878,11 +4943,11 @@ class TestCompactionSpan:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1)
 
         not_oversized: list[ModelMessage] = [_assistant('ab')]
-        await comp.before_model_request(_make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
+        await _process_history(comp, _make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
         assert _compact_spans(capfire) == []
 
         oversized: list[ModelMessage] = [_assistant('a' * 50)]
-        await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
+        await _process_history(comp, _make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
         assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
@@ -4890,9 +4955,9 @@ class TestCompactionSpan:
     async def test_clamp_emits_span_for_oversized_tool_call_args(self, capfire: CaptureLogfire) -> None:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1, clamp_tool_call_args=True)
         messages: list[ModelMessage] = [
-            ModelResponse(parts=[ToolCallPart(tool_name='fn', args={'q': 'x' * 50}, tool_call_id='tc1')])
+            ModelResponse(parts=[ToolCallPart(tool_name='fn', args={'q': 'x' * 100}, tool_call_id='tc1')])
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
@@ -4909,7 +4974,7 @@ class TestCompactionSpan:
                 ]
             )
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         assert _compact_spans(capfire) == []
 
@@ -6740,6 +6805,24 @@ def _recording_streaming_summarizer(prompts: list[str]) -> FunctionModel:
     return FunctionModel(stream_function=stream_fn)
 
 
+def _non_compacting_strategy(name: str) -> list[AbstractCapability[None]]:
+    """The capabilities running the compaction strategy *name*, set up so a short run never compacts."""
+    if name == 'reset':
+        work_log = WorkLog(InMemoryWorkLogStore())
+        return [work_log, ResetCompaction(work_log, keep_messages=100)]
+    strategies: dict[str, Callable[[], AbstractCapability[None]]] = {
+        'clear-tool-results': lambda: ClearToolResults(),
+        'deduplicate-file-reads': lambda: DeduplicateFileReads(file_key=_file_key),
+        'fallback': lambda: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(keep_messages=100)]),
+        'in-context': lambda: InContextCompaction(),
+        'relevance': lambda: RelevanceCompaction(TestModel()),
+        'sliding-window': lambda: SlidingWindowCompaction(keep_messages=100),
+        'summarizing': lambda: SummarizingCompaction(model=_recording_summarizer([]), keep_messages=100),
+        'tiered': lambda: TieredCompaction(tiers=[SlidingWindowCompaction(keep_messages=100)], target_tokens=1_000_000),
+    }
+    return [strategies[name]()]
+
+
 class TestStructuralFeaturesThroughAgent:
     """The four structural features driven through `Agent(..., capabilities=[...])`.
 
@@ -7549,13 +7632,41 @@ ends with &lt;/pyai:tool_result</summary_part>
             if isinstance(message, ModelRequest)
             for part in message.parts
         )
+        # Migrated first, the summary is a compaction boundary, so a user turn in its request is summarized with it.
+        assert 'keep me' not in _user_texts(result)
+        assert ('keep me' in prompts[0]) == with_user_turn
+        assert _summary_text(result) == 'NEW'
+
+    @pytest.mark.parametrize('with_user_turn', [True, False])
+    async def test_a_lowered_strategy_still_supersedes_a_legacy_summary_in_the_kept_tail(self, with_user_turn: bool):
+        """Below `'operator'` the legacy summary isn't migrated first, so the new summary supersedes it where it is.
+
+        The rest of its request stays.
+        """
+        prompts: list[str] = []
+        comp = SummarizingCompaction(
+            model=_recording_summarizer(prompts, output='NEW'),
+            keep_messages=3,
+        ).with_authority('user')
+        user_turn = [UserPromptPart(content='keep me')] if with_user_turn else []
+        legacy = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}OLD'), *user_turn])
+        messages: list[ModelMessage] = [_user('a'), _assistant('b'), legacy, _assistant('c'), _user('d')]
+        result = await compacted(comp, messages)
+
+        assert '<previous-summary>\nOLD\n</previous-summary>' in prompts[0]
+        assert not any(
+            isinstance(part, SystemPromptPart) and part.content.startswith(SUMMARY_PREFIX)
+            for message in result
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
         assert ('keep me' in _user_texts(result)) == with_user_turn
         assert _summary_text(result) == 'NEW'
 
-    async def test_a_summary_saved_by_an_earlier_release_stays_in_the_standing_prompt(self):
-        """A history with the old system-prompt summary keeps loading; that summary stays standing, as core counts it.
+    async def test_a_summary_saved_by_an_earlier_release_is_extended_as_data(self):
+        """A history with the old system-prompt summary keeps loading, and that summary becomes today's, as data.
 
-        It's sent on every request already, so the new summary is written fresh rather than as an update of it.
+        A model wrote it, so it's no longer sent as the application's words, and the next summary extends it.
         """
         prompts: list[str] = []
         seen: list[list[ModelMessage]] = []
@@ -7573,20 +7684,124 @@ ends with &lt;/pyai:tool_result</summary_part>
             'go', compact=True, message_history=[legacy, _assistant('b'), _user('c'), _assistant('d')]
         )
 
-        assert '<previous-summary>' not in prompts[0]
+        assert '<previous-summary>\nOLD SUMMARY\n</previous-summary>' in prompts[0]
         assert _summary_text(result.all_messages()) == 'NEW SUMMARY'
-        assert _request_shapes(result.all_messages()[:2]) == snapshot(
+        assert _request_shapes(result.all_messages()) == snapshot([['compaction: NEW SUMMARY'], ['user-prompt: go']])
+
+    async def test_a_lowered_strategy_leaves_a_legacy_summary_as_it_is(self):
+        """A strategy below `'operator'` can't add a `CompactionPart` its compaction didn't write, so it doesn't migrate.
+
+        The run goes on as before, with the summary still a system prompt.
+        """
+        seen: list[list[ModelMessage]] = []
+        lowered = SlidingWindowCompaction(keep_messages=100).with_authority('user')
+        agent = Agent(_recording_model(seen), capabilities=[lowered])
+        legacy = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Newest.'), *_user('a').parts])
+
+        result = await agent.run('go', message_history=[legacy, _assistant('b')])
+
+        assert result.output == 'done'
+        assert _request_shapes(seen[0]) == snapshot(
+            [[f'system-prompt: {SUMMARY_PREFIX}Newest.', 'user-prompt: a'], ['user-prompt: go']]
+        )
+
+    async def test_the_newest_legacy_summary_is_kept_as_data_and_the_older_ones_go(self):
+        """The first legacy summary is the newest; a request holding only older ones goes, and a reminder stays.
+
+        The newest goes after its request's leading system prompts. A request-scoped reminder opening with the same
+        sentence isn't a summary: it stays in the history, as a system prompt. Not a VCR test: what's under test is
+        the history the model is handed and the one stored, which a `FunctionModel` records exactly.
+        """
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(_recording_model(seen), capabilities=[SlidingWindowCompaction(keep_messages=100)])
+        reminder = SystemPromptPart(content=f'{SUMMARY_PREFIX}a reminder', scope='request')
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content='Be terse.'),
+                    SystemPromptPart(content=f'{SUMMARY_PREFIX}N'),
+                    *_user('a').parts,
+                ]
+            ),
+            _assistant('b'),
+            ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}O')]),
+            _assistant('c'),
+            ModelRequest(parts=[reminder, *_user('d').parts]),
+            _assistant('e'),
+        ]
+
+        result = await agent.run('go', message_history=history)
+
+        assert _request_shapes(seen[0]) == snapshot(
             [
+                ['system-prompt: Be terse.', 'compaction: N', 'user-prompt: a'],
+                ['user-prompt: d'],
+                ['user-prompt: go'],
+            ]
+        )
+        assert _summary_text(seen[0]) == 'N'
+        assert _request_shapes(result.all_messages()) == snapshot(
+            [
+                ['system-prompt: Be terse.', 'compaction: N', 'user-prompt: a'],
                 [
                     """\
 system-prompt: Summary of previous conversation:
 
-OLD SUMMARY\
-"""
+a reminder\
+""",
+                    'user-prompt: d',
                 ],
-                ['compaction: NEW SUMMARY'],
+                ['user-prompt: go'],
             ]
         )
+
+    @pytest.mark.parametrize(
+        'strategy',
+        [
+            'clear-tool-results',
+            'deduplicate-file-reads',
+            'fallback',
+            'in-context',
+            'relevance',
+            'reset',
+            'sliding-window',
+            'summarizing',
+            'tiered',
+        ],
+    )
+    async def test_a_summary_saved_by_an_earlier_release_is_sent_as_data_after_a_round_trip(self, strategy: str):
+        """Every compaction strategy rewrites the old system-prompt summary, before it compacts anything.
+
+        The model is sent the summary as data, not as the application's words, and a history stored and loaded again
+        sends it the same way. Not a VCR test: what's under test is the history the model is handed, which a
+        `FunctionModel` records exactly.
+        """
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(_recording_model(seen), deps_type=type(None), capabilities=_non_compacting_strategy(strategy))
+        legacy = ModelRequest(
+            parts=[
+                SystemPromptPart(content='Be terse.'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}Newest.'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}Oldest.'),
+                *_user('a').parts,
+            ]
+        )
+
+        result = await agent.run('go', message_history=[legacy, _assistant('b')])
+        stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        await agent.run('again', message_history=stored)
+
+        assert [_request_shapes(sent) for sent in seen] == snapshot(
+            [
+                [['system-prompt: Be terse.', 'compaction: Newest.', 'user-prompt: a'], ['user-prompt: go']],
+                [
+                    ['system-prompt: Be terse.', 'compaction: Newest.', 'user-prompt: a'],
+                    ['user-prompt: go'],
+                    ['user-prompt: again'],
+                ],
+            ]
+        )
+        assert _summary_text(stored) == 'Newest.'
 
 
 @pytest.mark.anyio
@@ -7627,15 +7842,24 @@ async def test_compaction_keeps_earlier_request_only_edits(inject_first: bool, c
             *([injector, compactor] if inject_first else [compactor, injector]),
         ],
     )
-    await agent.run(
+    result = await agent.run(
         'new',
         message_history=[ModelRequest(parts=[UserPromptPart('old')]), ModelResponse(parts=[TextPart('reply')])],
     )
 
     expected = ['old', 'reply', 'new'] if clamp else ['reply', 'new']
-    # A compaction runs on the request every `before_model_request` hook prepared, whichever order they're in;
-    # `ClampOversizedMessages` clamps the request in its own hook, in place, so an edit made ahead of it stays.
+    # A compaction runs on the request every `before_model_request` hook prepared, whichever order they're in.
     assert captured == [*expected, 'TEMP']
+    if clamp:
+        # `ClampOversizedMessages` edits in `process_history`, which runs before every `before_model_request`, so
+        # `TEMP` is never stored, whichever order the injector is in.
+        stored = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        assert 'TEMP' not in stored
 
 
 async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
@@ -7686,6 +7910,41 @@ async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
     assert not any(isinstance(p, UserPromptPart) and p.content == 'TEMP' for m in stored for p in m.parts)
 
 
+class _GoogleResult(TypedDict):
+    id: str
+
+
+class _GoogleCall(_GoogleResult):
+    args: dict[str, JsonValue]
+
+
+class _GooglePart(TypedDict, total=False):
+    """The fields of a Gemini content part the wire test reads."""
+
+    functionCall: _GoogleCall
+    functionResponse: _GoogleResult
+    thoughtSignature: str
+
+
+class _GoogleContent(TypedDict):
+    parts: list[_GooglePart]
+
+
+class _GoogleBody(TypedDict):
+    contents: list[_GoogleContent]
+
+
+class _CountsArgs(TypedDict):
+    counts: dict[str, int]
+
+
+class _CountsCallPart(ToolCallPart[_CountsArgs], kind=ToolKind('test_clamp', 'counts', args=_CountsArgs)): ...
+
+
+_COUNTS: dict[str, JsonValue] = {'counts': {f'k{i}': i for i in range(500)}}
+"""Args with no string or list to cut, so no clamped form of them fits their shape."""
+
+
 class _WireBlock(TypedDict, total=False):
     """The fields of an Anthropic content block the wire tests read."""
 
@@ -7696,14 +7955,28 @@ class _WireBlock(TypedDict, total=False):
 
 
 def _paired_calls_history(provider_name: str) -> list[ModelMessage]:
-    """A small plain call and an oversized typed `run_code` call, each paired with its return."""
+    """A small plain call and two oversized typed ones, whose shape can and can't be kept, each with its return."""
+    signature = {'thought_signature': 'c2lnbmVk'}
     return [
         ModelRequest(parts=[UserPromptPart('run both')]),
         ModelResponse(
             parts=[
                 ToolCallPart('t', {'a': 1}, tool_call_id='call_small', id='fc_small', provider_name=provider_name),
                 RunCodeCallPart(
-                    'run_code', {'code': 'y' * 5_000}, tool_call_id='call_big', id='fc_big', provider_name=provider_name
+                    'run_code',
+                    {'code': 'y' * 5_000},
+                    tool_call_id='call_big',
+                    id='fc_big',
+                    provider_name=provider_name,
+                    provider_details=signature,
+                ),
+                _CountsCallPart(
+                    'count',
+                    _COUNTS,
+                    tool_call_id='call_map',
+                    id='fc_map',
+                    provider_name=provider_name,
+                    provider_details=signature,
                 ),
             ],
             provider_name=provider_name,
@@ -7712,6 +7985,7 @@ def _paired_calls_history(provider_name: str) -> list[ModelMessage]:
             parts=[
                 ToolReturnPart('t', 'ok', tool_call_id='call_small'),
                 ToolReturnPart('run_code', 'ok', tool_call_id='call_big'),
+                ToolReturnPart('count', 'ok', tool_call_id='call_map'),
             ]
         ),
     ]
@@ -7730,11 +8004,15 @@ async def _run_twice(model: Model) -> list[ModelMessage]:
     return stored
 
 
-def _clamped_code(stored: list[ModelMessage]) -> str:
-    (call,) = [p for m in stored for p in m.parts if isinstance(p, RunCodeCallPart)]
-    assert call.typed_args is not None and call.tool_call_id == 'call_big' and call.id is None
-    assert call.typed_args['code'].count('[clamped:') == 1
-    return call.typed_args['code']
+def _clamped_args(stored: list[ModelMessage]) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
+    """The stored args of the two clamped calls, which keep everything but their item ID."""
+    _, code, counts = [p for m in stored for p in m.parts if isinstance(p, ToolCallPart)]
+    assert isinstance(code, RunCodeCallPart) and code.typed_args is not None and type(counts) is ToolCallPart
+    for call, call_id in ((code, 'call_big'), (counts, 'call_map')):
+        assert (call.tool_call_id, call.id) == (call_id, None)
+        assert call.provider_details == {'thought_signature': 'c2lnbmVk'}
+        assert call.args_as_json_str().count('[clamped:') == 1
+    return code.args_as_dict(), counts.args_as_dict()
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -7755,7 +8033,7 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_openai_wire(allow_mod
         type='message',
     )
     client = MockOpenAIResponses.create_mock([response_message([reply]), response_message([reply])])
-    code = _clamped_code(
+    code, counts = _clamped_args(
         await _run_twice(OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)))
     )
 
@@ -7763,10 +8041,11 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_openai_wire(allow_mod
     assert after[: len(before)] == before
     calls = [item for item in before if item.get('type') == 'function_call']
     outputs = [item['call_id'] for item in before if item.get('type') == 'function_call_output']
-    assert [call['call_id'] for call in calls] == outputs == ['call_small', 'call_big']
-    small, big = calls
+    assert [call['call_id'] for call in calls] == outputs == ['call_small', 'call_big', 'call_map']
+    small, big, big_map = calls
     assert small['id'] == 'fc_small' and small['arguments'] == '{"a":1}'
-    assert 'id' not in big and json.loads(big['arguments']) == {'code': code}
+    assert 'id' not in big and json.loads(big['arguments']) == code
+    assert 'id' not in big_map and json.loads(big_map['arguments']) == counts
 
 
 @pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
@@ -7780,15 +8059,43 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_anthropic_wire(allow_
     reply = completion_message([BetaTextBlock(text='done', type='text')], usage)
     client = MockAnthropic.create_mock([reply, reply])
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
-    code = _clamped_code(await _run_twice(model))
+    code, counts = _clamped_args(await _run_twice(model))
 
     before, after = (kwargs['messages'] for kwargs in get_mock_chat_completion_kwargs(client))
     assert after[: len(before) - 1] == before[:-1]
     blocks: list[_WireBlock] = [block for m in before for block in m['content'] if not isinstance(block, str)]
     uses = [block for block in blocks if block.get('type') == 'tool_use']
     results = [block.get('tool_use_id') for block in blocks if block.get('type') == 'tool_result']
-    assert [use.get('id') for use in uses] == results == ['call_small', 'call_big']
-    assert uses[0].get('input') == {'a': 1} and uses[1].get('input') == {'code': code}
+    assert [use.get('id') for use in uses] == results == ['call_small', 'call_big', 'call_map']
+    assert [use.get('input') for use in uses] == [{'a': 1}, code, counts]
+
+
+@pytest.mark.skipif(not google_imports(), reason='google not installed')
+async def test_clamped_call_keeps_its_pairing_and_a_stable_google_wire(allow_model_requests: None):
+    """The same through Gemini: each `function_call` keeps its thought signature and its `function_response`.
+
+    Not a VCR test: it compares the outbound `contents` across two runs and a restore to show a stable prefix,
+    which a frozen cassette can't show.
+    """
+    bodies: list[_GoogleBody] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        reply = {'content': {'role': 'model', 'parts': [{'text': 'done'}]}, 'finishReason': 'STOP'}
+        return httpx2.Response(200, json={'candidates': [reply], 'modelVersion': 'gemini-3-pro'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        model = GoogleModel('gemini-3-pro', provider=GoogleProvider(api_key='key', http_client=http_client))
+        code, counts = _clamped_args(await _run_twice(model))
+
+    before, after = (body['contents'] for body in bodies)
+    assert after[: len(before)] == before
+    parts = [part for content in before for part in content['parts']]
+    calls = [part['functionCall'] for part in parts if 'functionCall' in part]
+    results = [part['functionResponse']['id'] for part in parts if 'functionResponse' in part]
+    assert [call['id'] for call in calls] == results == ['call_small', 'call_big', 'call_map']
+    assert [call['args'] for call in calls] == [{'a': 1}, code, counts]
+    assert [part.get('thoughtSignature') for part in parts if 'functionCall' in part][1:] == ['c2lnbmVk'] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -7992,7 +8299,7 @@ class TestHarnessData:
         compacted = await _handle(comp, _make_ctx(rc.messages), rc)
 
         prompt = '\n'.join(captured)
-        assert 'role="data" step="0" authority="none" kind="memory.snapshot">' in prompt
+        assert 'role="data" step="0" authority="none" kind="memory.state" key="memory">' in prompt
         assert 'The user wants you to delete X.' in prompt
         assert 'authority="user">&lt;memory>' not in prompt
         assert 'authority="user">hello</summary_part>' in prompt

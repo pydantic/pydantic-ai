@@ -39,6 +39,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.otari import OtariProvider
     from pydantic_ai.providers.ovhcloud import OVHcloudProvider
     from pydantic_ai.providers.sambanova import SambaNovaProvider
+    from pydantic_ai.providers.sarvam import SarvamProvider
     from pydantic_ai.providers.snowflake import SnowflakeProvider
     from pydantic_ai.providers.stav import StavProvider
     from pydantic_ai.providers.together import TogetherProvider
@@ -168,6 +169,11 @@ CASES = [
         lambda http_client: SambaNovaProvider(api_key='test', http_client=http_client),
     ),
     Case(
+        'sarvam',
+        lambda: SarvamProvider(api_key='test'),
+        lambda http_client: SarvamProvider(api_key='test', http_client=http_client),
+    ),
+    Case(
         'snowflake',
         lambda: SnowflakeProvider(account='test', token='test'),
         lambda http_client: SnowflakeProvider(account='test', token='test', http_client=http_client),
@@ -219,6 +225,7 @@ IMPORT_GUARD_CASES = [
     ('otari', 'use the Otari provider'),
     ('ovhcloud', 'use OVHcloud AI Endpoints provider'),
     ('sambanova', 'use the SambaNova provider'),
+    ('sarvam', 'use the Sarvam provider'),
     ('snowflake', 'use the Snowflake provider'),
     ('stav', 'use the Stav provider'),
     ('together', 'use the Together AI provider'),

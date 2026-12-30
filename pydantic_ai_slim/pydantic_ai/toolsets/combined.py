@@ -9,6 +9,7 @@ from .._run_context import AgentDepsT, RunContext
 from .._utils import gather
 from ..exceptions import UserError
 from ..messages import InstructionPart
+from ..tools import ToolDefinition
 from ._instruction_collection import flatten_instruction_contributions
 from .abstract import AbstractToolset, ToolsetTool
 
@@ -63,15 +64,28 @@ class CombinedToolset(AbstractToolset[AgentDepsT]):
             self._exit_stack = None
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        return self._merge_tools(await gather(*(toolset.get_tools(ctx) for toolset in self.toolsets)))
+        return self._merge_tools(self.toolsets, await gather(*(toolset.get_tools(ctx) for toolset in self.toolsets)))
+
+    async def get_tool_for_tool_def(
+        self, tool_def: ToolDefinition, ctx: RunContext[AgentDepsT]
+    ) -> ToolsetTool[AgentDepsT]:
+        # For an MCP server, listing is a round trip, so skip the children that don't need it.
+        toolsets = [toolset for toolset in self.toolsets if toolset._needs_listing_for(tool_def.name)]
+        # A subclass that takes over `get_tools` decides what there is to call.
+        if type(self).get_tools is not CombinedToolset.get_tools or len(toolsets) == len(self.toolsets):
+            return await super().get_tool_for_tool_def(tool_def, ctx)
+        toolsets_tools = await gather(*(toolset.get_tools(ctx) for toolset in toolsets))
+        return self._merge_tools(toolsets, toolsets_tools)[tool_def.name]
 
     def _merge_tools(
-        self, toolsets_tools: Sequence[dict[str, ToolsetTool[AgentDepsT]]]
+        self,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]],
+        toolsets_tools: Sequence[dict[str, ToolsetTool[AgentDepsT]]],
     ) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """Merge each of `toolsets`' tools, in the same order, into this toolset's tools."""
+        """Merge each of `toolsets`' tools, in the same order, into one set of this toolset's tools."""
         all_tools: dict[str, ToolsetTool[AgentDepsT]] = {}
 
-        for toolset, tools in zip(self.toolsets, toolsets_tools):
+        for toolset, tools in zip(toolsets, toolsets_tools):
             for name, tool in tools.items():
                 tool_toolset = tool.toolset
                 if existing_tool := all_tools.get(name):

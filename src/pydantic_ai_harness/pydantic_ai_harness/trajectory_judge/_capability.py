@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, TypeAlias
+from typing import TYPE_CHECKING, Annotated, ClassVar, TypeAlias
 
 import anyio
 from pydantic import Field, TypeAdapter
@@ -13,7 +14,7 @@ from pydantic import Field, TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai._history_data import PartLabel, history_as_data_note, render_relabeled_history_as_data
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, DurableTraits, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import second_model_prompt
@@ -203,6 +204,21 @@ def _steering_note(ref: str) -> str:
 _positive_int_adapter: TypeAdapter[int] = TypeAdapter(Annotated[int, Field(strict=True, ge=1)])
 
 
+@dataclass
+class _Trajectory:
+    """What a judge keeps of the run it watches: the requests it counted, its record of them, and its evaluation."""
+
+    steps: int = 0
+    """The model requests the run has made."""
+
+    record: list[ModelMessage] = field(default_factory=list[ModelMessage])
+    """The judge's record of the run, appended on every request: see `TrajectoryJudge.after_model_request`."""
+
+    work: InFlightWork[None] | None = None
+    """The evaluation launched in the background, if any. Never set inside a durable workflow or flow, where each
+    evaluation is awaited inline."""
+
+
 @dataclass(kw_only=True)
 class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     """Review a live run with a second model on a cadence, and steer it mid-run.
@@ -286,9 +302,12 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         return DurableTraits(operations_need_id=False)
 
     _judge: Agent[None, object] = field(init=False, repr=False, compare=False)
-    _steps: int = field(default=0, init=False, repr=False, compare=False)
-    _work: InFlightWork[None] | None = field(default=None, init=False, repr=False, compare=False)
-    _record: list[ModelMessage] = field(default_factory=list[ModelMessage], init=False, repr=False, compare=False)
+
+    # Only `after_model_request` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload. The evaluation it launches, the
+    # durable operation `evaluate` inside a workflow or flow, reads none of it.
+    _trajectory: ClassVar[CapabilityState[_Trajectory]] = CapabilityState(_Trajectory)
+    """The requests this run has made, the judge's record of them and its evaluation in flight, held by the run."""
 
     def __post_init__(self) -> None:
         warn_deferred_control('TrajectoryJudge', self.defer_loading)
@@ -318,12 +337,13 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
             self._judge = self.agent
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> TrajectoryJudge[AgentDepsT]:
-        """Return a fresh per-run instance so step counts and in-flight evaluations are not shared.
+        """Return a copy, so each registration of one instance counts its requests and evaluates on its own.
 
-        `replace` re-runs `__init__` and `__post_init__`, resetting the `init=False` fields:
-        `_steps` to `0`, `_work` to `None`, `_record` to empty, and `_judge` rebuilt from the same config.
+        The trajectory is per-run capability state, which is kept per instance: without a copy for each registration,
+        two registrations of one instance would share their count and record. A shallow copy rather than `replace`,
+        which would build the internal judge agent again.
         """
-        return replace(self)
+        return copy(self)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Reject an id-less judged run inside a durable workflow or flow, before any budget is spent."""
@@ -353,18 +373,19 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         tool result, never reaches the judge; what compaction or a `prune_tool_result` call rewrites later still does.
         Steering is still a typed part, found by its type.
         """
-        self._steps += 1
+        trajectory = self._trajectory(ctx)
+        trajectory.steps += 1
         hooked = request_context._hooked_messages  # pyright: ignore[reportPrivateUsage]
         # Set on every request the agent makes; a context built by hand has only the request itself.
-        self._record_step(request_context.messages if hooked is None else hooked, response)
-        busy = self._work is not None and self._work.state == 'running'
-        if self._steps % self.every == 0 and not busy and self._claim_request(ctx):
-            prompt = _judge_prompt(self._record, self.window, ctx.run_id)
+        _record_step(trajectory.record, request_context.messages if hooked is None else hooked, response)
+        busy = trajectory.work is not None and trajectory.work.state == 'running'
+        if trajectory.steps % self.every == 0 and not busy and self._claim_request(ctx):
+            prompt = _judge_prompt(trajectory.record, self.window, ctx.run_id)
             if ctx.durability.active:
                 await self._evaluate(ctx, prompt)
             else:
                 name = self._judge_name()
-                self._work = ctx.in_flight.start(
+                trajectory.work = ctx.in_flight.start(
                     lambda: self._evaluate(ctx, prompt),
                     kind=_IN_FLIGHT_KIND,
                     name=name,
@@ -374,17 +395,6 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 # Let the evaluation enter `_evaluate`, so its `finally` releases the claim however it ends.
                 await anyio.sleep(0)
         return response
-
-    def _record_step(self, messages: Sequence[ModelMessage], response: ModelResponse) -> None:
-        """Append the requests after the latest response in `messages`, and `response`, to the record.
-
-        The first step records the whole history. Later steps record only the requests since the previous response,
-        which compaction keeps as it is, so history it rewrites was already recorded.
-        """
-        if self._record:
-            last = max((i for i, m in enumerate(messages) if isinstance(m, ModelResponse)), default=-1)
-            messages = messages[last + 1 :]
-        self._record.extend([*messages, response])
 
     def _claim_request(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Claim the evaluation's first request on the shared usage, or refuse the launch.
@@ -477,6 +487,18 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Not spec-serializable: the capability may hold a live `Agent` and a callback."""
         return None
+
+
+def _record_step(record: list[ModelMessage], messages: Sequence[ModelMessage], response: ModelResponse) -> None:
+    """Append the requests after the latest response in `messages`, and `response`, to `record`.
+
+    The first step records the whole history. Later steps record only the requests since the previous response,
+    which compaction keeps as it is, so history it rewrites was already recorded.
+    """
+    if record:
+        last = max((i for i, m in enumerate(messages) if isinstance(m, ModelResponse)), default=-1)
+        messages = messages[last + 1 :]
+    record.extend([*messages, response])
 
 
 def _work_id(in_flight: InFlightRegistry, base: str) -> str:

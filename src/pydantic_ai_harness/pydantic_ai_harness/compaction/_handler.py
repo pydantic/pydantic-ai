@@ -326,7 +326,12 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
         notes = f'{notes}\n\n{note}' if notes else note
         metadata[CLEARED_NOTE_METADATA] = cleared
         metadata[NOTE_METADATA] = notes
-        part = CompactionPart(content=f'{text}\n\n{notes}' if text else notes, kind=previous.kind, metadata=metadata)
+        part = CompactionPart(
+            content=f'{text}\n\n{notes}' if text else notes,
+            kind=previous.kind,
+            metadata=metadata,
+            own_model=previous.own_model,
+        )
     else:
         part = replace(previous)
     holder = messages[index]

@@ -28,7 +28,7 @@ from ._search_agent import refusal, refusals, search, searches, searching_model
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-tool-budgets'),
     skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]

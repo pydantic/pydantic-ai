@@ -229,6 +229,18 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # fails closed.
         return '_tool_capability_id' not in self.__dict__
 
+    def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
+        # The unit names who's enqueuing only by what it carries: the capability its durable operation runs as, or
+        # the tool's capability. Without either, it can't tell a capability's code from the application's, so it
+        # refuses rather than taking what it enqueues as the application's.
+        if self._own_capability() is None and '_tool_capability_id' not in self.__dict__:
+            raise UserError(
+                'Enqueuing here is not supported: this durable unit was dispatched without the capability or tool '
+                "it runs for, so what it enqueues can't be attributed. Enqueue from a capability hook, a capability "
+                'durable operation or a tool instead.'
+            )
+        return super()._enqueue_attribution()
+
     def _dispatched_tool_capability_id(self) -> str | None:
         # Keyed on presence, not value: `None` names an application tool, which may attribute its context.
         return self.__dict__.get('_tool_capability_id')
