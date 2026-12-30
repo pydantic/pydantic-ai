@@ -185,6 +185,15 @@ class DurabilityEngineSpec:
     Set on AWS Lambda, Absurd, pgtask and Hatchet.
     """
 
+    _records_concurrent_units: bool = False
+    """Private: whether a unit from `BaseDurabilityCapability.dispatch_concurrent_unit` is itself recorded, on top of
+    the steps the work in it makes.
+
+    Work that takes about as long one call at a time, such as file lookups on this machine, isn't worth the extra
+    records. Set on DBOS, which runs each unit in a workflow of its own. The units of Absurd and pgtask only scope the
+    names of the steps in them, and the other engines have no units.
+    """
+
     def __post_init__(self) -> None:
         errors: list[str] = []
         if not self.durable_unit_noun:

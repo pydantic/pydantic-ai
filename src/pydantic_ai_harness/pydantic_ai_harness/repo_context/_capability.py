@@ -516,7 +516,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # attempt recorded, rather than asking them first in a later attempt, which takes the old path. A copy that's
         # always on asks them in `before_run`.
         return DurableTraits(
-            runs_concurrent_work=self.autoload_instructions or self.nested_traversal,
             deferred_replay_patches=(
                 _PREPARE_ON_ACTIVATE_PATCH,
                 _LOOK_AHEAD_PATCH,
@@ -1478,13 +1477,14 @@ async def _own_git_state(
 def _looking_ahead_only_adds_records(ctx: RunContext[AgentDepsT]) -> bool:
     """Whether calls made side by side would add durable records and save no round trip.
 
-    DBOS records a workflow and a step for each such call, which pays off only when the workspace is on another machine.
-    A replay gets the same answer: the workspace's ref is recorded, and a capability builds the same backend for it.
+    Where the engine records each concurrent unit, as DBOS does, that pays off only when the workspace is on another
+    machine. A replay gets the same answer: the workspace's ref is recorded, and a capability builds the same backend for
+    it.
     """
     durability = BaseDurabilityCapability.from_run_context(ctx)
     return (
         durability is not None
-        and durability.engine_name == 'DBOS'
+        and durability.engine_spec._records_concurrent_units  # pyright: ignore[reportPrivateUsage]
         and durability.in_durable_context
         and isinstance(innermost_backend(ctx.workspace), (LocalWorkspaceBackend, WindowsWorkspaceBackend))
     )
