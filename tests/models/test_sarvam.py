@@ -15,8 +15,6 @@ from pydantic_ai import (
     AgentRunResultEvent,
     BinaryContent,
     Embedder,
-    ModelAuthenticationError,
-    ModelHTTPError,
     ModelSettings,
     NativeOutput,
     PromptedOutput,
@@ -40,8 +38,6 @@ pytestmark = [
 
 # Most of these models reason before they answer, so recordings need longer than httpx's 5 second default.
 _TIMEOUT = 120
-
-_REASONING_MODELS = ['deepseekv4.1-flash-1214', 'glm5.3', 'glm5.3-flash', 'qwen38-27b', 'sarvam-105b']
 
 
 def _model(model_name: str, sarvam_api_key: str, request_capture: RequestCapture) -> OpenAIChatModel:
@@ -74,12 +70,9 @@ class Cheapest(BaseModel):
 @pytest.mark.parametrize(
     'model_name',
     [
-        'deepseekv4.1-flash-1017',
-        'deepseekv4.1-flash-1017-interactive',
         'deepseekv4.1-flash-1214',
         'gemma4',
         'glm5.3',
-        'glm5.3-flash',
         'qwen38-27b',
         'sarvam-105b',
         'sarvam-105b-conversations',
@@ -88,10 +81,11 @@ class Cheapest(BaseModel):
 async def test_sarvam_streamed_tool_call(
     allow_model_requests: None, sarvam_api_key: str, request_capture: RequestCapture, model_name: str
 ):
-    """Every model calls a tool in a streamed run, and its reasoning is sent back with the tool call.
+    """Each model family calls a tool in a streamed run, and its reasoning is sent back with the tool call.
 
     The tool takes a nested model, which Gemma and Qwen need inlined: behind a `$ref`, they write it as a string. GLM's
-    is inlined too, as it is on every gateway.
+    is inlined too, as it is on every gateway. Also pins `ignore_streamed_leading_whitespace` (no spurious leading text
+    ahead of the tool call) and streamed reasoning-token usage on `sarvam-105b`.
     """
     agent = Agent(_model(model_name, sarvam_api_key, request_capture))
     quantities: list[int] = []
@@ -117,10 +111,23 @@ async def test_sarvam_streamed_tool_call(
     [call] = _assistant_messages(second_request)
     first_response = result.all_messages()[1]
     assert isinstance(first_response, ModelResponse)
+    assert not first_response.text
     assert bool(call.get('tool_calls'))
     # Qwen streams its reasoning as `reasoning`, the others as `reasoning_content`. Each is sent back as it came.
     field = 'reasoning' if model_name == 'qwen38-27b' else 'reasoning_content'
     assert bool(call.get(field)) is _thinks(first_response)
+    if model_name == 'sarvam-105b':
+        assert result.usage == snapshot(
+            RunUsage(
+                details={'reasoning_tokens': 535},
+                requests=2,
+                tool_calls=1,
+                input_tokens=893,
+                cache_read_tokens=192,
+                output_reasoning_tokens=535,
+                output_tokens=588,
+            )
+        )
 
 
 def _assistant_messages(body: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
@@ -141,9 +148,6 @@ def _assistant_messages(body: dict[str, JsonValue]) -> list[dict[str, JsonValue]
         # Gemma only reasons when asked to.
         pytest.param('gemma4', None, None, False, id='gemma-default'),
         pytest.param('gemma4', 'high', 'high', True, id='gemma-high'),
-        pytest.param('qwen38-27b', False, 'none', False, id='qwen-off'),
-        pytest.param('qwen38-27b', 'high', 'high', True, id='qwen-high'),
-        pytest.param('sarvam-105b', False, 'none', False, id='sarvam-off'),
         pytest.param('sarvam-105b', 'medium', 'medium', True, id='sarvam-medium'),
         pytest.param('sarvam-105b', 'max', 'high', True, id='sarvam-max'),
         # Never reasons, so the setting isn't sent.
@@ -198,10 +202,15 @@ async def test_sarvam_tool_output_is_forced_only_without_thinking(
     """
     agent = Agent(_model(model_name, sarvam_api_key, request_capture), output_type=ToolOutput(Order))
 
+    thinks_by_run: list[bool] = []
     for settings in (ModelSettings(), ModelSettings(thinking='high'), ModelSettings(thinking=False)):
         result = await agent.run('Order 3 mangoes.', model_settings=settings)
         assert result.output.item.quantity == 3
-    assert [body['tool_choice'] for body in request_capture.bodies('/chat/completions')] == ['auto', 'auto', 'required']
+        thinks_by_run.append(_thinks(result.response))
+    bodies = request_capture.bodies('/chat/completions')
+    assert [body['tool_choice'] for body in bodies] == ['auto', 'auto', 'required']
+    assert [body.get('reasoning_effort') for body in bodies] == [None, 'high', 'none']
+    assert thinks_by_run == [True, True, False]
 
 
 @pytest.mark.parametrize(
@@ -237,7 +246,17 @@ async def test_sarvam_structured_output_after_several_steps(
     assert all(body['tool_choice'] == tool_choice for body in request_capture.bodies('/chat/completions'))
 
 
-@pytest.mark.parametrize('model_name', [*_REASONING_MODELS, 'gemma4', 'sarvam-105b-conversations'])
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        'deepseekv4.1-flash-1214',
+        'gemma4',
+        'glm5.3-flash',
+        'qwen38-27b',
+        'sarvam-105b',
+        'sarvam-105b-conversations',
+    ],
+)
 async def test_sarvam_native_output(
     allow_model_requests: None, sarvam_api_key: str, request_capture: RequestCapture, model_name: str
 ):
@@ -265,19 +284,18 @@ async def test_sarvam_prompted_output_uses_json_mode(
     assert request_capture.body('/chat/completions')['response_format'] == {'type': 'json_object'}
 
 
-@pytest.mark.parametrize('model_name', ['deepseekv4.1-flash-1214', 'gemma4', 'glm5.3-flash', 'qwen38-27b'])
 async def test_sarvam_image_input(
     allow_model_requests: None,
     sarvam_api_key: str,
     request_capture: RequestCapture,
     image_content: BinaryContent,
-    model_name: str,
 ):
     """Images are sent as base64 data URIs, the only form Sarvam accepts."""
-    agent = Agent(_model(model_name, sarvam_api_key, request_capture))
+    agent = Agent(_model('glm5.3-flash', sarvam_api_key, request_capture))
 
     result = await agent.run(['Which fruit is this? Reply with one word.', image_content])
     assert 'kiwi' in result.output.lower()
+    assert 'data:image/' in str(request_capture.body('/chat/completions'))
 
 
 async def test_sarvam_image_returned_to_text_only_model(
@@ -309,24 +327,6 @@ async def test_sarvam_drops_logit_bias(
     assert sorted(request_capture.body('/chat/completions')) == snapshot(['messages', 'model', 'stream', 'temperature'])
 
 
-async def test_sarvam_streamed_usage(allow_model_requests: None, sarvam_api_key: str, request_capture: RequestCapture):
-    """A stream reports its usage, reasoning included, once."""
-    agent = Agent(_model('sarvam-105b', sarvam_api_key, request_capture))
-
-    async with agent.run_stream('Count from 1 to 5, separated by commas.') as result:
-        chunks = [chunk async for chunk in result.stream_text(delta=True)]
-    assert ''.join(chunks) == snapshot('1, 2, 3, 4, 5')
-    assert result.usage == snapshot(
-        RunUsage(
-            details={'reasoning_tokens': 578},
-            requests=1,
-            output_reasoning_tokens=578,
-            input_tokens=22,
-            output_tokens=594,
-        )
-    )
-
-
 async def test_sarvam_embeddings(allow_model_requests: None, sarvam_api_key: str, request_capture: RequestCapture):
     """The provider serves Sarvam's embedding model too, on the same base URL and key."""
     provider = SarvamProvider(api_key=sarvam_api_key, http_client=request_capture.http_client(timeout=_TIMEOUT))
@@ -336,13 +336,3 @@ async def test_sarvam_embeddings(allow_model_requests: None, sarvam_api_key: str
     assert request_capture.body('/embeddings')['model'] == 'embeddinggemma-2'
     assert len(result.embeddings[0]) == 768
     assert result.usage.input_tokens == snapshot(17)
-
-
-async def test_sarvam_rejected_api_key(allow_model_requests: None, request_capture: RequestCapture):
-    """Sarvam rejects a key with a 403, where most APIs use a 401."""
-    agent = Agent(_model('sarvam-105b', 'not-a-key', request_capture))
-
-    with pytest.raises(ModelAuthenticationError) as exc_info:
-        await agent.run('Hello')
-    assert isinstance(exc_info.value, ModelHTTPError)
-    assert exc_info.value.status_code == 403

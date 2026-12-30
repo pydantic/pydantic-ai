@@ -24,6 +24,8 @@ else:
         _OpenAISDKProvider,  # pyright: ignore[reportPrivateUsage]
     )
 
+__all__ = ('SarvamModelName', 'SarvamProvider')
+
 SarvamModelName = Literal[
     'deepseekv4.1-flash-1017',
     'deepseekv4.1-flash-1017-interactive',
@@ -94,7 +96,8 @@ def _sarvam_family_profile(model_name: str) -> ModelProfile | None:
             OpenAIModelProfile(
                 supports_thinking=True,
                 thinking_enabled_by_default=True,
-                # Sarvam lists only `none`, to turn reasoning off. The levels are accepted, and all of them reason.
+                # `/v2/models` lists only `none`, to turn reasoning off; live requests (2026-12-23) also accept
+                # `low`, `medium` and `high` and reason at each level.
                 openai_reasoning_efforts=frozenset(('none', 'low', 'medium', 'high')),
                 context_window=262_144,
             ),
@@ -108,8 +111,8 @@ def _sarvam_family_profile(model_name: str) -> ModelProfile | None:
             thinking_enabled_by_default=True,
             openai_reasoning_efforts=frozenset(('low', 'high', 'max')),
             openai_chat_supports_max_reasoning_effort=True,
-            # Every gateway's GLM-5.3 profile inlines `$defs`: https://github.com/pydantic/pydantic-ai/issues/10243.
-            # The stringified arguments that fixes weren't seen on Sarvam, so here it's a precaution.
+            # Every gateway's GLM-5.3 profile inlines `$defs` (`profiles.zai._glm_5_3_schema_profile`,
+            # https://github.com/pydantic/pydantic-ai/issues/10243).
             json_schema_transformer=InlineDefsJsonSchemaTransformer,
             supports_json_object_output=True,
             supports_image_input=model_name.startswith('glm5.3-flash'),
@@ -119,7 +122,8 @@ def _sarvam_family_profile(model_name: str) -> ModelProfile | None:
         return merge_profile(
             OpenAIModelProfile(
                 supports_thinking=True,
-                # `/v2/models` lists no efforts for it. Off by default, and each of these was checked live.
+                # `/v2/models` lists no efforts for it; off by default. `low`/`high`/`max` are documented at
+                # https://docs.sarvam.ai/api/token-factory/models/gemma-4-31b and `none`–`max` were checked live (2026-12-23).
                 openai_reasoning_efforts=frozenset(('none', 'low', 'high', 'max')),
                 openai_chat_supports_max_reasoning_effort=True,
                 # Gemma 4 on Sarvam writes a nested object behind a `$ref` as a string, and as an object once inlined.
@@ -166,24 +170,27 @@ class SarvamProvider(_OpenAISDKProvider):
             OpenAIModelProfile(
                 json_schema_transformer=OpenAIJsonSchemaTransformer,
                 supports_json_schema_output=True,
-                # Sarvam rejects PDFs, audio and video on every model listed here.
+                # `GET https://api.sarvam.ai/v2/models` lists only text/image input modalities, and Sarvam rejects
+                # PDFs (`type='file'`) and audio on every model listed here (checked live, 2026-12-23). Leaving
+                # `supports_document_input` on lets `OpenAIChatModel` keep inlining plain-text documents as text,
+                # and `OpenAIChatModel` already disables video input.
                 openai_chat_supports_document_input=False,
-                supports_document_input=False,
                 supports_audio_file_input=False,
-                supports_video_input=False,
-                # A generic setting every model rejects: "`logit_bias` is not supported". `openai_*` settings that a
-                # model rejects, such as log probabilities on `glm5.3`, are left for the API to answer.
+                # A generic setting every model rejects (checked live, 2026-12-23): "`logit_bias` is not supported".
+                # `openai_*` settings that a model rejects, such as log probabilities on `glm5.3`, are left for the
+                # API to answer.
                 openai_unsupported_model_settings=('logit_bias',),
             ),
             _sarvam_family_profile(model_name.lower()),
         )
 
     @overload
-    def __init__(self, *, base_url: str | None = None, http_client: _OpenAIHTTPClient | None = None) -> None: ...
-
-    @overload
     def __init__(
-        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient | None = None
+        self,
+        *,
+        api_key: str | SecretStr | None = None,
+        base_url: str | None = None,
+        http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
 
     @overload
