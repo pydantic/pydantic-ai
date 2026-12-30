@@ -187,6 +187,7 @@ constraint-dependencies = [
     "soupsieve>=4.0.0",
     "certifi>=2026.10.19",
     "docutils>=0.23.1",
+    # GHSA-5fhc-4v76-7q52 is in `wcmatch`, which `e2b` 2.68.1 no longer depends on.
     "e2b>=2.68.1",
 ]
 # `gradio` (an examples dependency) caps `pillow<13`, even in its latest release, so without
