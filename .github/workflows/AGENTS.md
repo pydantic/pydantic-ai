@@ -958,11 +958,13 @@ The repository's Actions cache storage holds 40 GB. GitHub evicts the least rece
 past that limit, and a merge group restores only its own caches and `main`'s (#15958). So only a
 run on `main` saves a uv cache, and the cache set `main` saves must fit in that limit.
 
-Give a job that installs packages outside `uv.lock` a
+A job that installs packages outside `uv.lock` saves no cache that another job restores. When it uses a
+cache, give it a
 [`cache-mode`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcache-mode)
 of `read`, or `none` when no cache fits what it installs, and add it to `CACHE_MODES` in
-`.github/scripts/test_write_permission_caches.py`. `setup-uv`'s `enable-cache` and `save-cache` set only what that
-action does; `cache-mode` sets what the whole job can do.
+`.github/scripts/test_write_permission_caches.py`. When it also saves a cache under a key only it uses,
+set no `cache-mode` and restore the shared cache with `actions/cache/restore`. `setup-uv`'s
+`enable-cache` and `save-cache` set only what that action does; `cache-mode` sets what the whole job can do.
 
 Give a new uv cache key only to an environment that no job caches yet. A job that installs another
 job's environment, or all but a few packages of it, restores that job's key with

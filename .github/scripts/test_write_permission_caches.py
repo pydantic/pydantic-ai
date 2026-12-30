@@ -1,5 +1,6 @@
 """A job with a secret, a write or `id-token` permission, or no `permissions:` block at the job or workflow level,
-restores no cache, except those in `EXEMPT`. The jobs in `CACHE_MODES` have a `cache-mode` that limits what they save.
+restores no cache, except those in `EXEMPT`. `CACHE_MODES` lists every job or workflow that sets a `cache-mode`, except
+in generated `*.lock.yml` files.
 """
 
 from __future__ import annotations
@@ -19,10 +20,11 @@ from workflow_caches import GITHUB, CompositeAction, Job, Step, Workflow, load, 
 # `actions/stale` keeps its progress between runs in a cache, and no input turns that off.
 EXEMPT = {('stale.yml', 'stale')}
 
-# The `cache-mode` of each job that sets one.
+# The `cache-mode` of each job that sets one, or whose workflow does.
 CACHE_MODES = {
     ('latest-versions-canary.yml', 'latest-versions'): 'none',
     ('ci.yml', 'quality'): 'read',
+    ('ci.yml', 'workflow-checks'): 'read',
     ('ci.yml', 'docs-only'): 'read',
     ('ci.yml', 'content-checks'): 'read',
     ('ci.yml', 'docs-assets'): 'none',
@@ -87,10 +89,14 @@ def test_privileged_jobs_build_from_clean_caches():
 
 
 def test_cache_modes():
-    modes: dict[tuple[str, str], str | None] = {}
-    for file, name in CACHE_MODES:
-        workflow = Workflow.model_validate(load(GITHUB / 'workflows' / file))
-        modes[file, name] = workflow.jobs[name].cache_mode or workflow.cache_mode
+    modes: dict[tuple[str, str], str] = {}
+    for path in (GITHUB / 'workflows').glob('*.yml'):
+        if path.name.endswith('.lock.yml'):
+            continue
+        workflow = Workflow.model_validate(load(path))
+        for name, job in workflow.jobs.items():
+            if mode := job.cache_mode or workflow.cache_mode:
+                modes[path.name, name] = mode
     assert modes == CACHE_MODES
 
 

@@ -497,6 +497,8 @@ jobs:
     if: needs.classify.outputs.content_only != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # Installs the gh-aw engine runtime outside `uv.lock`, so it only restores caches.
+    cache-mode: read
     timeout-minutes: 20
     # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
     # it works today on `contents: read` alone only because this repo is public; declaring
@@ -1373,8 +1375,7 @@ jobs:
       # test model is on disk when the ST tests load it: the pinned revision is then
       # served from cache without revalidating against the Hub (see the
       # `stsb_bert_tiny_model` fixture). On a cache miss, fetch the full pinned
-      # snapshot — this job and `test-lowest-versions` share the cache key, so the
-      # cached snapshot must not depend on which resolution flavor warmed it — then
+      # snapshot — `test-lowest-versions` restores this cache too — then
       # construct the model once to prove it is usable before saving. On a sustained
       # HF outage the real-model smoke tests skip; deterministic adapter tests still
       # preserve coverage. Both shards race to warm/save this key; the loser's save is a
@@ -1708,13 +1709,14 @@ jobs:
       # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
       # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
       # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
-      # covers the pinned version and checksums.
+      # covers the pinned version and checksums, and is separate per resolution because the lowest leg
+      # installs outside `uv.lock` and `test-fastmcp-3` restores the locked legs' cache.
       - name: cache the embedded Hatchet engine
         if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.hatchet/embedded
-          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ matrix.resolution }}-${{ hashFiles('tests/hatchet_utils.py') }}
 
       - name: download the embedded Hatchet engine
         if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
@@ -1938,6 +1940,7 @@ jobs:
 
       - run: mkdir .coverage
 
+      # Restore-only: `test-all-extras` saves this cache, and this job installs outside `uv.lock`.
       - name: restore sentence-transformers test model
         id: sentence-transformers-cache
         if: matrix.python-version != '3.14'
@@ -1953,7 +1956,6 @@ jobs:
       # Warm the HF cache out-of-band: full pinned snapshot, then a validation
       # construct (see the matching step in the `test` job for the full rationale).
       - name: pre-download sentence-transformers test model
-        id: sentence-transformers-download
         if: >-
           matrix.python-version != '3.14'
           && steps.sentence-transformers-cache.outputs.cache-hit != 'true'
@@ -1968,16 +1970,6 @@ jobs:
           done
           echo "sentence-transformers test model unavailable after retries; ST tests will skip"
           exit 1
-
-      - name: save sentence-transformers test model
-        if: >-
-          matrix.python-version != '3.14'
-          && steps.sentence-transformers-cache.outputs.cache-hit != 'true'
-          && steps.sentence-transformers-download.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--sentence-transformers-testing--stsb-bert-tiny-safetensors
-          key: ${{ steps.sentence-transformers-cache.outputs.cache-primary-key }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2406,9 +2398,10 @@ jobs:
           enable-cache: true
           cache-suffix: fastmcp-3
 
-      # The same cache `test-durable-exec`'s locked legs use; see that step.
-      - name: cache Temporal dev-server binary
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The cache `test-durable-exec`'s locked legs save; see that step.
+      # Restore-only: this job installs FastMCP 3 outside `uv.lock`, so it never saves the shared cache.
+      - name: restore Temporal dev-server binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/temporal-dev-server
           key: temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('**/uv.lock') }}
@@ -2457,15 +2450,15 @@ jobs:
           sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
 
       # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
-      # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
-      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
-      # covers the pinned version and checksums.
-      - name: cache the embedded Hatchet engine
+      # releases. Restore the one `test-durable-exec`'s locked legs save, and download a missing one here,
+      # with a timeout and retries, instead of in the test fixture, where one failed request fails every
+      # test in the module (#17181, #17182). Restore-only, as in the Temporal step above.
+      - name: restore the embedded Hatchet engine
         if: matrix.tests == 'durable-exec'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.hatchet/embedded
-          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('tests/hatchet_utils.py') }}
 
       - name: download the embedded Hatchet engine
         if: matrix.tests == 'durable-exec'
@@ -3377,7 +3370,8 @@ jobs:
 
       - run: uv build --all-packages --no-sources
 
-      # Upload right after the build. A re-run of this job replaces the artifact.
+      # Upload right after the build, so the artifact is exactly what `uv build` wrote. `overwrite` lets a
+      # re-run replace the artifact when a later step failed.
       - name: Upload distribution artifacts
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

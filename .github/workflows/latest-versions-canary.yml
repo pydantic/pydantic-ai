@@ -57,7 +57,8 @@ on:
 permissions:
   contents: read
 
-# Nothing here matches `uv.lock`, which the cache keys come from, so no job restores or saves a cache.
+# The cache keys come from the committed `uv.lock`, which this workflow replaces before installing
+# anything, so a cache would hold the wrong wheels.
 cache-mode: none
 
 # Named literally rather than via `github.workflow`, which resolves to the *caller's* name
