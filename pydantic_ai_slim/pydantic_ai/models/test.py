@@ -555,6 +555,14 @@ class _JsonSchemaTestData:
         'uuid': lambda seed: str(UUID(int=seed % (1 << 128))),
         'ipv4': lambda seed: f'192.0.2.{seed % 256}',
         'ipv6': lambda seed: f'2001:db8::{seed % 65536:x}',
+        'ipvanyaddress': lambda seed: f'192.0.2.{seed % 256}',
+        'ipvanyinterface': lambda seed: f'192.0.2.{seed % 256}/24',
+        'ipvanynetwork': lambda seed: f'192.0.{seed % 256}.0/24',
+        'ipv4interface': lambda seed: f'192.0.2.{seed % 256}/24',
+        'ipv6interface': lambda seed: f'2001:db8::{seed % 65536:x}/128',
+        'ipv4network': lambda seed: f'192.0.{seed % 256}.0/24',
+        'ipv6network': lambda seed: f'2001:db8:{seed % 65536:x}::/64',
+        'name-email': lambda seed: f'user{seed}@example.com',
     }
     """A value for each string `format` the generator knows, by seed; any other `format` gets an ordinary string."""
 

@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
-from ipaddress import IPv4Address, IPv6Address
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -25,6 +25,10 @@ from pydantic import (
     Discriminator,
     EmailStr,
     Field,
+    IPvAnyAddress,
+    IPvAnyInterface,
+    IPvAnyNetwork,
+    NameEmail,
     SecretStr,
     StringConstraints,
     Tag,
@@ -2600,3 +2604,78 @@ def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expecte
     """
     schema = _arguments_schema({'type': 'string', 'format': fmt}, {})
     assert _JsonSchemaTestData(schema, seed=seed).generate() == {'field': expected}
+
+
+class _NetworkFormats(BaseModel):
+    """One field per Pydantic string format that `jsonschema`'s standard-library `FormatChecker` cannot check."""
+
+    ipvanyaddress: IPvAnyAddress
+    ipvanyinterface: IPvAnyInterface
+    ipvanynetwork: IPvAnyNetwork
+    ipv4interface: IPv4Interface
+    ipv6interface: IPv6Interface
+    ipv4network: IPv4Network
+    ipv6network: IPv6Network
+    name_email: NameEmail
+
+
+_NETWORK_FORMAT_ADAPTERS: dict[str, TypeAdapter[object]] = {
+    'ipvanyaddress': TypeAdapter(IPvAnyAddress),
+    'ipvanyinterface': TypeAdapter(IPvAnyInterface),
+    'ipvanynetwork': TypeAdapter(IPvAnyNetwork),
+    'ipv4interface': TypeAdapter(IPv4Interface),
+    'ipv6interface': TypeAdapter(IPv6Interface),
+    'ipv4network': TypeAdapter(IPv4Network),
+    'ipv6network': TypeAdapter(IPv6Network),
+    'name_email': TypeAdapter(NameEmail),
+}
+"""Each such format, and the Pydantic type whose schema carries it."""
+
+
+def _assert_network_formats_validate(arguments: dict[str, Any]) -> None:
+    assert set(arguments) == set(_NETWORK_FORMAT_ADAPTERS)
+    for name, adapter in _NETWORK_FORMAT_ADAPTERS.items():
+        # Tool arguments arrive as JSON, so the values are validated in JSON mode.
+        adapter.validate_json(json.dumps(arguments[name]))
+
+
+def test_pydantic_network_formats_generate_valid_output():
+    """`TestModel` generates an output that Pydantic validates for each network and `NameEmail` format."""
+    result = Agent(TestModel(), output_type=_NetworkFormats).run_sync('generate')
+    _assert_network_formats_validate(result.output.model_dump(mode='json'))
+
+
+def test_pydantic_network_format_tool_arguments():
+    """`TestModel` generates tool arguments that Pydantic validates for each network and `NameEmail` format."""
+    received: dict[str, Any] = {}
+
+    def network_formats(
+        ipvanyaddress: IPvAnyAddress,
+        ipvanyinterface: IPvAnyInterface,
+        ipvanynetwork: IPvAnyNetwork,
+        ipv4interface: IPv4Interface,
+        ipv6interface: IPv6Interface,
+        ipv4network: IPv4Network,
+        ipv6network: IPv6Network,
+        name_email: NameEmail,
+    ) -> None:
+        received.update(
+            ipvanyaddress=ipvanyaddress,
+            ipvanyinterface=ipvanyinterface,
+            ipvanynetwork=ipvanynetwork,
+            ipv4interface=ipv4interface,
+            ipv6interface=ipv6interface,
+            ipv4network=ipv4network,
+            ipv6network=ipv6network,
+            name_email=name_email,
+        )
+
+    run_result = Agent(TestModel(), tools=[network_formats]).run_sync('generate')
+    assert set(received) == set(_NETWORK_FORMAT_ADAPTERS)
+    for message in run_result.all_messages():
+        if isinstance(message, ModelResponse):
+            for part in message.parts:
+                if isinstance(part, ToolCallPart) and part.tool_name == 'network_formats':
+                    _assert_network_formats_validate(part.args_as_dict())
+                    return
+    raise AssertionError('`TestModel` did not call the `network_formats` tool')
