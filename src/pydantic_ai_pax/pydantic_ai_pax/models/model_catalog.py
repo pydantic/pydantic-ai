@@ -75,8 +75,7 @@ def check_installed(name: str) -> None:
             where = f'the Python Pax runs on ({sys.executable})'
             raise ValueError(
                 f'Cannot use {name}: {where} has no Claude Agent SDK that fits its pydantic-ai-slim. '
-                'Run /login claude-agent to install one, '
-                'or `pip install "pydantic-ai-slim[claude-agent]"`.'
+                f'{claude_code.sdk_hint()}'
             )
         return
     try:

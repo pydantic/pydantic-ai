@@ -165,7 +165,8 @@ class FunctionSchema:
             # by name would change arguments the alias reading accepts.
             if self.revalidator is None:
                 raise
-            return self.revalidator.validate_python(args_dict, context=context)
+        # Outside the `except` block, so an error raised here doesn't chain the one that holds the alias reading's inputs.
+        return self.revalidator.validate_python(args_dict, context=context)
 
     def without_rejected_computed_fields(
         self, args_dict: dict[str, Any], error: ValidationError
@@ -1254,6 +1255,10 @@ def _is_wrapped_single_arg(value: Any, name: str) -> TypeIs[dict[Any, Any]]:
     return isinstance(value, dict) and list(cast(dict[Any, Any], value)) == [name]
 
 
+# A strict single model argument is read as Python here, unlike a tool that declares several model-facing
+# parameters, whose arguments are validated as JSON when they arrive as a JSON string (#19575). Reading it
+# as JSON would change results for tools whose `on_tool_validate_error` hooks repair refused arguments, and
+# would change what recorded durable runs replay.
 def _validate_single_arg(
     value: Any,
     handler: core_schema.ValidatorFunctionWrapHandler,

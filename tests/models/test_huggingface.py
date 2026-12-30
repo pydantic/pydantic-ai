@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property
 from typing import Any, Literal, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import httpx
 import pytest
@@ -341,7 +341,7 @@ async def test_request_structured_response(allow_model_requests: None, huggingfa
 async def test_stream_completion(allow_model_requests: None):
     stream = [text_chunk('hello '), text_chunk('world', finish_reason='stop')]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(model)
 
     async with agent.run_stream('') as result:
@@ -354,7 +354,7 @@ async def test_multiple_stream_calls(allow_model_requests: None):
         [text_chunk('second '), text_chunk('call', finish_reason='stop')],
     ]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(model)
 
     async with agent.run_stream('first') as result:
@@ -434,7 +434,7 @@ async def test_request_tool_call(allow_model_requests: None):
         ),
     ]
     mock_client = MockHuggingFace.create_mock(responses)
-    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(model, system_prompt='this is the system prompt')
 
     @agent.tool_plain
@@ -580,7 +580,7 @@ def text_chunk(text: str, finish_reason: FinishReason | None = None) -> ChatComp
 async def test_stream_text(allow_model_requests: None):
     stream = [text_chunk('hello '), text_chunk('world'), chunk([])]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     async with agent.run_stream('') as result:
@@ -597,7 +597,7 @@ async def test_stream_text_finish_reason(allow_model_requests: None):
         text_chunk('.', finish_reason='stop'),
     ]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     async with agent.run_stream('') as result:
@@ -615,7 +615,7 @@ async def test_no_delta(allow_model_requests: None):
         text_chunk('world'),
     ]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     async with agent.run_stream('') as result:
@@ -762,7 +762,7 @@ async def test_model_transport_error(
         lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     hf_client = AsyncInferenceClient(base_url='http://localhost/v1', api_key='test-key')
-    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client, api_key='test-key')))
+    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client)))
     with pytest.raises(ModelAPIError) as exc_info:
         if stream:
             async with agent.run_stream('hello') as result:
@@ -816,7 +816,7 @@ async def test_tool_call_arguments_sent_in_message_history(
         lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     hf_client = AsyncInferenceClient(base_url='http://localhost/v1', api_key='test-key')
-    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client, api_key='test-key')))
+    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client)))
 
     @agent.tool_plain
     def lookup(q: str) -> str:
@@ -843,7 +843,7 @@ def test_model_status_error(allow_model_requests: None) -> None:
         ),
     )
     mock_client = MockHuggingFace.create_mock(error)
-    m = HuggingFaceModel('not_a_model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('not_a_model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
     with pytest.raises(ModelHTTPError) as exc_info:
         agent.run_sync('hello')
@@ -874,7 +874,7 @@ async def test_stream_error_object_raises_model_api_error(
     error = (OverloadedError if error_kind == 'overloaded' else GenerationError)('Model is overloaded')
     stream: list[MockStreamEvent] = [error] if first_chunk else [text_chunk('Hello'), error]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    model = HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    model = HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=mock_client))
     with pytest.raises(ModelAPIError) as exc_info:
         async with Agent(model).run_stream('hello') as result:
             await result.get_output()
@@ -970,7 +970,7 @@ async def test_max_completion_tokens(allow_model_requests: None, huggingface_api
 
 
 def test_system_property():
-    model = HuggingFaceModel('some-model', provider=HuggingFaceProvider(hf_client=Mock(), api_key='x'))
+    model = HuggingFaceModel('some-model', provider=HuggingFaceProvider(hf_client=Mock()))
     assert model.system == 'huggingface'
 
 
@@ -983,7 +983,7 @@ async def test_process_response_no_created_timestamp(allow_model_requests: None)
     mock_client = MockHuggingFace.create_mock(c)
     model = HuggingFaceModel(
         'test-model',
-        provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'),
+        provider=HuggingFaceProvider(hf_client=mock_client),
     )
     agent = Agent(model)
     result = await agent.run('Hello')
@@ -1010,7 +1010,7 @@ async def test_retry_feedback_without_inline_system_prompts(allow_model_requests
     mock_client = MockHuggingFace.create_mock(responses)
     model = HuggingFaceModel(
         'test-model',
-        provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'),
+        provider=HuggingFaceProvider(hf_client=mock_client),
     )
     agent = Agent(model)
 
@@ -1100,7 +1100,7 @@ Response is invalid
 async def test_thinking_part_in_history(allow_model_requests: None):
     c = completion_message(ChatCompletionOutputMessage(content='response', role='assistant'))
     mock_client = MockHuggingFace.create_mock(c)
-    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(model)
     messages = [
         ModelRequest(parts=[UserPromptPart(content='request')], timestamp=IsDatetime()),
@@ -1477,7 +1477,7 @@ async def test_hf_model_reasoning_field_and_think_tags_both_surfaces(allow_model
             usage=ChatCompletionOutputUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
         )
     )
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     result = await agent.run('Hello')
@@ -1503,7 +1503,7 @@ async def test_hf_model_reasoning_field_thinking_part_round_trip(allow_model_req
             ),
         ]
     )
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     result = await agent.run('Hello')
@@ -1551,7 +1551,7 @@ async def test_non_json_response_body_raises_model_api_error(allow_model_request
         if stream
         else MockHuggingFace.create_mock(error)
     )
-    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x')))
+    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=mock_client)))
     with pytest.raises(ModelAPIError) as exc_info:
         if stream:
             async with agent.run_stream('Hello') as result:
@@ -1572,9 +1572,7 @@ async def test_empty_choices_raise_model_empty_response_error(allow_model_reques
         ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'unused', 'role': 'assistant'})  # pyright: ignore[reportUnknownMemberType]
     )
     response.choices = []
-    model = HuggingFaceModel(
-        'hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_mock(response), api_key='x')
-    )
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_mock(response)))
 
     with pytest.raises(ModelEmptyResponseError, match='Empty response from huggingface: no choices') as exc_info:
         await Agent(model).run('hello')
@@ -1595,7 +1593,7 @@ async def test_empty_choices_raise_model_empty_response_error(allow_model_reques
 async def test_empty_stream_raises_model_empty_response_error(allow_model_requests: None):
     """Mocked because no provider sends an empty stream on demand."""
     mock_client = MockHuggingFace.create_stream_mock([[]])
-    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
 
     with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
         async with Agent(model).run_stream('hello'):
@@ -1648,7 +1646,7 @@ async def test_cache_read_tokens_from_prompt_tokens_details(
             }
         )
         mock_client = MockHuggingFace.create_stream_mock([stream_chunk])
-        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
         async with Agent(model).run_stream('hello') as result:
             assert await result.get_output() == 'hello'
             run_usage = result.usage
@@ -1670,7 +1668,7 @@ async def test_cache_read_tokens_from_prompt_tokens_details(
             }
         )
         mock_client = MockHuggingFace.create_mock([output])
-        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
         result = await Agent(model).run('hello')
         assert result.output == 'hello'
         run_usage = result.usage
@@ -1704,3 +1702,68 @@ async def test_cache_read_tokens_from_recorded_router_hit(allow_model_requests: 
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
         assert stream_result.usage.cache_read_tokens == 160
+
+
+@pytest.mark.parametrize(
+    'force_download,sent_url,downloads',
+    [
+        (True, 'data:image/png;base64,aW1hZ2U=', 1),
+        ('allow-local', 'data:image/png;base64,aW1hZ2U=', 1),
+        (False, 'https://example.com/image.png', 0),
+    ],
+)
+async def test_image_url_force_download(
+    allow_model_requests: None,
+    force_download: bool | Literal['allow-local'],
+    sent_url: str,
+    downloads: int,
+):
+    """Not a VCR test: it asserts the request body handed to the SDK, which cassette matching ignores."""
+    mock_client = MockHuggingFace.create_mock(
+        completion_message(ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'ok', 'role': 'assistant'}))  # pyright: ignore[reportUnknownMemberType]
+    )
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(provider_name='nebius', hf_client=mock_client))
+    image = ImageUrl('https://example.com/image.png', force_download=force_download)
+
+    with patch('pydantic_ai.models.download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'data:image/png;base64,aW1hZ2U=', 'data_type': 'image/png'}
+        await Agent(model).run([image])
+
+    assert download.await_args_list == [call(image, 'base64_uri', 'mime')] * downloads
+    [sent] = get_mock_chat_completion_kwargs(mock_client)[0]['messages']
+    assert [chunk['image_url']['url'] for chunk in sent['content']] == [sent_url]
+
+
+async def test_tool_return_image_url_force_download(allow_model_requests: None):
+    """Not a VCR test: it asserts the request body handed to the SDK, which cassette matching ignores."""
+    responses = [
+        completion_message(
+            ChatCompletionOutputMessage.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+                {
+                    'content': None,
+                    'role': 'assistant',
+                    'tool_calls': [
+                        {'id': '1', 'type': 'function', 'function': {'name': 'get_image', 'arguments': '{}'}}
+                    ],
+                }
+            )
+        ),
+        completion_message(ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'ok', 'role': 'assistant'})),  # pyright: ignore[reportUnknownMemberType]
+    ]
+    mock_client = MockHuggingFace.create_mock(responses)
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(provider_name='nebius', hf_client=mock_client))
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def get_image() -> ImageUrl:
+        return ImageUrl('https://example.com/image.png', force_download=True)
+
+    with patch('pydantic_ai.models.download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'data:image/png;base64,aW1hZ2U=', 'data_type': 'image/png'}
+        await agent.run('Get the image')
+
+    sent = get_mock_chat_completion_kwargs(mock_client)[1]['messages'][-1]
+    assert sent['role'] == 'user'
+    assert [chunk['image_url']['url'] for chunk in sent['content'] if chunk['type'] == 'image_url'] == [
+        'data:image/png;base64,aW1hZ2U='
+    ]
