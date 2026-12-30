@@ -2261,6 +2261,37 @@ def test_inline_defs_numbers_clashing_as_written_names_without_restarting_the_co
     assert len(lookups) < 6 * few
 
 
+def test_inline_defs_transform_can_read_the_input_definitions_from_self_schema():
+    """While the walk runs, `self.schema` keeps the `$defs` of the schema it was given when no `$ref` dangles."""
+
+    class _IndexingTransformer(_DropMinimumTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            assert 'Node' in self.schema['$defs']
+            return super().transform(schema)
+
+    class _CountingTransformer(_DropMinimumTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            if schema.get('type') == 'object':
+                schema['description'] = f'{len(self.schema.get("$defs", {}))} defs'
+            return super().transform(schema)
+
+    node: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'n': {'type': 'integer', 'minimum': 0},
+            'next': {'$ref': '#/$defs/Node'},
+            'child': {'not': {'$ref': '#/$defs/Node'}},
+        },
+    }
+    schema: JsonSchema = {'type': 'object', 'properties': {'root': {'$ref': '#/$defs/Node'}}, '$defs': {'Node': node}}
+
+    counted = _CountingTransformer(deepcopy(schema), strict=True).walk()
+    assert counted['$defs']['root']['description'] == counted['$defs']['Node']['description'] == '1 defs'
+
+    indexed = _IndexingTransformer(deepcopy(schema), strict=True).walk()
+    assert indexed['$defs']['Node']['properties']['child'] == {'not': {'$ref': '#/$defs/Node_as_written'}}
+
+
 def test_inline_defs_second_pass_copies_do_not_grow_with_the_nesting_depth():
     """Telling whether `transform()` changed a node doesn't copy what is nested below it.
 

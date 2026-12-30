@@ -485,7 +485,7 @@ class JsonSchemaTransformer(ABC):
 
         self.defs: dict[str, _JsonSchemaNode] = deepcopy(self.schema.get('$defs', {}))
         self.refs_stack: list[str] = []
-        self.recursive_refs = set[str]()
+        self.recursive_refs: set[str] = set()
         self._walked_defs: dict[str, tuple[JsonSchema, int, int]] = {}
         self._transform_changes = 0
         """How many nodes `transform()` changed, counted during `walk()`'s second pass."""
@@ -678,7 +678,11 @@ class JsonSchemaTransformer(ABC):
         self._unwalked_ref_writer = writer = UnwalkedRefWriter(schema, self.defs, self._inlined, stay=stay)
         self._inlined.count = 0
         try:
-            self.schema = writer.write_out({k: v for k, v in schema.items() if k != '$defs'}, unwalked=False)
+            # This also records in `writer.kept` each definition a `$ref` that stays points at.
+            written = writer.write_out({k: v for k, v in schema.items() if k != '$defs'}, unwalked=False)
+            # Otherwise `self.schema` stays the input, as `transform()` may read it.
+            if dangling:
+                self.schema = written
             rewalked = self._walk_schema()
         # The value limit's `UserError`, or a `RecursionError` on a long chain of definitions the first pass never
         # entered: the second pass must not fail a schema the first one walked.
