@@ -5273,6 +5273,7 @@ class TestLoadMCPToolsets:
                         'X-Set-Braces': '${MCP_TEST_TOKEN:-http://localhost/{tenant}}',
                         'X-Unset-Braces': '${MCP_TEST_UNSET:-http://localhost/{tenant}}',
                         'X-Unset-Nested': '${MCP_TEST_UNSET:-${MCP_TEST_TOKEN}}',
+                        'X-Unset-Brace-Then-Closed': '${MCP_TEST_UNSET:-{x} ${MCP_TEST_TOKEN}',
                     },
                 },
                 # `args` is the list-valued field, so it covers expansion inside a list.
@@ -5298,6 +5299,7 @@ class TestLoadMCPToolsets:
             'X-Set-Braces': 'secret-value}',
             'X-Unset-Braces': 'http://localhost/{tenant}',
             'X-Unset-Nested': '${MCP_TEST_TOKEN}',
+            'X-Unset-Brace-Then-Closed': '{x secret-value',
         }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
 
