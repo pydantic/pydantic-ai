@@ -412,8 +412,11 @@ def function_schema(
     )
     schema = gen_schema.clean_schema(schema)
     parameter_fields, definitions = _cleaned_fields(schema)
-    schema_validator = _schema_validator(
+    # The JSON schema is generated from `schema`, so it keeps asking for `*args`; only the validators accept it left out.
+    validator_schema = _default_var_positional(schema, schema_context.var_positional_field)
+    schema_validator = _arguments_validator(
         schema,
+        validator_schema,
         function,
         core_config,
         config_wrapper.plugin_settings,
@@ -421,7 +424,7 @@ def function_schema(
     )
     json_schema = schema_generator().generate(schema)
     revalidator = _by_name_revalidator(
-        schema,
+        validator_schema,
         function,
         core_config,
         config_wrapper.plugin_settings,
@@ -527,6 +530,24 @@ def _cleaned_fields(
             return {}, []
 
 
+def _default_var_positional(schema: core_schema.CoreSchema, name: str | None) -> core_schema.CoreSchema:
+    """`schema` with a new empty list as the default of the `*args` field called `name`, if there is one."""
+    if name is None:
+        return schema
+    if schema['type'] == 'definitions':
+        with_definitions = schema.copy()
+        with_definitions['schema'] = _default_var_positional(schema['schema'], name)
+        return with_definitions
+    # A `*args` field is a list, which is never model-like, so it's always a field of a typed dict.
+    assert schema['type'] == 'typed-dict'
+    var_positional = schema['fields'][name].copy()
+    var_positional['required'] = False
+    var_positional['schema'] = core_schema.with_default_schema(var_positional['schema'], default_factory=list)
+    arguments = schema.copy()
+    arguments['fields'] = {**schema['fields'], name: var_positional}
+    return arguments
+
+
 def _schema_validator(
     schema: core_schema.CoreSchema,
     function: Callable[..., Any],
@@ -588,6 +609,51 @@ class _ModelChosenValueValidator:
             return self.validator.validate_json(input, **kwargs)
         finally:
             _validating_tool_args.reset(token)
+
+
+def _arguments_validator(
+    schema: core_schema.CoreSchema,
+    validator_schema: core_schema.CoreSchema,
+    function: Callable[..., Any],
+    core_config: core_schema.CoreConfig,
+    plugin_settings: dict[str, object] | None,
+    *,
+    resets_file_url_force_download: bool,
+) -> SchemaValidator:
+    """A validator of `validator_schema`, falling back to `schema` for partial arguments where the two differ."""
+    build = partial(
+        _schema_validator,
+        function=function,
+        core_config=core_config,
+        plugin_settings=plugin_settings,
+        resets_file_url_force_download=resets_file_url_force_download,
+    )
+    complete = build(validator_schema)
+    if validator_schema is schema:
+        return complete
+    # Compatible with `SchemaValidatorProt`, like `_ModelChosenValueValidator`.
+    return cast(SchemaValidator, _VarPositionalValidator(complete, build(schema)))
+
+
+@dataclass(frozen=True)
+class _VarPositionalValidator:
+    """The validator for a function with `*args`, which complete arguments may leave out and partial ones may not.
+
+    Partial arguments without it may still be arriving, like the number before it, so a default would run an output
+    function on them early.
+    """
+
+    complete: SchemaValidator
+    partial: SchemaValidator
+
+    def validate_python(self, input: Any, **kwargs: Any) -> Any:
+        return self._validator(**kwargs).validate_python(input, **kwargs)
+
+    def validate_json(self, input: str | bytes | bytearray, **kwargs: Any) -> Any:
+        return self._validator(**kwargs).validate_json(input, **kwargs)
+
+    def _validator(self, *, allow_partial: bool | str = False, **kwargs: Any) -> SchemaValidator:
+        return self.complete if allow_partial in (False, 'off') else self.partial
 
 
 def _by_name_revalidator(
