@@ -2,7 +2,7 @@
 
 Install Render CLI 2.28.0 or later and run this module with
 `PYDANTIC_AI_HARNESS_RENDER_LOCAL_RUNTIME=1 uv run pytest tests/harness/render/test_local_runtime_live.py`.
-Without that variable the tests are skipped; CI sets it on one `test-durable-exec` leg. They exercise nested agents, JSON dependencies,
+Without that variable the tests are skipped; CI sets it in the `test-render-local-runtime` job. They exercise nested agents, JSON dependencies,
 task lineage, distinct worker processes, usage and event propagation, tool retries, and worker tracing.
 They do not establish hosted storage sharing, failure recovery, or performance.
 """

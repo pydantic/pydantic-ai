@@ -5,17 +5,18 @@ from __future__ import annotations
 import hashlib
 import html
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic_ai._framing import neutralize_tags
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._workspace import stat_or_none, workspace_path
+from pydantic_ai_harness.repo_context._load_once import LoadOnceWorkspace, Question
 
 # TODO: switch to `wrap()` from the public `pydantic_ai.framing` module once it lands (#10957), registering
 # `context-file` as a framing tag there.
@@ -62,6 +63,9 @@ class ContextFile:
 
     content: str
     """The file's text content."""
+
+    real_path: Path | None = None
+    """Where `content` was read from, after links: the file whose authority counts, not the path a link names."""
 
 
 @dataclass(frozen=True)
@@ -163,6 +167,39 @@ async def _real_file(
     return None
 
 
+def file_questions(path: Path) -> list[Question]:
+    """What `_real_file` asks about an instruction file at `path`, if there is one."""
+    return [('stat', str(path)), ('realpath', str(path)), ('realpath', str(path.parent))]
+
+
+async def look_ahead_for_files(
+    workspace: LoadOnceWorkspace,
+    directories: Sequence[Path],
+    extra_sources: Sequence[str | Path | ContextSource],
+    filenames: Sequence[str],
+) -> None:
+    """Ask side by side what finding the instruction files of `extra_sources` and `directories` takes.
+
+    The `stat` of each extra source already has its answer. A directory's next filename is only asked about when
+    it has no file with an earlier one, as the load does.
+    """
+    questions: list[Question] = []
+    pending: list[Path] = []
+    for source in extra_sources:
+        path = await extra_source_path(workspace, source)
+        if workspace.has_dir(str(path)):
+            pending.append(path)
+        elif not workspace.lacks_file(str(path)):
+            questions += file_questions(path)
+    pending += directories
+    for filename in filenames:
+        for directory in pending:
+            questions += file_questions(directory / filename)
+        await workspace.ask_together(questions)
+        questions = []
+        pending = [directory for directory in pending if workspace.lacks_file(str(directory / filename))]
+
+
 @dataclass(frozen=True)
 class ResolvedExtraSource:
     """One existing, accepted extra source resolved before reading its bytes."""
@@ -213,6 +250,11 @@ async def _resolve_dir_extra_source(
     )
 
 
+async def extra_source_path(workspace: Workspace, source: str | Path | ContextSource) -> Path:
+    """Where `source` is in the workspace, before links are followed."""
+    return Path(await workspace.resolve(workspace_path(Path(coerce_context_source(source).path))))
+
+
 async def resolve_extra_sources(
     workspace: Workspace,
     working_dir: Path,
@@ -228,7 +270,7 @@ async def resolve_extra_sources(
     resolved_sources: list[ResolvedExtraSource] = []
     for raw_source in extra_sources:
         source = coerce_context_source(raw_source)
-        resolved = Path(await workspace.resolve(workspace_path(Path(source.path))))
+        resolved = await extra_source_path(workspace, source)
         entry = await stat_or_none(workspace, str(resolved))
         if entry is None:
             continue
@@ -343,6 +385,33 @@ async def _collect_resolved_extras(
         )
 
 
+async def _look_ahead_for_contents(
+    workspace: LoadOnceWorkspace,
+    directories: Sequence[Path],
+    filenames: Sequence[str],
+    resolved_extras: Sequence[ResolvedExtraSource],
+    autoload_symlink_roots: Sequence[Path],
+    exclude_files: Collection[Path],
+) -> None:
+    """Read side by side the files the load is sure to read.
+
+    Each is a target that following the file's links accepted, so a link to a file the load refuses is never read. An
+    extra source that needs `'operator'` authority is left to the load, which reads it once it knows the level.
+    """
+    targets = [extra.target for extra in resolved_extras if not extra.requires_operator_authority]
+    for directory in directories:
+        try:
+            candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots, exclude_files)
+        except Exception as error:
+            if workspace.ends_run(error):
+                raise
+            # The load meets the same kept error once it has read the files before it.
+            break
+        if candidate is not None:
+            targets.append(candidate[0])
+    await workspace.ask_together([('read_bytes', str(target)) for target in targets])
+
+
 async def discover_autoload_files(
     workspace: Workspace,
     working_dir: Path,
@@ -352,6 +421,7 @@ async def discover_autoload_files(
     resolved_extras: Sequence[ResolvedExtraSource] = (),
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
+    exclude_files: Collection[Path] = (),
 ) -> tuple[list[LoadedContextFile], set[str]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
@@ -362,6 +432,11 @@ async def discover_autoload_files(
     seen_hashes: set[tuple[Authority, str]] = set()
     found: list[LoadedContextFile] = []
     loaded_extra_dirs: set[str] = set()
+    directories = directories_up_to(working_dir, home_dir)
+    if isinstance(workspace, LoadOnceWorkspace) and workspace.looks_ahead:
+        await _look_ahead_for_contents(
+            workspace, directories, filenames, resolved_extras, autoload_symlink_roots, exclude_files
+        )
     await _collect_resolved_extras(
         workspace,
         working_dir,
@@ -373,8 +448,8 @@ async def discover_autoload_files(
         found=found,
         loaded_extra_dirs=loaded_extra_dirs,
     )
-    for directory in directories_up_to(working_dir, home_dir):
-        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots)
+    for directory in directories:
+        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots, exclude_files)
         if candidate is None:
             continue
         target, label = candidate
@@ -406,31 +481,46 @@ async def discover_autoload_files(
 
 
 async def _dir_context_file(
-    workspace: Workspace, directory: Path, filenames: Sequence[str], autoload_symlink_roots: Sequence[Path] = ()
+    workspace: Workspace,
+    directory: Path,
+    filenames: Sequence[str],
+    autoload_symlink_roots: Sequence[Path] = (),
+    exclude: Collection[Path] = (),
 ) -> tuple[Path, Path] | None:
-    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts."""
+    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts.
+
+    A file whose resolved target is in `exclude` counts as absent.
+    """
     for filename in filenames:
         candidate = await _real_file(
             workspace, directory, filename, filenames, autoload_symlink_roots=autoload_symlink_roots
         )
-        if candidate is not None:
+        if candidate is not None and candidate[0] not in exclude:
             return candidate
     return None
 
 
-async def dir_context_file_path(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> Path | None:
-    """Return the path of the first existing instruction file in `directory`, without reading it."""
-    candidate = await _dir_context_file(workspace, directory, filenames)
+async def dir_context_file_path(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> Path | None:
+    """Return the path of the first existing instruction file in `directory` not in `exclude`, without reading it."""
+    candidate = await _dir_context_file(workspace, directory, filenames, exclude=exclude)
     return None if candidate is None else candidate[1]
 
 
-async def find_dir_context_file(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> ContextFile | None:
-    """Return the first existing instruction file in `directory`, or `None`."""
-    path = await dir_context_file_path(workspace, directory, filenames)
-    if path is None:
+async def find_dir_context_file(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> ContextFile | None:
+    """Return the first existing instruction file in `directory` not in `exclude`, or `None`."""
+    candidate = await _dir_context_file(workspace, directory, filenames, exclude=exclude)
+    if candidate is None:
         return None
-    content = (await workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
-    return ContextFile(directory=directory, path=path, content=content)
+    target, path = candidate
+    # Resolved once, and read from there, so the bytes and the authority checked for them are of the same file even when
+    # a link on the way is retargeted afterwards.
+    real = Path(await workspace.realpath(str(target)))
+    content = (await workspace.read_bytes(str(real))).decode('utf-8', errors='replace')
+    return ContextFile(directory=directory, path=path, content=content, real_path=real)
 
 
 def render_context_file(file: ContextFile, *, label: str) -> str:
@@ -452,7 +542,7 @@ def render_context_file(file: ContextFile, *, label: str) -> str:
 def context_file_part_content(file: ContextFile) -> str:
     """A nested file's text as a `ContextFilePart` holds it: as written, without trailing line terminators.
 
-    Pydantic AI sends a data part's content byte for byte: text in it that opens or closes the `<context_file>` frame, or
+    Pydantic AI sends a data part's content byte for byte: text in it that opens or closes its `<pyai:data>` frame, or
     looks like one of the application's frames, gets a note saying the file's author wrote it.
     """
     return file.content.rstrip('\r\n')
@@ -466,6 +556,5 @@ def context_file_label(path: Path, relative_to: Path) -> str:
     """
     if path.is_relative_to(relative_to):
         return path.relative_to(relative_to).as_posix()
-    if relative_to.is_relative_to(path.parent):
-        return '../' * len(relative_to.relative_to(path.parent).parts) + path.name
-    return path.as_posix()
+    assert relative_to.is_relative_to(path.parent), f'{path} is neither under nor an ancestor file of {relative_to}'
+    return '../' * len(relative_to.relative_to(path.parent).parts) + path.name

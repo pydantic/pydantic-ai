@@ -4,8 +4,6 @@ Send an exception a tool raises back to the model as a failed tool result, so th
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/report_tool_errors/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ## Usage
 
 uv:
@@ -94,7 +92,7 @@ To get the fail-fast behavior back, leave `ReportToolErrors` out of `capabilitie
 
 ## Durable execution
 
-Under [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/), a tool runs in an activity, and an exception it raises goes to the activity's retry policy. When that gives up, the workflow gets Temporal's `ActivityError`, which names the tool's exception only by its type, so `ReportToolErrors` leaves it alone and the run fails as it would without the capability.
+Under [Temporal](https://pydantic.dev/docs/ai/harness/temporal/), a tool runs in an activity, and an exception it raises goes to the activity's retry policy. When that gives up, the workflow gets Temporal's `ActivityError`, which names the tool's exception only by its type, so `ReportToolErrors` leaves it alone and the run fails as it would without the capability.
 
 ## Telemetry
 

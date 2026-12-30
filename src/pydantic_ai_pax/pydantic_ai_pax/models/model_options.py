@@ -5,22 +5,28 @@ import re
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
-from pydantic_ai_pax.models.model_settings import ModelSettingsForm, gpt_defaults
-from pydantic_ai_pax.models.profiles import base_model, provider_of
+from pydantic_ai_pax.models.custom_params import CHAT_COMPLETIONS_PROVIDERS
+from pydantic_ai_pax.models.model_settings import (
+    GLM_REASONING_EFFORTS,
+    ModelSettingsForm,
+    claude_defaults,
+    gpt_defaults,
+    supports_persistent_reasoning,
+)
+from pydantic_ai_pax.models.profiles import base_model
 
 
 def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     """Offer native controls only for the provider that will consume them, whichever profile runs it."""
     from pydantic_ai_pax.models.key_profiles import takes_endpoint, takes_key
 
-    provider, _, name = base_model(model).partition(':')
-    name = name.rsplit('/', 1)[-1]
+    provider, name = _provider_and_name(model)
     family_defaults = bool(gpt_defaults(model=model))
     options: dict[str, tuple[str, ...]] = {key: () for key in ('max_tokens', 'temperature', 'seed', 'custom_params')}
     if provider in ('openai', 'openai-chat', 'openai-responses', 'openai-codex'):
         options = _openai_options(provider=provider, name=name, family_defaults=family_defaults)
-    elif provider in ('anthropic', 'gateway/anthropic', 'claude-code'):
-        options = _anthropic_options(name=name)
+    elif provider in _ANTHROPIC_PROVIDERS:
+        options = _anthropic_options(name=name, thinking_default=bool(claude_defaults(model=model)))
     elif provider in ('google', 'google-gla', 'google-vertex'):
         options['top_p'] = ()
         if name.startswith(('gemini-2.5', 'gemini-3')):
@@ -30,10 +36,12 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
         options.pop('seed')
         options['thinking'] = ()
         # Azure runs on Chat Completions, so it gets rows for the family defaults it sends.
-        if provider in ('openrouter', 'vllm') or (provider == 'azure' and family_defaults):
+        if provider in CHAT_COMPLETIONS_PROVIDERS and (provider != 'azure' or family_defaults):
             options = _openai_options(provider='openai-chat', name=name, family_defaults=family_defaults)
     options['cache'] = ()
     options['context_window'] = ()
+    for key in _UNSUPPORTED.get(provider, ()):
+        options.pop(key, None)
     if takes_endpoint(provider):
         options['base_url'] = ()
     if takes_key(provider):
@@ -42,22 +50,57 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     return options
 
 
+_UNSUPPORTED = {
+    'claude-agent': (
+        'anthropic_cache',
+        'anthropic_cache_instructions',
+        'anthropic_cache_tool_definitions',
+        'cache',
+        'custom_params',
+        'temperature',
+        'top_p',
+    ),
+}
+"""Settings a provider's model ignores: Claude Code builds its requests itself."""
+
+_ANTHROPIC_PROVIDERS = ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-agent', 'claude-code')
+
+
+def _provider_and_name(model: str) -> tuple[str, str]:
+    """The provider without its profile, and the model name without any vendor path."""
+    provider, _, name = base_model(model).partition(':')
+    return provider, name.rsplit('/', 1)[-1]
+
+
 def _glm_options(*, name: str) -> dict[str, tuple[str, ...]]:
     glm = _glm_version(name=name)
     if glm is None or glm < (4, 5):
         return {}
     options: dict[str, tuple[str, ...]] = {'glm_thinking': (), 'glm_clear_thinking': ()}
     if glm >= (5, 2):
-        options['glm_reasoning_effort'] = ()
+        options['glm_reasoning_effort'] = GLM_REASONING_EFFORTS
     return options
 
 
-def _anthropic_options(*, name: str) -> dict[str, tuple[str, ...]]:
+def effort_control(*, model: str) -> tuple[str, tuple[str, ...]] | None:
+    """The native reasoning effort setting key and its supported choices for `model`, or `None`."""
+    options = model_options(model=model)
+    # GLM's native effort wins over a control offered by its OpenAI-compatible transport.
+    for key in ('glm_reasoning_effort', 'anthropic_effort', 'openai_reasoning_effort'):
+        if key in options:
+            return key, options[key]
+    return None
+
+
+def _anthropic_options(*, name: str, thinking_default: bool) -> dict[str, tuple[str, ...]]:
     options: dict[str, tuple[str, ...]] = {key: () for key in ('max_tokens', 'temperature', 'top_p', 'custom_params')}
     for key in ('anthropic_cache', 'anthropic_cache_instructions', 'anthropic_cache_tool_definitions'):
         options[key] = ()
     claude = anthropic_model_profile(name) or {}
     adaptive = claude.get('anthropic_supports_adaptive_thinking', False)
+    if thinking_default:
+        # A row for the thinking default Pax sends, so it can be seen, changed, and reset.
+        options['thinking'] = ()
     options['anthropic_thinking_mode'] = _anthropic_thinking_modes(claude=claude)
     if not adaptive:
         options['anthropic_thinking_budget'] = ()
@@ -119,6 +162,8 @@ def _openai_options(*, provider: str, name: str, family_defaults: bool) -> dict[
         )
         if family_defaults or profile.get('openai_responses_supports_reasoning_mode', False):
             options['openai_reasoning_mode'] = ()
+    if supports_persistent_reasoning(f'{provider}:{name}'):
+        options['openai_persistent_reasoning'] = ()
     return options
 
 
@@ -129,8 +174,9 @@ def validate_model_options(*, model: str, form: ModelSettingsForm) -> None:
         raise ValueError('Set anthropic_thinking_mode to enabled before setting its budget.')
     if form.anthropic_thinking_mode == 'enabled':
         _validate_classic_thinking(form=form)
-    if provider_of(model) == 'anthropic':
-        profile = anthropic_model_profile(model.partition(':')[2]) or {}
+    provider, name = _provider_and_name(model)
+    if provider in _ANTHROPIC_PROVIDERS:
+        profile = anthropic_model_profile(name) or {}
         if (
             profile.get('anthropic_disallows_top_effort_when_thinking_disabled', False)
             and form.anthropic_thinking_mode in ('disabled', 'between_tools')
@@ -141,6 +187,11 @@ def validate_model_options(*, model: str, form: ModelSettingsForm) -> None:
         form.anthropic_thinking_display is not None or form.anthropic_preserved_thinking is not None
     ):
         raise ValueError('Set extended thinking to enabled or adaptive before using its display or binding.')
+    if form.openai_persistent_reasoning and form.openai_reasoning_effort is not None:
+        raise ValueError(
+            "Persistent reasoning can't be combined with a reasoning effort. "
+            'Turn Persistent Reasoning off, or reset the effort.'
+        )
     if form.glm_thinking == 'disabled' and form.glm_reasoning_effort is not None:
         raise ValueError('Set GLM thinking to enabled before setting its reasoning effort.')
 

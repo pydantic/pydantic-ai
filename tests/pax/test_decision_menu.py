@@ -133,7 +133,7 @@ async def test_a_saved_name_is_shown_inert(tmp_path: Path, monkeypatch: pytest.M
 
 async def test_model_picker_opens_the_decision_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
-    output = feed(monkeypatch, 'model_picker', *'Decision')
+    output = feed(monkeypatch, 'model_picker', '/', *'Decision')
     build_model_picker(context).run()
     assert 'Decision model (none)...' in output.getvalue()
     assert 'compaction, and system_one' in output.getvalue()
@@ -141,3 +141,12 @@ async def test_model_picker_opens_the_decision_menu(tmp_path: Path, monkeypatch:
     script = Script(lists=[pick(ModelPickerAction.DECISION), pick('system-one:nimble')], choices=[], texts=[])
     await model_command(context, [], console=QUIET, runners=script.runners)
     assert context.settings.decision_model == 'system-one:nimble'
+
+
+async def test_a_valid_typed_name_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+    feed(monkeypatch, 'decision_menu', *[Key.DOWN] * 4, Key.ENTER, *'my-model', Key.ENTER)
+    for module in ('dialogs', 'field_menu', 'model_menu'):
+        monkeypatch.setattr(f'pydantic_ai_pax.ui.menus.{module}.menu_key', lambda: Key.ESCAPE)
+    assert await open_decision_menu(context) == 'Saved run.decision_model. Applies at next start or /reload.'
+    assert context.store.load().decision_model == 'system-one:my-model'

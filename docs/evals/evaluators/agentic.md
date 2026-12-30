@@ -26,6 +26,16 @@ Deterministic, span-based evaluators that grade an agent's *trajectory* — the 
     reason pointing at logfire configuration. `MaxModelRequests` returns this
     failure only when it has neither a `requests` metric nor a span tree.
 
+    The agent must also be instrumented, for example with
+    [`logfire.instrument_pydantic_ai()`](../how-to/logfire-integration.md) or
+    [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all]. A span tree with no agent run
+    span means the agent's tool calls and model requests were not recorded, so
+    `ToolCorrectness`, `TrajectoryMatch`, `MaxToolCalls` and `MaxModelRequests` return a failing result
+    with a reason pointing at agent instrumentation instead of treating the missing calls as zero.
+    `MaxModelRequests` returns this failure only when it has no `requests` metric. A task that also
+    runs an uninstrumented agent next to an instrumented one is not detected: the uninstrumented
+    agent's calls stay invisible.
+
 !!! warning "Locally-executed tools only"
     These evaluators see tools whose execution produces a local OpenTelemetry
     span — i.e. tools that Pydantic AI invokes itself. Native tools
@@ -151,7 +161,7 @@ dataset = Dataset(
 
 - `tool_name` (`str`): The tool to inspect.
 - `expected_arguments` (`dict[str, Any]`): Expected argument keys/values.
-- `match_mode` (`Literal['exact', 'subset']`, default `'subset'`):
+- `match_mode` (`Literal['exact', 'subset']`, default `'subset'`): How to compare. In either mode, a boolean never matches a number, at any depth in dicts and lists: `1` does not match `True`.
     - `'subset'` — every expected key/value is present in the actual arguments. Note that this applies only to top-level keys: an expected *value* (including a nested dict) must compare equal to the actual value in full.
     - `'exact'` — deep equality; unexpected keys also fail.
 - `occurrence` (`Literal['first', 'last'] | int`, default `'first'`): Which invocation to inspect if the tool is called multiple times. Integer indexes are 0-based.

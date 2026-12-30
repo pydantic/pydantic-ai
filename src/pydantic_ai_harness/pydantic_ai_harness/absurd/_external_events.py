@@ -24,6 +24,7 @@ from pydantic_ai.external_events import (
     _to_json,  # pyright: ignore[reportPrivateUsage]
 )
 
+from .._durable import scoped_step_name
 from ._context import current_async_task_context
 
 _EVENT_PREFIX = 'pydantic_ai__external_event:'
@@ -76,7 +77,7 @@ class AbsurdExternalEventWaiter(ExternalEventWaiter):
     ) -> JsonValue:
         task_ctx = current_async_task_context()
         assert task_ctx is not None, 'the waiter is installed only in a task'
-        step_name = f'{self.agent_name}__external_event.{name}'
+        step_name = scoped_step_name(f'{self.agent_name}__external_event.{name}')
 
         async def draw_event_key() -> str:
             return uuid4().hex

@@ -31,7 +31,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-exa')]
 
 TEMPORAL_PORT = 7261  # avoid conflict with the other Temporal suites
 TASK_QUEUE = 'pydantic-ai-harness-exa-agent-queue'

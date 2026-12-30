@@ -15,6 +15,7 @@ from typing_extensions import TypeIs
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    Capability,
     CombinedCapability,
     SourcedInstruction,
     WrapperCapability,
@@ -45,13 +46,14 @@ def is_plain(capability: AgentCapability[DepsT]) -> TypeIs[AbstractCapability[De
     """Whether `capability` only contributes tools and instructions: no `HOOKS` override or event listener in any part.
 
     A capability function builds its real capability per run, so it isn't plain. A core container counts only for
-    what a subclass changes.
+    what a subclass changes, as does a `Capability`, whose `get_state` only relays its `@capability.state` functions.
     """
     if not isinstance(capability, AbstractCapability):
         return False
     for part in parts(cast('AbstractCapability[DepsT]', capability)):
         base = next(
-            (kind for kind in (WrapperCapability, CombinedCapability) if isinstance(part, kind)), AbstractCapability
+            (kind for kind in (WrapperCapability, CombinedCapability, Capability) if isinstance(part, kind)),
+            AbstractCapability,
         )
         if part.has_on_event or any(
             inspect.getattr_static(type(part), hook) is not inspect.getattr_static(base, hook) for hook in HOOKS

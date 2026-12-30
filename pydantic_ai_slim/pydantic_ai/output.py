@@ -12,7 +12,7 @@ from pydantic_core import core_schema
 from typing_extensions import TypeAliasType, TypeForm, TypeVar
 
 from . import _utils, exceptions
-from ._json_schema import InlineDefsJsonSchemaTransformer
+from ._json_schema import InlineDefsJsonSchemaTransformer, require_rubric_scale
 from ._json_schema_validation import json_schema_validator
 from ._removed_names import removed_names_getattr
 from ._run_context import RunContext
@@ -37,6 +37,7 @@ __all__ = (
     'StructuredDict',
     'Choice',
     'Choices',
+    'Rubric',
     'BoolCriteria',
     'OutputObjectDefinition',
     'OutputContext',
@@ -675,14 +676,81 @@ def Choices(
     #> replace
     ```
     """
-    resolved = _resolve_choices(choices)
+    return _build_choices(_resolve_choices(choices), name=name or 'Choices', description=description, ordered=False)
+
+
+def Rubric(
+    levels: Sequence[str] | Mapping[int, str], *, name: str | None = None, description: str | None = None
+) -> type[int]:
+    """Returns a type the model can only fill with one of the levels of a rubric, each described where it is built.
+
+    A rubric is ordered levels on one scale, where each level says what a text at that point looks like: how
+    urgent a ticket is, how polite a reply. It is how a [decision model](../models/decision.md) knows that a
+    whole-number field is *scored* along the scale, rather than picked from like the options of
+    [`Choices()`][pydantic_ai.output.Choices], which have no order. Any other model reads the descriptions
+    as it would those of any other described whole numbers.
+
+    Use it when the levels are only known once the run is under way. For levels you know when you write the
+    code, mix [`UseAsRubric`][pydantic_ai.UseAsRubric] into an `IntEnum`.
+
+    Like [`Choices()`][pydantic_ai.output.Choices] it returns a type, so it works as an `output_type`, and as a
+    field of a Pydantic model or a tool parameter through `Annotated[int, MyRubric]`.
+
+    Args:
+        levels: The levels, as a sequence of descriptions, where each level's number is its position from 0, or
+            a mapping from level number to description, for a scale that does not start at 0 (a 1 to 5 scale
+            keeps its numbers). The numbers are whole numbers with no gaps, and there are at least two.
+        name: Name of the output tool or structured output. Defaults to `'Rubric'`.
+        description: What the model is being asked to rate, e.g. `'How urgent the ticket is.'`.
+
+    Example:
+    ```python {title="rubric.py"}
+    from pydantic_ai import Agent, Rubric
+
+    Urgency = Rubric(
+        {
+            1: 'It can wait a few days.',
+            2: 'It should be handled today.',
+            3: 'Money is at risk until someone acts.',
+        },
+        name='urgency',
+        description='How urgent the ticket is.',
+    )
+
+    agent = Agent('openai:gpt-5.6', output_type=Urgency)
+    result = agent.run_sync('Our payment run fails in an hour and finance is waiting on a fix.')
+    print(result.output)
+    #> 3
+    ```
+    """
+    if isinstance(levels, str):
+        raise exceptions.UserError('`Rubric` takes a sequence or mapping of level descriptions, not a single string.')
+    described = dict(levels.items()) if isinstance(levels, Mapping) else dict(enumerate(levels))
+    if not all(isinstance(number, int) and not isinstance(number, bool) for number in described):
+        raise exceptions.UserError(f'`Rubric` levels are numbered with whole numbers, but got {list(described)!r}.')
+    numbers = sorted(described)
+    require_rubric_scale(numbers, '`Rubric`', pick_one='`Choices`')
+    if undescribed := [number for number in numbers if not described[number].strip()]:
+        raise exceptions.UserError(f'`Rubric` levels each need a description, but {undescribed!r} lack one.')
+    return _build_choices(
+        {number: Choice(described[number]) for number in numbers},
+        name=name or 'Rubric',
+        description=description,
+        ordered=True,
+    )
+
+
+def _build_choices(
+    resolved: dict[str | int, Choice[Any]], *, name: str, description: str | None, ordered: bool
+) -> type[Any]:
+    """The type `Choices` and `Rubric` return, where `ordered` makes the whole-number keys a scale."""
     choice_values: dict[str | int, Any] = {
         key: choice.value if _utils.is_set(choice.value) else key for key, choice in resolved.items()
     }
     # The values are only worth resolving when at least one of them isn't the key itself.
     resolves_values = any(value is not key for key, value in choice_values.items())
     has_actions = any(callable(value) for value in choice_values.values())
-    json_schema = _choices_json_schema(resolved, description)
+    json_schema = _choices_json_schema(resolved, description, ordered=ordered)
 
     class _Choices:
         @classmethod
@@ -702,7 +770,7 @@ def Choices(
         ) -> JsonSchemaValue:
             return dict(json_schema)
 
-    _Choices.__name__ = _Choices.__qualname__ = name or 'Choices'
+    _Choices.__name__ = _Choices.__qualname__ = name
     if not has_actions:
         return _Choices
 
@@ -721,7 +789,7 @@ def Choices(
                 'action yourself.'
             )
 
-    _ChoicesWithActions.__name__ = _ChoicesWithActions.__qualname__ = name or 'Choices'
+    _ChoicesWithActions.__name__ = _ChoicesWithActions.__qualname__ = name
     return _ChoicesWithActions
 
 
@@ -747,8 +815,15 @@ def _resolve_choices(
     return {key: Choice() for key in choices}
 
 
-def _choices_json_schema(choices: dict[str | int, Choice[Any]], description: str | None) -> JsonSchemaValue:
-    """The JSON schema of a string or whole number that is one of `choices`' keys, with what each key means."""
+def _choices_json_schema(
+    choices: dict[str | int, Choice[Any]], description: str | None, *, ordered: bool = False
+) -> JsonSchemaValue:
+    """The JSON schema of a string or whole number that is one of `choices`' keys, with what each key means.
+
+    `ordered` is a rubric: the lowest and highest level are also the `minimum` and `maximum`, which says the
+    levels lie on one scale. Plain JSON Schema carries that, where a custom keyword would be rejected by a
+    provider's strict mode.
+    """
     descriptions = {key: choice.description for key, choice in choices.items() if choice.description}
     json_type = 'string' if all(isinstance(key, str) for key in choices) else 'integer'
     if descriptions:
@@ -764,6 +839,9 @@ def _choices_json_schema(choices: dict[str | int, Choice[Any]], description: str
         json_schema: JsonSchemaValue = {'type': json_type, 'anyOf': options}
     else:
         json_schema = {'type': json_type, 'enum': list(choices)}
+    if ordered:
+        json_schema['minimum'] = min(choices)
+        json_schema['maximum'] = max(choices)
     if description:
         json_schema['description'] = description
     return json_schema

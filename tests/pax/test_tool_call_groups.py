@@ -1,4 +1,7 @@
-"""`display.tool_calls = grouped` counts consecutive calls by tool on one live line; `detailed` collapses gathering calls."""
+"""`display.tool_calls = grouped` counts consecutive calls by tool on one live line; `detailed` collapses gathering calls.
+
+Not VCR tests: they feed synthetic events and calls to local consoles and transcripts, and no model request runs.
+"""
 
 import io
 import itertools
@@ -158,6 +161,15 @@ def test_a_count_past_the_room_left_for_it_cuts_the_name_instead() -> None:
     assert output.getvalue() == '● shell 2, gr… 10000\n\n'
 
 
+def test_a_count_wider_than_the_row_cuts_the_whole_name_first() -> None:
+    output = io.StringIO()
+    group = ToolCallGroup(Console(file=output, width=5), colors=None)
+    for _ in range(12):
+        group.add('mcp_github__list_review_comments')
+    group.close()
+    assert output.getvalue() == '●  12\n\n'
+
+
 async def test_tool_part_starts_and_results_do_not_end_or_count() -> None:
     output = io.StringIO()
     renderer = grouped(output)
@@ -291,6 +303,32 @@ async def test_live_prompt_replay_inside_another_print_keeps_that_print_out_of_t
     size[0] = 60  # The frame this print paints replays the group at the new width.
     console.print('next')
     assert _rows(surface, width=60)[:3] == ['● shell 2, grep 1', '', 'next']
+
+
+def test_live_prompt_group_follows_a_switch_to_another_session() -> None:
+    first, second = (PromptSurface(output=io.StringIO(), size=lambda: (80, 24)) for _ in range(2))
+    console = Console(file=first, force_terminal=True, width=80)
+    group = ToolCallGroup(console, colors=None)
+    group.add('shell')
+    console.file = second
+    group.add('grep')
+    group.close()
+    assert _rows(first, width=80)[:2] == ['● shell 1', '']
+    assert _rows(second, width=80)[:2] == ['● grep 1', '']
+
+
+def _source(*, source: str, width: int) -> str:
+    # Only the stream's own line is shown.
+    return source  # pragma: no cover
+
+
+def test_live_prompt_redraws_keep_only_the_latest_unfinished_line() -> None:
+    surface = PromptSurface(output=io.StringIO(), size=lambda: (80, 24))
+    block = surface.markdown(render=_source, width=80)
+    for count in range(1, 101):
+        block.write(f'\r● shell {count}')
+    assert block.chars == len('● shell 100')
+    assert _rows(surface, width=80)[:1] == ['● shell 100']
 
 
 def test_live_prompt_replays_a_call_with_an_empty_name() -> None:

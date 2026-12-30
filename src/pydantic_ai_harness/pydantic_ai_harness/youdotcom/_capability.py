@@ -13,7 +13,6 @@ from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, retry_as_result
-from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._web_search import native_web_search
 from pydantic_ai_harness.youdotcom._toolset import (
     DEFAULT_SEARCH_TIMEOUT_MS,
@@ -133,16 +132,8 @@ class YouSearch(AbstractCapability[AgentDepsT]):
     id: str | None = 'you_search'
     """Stable identity for durable execution, which records each You.com request under it."""
 
-    num_results: int | None = None
-    """Deprecated: renamed to `max_results`."""
-
     def __post_init__(self) -> None:
         """Validate configuration against the You.com API's documented bounds."""
-        if self.num_results is not None:
-            if self.max_results != YOU_DEFAULT_MAX_RESULTS:
-                raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
-            warn_argument_renamed('YouSearch', 'num_results', 'max_results', stacklevel=4)
-            self.max_results, self.num_results = self.num_results, None
         if self.extraction_mode not in ('highlights', 'full_page'):
             raise ValueError(f"extraction_mode must be 'highlights' or 'full_page', got {self.extraction_mode!r}")
         if not 1 <= self.max_results <= YOU_MAX_NUM_RESULTS:
@@ -218,6 +209,10 @@ class YouSearch(AbstractCapability[AgentDepsT]):
         """You.com's `web_search` on its own, configured from this capability, to pass as `WebSearch(local=...)`."""
         return Tool[AgentDepsT](self.get_toolset().web_search, name='web_search')
 
+    def web_fetch_tool(self) -> Tool[AgentDepsT]:
+        """You.com's `get_page` as a `web_fetch` tool, configured from this capability, to pass as `WebFetch(local=...)`."""
+        return Tool[AgentDepsT](self.get_toolset().get_page, name='web_fetch')
+
     @classmethod
     def from_spec(
         cls,
@@ -236,7 +231,6 @@ class YouSearch(AbstractCapability[AgentDepsT]):
         id: str | None = 'you_search',
         description: str | None = None,
         defer_loading: bool = False,
-        num_results: int | None = None,
     ) -> YouSearch[AgentDepsT]:
         """Construct the capability from serializable spec options.
 
@@ -258,5 +252,4 @@ class YouSearch(AbstractCapability[AgentDepsT]):
             id=id,
             description=description,
             defer_loading=defer_loading,
-            num_results=num_results,
         )

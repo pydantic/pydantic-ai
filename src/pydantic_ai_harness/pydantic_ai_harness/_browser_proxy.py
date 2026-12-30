@@ -7,8 +7,9 @@ and connects only to the addresses the policy checked.
 
 A listener applying `PRIVATE_ADDRESS_BLOCK` carries the traffic the request guards also see. A connection names
 only its host and port, and Chromium shares one across requests of different kinds to the same host, so the domain
-rules, which depend on the kind, stay with the guards. `CDPBrowser` also sends its WebSockets, which CDP `Fetch`
-never pauses, through a listener applying the run's whole policy.
+rules, which depend on the kind, stay with the guards. With the address block off, `CDPBrowser` still runs that
+listener for an enforced policy, allowing every address, since Chrome opens no WebTransport through a proxy. It also
+sends its WebSockets, which CDP `Fetch` never pauses, through a listener applying the run's whole policy.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from itertools import zip_longest
 
 import anyio
 
-from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, resolve_host, url_host
+from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, is_ip_literal, resolve_host, url_host
 
 Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
 
@@ -146,8 +147,10 @@ async def open_destination(
 
     A connection is asked about as a WebSocket, `data` to `ws://host:port/`, the one kind of connection whose whole
     policy a listener applies; `PRIVATE_ADDRESS_BLOCK` reads the kind only to resolve every one and ignores the
-    scheme. The lookup is made here rather than in `refusal_reason` so the connection goes to the addresses the
-    policy checked. A host that holds a NUL or does not parse back to itself cannot be classified, so it is refused.
+    scheme. A name the policy does not already refuse by name is looked up whenever `block_private_addresses` holds,
+    whatever `resolved_kinds` leaves out. The lookup is made here rather than in `refusal_reason` so the connection
+    goes to the addresses the policy checked. A host that holds a NUL or does not parse back to itself cannot be
+    classified, so it is refused.
     """
     if '\0' in host:
         return None
@@ -156,7 +159,9 @@ async def open_destination(
     parsed = url_host(request.url)
     if parsed is None or parsed != host.lower():
         return None
-    needs_lookup = policy.needs_resolution(request)
+    needs_lookup = policy.needs_resolution(request) or (
+        policy.block_private_addresses and not is_ip_literal(parsed) and policy.refuse(request) is None
+    )
     addresses = await resolve_host(parsed) if needs_lookup else None
     checked = replace(request, resolved_addresses=addresses or (), resolution_failed=needs_lookup and addresses is None)
     if policy.refuse(checked) is not None or (needs_lookup and not addresses):

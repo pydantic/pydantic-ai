@@ -25,7 +25,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
-    _announce_wait,  # pyright: ignore[reportPrivateUsage]
+    _before_park,  # pyright: ignore[reportPrivateUsage]
     _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _to_json,  # pyright: ignore[reportPrivateUsage]
 )
@@ -157,7 +157,7 @@ class TemporalExternalEventWaiter(ExternalEventWaiter):
             # history recorded before the announcement existed replays without it: announcing flushes the
             # events the run buffered, which dispatches them to the `event_stream_handler` ahead of the signal.
             if event_key not in inbox.outcomes and workflow.patched(_DEFERRED_WAIT_EVENTS_PATCH):
-                await _announce_wait(token)
+                await _before_park(token)
             try:
                 await workflow.wait_condition(
                     lambda: event_key in inbox.outcomes, timeout=timeout, timeout_summary=name

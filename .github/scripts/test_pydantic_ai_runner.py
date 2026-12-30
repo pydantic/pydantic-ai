@@ -35,6 +35,7 @@ import pytest
 import tenacity
 import yaml
 from anthropic import APITimeoutError, AsyncAnthropic, RateLimitError
+from openai import APITimeoutError as OpenAIAPITimeoutError
 from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -61,7 +62,7 @@ from pydantic_ai_gh_aw_shim import (
 
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.capabilities import NativeTool
-from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
     BinaryContent,
@@ -81,8 +82,11 @@ from pydantic_ai.models import Model as _Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, PrefixedToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -435,6 +439,7 @@ def test_launcher_runs_the_staged_runner(tmp_path: Path):
     'prompt_name',
     [
         'pydantic-ai-bug-hunter.md',
+        'pydantic-ai-comparison-drift.md',
         'pydantic-ai-docs-drift.md',
         'pydantic-ai-provider-mapping-sweep.md',
         'pydantic-ai-provider-parity-explore.md',
@@ -944,17 +949,23 @@ def test_multi_edit_replace_all(tmp_path: Path):
 def test_web_fetch_only_enabled_on_real_anthropic(monkeypatch: pytest.MonkeyPatch):
     """`web_fetch_20250910` is Anthropic-specific; compatible endpoints may not support it."""
     monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
-    caps = shim._anthropic_native_capabilities()  # pyright: ignore[reportPrivateUsage]
+    anthropic_model, _ = shim.build_model(shim.Args(model='claude-sonnet-4-6'))
+    caps = shim._anthropic_native_capabilities(anthropic_model)  # pyright: ignore[reportPrivateUsage]
     assert len(caps) == 1 and isinstance(caps[0], NativeTool)
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://api.anthropic.com')
-    assert len(shim._anthropic_native_capabilities()) == 1  # pyright: ignore[reportPrivateUsage]
+    assert len(shim._anthropic_native_capabilities(anthropic_model)) == 1  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://api.minimax.io/anthropic')
-    assert shim._anthropic_native_capabilities() == []  # pyright: ignore[reportPrivateUsage]
+    assert shim._anthropic_native_capabilities(anthropic_model) == []  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://proxy.example.com/api.anthropic.com')
-    assert shim._anthropic_native_capabilities() == []  # pyright: ignore[reportPrivateUsage]
+    assert shim._anthropic_native_capabilities(anthropic_model) == []  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    openai_model, _ = shim.build_model(shim.Args(model='openai-chat:deepseek-v4.1-flash-fast'))
+    assert shim._anthropic_native_capabilities(openai_model) == []  # pyright: ignore[reportPrivateUsage]
 
 
 def test_todo_write_renders_plan_via_harness():
@@ -1519,14 +1530,14 @@ def test_run_succeeds_when_the_safe_output_takes_the_last_request(monkeypatch: p
     def _respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal narrated
         if shim.REQUEST_BUDGET_NOTICE not in (info.instructions or ''):
-            return ModelResponse(parts=[ToolCallPart('probe', {})])
+            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__probe', {})])
         if not narrated:
             # Spends request 19 of 20 narrating, so the retry's `noop` takes the last one.
             narrated = True
             return ModelResponse(parts=[TextPart('Let me wrap up.')])
-        return ModelResponse(parts=[ToolCallPart('noop', {'message': 'out of budget'})])
+        return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'out of budget'})])
 
-    assert _run_shim(_respond, sink) == 0
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
     assert sink.exists()
     results = [e for e in emitted if e.get('type') == 'result']
     assert [(r.get('is_error'), r.get('result')) for r in results] == [
@@ -1547,12 +1558,12 @@ def test_run_warns_the_model_when_the_request_budget_is_nearly_spent(monkeypatch
         if sink.exists():
             return ModelResponse(parts=[TextPart('done')])
         if warned[-1]:
-            return ModelResponse(parts=[ToolCallPart('noop', {'message': 'out of budget'})])
-        return ModelResponse(parts=[ToolCallPart('probe', {})])
+            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'out of budget'})])
+        return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__probe', {})])
 
     # With a limit of 20 the last tenth is 2 requests: one to emit the safe output,
     # one to end the run.
-    assert _run_shim(_respond, sink) == 0
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
     assert warned == [False] * 18 + [True, True]
 
 
@@ -1616,6 +1627,130 @@ def test_run_offers_only_safe_output_tools_inside_the_time_reserve(monkeypatch: 
     assert 'module.py' in glob_returns[0]
 
 
+def test_run_offers_only_safe_output_tools_in_the_last_tenth_of_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Comparison Drift's model kept researching after the request notice, and the limit lost two confirmed findings."""
+    sink = tmp_path / 'outputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
+    # With a limit of 30 the last tenth is requests 28 to 30.
+    monkeypatch.setattr(shim, 'run_request_limit', lambda: 30)
+    monkeypatch.setattr(shim, 'emit', lambda obj: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    offered: list[set[str]] = []
+    glob_returns: list[str] = []
+
+    def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append({tool_def.name for tool_def in info.function_tools})
+        glob_returns.extend(
+            str(part.content)
+            for part in messages[-1].parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'Glob'
+        )
+        if sink.exists():
+            return ModelResponse(parts=[TextPart('done')])
+        if len(offered) <= 28:
+            # Keeps investigating into the last tenth, calling `Glob` from memory on request 28.
+            return ModelResponse(parts=[ToolCallPart('Glob', {'pattern': '*'})])
+        return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'two confirmed findings'})])
+
+    (tmp_path / 'module.py').write_text('', encoding='utf-8')
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
+    assert len(offered) == 30
+    assert {'Glob', 'Read', 'Task', 'mcp__safeoutputs__noop'} <= offered[26]
+    assert offered[27] == {
+        'mcp__safeoutputs__noop',
+        'mcp__safeoutputs__probe',
+        'mcp__safeoutputs__submit_pull_request_review',
+    }
+    # The call on the last request before the reserve still ran; the one from memory inside it did not.
+    assert len(glob_returns) == 28
+    assert 'module.py' in glob_returns[26]
+    assert glob_returns[27] == "Tool 'Glob' is no longer available, so it wasn't run."
+
+
+@pytest.mark.parametrize('safe_output_emitted', [False, True])
+def test_withdrawn_calls_in_the_last_tenth_end_the_run_at_its_request_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, safe_output_emitted: bool
+):
+    """A model that keeps calling a withdrawn tool runs out of retries inside the reserve: that is its request limit."""
+    sink = tmp_path / 'outputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
+    # With a limit of 40 the last tenth is requests 37 to 40.
+    monkeypatch.setattr(shim, 'run_request_limit', lambda: 40)
+    emitted: list[dict[str, object]] = []
+    monkeypatch.setattr(shim, 'emit', lambda obj: emitted.append(dict(obj)))  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    requests = 0
+
+    def _respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if safe_output_emitted and requests == 36:
+            return ModelResponse(
+                parts=[ToolCallPart('mcp__safeoutputs__submit_pull_request_review', {'body': 'posted'})]
+            )
+        # Keeps calling `Glob` into the last tenth, where it is refused without running.
+        return ModelResponse(parts=[ToolCallPart('Glob', {'pattern': '*'})])
+
+    exit_code = _run_shim(_respond, sink, mcp_tool_names=True)
+    # The refused calls ran out of retries before the 40th request.
+    assert 37 < requests < 40
+    [result] = [e for e in emitted if e.get('type') == 'result']
+    if safe_output_emitted:
+        assert exit_code == 0
+        assert (result.get('is_error'), result.get('result')) == (
+            False,
+            'request limit reached after the safe output was emitted',
+        )
+    else:
+        assert exit_code == 1
+        assert result.get('is_error') is True
+        assert result.get('provider_health') == {**shim.provider_health(), 'failure': {'kind': 'request_limit'}}
+
+
+@pytest.mark.parametrize('safe_output_emitted', [False, True])
+def test_withdrawn_calls_in_the_time_reserve_end_the_run_at_its_time_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, safe_output_emitted: bool
+):
+    """A model that keeps calling a withdrawn tool runs out of retries inside the time reserve: that is its time limit."""
+    sink = tmp_path / 'outputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
+    monkeypatch.setattr(shim, 'run_deadline', time.monotonic() + shim.RUN_TIME_RESERVE_SECS + 60)
+    emitted: list[dict[str, object]] = []
+    monkeypatch.setattr(shim, 'emit', lambda obj: emitted.append(dict(obj)))  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    requests = 0
+
+    def _respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            # The reserve starts while this request is in flight, so `Glob` is withdrawn from the next one.
+            monkeypatch.setattr(shim, 'run_deadline', time.monotonic() + shim.RUN_TIME_RESERVE_SECS - 1)
+        elif safe_output_emitted and requests == 2:
+            return ModelResponse(
+                parts=[ToolCallPart('mcp__safeoutputs__submit_pull_request_review', {'body': 'posted'})]
+            )
+        # Keeps calling `Glob` in the reserve, where it is refused without running.
+        return ModelResponse(parts=[ToolCallPart('Glob', {'pattern': '*'})])
+
+    exit_code = _run_shim(_respond, sink, mcp_tool_names=True)
+    # The refused calls ran out of retries: the first refusal is free and the default budget is one.
+    assert requests == (5 if safe_output_emitted else 4)
+    [result] = [e for e in emitted if e.get('type') == 'result']
+    if safe_output_emitted:
+        assert exit_code == 0
+        assert (result.get('is_error'), result.get('result')) == (
+            False,
+            'time limit reached after the safe output was emitted',
+        )
+    else:
+        assert exit_code == 1
+        assert result.get('is_error') is True
+        assert result.get('provider_health') == {**shim.provider_health(), 'failure': {'kind': 'time_limit'}}
+
+
 def test_safe_output_past_its_limit_does_not_spend_the_tool_retry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """A sweep that called `noop` three times died on the second rejection with `exceeded max retries count of 1`."""
     monkeypatch.setenv('GITHUB_WORKFLOW', 'Pydantic AI Streaming Resilience Sweep')
@@ -1636,11 +1771,11 @@ def test_safe_output_past_its_limit_does_not_spend_the_tool_retry(monkeypatch: p
 
     assert _run_shim(_respond, sink, mcp_tool_names=True, noop_max=1) == 0
     assert noop_returns[0] == 'ok'
-    assert all(
-        returned.startswith('error: calling "tools/call": E002: noop limit reached')
-        and returned.endswith('The earlier calls are already recorded, so do not call this tool again.')
-        for returned in noop_returns[1:]
-    )
+    first_rejection, withdrawn = noop_returns[1:]
+    assert first_rejection.startswith('error: calling "tools/call": E002: noop limit reached')
+    assert first_rejection.endswith('The earlier calls are already recorded, so do not call this tool again.')
+    # Once the first rejection stops offering the tool, a call from memory is refused as withdrawn.
+    assert withdrawn == "Tool 'mcp__safeoutputs__noop' is no longer available, so it wasn't run."
 
 
 def test_safe_output_past_its_limit_is_no_longer_offered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -1670,7 +1805,7 @@ def test_safe_output_past_its_limit_is_no_longer_offered(monkeypatch: pytest.Mon
 @pytest.mark.parametrize(
     ('noop_in_reserve', 'offered_last', 'probe_return'),
     [
-        (True, set[str](), 'error: the time budget is nearly spent; finish the task from what you already have'),
+        (True, set[str](), "Tool 'mcp__safeoutputs__probe' is no longer available, so it wasn't run."),
         (False, {'mcp__safeoutputs__probe', 'mcp__safeoutputs__submit_pull_request_review'}, 'nothing new'),
     ],
 )
@@ -1736,7 +1871,7 @@ def test_run_caps_subagents_so_the_budget_notice_still_fires(
         if sink.exists():
             return ModelResponse(parts=[TextPart('done')])
         if warned[-1]:
-            return ModelResponse(parts=[ToolCallPart('noop', {'message': 'out of budget'})])
+            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'out of budget'})])
         return ModelResponse(
             parts=[
                 ToolCallPart('Task', {'description': f'scan {i}', 'prompt': 'scan everything'})
@@ -1747,7 +1882,7 @@ def test_run_caps_subagents_so_the_budget_notice_still_fires(
     # Of the 20 requests, the last 2 are the parent's; the first sub-agent gets what is
     # left after the parent's first one, instead of `SUBAGENT_REQUEST_LIMIT` (75), and a
     # parallel second one is refused rather than granted the same headroom.
-    assert _run_shim(_respond, sink) == 0
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
     assert sub_requests == 17
     assert warned == [False, True, True]
     assert shim._subagent_requests_in_flight == 0  # pyright: ignore[reportPrivateUsage]
@@ -1871,7 +2006,12 @@ def test_task_resumes_a_timed_out_subagent_from_its_history(monkeypatch: pytest.
     assert [part.content for part in parts if isinstance(part, ToolReturnPart)] == ['source of a.py']
     # The response the cut left partial is not part of the resumed history.
     assert not any(isinstance(part, TextPart) for part in parts)
-    assert isinstance(parts[-1], UserPromptPart) and parts[-1].content == shim.SUBAGENT_RESUME_PROMPT
+    # The resume prompt ends the history; the resumed run, which offers no tools, also tells the model the `Read` it
+    # called is gone.
+    assert [part.content for part in parts[-2:] if isinstance(part, UserPromptPart)] == [
+        shim.SUBAGENT_RESUME_PROMPT,
+        '<system>The following tool(s) are no longer available: `Read`</system>',
+    ]
     # The delegate's two requests, including the one cut off, and the resume request.
     assert parent_usage.requests == 3
 
@@ -2671,6 +2811,38 @@ def test_build_model_applies_llm_timeout_and_retries(monkeypatch: pytest.MonkeyP
     assert client.max_retries == shim._LLM_MAX_RETRIES  # pyright: ignore[reportPrivateUsage]
 
 
+def test_build_model_supports_openai_chat_deepseek_and_compatible(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+
+    deepseek_model, deepseek_label = shim.build_model(shim.Args(model='openai-chat:deepseek-v4.1-flash-fast'))
+    assert deepseek_label == 'openai-chat:deepseek-v4.1-flash-fast'
+    assert isinstance(deepseek_model, OpenAIChatModel)
+    assert isinstance(deepseek_model._provider, DeepSeekProvider)  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert deepseek_model.client.api_key == shim.PROXY_BEARER_PLACEHOLDER
+    assert deepseek_model.client.timeout == shim._LLM_TIMEOUT  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.client.max_retries == shim._LLM_MAX_RETRIES  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.profile.get('supports_thinking') is True
+    assert deepseek_model.profile.get('thinking_enabled_by_default') is True
+    assert deepseek_model.profile.get('openai_chat_thinking_field') == 'reasoning_content'
+    assert deepseek_model.settings == {'openai_reasoning_effort': 'low'}
+
+    other_model, other_label = shim.build_model(shim.Args(model='openai-chat:qwen/qwen3-coder'))
+    assert other_label == 'openai-chat:qwen/qwen3-coder'
+    assert isinstance(other_model, OpenAIChatModel)
+    assert isinstance(other_model._provider, OpenAICompatibleProvider)  # pyright: ignore[reportPrivateUsage]
+    assert other_model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert other_model.settings is None
+
+
+def test_failure_details_recognizes_openai_timeout():
+    cause = OpenAIAPITimeoutError(request=httpx2.Request('POST', 'https://api.refuseless.com/v1/chat/completions'))
+    error = ModelAPIError(model_name='deepseek-v4.1-flash-fast', message='Request timed out.')
+    error.__cause__ = cause
+    assert shim.failure_details(error) == {'kind': 'timeout'}
+
+
 _MESSAGE_RESPONSE = {
     'id': 'msg_1',
     'type': 'message',
@@ -2989,7 +3161,7 @@ def agent_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporte
 
 
 def _span_outcomes(exporter: InMemorySpanExporter) -> list[tuple[object, str, object]]:
-    """Each span's GenAI operation, status and `error.type`, independent of agent and model names."""
+    """Each GenAI span's operation, status and `error.type`, independent of agent and model names."""
     outcomes = [
         (
             (span.attributes or {}).get('gen_ai.operation.name'),
@@ -2997,6 +3169,7 @@ def _span_outcomes(exporter: InMemorySpanExporter) -> list[tuple[object, str, ob
             (span.attributes or {}).get('error.type'),
         )
         for span in exporter.get_finished_spans()
+        if 'gen_ai.operation.name' in (span.attributes or {})
     ]
     return sorted(outcomes, key=repr)
 
@@ -3723,7 +3896,37 @@ def _zai_429_body(code: str | int) -> dict[str, object]:
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body('1310')), 'plan_limit', 429),
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body(1311)), 'plan_limit', 429),
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body('9999')), 'rate_limit', 429),
+        (
+            ModelHTTPError(
+                403, 'deepseek-v4.1-flash-fast', {'type': 'max_cache_misses_exceeded', 'message': 'Cache misses'}
+            ),
+            'cache_miss_limit',
+            403,
+        ),
+        (
+            ModelHTTPError(402, 'deepseek-v4.1-flash-fast', {'code': 'key_budget_exceeded', 'type': 'api_error'}),
+            'plan_limit',
+            402,
+        ),
+        (
+            ModelHTTPError(402, 'deepseek-v4.1-flash-fast', {'code': 'insufficient_credits', 'type': 'api_error'}),
+            'plan_limit',
+            402,
+        ),
+        (
+            ModelHTTPError(
+                402, 'deepseek-v4.1-flash-fast', {'error': {'code': 'key_daily_budget_exceeded', 'type': 'api_error'}}
+            ),
+            'plan_limit',
+            402,
+        ),
         (ModelHTTPError(402, 'test-model', {'error': {'type': 'payment_required_error'}}), 'other', 402),
+        (ModelHTTPError(402, 'test-model', {'type': 'payment_required_error'}), 'other', 402),
+        (
+            ModelHTTPError(403, 'test-model', {'type': 'max_cache_misses_exceeded', 'error': 'not-a-dict'}),
+            'authentication',
+            403,
+        ),
         (UsageLimitExceeded('request limit'), 'request_limit', None),
         (shim.RunTimeLimitExceeded(), 'time_limit', None),
         (TimeoutError(), 'timeout', None),

@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`HostEvent` adds `TranscriptSelection` for the new `on_transcript_selection` moment; every existing member is unchanged. Released code cannot observe the new arm: Pax hands each event to the one `on_*` method typed for its class (`_HANDLERS`), no plugin method is typed `HostEvent`, `LoadedPlugin.dispatch` and `handles` only take it as input, and nothing matches the union exhaustively.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/17376"
+}

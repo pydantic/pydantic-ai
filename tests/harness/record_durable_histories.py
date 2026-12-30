@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -30,7 +31,6 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from ._contracts import CASES, PUBLIC
-from ._durable_cases import installed
 from ._temporal_cases import AGENTS, RUNNER, TASK_QUEUE, CaseWorkflow, case_agent, history_case_directory
 
 IDENTITY = 'record-durable-histories'
@@ -82,7 +82,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument('--case', action='append', dest='cases', help='record only this case (repeatable)')
     args = parser.parse_args(argv)
     names = args.cases or sorted(
-        name for name, case in CASES.items() if case.calls is not None and name in PUBLIC and installed(name)
+        name
+        for name, case in CASES.items()
+        if case.calls is not None
+        and name in PUBLIC
+        and (case.requires is None or importlib.util.find_spec(case.requires) is not None)
     )
     for name, reason in asyncio.run(record(args.out, names)).items():
         print(f'skipped {name}: {reason}')

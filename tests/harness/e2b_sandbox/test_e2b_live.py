@@ -421,7 +421,11 @@ class TestCoder:
             )
 
         assert listed.splitlines() == ['proj/a.txt', 'proj/sub/b.txt']
-        assert matched.splitlines() == ['proj/a.txt:1:needle one', 'proj/sub/b.txt:2:needle two']
+        assert matched.splitlines() == [
+            '[2 matching lines in 2 files]',
+            'proj/a.txt:1:needle one',
+            'proj/sub/b.txt:2:needle two',
+        ]
 
 
 class TestEnvironment:

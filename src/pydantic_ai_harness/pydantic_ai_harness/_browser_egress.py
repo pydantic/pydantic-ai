@@ -213,6 +213,22 @@ def request_kind(resource_type: str, *, is_navigation: bool, top_level: bool) ->
     return 'subresource'
 
 
+DESKTOP_APP_BLOCK: dict[str, object] = {
+    'policy': {
+        'url_blocklist': ['*'],
+        'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+    }
+}
+"""Chrome profile preferences that refuse links to desktop apps, such as `mailto:`, and `file:` and `view-source:` pages.
+
+Chrome has no launch switch for this. These are the preferences behind its `URLBlocklist` and `URLAllowlist` enterprise
+policies, which it also reads from a profile's own `Preferences` file. The wildcard leaves Chrome's own `chrome://`
+pages open. Verified 2026-12-24 against Chromium 159. `test_a_page_opens_no_desktop_app` in
+`tests/harness/playwright/test_playwright_chromium.py` checks it with a window, and `scripts/cdp_browser_smoke.py`, run by
+hand, with `CDPBrowser`'s `--headless=new`. An administrator's policy for one of the two lists replaces only that list.
+"""
+
+
 @dataclass(frozen=True)
 class EgressRequest:
     """One request the browser is about to make, as the policy sees it.
@@ -283,9 +299,10 @@ class EgressPolicy:
     resolved_kinds: frozenset[RequestKind] = DEFAULT_RESOLVED_KINDS
     """Which kinds have their host resolved so `block_private_addresses` can see where a name points.
 
-    This sets what the request guards and `CDPBrowser`'s WebSocket proxy look up. The proxy that carries
-    `CDPBrowser`'s `http` and `https` connections, and every connection of a launched `PlaywrightBrowser`, checks
-    every name it connects to whatever this holds.
+    This sets what the request guards look up. The proxies that carry `CDPBrowser`'s connections, and the proxy a
+    launched `PlaywrightBrowser` connects through, check every name they connect to whatever this holds. A
+    `PlaywrightBrowser` launched where a proxy is already set gets no such proxy, so there this decides what is looked
+    up.
     """
 
     def __post_init__(self) -> None:

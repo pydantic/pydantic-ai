@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -28,6 +27,8 @@ else:
 
 class AlibabaProvider(_OpenAISDKProvider):
     """Provider for Alibaba Cloud Model Studio (DashScope) OpenAI-compatible API."""
+
+    credential_env_vars = ('ALIBABA_API_KEY', 'DASHSCOPE_API_KEY')
 
     @property
     def name(self) -> str:
@@ -90,7 +91,7 @@ class AlibabaProvider(_OpenAISDKProvider):
             self._base_url = str(openai_client.base_url)
         else:
             # NOTE: We support DASHSCOPE_API_KEY for compatibility with Alibaba's official docs.
-            api_key = api_key or os.getenv('ALIBABA_API_KEY') or os.getenv('DASHSCOPE_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise UserError(
                     'Set the `ALIBABA_API_KEY` environment variable or pass it via '

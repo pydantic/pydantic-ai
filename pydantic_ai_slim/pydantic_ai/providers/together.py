@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -36,6 +35,8 @@ def _gpt_oss_only_profile(model_name: str) -> ModelProfile | None:
 
 class TogetherProvider(_OpenAISDKProvider):
     """Provider for Together AI API."""
+
+    credential_env_vars = ('TOGETHER_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -90,7 +91,7 @@ class TogetherProvider(_OpenAISDKProvider):
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('TOGETHER_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `TOGETHER_API_KEY` environment variable or pass it via `TogetherProvider(api_key=...)`'

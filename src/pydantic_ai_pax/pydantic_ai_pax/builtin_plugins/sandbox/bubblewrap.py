@@ -5,7 +5,6 @@ machine keeps its history and its folder; only how its commands run changes. It 
 and not a security boundary: see the harness docs for what the wrapper stops and what it doesn't.
 """
 
-import shutil
 import sys
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -13,6 +12,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
+from pydantic_ai_pax.runtime.processes import absolute_program
 
 __all__ = (
     'BUBBLEWRAP_FEATURE',
@@ -24,7 +24,7 @@ __all__ = (
 )
 
 BUBBLEWRAP_FEATURE = 'sandbox-bubblewrap'
-"""The feature the `sandbox` plugin's `bubblewrap` setting needs, so a build without it ignores the setting."""
+"""The feature the `workspace` plugin's `bubblewrap` setting needs, so a build without it ignores the setting."""
 
 OFF_HINT = '/workspace bubblewrap off runs them without it.'
 
@@ -49,7 +49,9 @@ def bubblewrap_missing() -> str | None:
     """
     if (unsupported := bubblewrap_unsupported()) is not None:
         return unsupported
-    if shutil.which('bwrap') is None:
+    # Not `shutil.which`, which honours relative `PATH` entries such as `.`: the harness launcher skips those, so
+    # a `bwrap` found only through one would pass this check and then fail to start.
+    if absolute_program('bwrap') is None:
         return (
             'Bubblewrap needs the bwrap command: install the bubblewrap package, such as with apt install bubblewrap.'
         )
@@ -75,7 +77,7 @@ def _refuse_unsupported() -> None:
 
 def wrap_in_bubblewrap(local: AbstractCapability[None]) -> AbstractCapability[None]:
     """Wrap the capability supplying Pax's folder, as `ConversationWorkspace.local_wrapper` does."""
-    return PaxBubblewrap(local, network=NETWORK)
+    return PaxBubblewrap(local, allow_internet_access=NETWORK)
 
 
 def bubblewrapped(local: WorkspaceBackend) -> BubblewrapWorkspace:

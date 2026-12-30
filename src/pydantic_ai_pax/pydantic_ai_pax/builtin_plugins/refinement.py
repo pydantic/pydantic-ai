@@ -38,8 +38,8 @@ be skipped.
 3. A short rule in `AGENTS.md` (or `CLAUDE.md` if the repo uses it) last, because always-on \
 instructions cost context on every turn. Removing or tightening a stale or misleading rule is often \
 better than adding one.
-4. For Pax plugin changes, read the installed customization docs (`read_pax_docs('customization')`) \
-before proposing code.
+4. For Pax plugin changes, read the installed customization docs before proposing code: \
+`load_capability('pax_customization')`, then `read_pax_docs('customization')`.
 
 Proposal:
 - Summarize the evidence (each moment, what failed, what worked, and its citation).

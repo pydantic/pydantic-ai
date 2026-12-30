@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,6 +56,9 @@ for name in ('pydantic', 'pydantic_ai_pax.config'):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.slow(
+    reason='fresh interpreter builds the Pax app to a ready prompt, then warming imports deferred SDKs and MCP stack'
+)
 def test_prompt_ready_without_provider_or_model_menu_imports(tmp_path: Path) -> None:
     script = """
 import gc
@@ -74,7 +78,7 @@ def hold_warming(modules=warm_imports.FIRST_USE_MODULES):
 warm_imports.start = hold_warming
 async def read(self, *args, **kwargs):
     completions = self.completer.get_completions(Document('/login ', 7), CompleteEvent())
-    assert {item.text for item in completions} == {'openai-codex', 'github-copilot'}
+    assert {item.text for item in completions} == {'openai-codex', 'github-copilot', 'claude-agent'}
     warmed = ('openai', 'anthropic', *warm_imports.FIRST_USE_MODULES)
     for name in (*warmed, 'pydantic_ai_pax.cli.headless'):
         assert name not in sys.modules, name
@@ -118,6 +122,22 @@ main()
 
 def test_warming_failure_is_logged_not_raised(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.DEBUG, logger=warm_imports.__name__):
-        warm_imports.start(('pydantic_ai_pax._no_such_module', 'pydantic_ai_pax.models.vllm')).join()
-    assert 'pydantic_ai_pax.models.vllm' in sys.modules
+        warm_imports.start(('pydantic_ai_pax._no_such_module', 'pydantic_ai_pax.models.compatible')).join()
+    assert 'pydantic_ai_pax.models.compatible' in sys.modules
     assert [record.getMessage() for record in caplog.records] == ['Could not warm pydantic_ai_pax._no_such_module']
+
+
+def test_stopped_warming_imports_no_further_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: warming makes no model request, so there is nothing to record."""
+
+    imported: list[str] = []
+
+    def import_module(name: str) -> None:
+        imported.append(name)
+        warming.stop()
+
+    monkeypatch.setattr(warm_imports, 'importlib', SimpleNamespace(import_module=import_module))
+    warming = warm_imports.Warming(('first', 'second'))
+    warming.start()
+    warming.join()
+    assert imported == ['first']

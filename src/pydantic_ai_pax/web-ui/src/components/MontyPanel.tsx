@@ -1,12 +1,13 @@
 import { memo, useContext, useLayoutEffect, useRef, useState } from 'react'
 import { SessionContext } from '../api'
-import { cell } from '../code'
+import { asShown, cell } from '../code'
 import { highlight } from '../markdown'
 import type { Item, StatusInfo, SubCall } from '../protocol'
 import type { Entry } from '../state'
 import { JumpToLatest, useStickToBottom } from '../stickToBottom'
 import { codeCalls, codeResult } from './ToolCard'
 import { CloseIcon, TerminalIcon } from './icons'
+import { errorMessage } from '../format'
 
 interface Cell {
   item: Item
@@ -47,13 +48,13 @@ function callSubject(call: SubCall): string {
 }
 
 const CellView = memo(function CellView({ item, number, turn, restart }: Cell) {
-  const { code } = cell(item.args)
+  const { code } = cell(asShown(item).args)
   const running = item.state === 'running'
   const result = item.text ? codeResult(item.text) : ''
   // History keeps no sandbox calls, so a saved cell lists the calls its code makes instead.
   const seen = item.calls.length > 0 || running
   const calls: SubCall[] = seen
-    ? item.calls
+    ? item.calls.map(asShown)
     : codeCalls(code).map((call, index) => ({
         id: `${item.id}-${index}`,
         name: call.name,
@@ -120,7 +121,7 @@ function CellInput({ disabled, reason, onError }: { disabled: boolean; reason: s
       await session.send(`/monty ${text}`)
     } catch (error) {
       setCode(text)
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
   return (

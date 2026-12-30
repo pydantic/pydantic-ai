@@ -11,7 +11,7 @@ pydantic-ai v2.80.1 • Python 3.13.11
   update available: pydantic-ai v2.81.0
 ```
 
-The version check is not telemetry. It downloads one public file listing the latest release of each Pydantic package, the same file for everyone, and sends nothing about what you do with Pydantic AI: no identifier, and no models, prompts, tools, paths, or anything else from your code or your machine beyond the [`User-Agent`](#what-the-request-contains) below. Pydantic counts those `User-Agent`s in aggregate, to learn which versions, Python versions, and platforms Pydantic AI runs on.
+The version check is not telemetry. It downloads one public file listing the latest release of each Pydantic package, the same file for everyone, and sends nothing about what you do with Pydantic AI: no identifier of you or your machine, and no models, prompts, tools, paths, or anything else from your code or your machine beyond the [`User-Agent`](#what-the-request-contains) below. Pydantic counts those `User-Agent`s in aggregate, to learn which versions, Python versions, and platforms Pydantic AI runs on. It also records the network each request comes from (its autonomous system number, the network operator's name, and the country), to learn which organizations use Pydantic AI.
 
 ### When it runs
 
@@ -23,7 +23,7 @@ The check only runs where a banner is shown, which in practice means on a develo
 
 The request is made in a background thread with a 5 second timeout, and never delays or fails an agent run.
 
-[Pax](harness/pax.md), the coding agent for your terminal, uses the same check for the update status in its status row and **About Pax** menu when it's installed with `uv tool`, under the same limits: only after a banner has announced the check, and only when no banner or Pax made it in the last 24 hours, so one request per user cache directory per day covers both. Pax's other update lookups, including every `/update` and `pax update` install, ask PyPI (or, on its `main` update channel, GitHub) directly. With the check turned off, Pax never looks for an update on its own, and asks PyPI or GitHub only when you run `/update` or `pax update`, or open **About Pax** (**Settings > About** in the web UI).
+[Pax](harness/pax.md), the coding agent for your terminal, uses the same check for the update status in its status row and **About Pax** menu when it's installed with `uv tool`, under the same limits: only after a banner has announced the check, and only when no banner or Pax made it in the last 24 hours, so one request per user cache directory per day covers both. Pax doesn't show Pydantic AI's banner, so its own launch banner shows the same announcement on its first run. Pax's other update lookups, including every `/update` and `pax update` install, ask PyPI (or, on its `main` update channel, GitHub) directly. With the check turned off, Pax never looks for an update on its own, and asks PyPI or GitHub only when you run `/update` or `pax update`, or open **About Pax** (**Settings > About** in the web UI).
 
 ### What the request contains
 
@@ -39,7 +39,7 @@ It contains:
 - the Python implementation (such as `CPython` or `PyPy`) and version, the operating system, and the machine architecture;
 - the installed Pydantic AI Harness, `genai-prices`, and Pax versions, for those that are installed;
 - how Pydantic AI was installed, when the install records it: `pip`, `uv`, `uvx`, or `uv-tool` for `uv tool install`; and
-- when a coding agent is detected, its name when it's one Pydantic AI recognizes, or the generic `agent` otherwise. A name provided through the environment that Pydantic AI doesn't recognize is never sent.
+- when a coding agent is detected, its name when it's one Pydantic AI recognizes, or the generic `agent` otherwise. A name provided through the environment that Pydantic AI doesn't recognize is never sent. Pax's own update check reports `agent/pax`, even when another coding agent launched Pax.
 
 The response is cached in `pydantic-ai/version-check.json` under the user cache directory: `$XDG_CACHE_HOME` or `~/.cache` on POSIX, and `%LOCALAPPDATA%` or `~/AppData/Local` on Windows. The file holds when the last check was made and the latest versions it found, and is never sent anywhere.
 

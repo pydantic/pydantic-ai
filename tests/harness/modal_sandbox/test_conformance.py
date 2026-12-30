@@ -17,6 +17,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.modal_sandbox import ModalSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .conftest import LIVE_IDLE_TIMEOUT, LIVE_SANDBOX_TIMEOUT, skip_or_fail_live_tier
 from .fake_modal import FakeModal
 
@@ -32,7 +33,7 @@ async def _terminate(backend: WorkspaceBackend) -> None:
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeModalSandboxBackend(WorkspaceBackendSuite):
+class TestFakeModalSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def backend(self, fake_modal: FakeModal, tmp_path: Path) -> ModalSandboxBackend:
         # Resolved so the working directory `pwd -P` reports matches it on hosts whose temp

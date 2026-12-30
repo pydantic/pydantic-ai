@@ -10,7 +10,6 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
     kept_tail_start,
@@ -25,15 +24,15 @@ from pydantic_ai_harness.compaction._shared import (
     record_span_attributes,
     validate_token_trigger,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 _logger = logging.getLogger(__name__)
 _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escalating', default=False)
 
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
-@positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
-class TieredCompaction(AbstractCapability[AgentDepsT]):
+class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
     When compaction is requested, it runs each tier's `compact_history` in order, re-measuring the
@@ -119,6 +118,11 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if not self.tiers:
             raise ValueError('tiers must not be empty.')
+        if any(not isinstance(tier, AbstractCapability) for tier in self.tiers):
+            raise TypeError(
+                '`TieredCompaction.tiers` must contain `AbstractCapability` instances. '
+                'Construct `TieredCompaction` in Python and pass it via `capabilities=` to `Agent.from_spec`.'
+            )
         if self.target_tokens is None and self.target_fraction is None:
             raise ValueError('One of target_tokens or target_fraction must be set.')
         validate_token_trigger(

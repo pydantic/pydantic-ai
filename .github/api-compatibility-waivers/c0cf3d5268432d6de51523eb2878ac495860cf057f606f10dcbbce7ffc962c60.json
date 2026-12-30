@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "`ExaAgent` takes its options by keyword, so the deprecated `timeout_ms` is never positional; `positional_args_deprecated` keeps old positional calls working with a warning until 1.0 (#12986).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16797"
+}

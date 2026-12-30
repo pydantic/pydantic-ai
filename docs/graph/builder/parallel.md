@@ -67,6 +67,50 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 All three steps receive the same input value (`10`) and execute in parallel.
 
+### Branches with their own path
+
+`.to(add_one, add_two)` sends the same path to every destination. To give each branch its own transforms or labels, call `.broadcast()` with a callback that returns one edge per branch. Anything chained before `.broadcast()` runs once, before the fork, and each branch starts from its result:
+
+```python {title="callback_broadcast.py"}
+from pydantic_graph import GraphBuilder, StepContext, reduce_list_append
+
+
+async def main():
+    g = GraphBuilder(input_type=int, output_type=list[str])
+    doubled: list[int] = []
+
+    def double(ctx: StepContext[None, None, int]) -> int:
+        doubled.append(ctx.inputs)
+        return ctx.inputs * 2
+
+    @g.step
+    async def report(ctx: StepContext[None, None, str]) -> str:
+        return ctx.inputs
+
+    collect = g.join(reduce_list_append, initial_factory=list[str])
+
+    g.add(
+        g.edge_from(g.start_node)
+        .transform(double)
+        .broadcast(
+            lambda branch: [
+                branch.transform(lambda ctx: f'plus one: {ctx.inputs + 1}').to(report),
+                branch.transform(lambda ctx: f'negated: {-ctx.inputs}').to(report),
+            ]
+        ),
+        g.edge_from(report).to(collect),
+        g.edge_from(collect).to(g.end_node),
+    )
+
+    result = await g.build().run(inputs=10)
+    print(sorted(result))
+    #> ['negated: -20', 'plus one: 21']
+    print(doubled)
+    #> [10]
+```
+
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
+
 ## Spreading
 
 Spreading fans out elements from an iterable, processing each element in parallel:
@@ -508,8 +552,8 @@ _(To run this example, add `asyncio.run(main())`; no other changes are needed.)_
 
 A durable engine replays workflow code after a crash or restart, and the replay has to make the same durable calls in the same order as the original run. When you run a graph with parallel steps inside a workflow, the start order is fixed by the graph, but anything that depends on completion order depends on the engine:
 
-- [Temporal](../../durable_execution/temporal.md) runs workflow code on its own deterministic event loop and, on replay, delivers activity results in the order the workflow history recorded them. Completion order, and therefore reduce order, replays as it originally happened, as long as the steps do their I/O only through activities.
-- [DBOS](../../durable_execution/dbos.md) numbers each step call in the order the calls are made and, on recovery, returns the output recorded under that number, after checking that the step name matches, without running the step again.
+- [Temporal](../../harness/temporal.md) runs workflow code on its own deterministic event loop and, on replay, delivers activity results in the order the workflow history recorded them. Completion order, and therefore reduce order, replays as it originally happened, as long as the steps do their I/O only through activities.
+- [DBOS](../../harness/dbos.md) numbers each step call in the order the calls are made and, on recovery, returns the output recorded under that number, after checking that the step name matches, without running the step again.
 
 On any engine, a reducer that depends on arrival order, such as `ReduceFirstValue` or a list that later steps treat as ordered, produces a result that reflects timing. Key outputs by index as shown above when downstream steps or durable calls depend on their order.
 

@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Not a removal: `Peers` lost its explicit `TYPE_CHECKING` `__init__` overloads with the deprecated forms, and its dataclass-generated `__init__` still accepts `description` and `defer_loading` through the inherited `AbstractCapability` fields.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}

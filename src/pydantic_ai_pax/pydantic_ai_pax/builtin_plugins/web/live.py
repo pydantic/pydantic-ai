@@ -7,8 +7,9 @@ ones. One that never says which watches the default session, as every browser di
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
+from uuid import uuid4
 
 import anyio
 
@@ -42,6 +43,7 @@ from pydantic_ai_pax.runtime.permissions import (
     wait_for_approval,
 )
 from pydantic_ai_pax.runtime.plan_mode import plan_approval_decision, plan_approval_question
+from pydantic_ai_pax.ui.rendering.tool_output import escape_unprintable
 
 QUEUE_LIMIT = 10_000
 """Messages a browser may fall behind by before it is told to reconnect, so a stalled tab cannot hold a whole session."""
@@ -56,6 +58,8 @@ class Client:
     queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue[str])
     watching: set[str] | None = None
     """Conversation IDs; `None` until it sends `watch`, meaning the default session."""
+    shown: str | None = None
+    """The conversation it shows, the first it watches, which archiving and deleting refuse."""
     unwatch: dict[str, Callable[[], None]] = field(default_factory=dict[str, Callable[[], None]])
     """What stops counting it as a watcher of each live session it watches, by `LiveSession.id`."""
 
@@ -102,6 +106,8 @@ class Hub:
             if client.watching is not None and old in client.watching:
                 client.watching.discard(old)
                 client.watching.add(new)
+            if client.shown == old:
+                client.shown = new
 
     def send(self, clients: Iterable[Client], text: str) -> None:
         """Queue `text` for `clients`; one too far behind is dropped and told to reconnect."""
@@ -178,18 +184,33 @@ class BrowserAnswerer:
             raise LookupError('That question is no longer open.')
         entry.answered.set_result(response)
 
-    def reply(self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, session: str | None = None) -> None:
+    def reply(
+        self,
+        request_id: str,
+        answers: Sequence[AskUserAnswer] | None,
+        *,
+        session: str | None = None,
+        answering_agent: str | None = None,
+    ) -> None:
         """Answer an open question, or decline it with `None`; `ValueError` when the answers do not fit it.
 
         With `session`, only a question of that session's: another is `LookupError`, as if it were closed.
+        With `answering_agent`, the asking model reads the answer as that agent's, not the user's, and an
+        approval, which only the user can give, is refused with `ValueError`.
         """
         request = self.request(request_id, session=session)
-        response = AskUserResponse(cancelled=True) if answers is None else AskUserResponse(answers=tuple(answers))
+        if answering_agent is not None and self._open[request_id].questions.needs_user_approval:
+            raise ValueError('Only the user can answer an approval.')
+        response = (
+            AskUserResponse(cancelled=True, answering_agent=answering_agent)
+            if answers is None
+            else AskUserResponse(answers=tuple(answers), answering_agent=answering_agent)
+        )
         check_response(request, response)
         self.answer(request_id, response)
 
     def request(self, request_id: str, *, session: str | None = None) -> AskUserRequest:
-        """The open request with this ID, of `session` when given; `LookupError` when it is not open."""
+        """The request of the open question with this ID, of `session` when given; `LookupError` when it is not open."""
         entry = self._open.get(request_id)
         if entry is None or (session is not None and entry.session != session):
             raise LookupError('That question is no longer open.')
@@ -200,12 +221,15 @@ class BrowserAnswerer:
 
     async def approve(self, request: PermissionRequest) -> PermissionDecision:
         """Ask whether a call `/permissions` holds may run, as an approval card here and a question in the terminal."""
+        # Escaped in this copy only: the held call runs with its arguments as they are.
+        subject = escape_unprintable(request.subject)
+        diff = proposed_diff(request)
         approval = ApprovalInfo(
-            tool=request.call.tool_name,
+            tool=escape_unprintable(request.call.tool_name),
             action=approval_action(request),
-            subject=request.subject,
-            reason=approval_reason(request),
-            diff=None if (diff := proposed_diff(request)) is None else Diff(path=request.subject, diff=diff),
+            subject=subject,
+            reason=escape_unprintable(approval_reason(request)),
+            diff=None if diff is None else Diff(path=subject, diff=escape_unprintable(diff)),
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)
         response = await self._ask(
@@ -234,8 +258,9 @@ class BrowserAnswerer:
         approval_wait: str | None = None,
     ) -> AskUserResponse:
         child = DelegationTasks.child_id()
+        # Each question gets its own ID, so two asked at once are always both shown and answered on their own.
         questions = questions_info(
-            request,
+            replace(request, id=uuid4().hex),
             asker=None if child is None else f'Task [{child[:8]}]',
             approval=approval,
             needs_user_approval=approval_wait is not None,
@@ -244,7 +269,7 @@ class BrowserAnswerer:
         entry = _Open(
             questions=questions, request=request, answered=asyncio.get_running_loop().create_future(), session=session
         )
-        self._open[request.id] = entry
+        self._open[questions.id] = entry
         try:
             with wait_for_approval(approval_wait) if approval_wait is not None else nullcontext():
                 self._publish(QuestionAsked(questions=questions), session)
@@ -252,8 +277,8 @@ class BrowserAnswerer:
                     return await entry.answered
                 return await self._race(entry.answered, terminal)
         finally:
-            del self._open[request.id]
-            self._publish(QuestionClosed(id=request.id), session)
+            del self._open[questions.id]
+            self._publish(QuestionClosed(id=questions.id), session)
 
     async def _race(
         self, browser: asyncio.Future[AskUserResponse], terminal: Callable[[], Awaitable[AskUserResponse]]

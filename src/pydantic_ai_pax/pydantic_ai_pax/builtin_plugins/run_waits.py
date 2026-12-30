@@ -45,8 +45,9 @@ class RunWaits:
         self.on_change()
 
     def answered(self, run_id: str | None, event: AskUserAnsweredEvent) -> None:
-        self.questions.get(run_id, set()).discard(event.request_id)
-        self.on_change()
+        if event.request_id in (asked := self.questions.get(run_id, set())):
+            asked.discard(event.request_id)
+            self.on_change()
 
     def end_run(self, run_id: str | None) -> None:
         """Drop waits left open by a cancelled or failed run."""

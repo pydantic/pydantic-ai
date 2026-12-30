@@ -27,7 +27,11 @@ from pydantic_ai_harness.shell import Shell
 from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), skip_temporal_sandbox_on_314]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-shell-durable'),
+    skip_temporal_sandbox_on_314,
+]
 
 
 async def test_completed_run_removes_cwd_state(tmp_path: Path) -> None:

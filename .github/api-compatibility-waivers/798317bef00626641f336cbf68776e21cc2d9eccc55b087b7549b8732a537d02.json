@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Pax 1.0 removes `LoadedPlugin.handles()`, a `/plugins` menu internal deprecated since 2026-12-10 with a warning that it goes in 1.0.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19633"
+}

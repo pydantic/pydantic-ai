@@ -114,6 +114,27 @@ async def test_the_display_starts_on_first_use_and_actions_go_to_it(
     assert docker.xdotool_calls[-1] == ':1 mousemove 3 4 click --repeat 1 1'
 
 
+async def test_an_x_server_outside_the_container_on_its_display_stops_the_start(
+    docker: FakeDocker, container_dir: Path
+) -> None:
+    """Under `--network host`, the host's X server listens on the abstract socket `xdotool` would reach first."""
+    backend = _desktop(container_dir, image='my-desktop')
+    await backend.working_dir()
+    assert backend.ref is not None
+    docker.remove_display()
+    tmp = docker.bin_dir / 'containers' / f'{backend.ref.id}.tmp'
+    (tmp / 'proc' / 'net').mkdir(parents=True)
+    (tmp / 'proc' / 'net' / 'unix').write_text(
+        f'0000000000000000: 00000002 00000000 00010000 0001 01 12345 @{tmp}/.X11-unix/X1\n'
+    )
+
+    with pytest.raises(
+        WorkspaceUnavailableError, match='another X server, outside this sandbox, already uses display :1'
+    ):
+        await full_display(backend).screenshot()
+    assert docker.xvfb_starts == 0
+
+
 async def test_two_starts_at_once_start_one_x_server(docker: FakeDocker, container_dir: Path) -> None:
     docker.remove_display()
     first = _desktop(container_dir, image='my-desktop')

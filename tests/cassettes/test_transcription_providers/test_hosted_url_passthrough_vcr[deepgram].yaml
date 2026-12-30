@@ -1,0 +1,157 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepgram.com/v1/listen?model=nova-3
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "57"
+      content-type:
+      - application/json
+      host:
+      - api.deepgram.com
+    body:
+      type: json
+      content:
+        url: https://cdn.openai.com/API/docs/audio/alloy.wav
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      access-control-expose-headers:
+      - >-
+        dg-model-name,dg-model-uuid,dg-additional-model-uuids,dg-char-count,dg-request-id,dg-project-id,dg-error,dg-breaks-applied,dg-pronunciations-applied,dg-pronunciation-warnings,dg-engine-instance
+      content-type:
+      - application/json
+      dg-request-id:
+      - 01a27cbf-ad88-7114-a250-e7f93dac6b86
+      transfer-encoding:
+      - chunked
+      vary:
+      - origin, access-control-request-method, access-control-request-headers
+      - accept-encoding
+    body:
+      type: json
+      content:
+        metadata:
+          transaction_key: deprecated
+          request_id: 01a27cbf-ad88-7114-a250-e7f93dac6b86
+          sha256: ea11c143ae799f2e1931265b4ee7093e83cc5a9b57166bcbdf01b52c014465ce
+          created: 2026-12-16T02:47:46.477Z
+          duration: 6.96
+          channels: 1
+          models:
+          - 058450e4-8111-486c-9a37-2fa6fd7b145a
+          model_info:
+            058450e4-8111-486c-9a37-2fa6fd7b145a:
+              name: general-nova-3
+              version: 2026-12-10.24791
+              arch: nova-3
+        results:
+          channels:
+          - alternatives:
+            - transcript: >-
+                the sun rises in the east and sets in the west this simple fact has been
+                observed by humans for thousands of years
+              confidence: 1.0
+              words:
+              - word: the
+                start: 0.0
+                end: 0.24
+                confidence: 0.95703125
+              - word: sun
+                start: 0.24
+                end: 0.48
+                confidence: 0.9970703
+              - word: rises
+                start: 0.48
+                end: 0.79999995
+                confidence: 1.0
+              - word: in
+                start: 0.79999995
+                end: 1.04
+                confidence: 1.0
+              - word: the
+                start: 1.04
+                end: 1.12
+                confidence: 1.0
+              - word: east
+                start: 1.12
+                end: 1.4399999
+                confidence: 0.9819336
+              - word: and
+                start: 1.4399999
+                end: 1.68
+                confidence: 1.0
+              - word: sets
+                start: 1.68
+                end: 2.0
+                confidence: 1.0
+              - word: in
+                start: 2.0
+                end: 2.1599998
+                confidence: 1.0
+              - word: the
+                start: 2.1599998
+                end: 2.32
+                confidence: 1.0
+              - word: west
+                start: 2.32
+                end: 2.8799999
+                confidence: 0.9970703
+              - word: this
+                start: 3.04
+                end: 3.28
+                confidence: 1.0
+              - word: simple
+                start: 3.28
+                end: 3.6
+                confidence: 1.0
+              - word: fact
+                start: 3.6
+                end: 3.9199998
+                confidence: 1.0
+              - word: has
+                start: 3.9199998
+                end: 4.24
+                confidence: 1.0
+              - word: been
+                start: 4.24
+                end: 4.4
+                confidence: 1.0
+              - word: observed
+                start: 4.4
+                end: 4.72
+                confidence: 1.0
+              - word: by
+                start: 4.72
+                end: 4.96
+                confidence: 1.0
+              - word: humans
+                start: 4.96
+                end: 5.3599997
+                confidence: 1.0
+              - word: for
+                start: 5.3599997
+                end: 5.6
+                confidence: 1.0
+              - word: thousands
+                start: 5.6
+                end: 6.0
+                confidence: 1.0
+              - word: of
+                start: 6.0
+                end: 6.24
+                confidence: 1.0
+              - word: years
+                start: 6.24
+                end: 6.56
+                confidence: 1.0
+  recorded_at: 2026-12-16T02:47:46.549296+00:00

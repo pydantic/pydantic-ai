@@ -67,7 +67,7 @@ def _row(menu: SettingsMenu, key: str) -> FieldRow:
 async def set_row(menu: SettingsMenu, *, path: Sequence[str], key: str, value: str | None) -> list[str]:
     """Set a row as its menu does: empty text resets it, and a value the row rejects raises `ValueError`."""
     menu = await to_thread.run_sync(_submenu, menu, path)
-    if key in menu.menus:
+    if await to_thread.run_sync(menu.menus.__contains__, key):
         raise LookupError(f'{menu.source.title}: {key!r} opens a menu; it takes no value.')
     row = await to_thread.run_sync(_row, menu, key)
     text = (value or '').strip()
@@ -81,7 +81,7 @@ async def set_row(menu: SettingsMenu, *, path: Sequence[str], key: str, value: s
 async def run_action(menu: SettingsMenu, *, path: Sequence[str], key: str, dialogs: Dialogs, owner: str) -> list[str]:
     """Run a row's action, asking through `dialogs`; `owner`, the plugin or `/command`, names the menu in errors."""
     menu = await to_thread.run_sync(_submenu, menu, path)
-    action = menu.actions.get(key)
+    action = await to_thread.run_sync(menu.actions.get, key)
     if action is None:
         raise LookupError(f'{owner} has no action {key!r}.')
     return list(await action(dialogs))

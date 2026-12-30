@@ -25,6 +25,8 @@ These tools are passed to the agent's `capabilities` list, wrapped in [`NativeTo
 
 The calls and results show up in the model's response as [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]. Text the model writes before a native tool call is treated as commentary rather than output, unless no text follows the last native tool call: some providers, like Google GenerateContent with Gemini 2.5, report the searches that grounded a response after its text.
 
+When a conversation continues on a model that can't send another provider's native tool calls back as they are, such as Claude's web searches on an OpenAI model, they go to it as calls to function tools of the same names, with their results as those tools' returns, so it still sees what the tools found: see [Native tool calls from another provider](message-history.md#native-tool-calls-from-another-provider).
+
 !!! warning "Provider Support"
     Not all model providers support native tools. If you use a native tool with an unsupported provider, Pydantic AI will raise a [`UserError`][pydantic_ai.exceptions.UserError] when you try to run the agent.
 
@@ -154,7 +156,7 @@ With Anthropic, the number of searches is reported as `web_search_requests` in [
 
 With DeepSeek, `RequestUsage.details` holds the non-zero `tool_search`, `tool_fetch` and `tool_image_search` counts. DeepSeek doesn't bill these calls, so `web_searches` stays unset.
 
-With Google GenerateContent, the number of Google Search grounding queries is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details], and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: one per unique query on Gemini 3, and one per grounded request that returned a web source on Gemini 2.5 and older. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost], without deducting Google's free grounding allowance.
+With Google GenerateContent, the number of Google Search grounding queries is reported as `web_search_requests` in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details], and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: one per unique query on Gemini 3, and one per grounded request that returned a web source on Gemini 2.5 and older. On Gemini 3, a response with no grounding metadata, such as one that searches and then calls a tool, takes its queries from its `web_search` tool calls. Google [bills searches the response can omit](https://aistudio.google.com/docs/google-search?generate-content=true#counting-billed-search-queries), so on Gemini 3 treat this count as a lower bound. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost], without deducting Google's free grounding allowance.
 
 With Google Interactions, Google's grounding tool counts are reported in [`RequestUsage.details`][pydantic_ai.usage.RequestUsage.details] as `<tool>_count`, such as `google_search_count`, and the billed count as `web_searches` on [`RequestUsage`][pydantic_ai.usage.RequestUsage]: the `google_search_count` on Gemini 3, and one per grounded request on Gemini 2.5 and older, whether or not a web source came back. The billed count is included in [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost].
 

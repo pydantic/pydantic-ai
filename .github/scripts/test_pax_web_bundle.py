@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 WORKFLOWS = Path(__file__).parents[1] / 'workflows'
-BUILD_ACTION = './.github/actions/build-pax-web-ui'
+BUILD_ACTION = '$/.github/actions/build-pax-web-ui'
 STATIC = 'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static'
 STATIC_PATHS = (STATIC, '${{ env.STATIC }}')
 SOURCE = 'src/pydantic_ai_pax/web-ui/src/App.tsx'
@@ -235,7 +235,9 @@ def test_the_bundle_is_rebuilt_after_each_web_ui_change_on_main():
         assert _job('pax-web-bundle.yml', job).get('env', {})['STATIC'] == STATIC
 
 
-def _run_rebuild(tmp_path: Path, *, built: dict[str, str], open_pr: str = '', auto_merge: str = 'false'):
+def _run_rebuild(
+    tmp_path: Path, *, built: dict[str, str], open_pr: str = '', auto_merge: str = 'false', label_exit: str = '0'
+):
     """Run the build job's check and the pull request job's push against a stub `gh` and a `git` that records pushes."""
     job_env = {
         **_job('pax-web-bundle.yml', 'build').get('env', {}),
@@ -264,7 +266,9 @@ printf 'gh %s\\n' "${{args//$'\\n'/ }}" >> {calls}
 case "$1 $2" in
   "pr list") printf '%s\\n' "$GH_OPEN_PR" ;;
   "pr view") printf '%s\\n' "$GH_AUTO_MERGE" ;;
-  "pr create"|"pr merge") ;;
+  "pr create") echo https://github.com/fixture/repository/pull/678 ;;
+  "pr merge") ;;
+  "api repos/fixture/repository/issues/"*) exit "$GH_LABEL_EXIT" ;;
   *) exit 2 ;;
 esac
 """,
@@ -281,6 +285,7 @@ esac
         'GH_REPO': 'fixture/repository',
         'GH_OPEN_PR': open_pr,
         'GH_AUTO_MERGE': auto_merge,
+        'GH_LABEL_EXIT': label_exit,
         **job_env,
     }
     checked = _bash(str(check['run']), cwd=repo, env=env)
@@ -310,6 +315,7 @@ def test_a_stale_bundle_is_pushed_and_queued(tmp_path: Path):
     assert calls[1].startswith('gh pr list --head clai2-web-bundle')
     assert calls[2].startswith('gh pr create --base main --head clai2-web-bundle')
     assert calls[3:] == [
+        'gh api repos/fixture/repository/issues/678/labels -f labels[]=pkg:pax',
         'gh pr view clai2-web-bundle --json autoMergeRequest --jq .autoMergeRequest != null',
         'gh pr merge clai2-web-bundle --auto --squash',
     ]
@@ -335,5 +341,13 @@ def test_an_open_queued_refresh_is_only_replaced(tmp_path: Path):
     assert [call.split()[:3] for call in calls] == [
         ['git', 'push', '--force'],
         ['gh', 'pr', 'list'],
+        ['gh', 'api', 'repos/fixture/repository/issues/12345/labels'],
         ['gh', 'pr', 'view'],
     ]
+
+
+def test_a_failed_label_still_queues_the_refresh(tmp_path: Path):
+    stale, calls, _ = _run_rebuild(tmp_path, built={f'{STATIC}/assets/app.js': 'rebuilt\n'}, label_exit='1')
+
+    assert stale
+    assert calls[-1] == 'gh pr merge clai2-web-bundle --auto --squash'

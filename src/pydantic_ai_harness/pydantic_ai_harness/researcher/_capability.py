@@ -44,8 +44,8 @@ class Researcher(CombinedCapability[AgentDepsT]):
     overflow store such as `LocalFileOverflowStore()`.
 
     Args:
-        instructions: Replaces `DEFAULT_RESEARCHER_INSTRUCTIONS`; `None` adds no instructions.
-        subagents: Delegates for `SubAgents`. `None` uses a focused web `researcher`
+        instructions: Appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`.
+        sub_agents: Delegates for `SubAgents`. `None` uses a focused web `researcher`
             delegate; an empty sequence leaves delegation out.
         store: Where oversized tool results are spilled, for `Researcher` and its
             default delegate. `None` uses the run's workspace.
@@ -54,18 +54,21 @@ class Researcher(CombinedCapability[AgentDepsT]):
     def __init__(
         self,
         *,
-        instructions: str | None = DEFAULT_RESEARCHER_INSTRUCTIONS,
-        subagents: Sequence[SubAgent[AgentDepsT]] | None = None,
+        instructions: str = '',
+        sub_agents: Sequence[SubAgent[AgentDepsT]] | None = None,
         store: OverflowStore | WorkspaceOverflowStore | None = None,
     ) -> None:
-        delegates = [_researcher(store)] if subagents is None else subagents
+        delegates = [_researcher(store)] if sub_agents is None else sub_agents
         capabilities: list[AbstractCapability[AgentDepsT]] = []
         if store is None or isinstance(store, WorkspaceOverflowStore):
             capabilities.append(RequireWorkspace[AgentDepsT]('Researcher'))
-        if instructions is not None:
-            # The id also names the capability's (empty) function toolset, which durable
-            # execution requires.
-            capabilities.append(Capability[AgentDepsT](id='researcher_instructions', instructions=instructions))
+        # The id also names the capability's (empty) function toolset, which durable execution requires.
+        capabilities.append(
+            Capability[AgentDepsT](
+                id='researcher_instructions',
+                instructions=[DEFAULT_RESEARCHER_INSTRUCTIONS, *([instructions] if instructions else [])],
+            )
+        )
         capabilities.extend(
             [
                 WebSearch[AgentDepsT](local=True),

@@ -113,13 +113,20 @@ def clip(text: str, limit: int, terms: frozenset[str] | None) -> str:
     to keep a long term whole when it fits in `limit`, and ends with the text when the term
     is near its end, so the excerpt keeps the full `limit`.
     """
-    if terms is None or len(text) <= limit:
+    if (kept := clip_window(text, limit, terms)) is None:
         return text
+    start, end = kept.start, kept.stop
+    return ('...' if start else '') + text[start:end] + ('...' if end < len(text) else '')
+
+
+def clip_window(text: str, limit: int, terms: frozenset[str] | None) -> range | None:
+    """The range of `text` that `clip` keeps, or `None` to keep all of it, without `clip`'s `...` markers."""
+    if terms is None or len(text) <= limit:
+        return None
     focus = next((match for match in TOKENIZE_RE.finditer(text) if match.group().lower() in terms), None)
     if focus is None or focus.end() <= limit:
-        return text[:limit] + '...'
+        return range(limit)
     # Keep the whole term when it fits (a term longer than `limit // 2` would lose its tail to
     # plain centring), and pull the window back near the end so a late term keeps the full `limit`.
     start = min(max(focus.start() - limit // 2, focus.end() - limit), len(text) - limit)
-    end = start + limit
-    return ('...' if start else '') + text[start:end] + ('...' if end < len(text) else '')
+    return range(start, start + limit)

@@ -5,14 +5,17 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from typing_extensions import TypedDict
 
-from ._http import legacy_httpx
+from ._http import httpx_module
 
 if TYPE_CHECKING:
+    # TODO(v3): type `timeout` as `float | httpx2.Timeout`. Without legacy `httpx`, type checkers resolve this
+    # import to `Any`, so `ModelSettings['timeout']` accepts any value (#16378). Before v3, a fix would break code
+    # that passes or reads an `httpx.Timeout`, or make `httpx` a required dependency again.
     from httpx import Timeout
 else:
-    # Legacy HTTPX is optional: without it no `Timeout` instance can reach `ModelSettings`, so the
-    # union member collapses onto the numeric one it already allows.
-    Timeout = legacy_httpx.Timeout if legacy_httpx is not None else float
+    # Without `httpx` installed no `Timeout` instance can reach `ModelSettings`, so the union member
+    # collapses onto the numeric one it already allows.
+    Timeout = httpx_module.Timeout if httpx_module is not None else float
 
 ThinkingEffort: TypeAlias = Literal['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 """The string effort levels for thinking/reasoning configuration."""
@@ -190,6 +193,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Claude Agent
     * Cloudflare
     """
 
@@ -205,7 +209,8 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (not sent with thinking, unless it is `1`)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -239,7 +244,8 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI
     * Anthropic (not sent below `0.95` with thinking, nor together with a temperature on Claude Haiku 4.5,
       Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -269,6 +275,8 @@ class ModelSettings(TypedDict, total=False):
 
     * Anthropic (not sent with thinking)
     * Google GenerateContent
+      (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Cohere
     * Bedrock (Anthropic and Amazon Nova models only, and not with thinking on Claude)
     """
@@ -381,8 +389,14 @@ class ModelSettings(TypedDict, total=False):
       text added. Models then follow a `<system>`-tagged change less reliably. The lookalike notes are still added.
 
     A model with a native mid-conversation system role gets a shorter announcement as a system message in the
-    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`. The
-    setting is applied by Pydantic AI for every model and is not sent to the provider. See
+    first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`.
+
+    When [another provider's native tool calls](../message-history.md#sending-history-to-another-provider)
+    are sent as function tool calls, both `'when_needed'` and `'always'` announce them before
+    the first such response. Models with a native mid-conversation system role get a system message. Other
+    models get a `<system>` block in a user message. `'never'` omits this announcement too.
+
+    Pydantic AI applies this setting for every model without sending it to the provider. See
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
     """
 
@@ -406,6 +420,7 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI ChatGPT
     * OpenAI Codex
     * Anthropic
+    * Claude Agent (Claude Code itself is set not to retry)
     * Google GenerateContent (keeps the delays and status codes of the provider's `retry_options`)
     * Groq
     * Mistral (`0` only, which turns off a `retry_config` set on the client; other values are ignored without a
@@ -478,6 +493,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (`'required'` and specific tools not supported with thinking enabled)
+    * Claude Agent (`'none'` and `'auto'` only; a value that forces a tool call raises a `UserError`)
     * Google
     * Groq
     * Cohere (a named subset is honored by filtering the tool list, not sent as a parameter)
@@ -674,6 +690,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic
+    * Claude Agent
     * Google
     * Groq
     * Mistral
@@ -719,7 +736,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `thinking.display`)
     * Bedrock (Claude models as `thinking.display`; GPT-5.6 and GPT-6 only take `True`, as
       `reasoning.summary='auto'`; `gpt-oss` models only take `False`, as `include_reasoning`)
-    * Google (as `thinking_config.include_thoughts`)
+    * Google GenerateContent (as `thinking_config.include_thoughts`)
+    * Google Interactions (as `generation_config.thinking_summaries`, sent only when thinking is set;
+      `google_interactions_thinking_summaries` takes precedence)
     * Groq (as `reasoning_format`)
     * OpenAI (the Responses API only takes `True`, as `reasoning.summary='auto'` when the request reasons;
       Chat Completions only takes `False`, and only from the vLLM provider, as `include_reasoning`)
@@ -740,6 +759,7 @@ class ModelSettings(TypedDict, total=False):
       `20260209` or `20260318` web tools, which on the Anthropic API the setting has the model call directly unless the request
       needs code execution; see [Web Tool Callers](../models/anthropic.md#web-tool-callers))
     * Bedrock (TXT and PDF documents, including those returned by tools, on Anthropic models)
+    * Claude Agent (documents in a user prompt)
     * xAI (inline citations)
 
     Only used when the output is text. On Anthropic models, a `tool_choice` that forces a tool call raises a
@@ -784,8 +804,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `anthropic_cache_instructions`, `anthropic_cache_tool_definitions` and
       `anthropic_cache`, with `anthropic_cache_messages` instead of `anthropic_cache` on the Bedrock
       and Vertex SDK clients)
-    * Bedrock (Anthropic and Amazon Nova models only; as `bedrock_cache_instructions`,
-      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`)
+    * Bedrock (Anthropic and Amazon Nova models; as `bedrock_cache_instructions`,
+      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`; Amazon Ergo models instructions only,
+      as `bedrock_cache_instructions` without an explicit `ttl`)
     * OpenRouter (Anthropic and Gemini models only; as `openrouter_cache_instructions`,
       `openrouter_cache_tool_definitions` and `openrouter_cache_messages`)
     * OpenAI (GPT-5.6 and later on the OpenAI API and the Azure OpenAI v1 API; as `openai_prompt_cache_options` and

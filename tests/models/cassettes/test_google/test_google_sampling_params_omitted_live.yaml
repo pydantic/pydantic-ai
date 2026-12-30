@@ -1,0 +1,67 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "116"
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    body:
+      type: json
+      content:
+        contents:
+        - parts:
+          - text: Hello
+          role: user
+        generationConfig:
+          responseModalities:
+          - TEXT
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-type:
+      - application/json; charset=UTF-8
+      server-timing:
+      - gfet4t7; dur=1460
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+    body:
+      type: json
+      content:
+        candidates:
+        - content:
+            parts:
+            - text: Hello! How can I help you today?
+              thoughtSignature: >-
+                EqwBCqkBAVjVB3u8mNGtO0TbMvSAlAxf3+RGznNWgHLY4BYgeNQabOLcSWO5ZjyMlaDy9Equ9+ALq653BQfxXrnszrhyNpBE3uqRlgPkeEYi1usIlu9/lcjgHUi35BYF/rD8YVK/XndeBTwXY15zvGYFM5Dg2NcZ92ygs53hrtOQeDM3/OOfGEVxQTwSblTdQOFwMjbc7VXTtmLTBgBACBTUU6rtll0wzUH0bTtqAg==
+            role: model
+          finishReason: STOP
+          index: 0
+        usageMetadata:
+          promptTokenCount: 2
+          candidatesTokenCount: 9
+          totalTokenCount: 11
+          promptTokensDetails:
+          - modality: TEXT
+            tokenCount: 2
+          serviceTier: standard
+        modelVersion: gemini-3.8-flash
+        responseId: hNsoa53rB8HRxN8PqZGn0Qk
+  recorded_at: 2026-12-21T07:55:49.517907+00:00

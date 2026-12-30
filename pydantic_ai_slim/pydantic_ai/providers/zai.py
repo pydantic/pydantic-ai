@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -46,6 +45,8 @@ class ZaiProvider(_OpenAISDKProvider):
     and preserved thinking across turns.
     """
 
+    credential_env_vars = ('ZAI_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'zai'
@@ -70,6 +71,10 @@ class ZaiProvider(_OpenAISDKProvider):
                 supports_json_object_output=True,
                 openai_chat_thinking_field='reasoning_content',
                 openai_chat_send_back_thinking_parts='field',
+                # Z.AI's Chat Completions endpoint documents only `max_tokens` and silently ignores
+                # `max_completion_tokens`, which would let the `max_tokens` setting go unenforced.
+                # See https://docs.z.ai/api-reference/llm/chat-completion and #18668.
+                openai_chat_supports_max_completion_tokens=False,
             ),
             special_token_route_profile('zai', model_name),
         )
@@ -112,7 +117,7 @@ class ZaiProvider(_OpenAISDKProvider):
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('ZAI_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `ZAI_API_KEY` environment variable or pass it via `ZaiProvider(api_key=...)` '

@@ -1,17 +1,16 @@
 """Choose a point in the conversation to fork into a new independent session."""
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from typing import TypeVar
 
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu
-from termflow.tui.terminal import terminal_size
 
 from pydantic_ai.messages import CompactionPart, ModelMessage
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.ui.menus.dialogs import wrap
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -75,8 +74,7 @@ def _preview(item: MenuItem, *, total_messages: int) -> str:
     if not isinstance(item.value, ForkPoint):
         return 'No turns in the retained history yet.'
     point = item.value
-    columns = max(10, terminal_size()[0] - 1)
-    width = max(20, columns - max(20, columns // 2) - 3)
+    width = max(20, preview_width())
     if item.disabled:
         lines = [f'Cannot fork here:\n{item.description}.']
     elif point.current:
@@ -98,21 +96,33 @@ def _preview(item: MenuItem, *, total_messages: int) -> str:
     return '\n\n'.join(lines)
 
 
-async def fork_conversation(session: Session[DepsT, OutputT], *, runners: Runners = TERMINAL) -> str:
-    """Pick a fork point, save an independent session up to it, and switch to the new session."""
+async def fork_conversation(
+    session: Session[DepsT, OutputT],
+    *,
+    runners: Runners = TERMINAL,
+    before_fork: Callable[[], Awaitable[None]] | None = None,
+) -> str:
+    """Pick a fork point, save an independent session up to it, and switch to the new session.
+
+    `before_fork` is awaited once a point is picked. Messages it saves are in the original, and in a full fork.
+    """
     if session.conversations is None:
         raise ValueError('Session persistence is not configured')
     messages = session.messages
     if not messages:
-        return 'Nothing to fork yet. Send a prompt first, or use /fork [@model] PROMPT to run in the background.'
+        return 'Nothing to fork yet. Send a prompt first, or use /fork [$model] PROMPT to run in the background.'
     result = await run_worker(lambda: runners.run_list(build_fork_menu(messages)))
     if result.cancelled or result.item is None or not isinstance(result.item.value, ForkPoint):
         return 'No changes.'
     point = result.item.value
+    if before_fork is not None:
+        await before_fork()
+        messages = session.messages
     original = session.summary
-    forked = await session.fork(message_count=point.message_count, title_suffix=' (fork)')
+    count = len(messages) if point.current else point.message_count
+    forked = await session.fork(message_count=count, title_suffix=' (fork)')
     if point.current:
-        detail = f'({_count_label(point.message_count)})'
+        detail = f'({_count_label(count)})'
     elif point.turn > 0:
         detail = f'after turn {point.turn} ({point.message_count} of {len(messages)} messages)'
     else:

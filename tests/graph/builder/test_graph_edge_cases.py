@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
-from typing import Literal
+from typing import Annotated, Literal, TypeVar
 
 import pytest
+from typing_extensions import TypeAliasType
 
 from pydantic_graph import GraphBuilder, StepContext, TypeExpression
 from pydantic_graph.join import ReduceFirstValue, ReducerContext, reduce_sum
@@ -124,33 +125,6 @@ async def test_decision_no_matching_branch():
 
     with pytest.raises(RuntimeError, match='No branch matched'):
         await graph.run(state=MyState())
-
-
-async def test_decision_invalid_type_check():
-    """Test decision branch with invalid type for isinstance check."""
-
-    g = GraphBuilder(state_type=MyState, output_type=str)
-
-    @g.step
-    async def return_value(ctx: StepContext[MyState, None, None]) -> int:
-        return 42
-
-    @g.step
-    async def handle_value(ctx: StepContext[MyState, None, int]) -> str:
-        return str(ctx.inputs)
-
-    # Try to use a non-type as a branch source - this might cause TypeError during isinstance check
-    # Note: This is hard to trigger without directly constructing invalid decision branches
-    # For now, just test normal union types work
-    g.add(
-        g.edge_from(g.start_node).to(return_value),
-        g.edge_from(return_value).to(g.decision().branch(g.match(int).to(handle_value))),
-        g.edge_from(handle_value).to(g.end_node),
-    )
-
-    graph = g.build()
-    result = await graph.run(state=MyState())
-    assert result == '42'
 
 
 async def test_map_non_iterable():
@@ -410,6 +384,130 @@ async def test_literal_branch_matching_distinguishes_bool_and_int(
     graph = g.build()
     result = await graph.run(state=MyState())
     assert result == expected
+
+
+LiteralAB = TypeAliasType('LiteralAB', Literal['a', 'b'])
+LiteralABAlias = TypeAliasType('LiteralABAlias', LiteralAB)
+MaybeLiteralA = TypeAliasType('MaybeLiteralA', Literal['a'] | None)
+AnnotatedMaybeLiteralA = TypeAliasType('AnnotatedMaybeLiteralA', Annotated[Literal['a'] | None, 'meta'])
+Missing = TypeAliasType('Missing', None)
+T = TypeVar('T')
+GenericListAlias = TypeAliasType('GenericListAlias', list[T], type_params=(T,))
+
+
+@pytest.mark.parametrize(
+    ('value', 'source', 'expected'),
+    [
+        pytest.param('a', TypeExpression[Literal['a', 'b']], 'first', id='bare-literal'),
+        pytest.param('a', TypeExpression[Literal['a', 'b'] | None], 'first', id='union-with-literal'),
+        pytest.param(None, TypeExpression[Literal['a', 'b'] | None], 'first', id='union-none-member'),
+        pytest.param('c', TypeExpression[Literal['a', 'b'] | None], 'other', id='outside-union'),
+        pytest.param('b', TypeExpression[Literal['a'] | Literal['b']], 'first', id='union-of-literals'),
+        pytest.param(True, TypeExpression[Literal[True] | None], 'first', id='bool-in-union'),
+        pytest.param(True, TypeExpression[Literal[1] | None], 'other', id='bool-vs-int-in-union'),
+        pytest.param(1, TypeExpression[Literal[True] | None], 'other', id='int-vs-bool-in-union'),
+        pytest.param(1, TypeExpression[Literal[1] | None], 'first', id='int-in-union'),
+        pytest.param('a', TypeExpression[Annotated[Literal['a'], 'meta']], 'first', id='annotated-top-level'),
+        pytest.param('a', TypeExpression[Annotated[Literal['a'], 'meta'] | None], 'first', id='annotated-member'),
+        pytest.param(
+            None, TypeExpression[Annotated[Literal['a'] | None, 'meta']], 'first', id='annotated-union-top-level'
+        ),
+        pytest.param('b', TypeExpression[LiteralAB], 'first', id='alias-top-level'),
+        pytest.param('a', TypeExpression[LiteralAB | None], 'first', id='alias-member'),
+        pytest.param(None, TypeExpression[LiteralAB | None], 'first', id='alias-member-none'),
+        pytest.param('a', TypeExpression[AnnotatedMaybeLiteralA], 'first', id='alias-over-annotated'),
+        pytest.param(None, TypeExpression[AnnotatedMaybeLiteralA], 'first', id='alias-over-annotated-none'),
+        pytest.param('a', TypeExpression[LiteralABAlias], 'first', id='alias-of-alias'),
+        pytest.param('a', TypeExpression[MaybeLiteralA | Literal['b']], 'first', id='alias-of-union-member'),
+        pytest.param(None, TypeExpression[Literal['a'] | Missing], 'first', id='none-valued-alias-member'),
+        pytest.param('b', TypeExpression[Literal['a'] | Missing], 'other', id='none-valued-alias-fall-through'),
+        pytest.param(None, TypeExpression[Missing], 'first', id='none-valued-alias-top-level'),
+        pytest.param('b', TypeExpression[Missing], 'other', id='none-valued-alias-top-level-miss'),
+        pytest.param('a', TypeExpression[Literal['a'] | list[int]], 'first', id='matching-before-invalid-member'),
+    ],
+)
+async def test_union_source_branch_matching(
+    value: object,
+    source: type[TypeExpression[object]],
+    expected: Literal['first', 'other'],
+):
+    """Test that a union branch source matches per member, unwrapping `Annotated` and type aliases."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> object:
+        return value
+
+    @g.step
+    async def handle_first(ctx: StepContext[MyState, None, object]) -> str:
+        return 'first'
+
+    @g.step
+    async def handle_other(ctx: StepContext[MyState, None, object]) -> str:
+        return 'other'
+
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision().branch(g.match(source).to(handle_first)).branch(g.match(object).to(handle_other))
+        ),
+        g.edge_from(handle_first, handle_other).to(g.end_node),
+    )
+
+    graph = g.build()
+    result = await graph.run(state=MyState())
+    assert result == expected
+
+
+async def test_decision_branch_invalid_source_raises():
+    """Test that a source `isinstance` rejects, like a subscripted generic alias, raises at run time."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> list[int]:
+        return [1]
+
+    @g.step
+    async def handle_first(ctx: StepContext[MyState, None, object]) -> str:
+        return 'first'  # pragma: no cover
+
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision().branch(g.match(TypeExpression[GenericListAlias[int]]).to(handle_first))
+        ),
+        g.edge_from(handle_first).to(g.end_node),
+    )
+
+    graph = g.build()
+    with pytest.raises(RuntimeError, match='is not a valid type'):
+        await graph.run(state=MyState())
+
+
+async def test_decision_branch_invalid_union_member_raises():
+    """Test that a value reaching a union member `isinstance` rejects raises, naming that member."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> object:
+        return 'b'
+
+    @g.step
+    async def handle_first(ctx: StepContext[MyState, None, object]) -> str:
+        return 'first'  # pragma: no cover
+
+    # The purpose of this test is the runtime behavior for an invalid member, so suppress the type checker.
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision().branch(g.match(TypeExpression[Literal['a'] | list[int]]).to(handle_first))  # pyright: ignore[reportArgumentType]
+        ),
+        g.edge_from(handle_first).to(g.end_node),
+    )
+
+    graph = g.build()
+    with pytest.raises(RuntimeError, match=r'Decision branch source list\[int\] is not a valid type'):
+        await graph.run(state=MyState())
 
 
 async def test_path_with_label_marker():

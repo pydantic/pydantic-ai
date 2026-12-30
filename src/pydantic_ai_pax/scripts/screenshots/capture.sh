@@ -86,6 +86,7 @@ cat > "$project/AGENTS.md" <<'EOF'
 
 A tiny forecast CLI. Run the tests with `python3 -m unittest`.
 EOF
+echo '__pycache__/' > "$project/.gitignore"
 cat > "$project/weather/__init__.py" <<'EOF'
 """Forecasts from bundled sample data."""
 EOF
@@ -198,7 +199,7 @@ git checkout -q . && git clean -qfd
 printf '\033[H\033[2J\033[3J'
 # `pax config` refuses run settings, since the agent can run it too; this is the user's own setup.
 # By absolute path: VHS's shell puts ~/.local/bin first on `PATH`, where an installed Pax would win.
-"$PAX_SHOTS_BIN/python" -c "from pydantic_ai_pax.config.settings_store import SettingsStore as S; s = S(); s.set('model', '$PAX_SHOTS_MODEL'); s.reset('run.speculative_code_mode')"
+"$PAX_SHOTS_BIN/python" -c "from pydantic_ai_pax.config.settings_store import SettingsStore as S; s = S(); s.set('model', '$PAX_SHOTS_MODEL'); s.reset('run.speculative_code_mode'); s.set('run.code_mode', ${PAX_SHOTS_CODE_MODE:-True})"
 "$PAX_SHOTS_BIN/pax" config reset display.theme > /dev/null
 exec "$PAX_SHOTS_BIN/pax" "$@"
 EOF

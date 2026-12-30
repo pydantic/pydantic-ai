@@ -21,7 +21,7 @@ _ID = re.compile(r'[a-z0-9][a-z0-9-]{0,47}')
 
 
 def workspaces_dir() -> Path:
-    """Where the workspaces plugin keeps its registry and the clones it made."""
+    """Where the worktrees plugin keeps its registry and the clones it made."""
     return state_dir() / 'workspaces'
 
 

@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 1.0 removes the `tool_selector`/`tool_filter` aliases deprecated in harness 0.82.0 (#12997); `tools` is the only name for the tool selector. Passing the old name raises `TypeError`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}

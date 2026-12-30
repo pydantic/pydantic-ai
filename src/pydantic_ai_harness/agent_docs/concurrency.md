@@ -81,9 +81,9 @@ before writing cleanup.
   one scope for the per-tool timeout, so a longer per-tool value replaces the
   agent default instead of being capped by it. A harness toolset that owns a
   transport owns its own deadline at that transport: `ShellToolset` passes
-  `timeout_seconds` to `workspace.run`, `LocalStackContainer` applies
+  `timeout` to `workspace.run`, `LocalStackContainer` applies
   `_startup_timeout` around readiness, `SubAgentToolset` applies
-  `timeout_seconds` with `asyncio.wait_for` around the child run. Do not stack
+  `timeout` with `asyncio.wait_for` around the child run. Do not stack
   a second scope over one of these.
 - A deadline cannot interrupt blocking sync work. `anyio.to_thread.run_sync`
   shields its wait, so an enclosing `fail_after` returns late and raises only
@@ -125,17 +125,13 @@ before writing cleanup.
   Core's `_utils.run_in_executor` copies the caller's context in (reads work)
   and discards writes, and `asyncio.get_running_loop()` raises there. This
   covers `def` tools, output functions and validators, instructions functions,
-  hooks, and history processors.
-- Harness callbacks take the other lane. `SpendLimits.on_spend`,
-  `ReportContextUsage.on_usage`, and `PromptInjectionDefender.on_detection` are
-  called inline from the hook and awaited only if they return an awaitable;
-  `SystemReminders.on_fire` is typed `Callable[[str], None]` and called bare,
-  so an `async def` there produces a coroutine that is never run. Either way a
+  hooks, history processors, and guardrail guards.
+- Harness callbacks take the other lane. `PromptInjectionDefender.on_detection`
+  is called inline from the hook and awaited only if it returns an awaitable, so a
   sync callback blocks the loop and its `ContextVar` writes stick. That is
-  deliberate (they are cheap notifications) but it is a contract: do not move
-  one to `to_thread` without saying so, and prefer emitting a
-  `CapabilityEvent` over adding another callback (#714 deprecates those four
-  toward events).
+  deliberate (it is a cheap notification) but it is a contract: do not move it
+  to `to_thread` without saying so, and prefer emitting a `CapabilityEvent` over
+  adding another callback.
 - Not every sync callback is dispatched. Core awaits `Tool.prepare`,
   `PreparedToolset.prepare_func`, `FallbackModel` handlers, and model-id
   resolvers inline via `_utils.await_maybe`: they block the loop and their
@@ -180,7 +176,8 @@ before writing cleanup.
   one, convert it.
 - Prove ownership directly. Find each task the code under test owns by its
   name, and assert it is done once its owner exits
-  (`test_discard_and_aclose_cancel_running_work`). When the owned tasks have
+  (`test_close_drains_many_children_concurrently` in
+  `tests/harness/sub_agents/test_tasks.py`). When the owned tasks have
   no name, run the code under test inside `with no_leaked_tasks():` from
   `tests/conftest.py`. Never compare `asyncio.all_tasks()` snapshots
   yourself: the cyclic GC can finalize another test's garbage mid-test, and

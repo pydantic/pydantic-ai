@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
 
+import anyio
+
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     Choice,
     Dialog,
@@ -142,8 +144,11 @@ class BrowserDialogs:
             await asyncio.wait({running, entry.answered}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
-            self._close(dialog.id)
+            try:
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(running, return_exceptions=True)
+            finally:
+                self._close(dialog.id)
         if running.cancelled():
             return False
         running.result()

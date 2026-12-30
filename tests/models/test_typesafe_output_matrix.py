@@ -29,7 +29,7 @@ import httpx2
 import pytest
 from pydantic import BaseModel, Field
 
-from pydantic_ai import Agent, RunContext, UseEnumMemberDocstrings
+from pydantic_ai import Agent, RunContext, UseAsRubric, UseEnumMemberDocstrings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
@@ -267,6 +267,9 @@ GAPS = [
     'field: list | None',
     'field: mapping of anything',
     'field: mapping of free keys',
+    'field: mapping of one option',
+    'field: mapping to a fixed value',
+    'field: mapping with a size limit',
     'field: model | None',
     'field: pick-one of one option',
     'field: stepped number',
@@ -342,7 +345,7 @@ class Refunded(UseEnumMemberDocstrings, Enum):
     """No refund was issued."""
 
 
-class Clarity(UseEnumMemberDocstrings, IntEnum):
+class Clarity(UseAsRubric, IntEnum):
     """How clearly is the problem stated?"""
 
     none = 0

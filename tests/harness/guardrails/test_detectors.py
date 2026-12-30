@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import time
+import unicodedata
 from collections.abc import Callable
+from functools import partial
+from typing import Literal
 
 import pytest
 from pydantic import BaseModel
@@ -552,6 +556,208 @@ class TestBlockedKeywords:
     def test_no_keywords_is_refused(self):
         with pytest.raises(UserError, match='no keywords'):
             blocked_keywords([])
+
+
+_ANTHROPIC_KEY = 'sk-ant-api03-' + 'A' * 40
+
+
+class _RecordedNormalization:
+    """`unicodedata`, recording the text each NFKC normalization or check is given."""
+
+    def __init__(self) -> None:
+        self.inputs: list[str] = []
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(unicodedata, name)
+
+    def normalize(self, form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+        if form == 'NFKC':
+            self.inputs.append(text)
+        return unicodedata.normalize(form, text)
+
+    def is_normalized(self, form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> bool:
+        self.inputs.append(text)
+        return unicodedata.is_normalized(form, text)
+
+
+def _longest_non_starter_run(text: str) -> int:
+    longest = run = 0
+    for char in unicodedata.normalize('NFKD', text):
+        run = run + 1 if unicodedata.combining(char) else 0
+        longest = max(longest, run)
+    return longest
+
+
+class TestUnicodeEvasion:
+    """Detectors match text as a reader sees it, and a redaction takes the original span (#17742).
+
+    Unit tests, not VCR: the detectors are local text functions with no provider request to record.
+    """
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'Project\u200b Atlas ships',
+            '\uff30\uff52\uff4f\uff4a\uff45\uff43\uff54 \uff21\uff54\uff4c\uff41\uff53 ships',
+            'Project\u00a0Atlas ships',
+            'Proj\u00adect Atlas ships',
+        ],
+        ids=['zero-width-space', 'full-width', 'no-break-space', 'soft-hyphen'],
+    )
+    def test_a_hidden_or_full_width_keyword_is_blocked(self, text: str):
+        assert blocked_keywords(['Project Atlas'], whole_words=True)(text).action == 'block'
+
+    def test_a_full_width_keyword_matches_plain_text(self):
+        assert blocked_keywords(['\uff33\uff45\uff43\uff52\uff45\uff54'])('a secret').action == 'block'
+
+    def test_a_keyword_of_only_hidden_characters_blocks_them(self):
+        detector = blocked_keywords(['\u200b'])
+        assert detector('a\u200bb').action == 'block'
+        assert detector('ab').action == 'allow'
+
+    @pytest.mark.parametrize(
+        'key',
+        [
+            'sk-ant-\u200bapi03-' + 'A' * 40,
+            'sk-ant-\u00adapi03-' + 'A' * 40,
+            '\uff53\uff4b\uff0d\uff41\uff4e\uff54\uff0d\uff41\uff50\uff49\uff10\uff13\uff0d' + 'A' * 40,
+        ],
+        ids=['zero-width-space', 'soft-hyphen', 'full-width'],
+    )
+    def test_a_hidden_or_full_width_key_is_redacted_whole(self, key: str):
+        assert secret_data()(f'key {key} end').replacement == 'key [redacted:anthropic_key] end'
+
+    def test_folded_text_around_a_match_is_kept_as_written(self):
+        text = f'na\u00efve \ufb01le \u00bd cafe\u0301 {_ANTHROPIC_KEY}\u200b.'
+        assert secret_data()(text).replacement == 'na\u00efve \ufb01le \u00bd cafe\u0301 [redacted:anthropic_key].'
+
+    def test_a_leading_hidden_character_is_kept(self):
+        assert secret_data()(f'\u200b{_ANTHROPIC_KEY}').replacement == '\u200b[redacted:anthropic_key]'
+
+    def test_matches_inside_one_expanded_character_replace_it_once(self):
+        assert secret_data(only=[], extra={'one': '1'})('a \u2152 b').replacement == 'a [redacted:one] b'
+
+    def test_a_match_folding_would_lose_is_still_found(self):
+        """Removing the zero-width space joins `x` to the key, which removes the word boundary its pattern needs."""
+        text = f'x\u200b{_ANTHROPIC_KEY}'
+        assert secret_data(only=['anthropic_key'])(text).replacement == 'x\u200b[redacted:anthropic_key]'
+        assert blocked_keywords(['Atlas'], whole_words=True)('x\u200bAtlas').action == 'block'
+
+    def test_a_match_overlapping_an_earlier_one_is_redacted_to_its_end(self):
+        """U+2100 folds to `a/c`, so the second address starts inside the first redaction."""
+        assert redact_personal_data('a@b.co\u2100alice@example.com').replacement == '[redacted:email]'
+
+    def test_a_folded_match_cannot_hide_the_next_secret(self):
+        """The folded GitHub match runs into `xoxb`; the Slack token must still go."""
+        text = 'ghp_' + 'A' * 20 + '\u200b' + 'xoxb-' + 'B' * 32
+        assert redact_secrets(text).replacement == '[redacted:github_token]'
+
+    def test_a_secret_a_redaction_exposes_is_redacted_too(self):
+        """The JWT gains its leading boundary only once the key before it is replaced."""
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.' + 'a' * 20
+        assert redact_secrets('AIza' + 'a' * 35 + jwt).replacement == '[redacted:google_api_key][redacted:jwt]'
+
+    @pytest.mark.parametrize(
+        ('pattern', 'expected'),
+        [(r'[a-z]+', '[redacted:word]'), ('.', '[redacted:word]' * 5)],
+        ids=['word', 'char'],
+    )
+    def test_a_placeholder_is_never_redacted_again(self, pattern: str, expected: str):
+        """A pattern that matches the placeholder's own text must not nest placeholders on a later pass."""
+        assert secret_data(only=['jwt'], extra={'word': pattern})('hello').replacement == expected
+
+    def test_an_empty_placeholder_leaves_no_opaque_gap(self):
+        """Deleting `X` joins `secret`, which the next pass must still see across the deletion point."""
+        detector = secret_data(only=['jwt'], extra={'x': 'X', 'word': 'secret'}, placeholder='')
+        assert detector('secXret').replacement == ''
+
+    def test_an_empty_match_is_not_redacted(self):
+        assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
+
+    def test_personal_data_sees_through_a_hidden_character(self):
+        assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
+
+    @pytest.mark.parametrize('marks', ['\u0301\u0316', '\u0f73'], ids=['combining-marks', 'decomposing-to-marks'])
+    def test_nfkc_never_gets_more_than_30_non_starters_in_a_row(self, marks: str, monkeypatch: pytest.MonkeyPatch):
+        """NFKC orders and composes a run of non-starters in quadratic time, so folding caps each run first (#18284)."""
+        normalized = _RecordedNormalization()
+        monkeypatch.setattr('pydantic_ai_harness._unicode_fold.unicodedata', normalized)
+        text = 'a' + marks * 50
+        redact_secrets(text)
+        blocked_keywords(['Atlas'])(text)
+
+        assert normalized.inputs
+        assert max(map(_longest_non_starter_run, normalized.inputs)) <= 30
+
+    def test_a_keyword_before_a_long_run_of_combining_marks_is_found_and_redacted_with_them(self):
+        text = '\uff21\uff54\u200b\uff4c\uff41\uff53' + '\u0316' * 40 + ' ships'
+        assert blocked_keywords(['Atlas'], whole_words=True)(text).action == 'block'
+        assert secret_data(only=[], extra={'name': 'Atlas'})(text).replacement == '[redacted:name] ships'
+
+    @pytest.mark.parametrize(('marks', 'action'), [(29, 'block'), (30, 'allow')])
+    def test_a_mark_past_the_thirtieth_non_starter_does_not_compose(self, marks: int, action: str):
+        """Unicode's Stream-Safe Text Format ends a run at 30 non-starters, so the acute accent here stays apart."""
+        text = 'cafe' + '\u0316' * marks + '\u0301'
+        assert blocked_keywords(['caf\u00e9'])(text).action == action
+
+    def test_a_redaction_sees_the_run_capped_where_matching_does(self):
+        """U+0F73 decomposes to two non-starters, so the cap goes before U+0316, which therefore stays last."""
+        text = 'x\u0334\u0f73' + '\u0301' * 27 + '\u0316'
+        folded = 'x\u0334\u0f71\u0f72' + '\u0301' * 27 + '\u0316'
+        assert blocked_keywords([folded])(text).action == 'block'
+        assert secret_data(only=[], extra={'run': re.escape(folded)})(text).replacement == '[redacted:run]'
+
+
+class TestMaxAddedChars:
+    """Text NFKC lengthens by over `max_added_chars` is blocked before any pattern runs; other text is scanned.
+
+    Unit tests, not VCR: the detectors are local text functions with no provider request to record.
+    """
+
+    @pytest.mark.parametrize(
+        'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
+    )
+    def test_only_text_lengthened_past_the_bound_is_blocked(self, factory: Callable[..., TextDetector]):
+        detector = factory(max_added_chars=18)
+        blocked = GuardrailResult.block('Not scanned: NFKC normalization would add over 18 characters to this text.')
+
+        assert detector('a' * 10_000 + '\u2026' * 9) == GuardrailResult.allow()
+        assert detector('\u4e00' * 10_000) == GuardrailResult.allow()
+        assert detector('a' * 10_000 + '\u2026' * 10) == blocked
+        assert detector('\ufdfa\ufdfa') == blocked
+        with pytest.raises(UserError, match='max_added_chars must be positive, got 0'):
+            factory(max_added_chars=0)
+
+    def test_growth_a_later_contraction_cancels_is_not_blocked(self):
+        """Each `e` and combining acute compose to one character, taking back what the ellipses added."""
+        assert secret_data(max_added_chars=1000)('\u2026' * 4096 + 'e\u0301' * 8192) == GuardrailResult.allow()
+
+    def test_the_nfkc_form_is_summed_over_slices(self):
+        text = '\ufdfa' * 5000
+
+        assert secret_data(max_added_chars=85_000)(text) == GuardrailResult.allow()
+        assert secret_data(max_added_chars=84_999)(text).action == 'block'
+
+    @pytest.mark.parametrize(
+        'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
+    )
+    def test_text_folding_past_the_bound_is_normalized_one_slice_only(
+        self, factory: Callable[..., TextDetector], monkeypatch: pytest.MonkeyPatch
+    ):
+        """U+FDFA folds to 18 characters; measuring stops after the first slice instead of folding all of it."""
+        detector = factory(max_added_chars=10_000)
+        normalized: list[int] = []
+        normalize = unicodedata.normalize
+
+        def counting(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+            if form == 'NFKC':
+                normalized.append(len(text))
+            return normalize(form, text)
+
+        monkeypatch.setattr(unicodedata, 'normalize', counting)
+
+        assert detector('\ufdfa' * 10_000).action == 'block'
+        assert normalized == [4096]
 
 
 class TestForText:

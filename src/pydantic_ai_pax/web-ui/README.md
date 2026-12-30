@@ -31,8 +31,8 @@ a Git ref or commit archive get a working web UI without Node.
 After `make install`, run from the repository root:
 
 ```bash
-uv run --group clai2-browser playwright install --with-deps chromium
-CLAI2_BROWSER_TESTS=1 uv run --group clai2-browser pytest tests/pax/browser
+uv run --group pax-browser playwright install --with-deps chromium
+PAX_BROWSER_TESTS=1 uv run --group pax-browser pytest tests/pax/browser
 ```
 
 The browser suite serves the bundle you built through the Python app.

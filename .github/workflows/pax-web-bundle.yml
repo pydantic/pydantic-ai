@@ -55,7 +55,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: ./.github/actions/build-pax-web-ui
+      - uses: $/.github/actions/build-pax-web-ui
         with:
           npm-cache: "false"
 
@@ -138,7 +138,13 @@ jobs:
               'Commits the `clai2` web UI bundle built from `src/pydantic_ai_pax/web-ui` on `main`.' \
               '' \
               'Opened by the `Pax web bundle` workflow, which replaces this branch with a new build after each web UI change on `main`. Pull requests do not commit the bundle themselves; see #11554.')
-            gh pr create --base main --head "$BRANCH" --title 'Rebuild the `clai2` web UI bundle' --body "$body"
+            url=$(gh pr create --base main --head "$BRANCH" --title 'Rebuild the `clai2` web UI bundle' --body "$body")
+            echo "$url"
+            number=${url##*/}
+          fi
+          # `Package Label` requires it. Added apart from `gh pr create`, so a failure leaves the step to queue the PR.
+          if ! gh api "repos/${GH_REPO}/issues/${number}/labels" -f 'labels[]=pkg:pax' > /dev/null; then
+            echo "::warning::Could not add the pkg:pax label to pull request #${number}. Add it by hand, or Package Label fails."
           fi
           # A force-push keeps auto-merge, and asking again for a pull request that has it fails.
           if [[ "$(gh pr view "$BRANCH" --json autoMergeRequest --jq '.autoMergeRequest != null')" != true ]]; then

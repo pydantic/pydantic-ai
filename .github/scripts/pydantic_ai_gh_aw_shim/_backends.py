@@ -109,7 +109,7 @@ async def run_shell(ctx: RunContext[object], command: str, *, timeout_seconds: f
     The harness caps output only when the model calls its tool; `run_command` called
     directly returns everything, so the tail (where errors and exit info land) is kept here.
     """
-    return clip_tail(await shell().run_command(ctx, command, timeout_seconds=timeout_seconds))
+    return clip_tail(await shell().run_command(ctx, command, timeout=timeout_seconds))
 
 
 def timed_out(out: str) -> bool:

@@ -18,6 +18,8 @@ from pydantic_ai.models.decision import (
     NoulAnswer,
     NoulQuestion,
 )
+from pydantic_ai.models.system_one import SystemOneModel
+from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai_pax.plugins import LoadedPlugin, Plugin, PluginHost, Transcript, collect
 
 NAME = 'system-one:nimble'
@@ -65,6 +67,11 @@ class BrokenDecisionModel(StubDecisionModel):
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         self.judged += 1
         raise self.error
+
+
+def http_judge() -> SystemOneModel:
+    """A decision model with an HTTP client of its own, which entering and leaving it closes."""
+    return SystemOneModel('nimble', provider=SystemOneProvider(base_url='http://decisions.example'))
 
 
 def decision_host(

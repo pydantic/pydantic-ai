@@ -194,17 +194,28 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 agent = Agent('openai:gpt-5.2')
+store = InMemoryConversationStore()  # a database-backed store in production
+
+
+def authenticated_user_id(request: Request) -> str: ...  # your own authentication
 
 
 async def chat(request: Request) -> Response:  # called from the app's own authenticated route
-    return await VercelAIAdapter.dispatch_request(request, agent=agent, sdk_version=6)
+    user_id = authenticated_user_id(request)  # the signed-in user's stable ID, never one the client sends
+    return await VercelAIAdapter.dispatch_request(
+        request, agent=agent, sdk_version=6, conversation_store=store, conversation_scope=user_id
+    )
 ```
 
+- A store makes `usage_limits`, including the default `request_limit` of 50, cover the whole conversation, and a failed run isn't saved, so a conversation that reaches a limit can't continue: size `usage_limits` for a whole chat. Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+- Keep the history on the server (`conversation_store=`, or `manage_message_history='server'` with your own `message_history`): client-held history, the default, is supported but discouraged. The client can edit or forge it, state that needs trusted history (`__pydantic_ai__` metadata, which `sanitize_messages` drops) is recomputed or lost on the round trip, every request carries the whole conversation, and `ui_visibility` placeholders come back as tool results.
+
 - `VercelAIAdapter` targets AI SDK v5 unless you set `sdk_version`. Set it to the frontend's major version (`6` or `7`): tool approval streaming (`requires_approval=True` tools) needs `6` or later.
-- For approval-gated tools, keep the history on the server (`manage_message_history='server'` or a `conversation_store`), so an approval can only answer a tool call the stored history is waiting on. For AG-UI, approvals are interrupts: include `DeferredToolRequests` in the agent's `output_type`. See [UI Event Streams](https://pydantic.dev/docs/ai/integrations/ui/overview/) for both protocols' approval flows.
+- For approval-gated tools especially, the server-held history means an approval can only answer a tool call the stored history is waiting on. For AG-UI, approvals are interrupts: include `DeferredToolRequests` in the agent's `output_type`. See [UI Event Streams](https://pydantic.dev/docs/ai/integrations/ui/overview/) for both protocols' approval flows.
 - Everything the client sends (messages, and AG-UI's `tools`) is untrusted. Enforce authorization inside the tool function against the authenticated user in `deps`, not against the client's approval. The adapter strips untrusted parts by default; see its [trust model](https://pydantic.dev/docs/ai/integrations/ui/overview/#trust-model-for-client-submitted-messages).
 
 **The adapter endpoint is not an authentication boundary.** Run it inside the application's own authenticated route, because messages submitted by a client are untrusted. Mounting `dispatch_request` on a bare route hands anyone who finds it an agent run.

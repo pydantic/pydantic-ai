@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Generic, Literal, Protocol, TypeVar, cast
+from typing import ClassVar, Generic, Literal, Protocol, TypeVar, cast
 
 # Re-exported from here, where `durable_exec` has always exposed them.
 from .._run_context import durable_unit_scope as durable_unit_scope, in_durable_unit as in_durable_unit
@@ -10,8 +10,10 @@ from ._operation import (
     DurableOperation,
     DurableOperationConfig,
     DurableOperationId,
+    DynamicToolsetCallToolParams,
     OperationConfigRole,
     ParameterTransports,
+    ToolsetCallToolParams,
     resolve_tool_operation_config,
 )
 from ._operation_names import DurableOperationNamer, JournalOperationNamer
@@ -109,6 +111,14 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
     [durable backend guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/).
     """
 
+    _receives_args_as_sent: ClassVar[bool] = False
+    """Internal, not public API: whether `execute` takes `args_as_sent: Mapping[str, Any] | None`.
+
+    For a tool call, these are its arguments as the model or a dispatcher such as Code Mode sent them, before
+    validation filled in defaults, so a journal engine (Absurd, pgtask) can tell a replayed call that differs from the
+    one it recorded. They can hold secrets, so the engine stores a digest of them, not the arguments.
+    """
+
     def __init__(self, *, namer: DurableOperationNamer, config: DurableOperationConfig[ConfigT]) -> None:
         self._namer = namer
         self._config = config
@@ -132,12 +142,18 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
                 with durable_unit_scope():
                     return operation.result_codec.dump(await operation.handler(params))
 
+            call = (
+                params.ctx._tool_call  # pyright: ignore[reportPrivateUsage]
+                if isinstance(params, ToolsetCallToolParams | DynamicToolsetCallToolParams)
+                else None
+            )
             payload = await self.execute(
                 operation_id=operation.operation_id,
                 name=invocation_name.operation_name,
                 body=body,
                 cache_key=cache_key,
                 config=resolved_config,
+                **({'args_as_sent': call.args_as_dict()} if call is not None and self._receives_args_as_sent else {}),
             )
             return operation.result_codec.load(payload)
 

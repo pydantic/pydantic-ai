@@ -1,0 +1,36 @@
+--- expected
++++ actual
+@@ -36,16 +35,0 @@
+-    },
+-    {
+-     "kind": "pydantic_ai.capability_instruction",
+-     "source": {
+-      "source_kind": "user"
+-     },
+-     "scope": "conversation",
+-     "rendering": {
+-      "voice": "instruction",
+-      "tag": null,
+-      "note": null,
+-      "attribution_only": false,
+-      "attributes": []
+-     },
+-     "content": "The job runs in the background.",
+-     "forwarded": false
+@@ -144,16 +127,0 @@
+-    },
+-    {
+-     "kind": "pydantic_ai.capability_instruction",
+-     "source": {
+-      "source_kind": "user"
+-     },
+-     "scope": "conversation",
+-     "rendering": {
+-      "voice": "instruction",
+-      "tag": null,
+-      "note": null,
+-      "attribution_only": false,
+-      "attributes": []
+-     },
+-     "content": "The job runs in the background.",
+-     "forwarded": false

@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -36,6 +35,8 @@ else:
 
 class NebiusProvider(_OpenAISDKProvider):
     """Provider for Nebius AI Studio API."""
+
+    credential_env_vars = ('NEBIUS_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -102,7 +103,7 @@ class NebiusProvider(_OpenAISDKProvider):
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('NEBIUS_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `NEBIUS_API_KEY` environment variable or pass it via '

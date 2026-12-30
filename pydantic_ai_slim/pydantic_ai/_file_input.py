@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
 from ._utils import format_inlined_text_file, is_text_like_media_type
+from .exceptions import ModelFeature
 from .messages import (
     AudioMediaType,
     AudioUrl,
@@ -17,6 +18,7 @@ from .messages import (
     ImageUrl,
     MultiModalContent,
     ToolReturnPart,
+    UploadedFile,
     VideoMediaType,
     VideoUrl,
 )
@@ -48,13 +50,24 @@ SendableFile = ImageUrl | AudioUrl | DocumentUrl | VideoUrl | BinaryContent
 """A file the flags judge. An `UploadedFile` is not one: only the provider it was uploaded to can read it."""
 
 
-_MEDIA_TYPE_ALIASES = {'image/jpg': 'image/jpeg', 'audio/mp3': 'audio/mpeg', 'audio/x-wav': 'audio/wav'}
+_MEDIA_TYPE_ALIASES = {
+    'image/jpg': 'image/jpeg',
+    'audio/mp3': 'audio/mpeg',
+    'audio/x-wav': 'audio/wav',
+    'audio/x-m4a': 'audio/mp4',
+    'application/ogg': 'audio/ogg',
+}
 """Spellings in common use that providers which read the registered media type also read."""
 
 
 def registered_media_type(media_type: str) -> str:
     """`media_type` under its registered name when it's one of a few common aliases, such as `image/jpg`."""
     return _MEDIA_TYPE_ALIASES.get(media_type, media_type)
+
+
+def media_type_supported(media_type: str, supported: frozenset[str]) -> bool:
+    """Whether `supported` lists `media_type` as given or under its registered name."""
+    return media_type in supported or registered_media_type(media_type) in supported
 
 
 def unsupported_file_input(item: SendableFile, profile: ModelProfile) -> str | None:
@@ -93,6 +106,24 @@ def unsupported_file_input(item: SendableFile, profile: ModelProfile) -> str | N
     return _unsupported_media_type(media_type, kind, supported)
 
 
+def file_input_feature(item: SendableFile | UploadedFile) -> ModelFeature:
+    """The `ModelFeature` that sending `item` needs, classified by the same kinds as `unsupported_file_input`.
+
+    Binary content that is neither an image, audio, video nor a document counts as a document.
+    """
+    match item:
+        case ImageUrl() | BinaryContent(is_image=True):
+            return 'image_input'
+        case AudioUrl() | BinaryContent(is_audio=True):
+            return 'audio_input'
+        case VideoUrl() | BinaryContent(is_video=True):
+            return 'video_input'
+        case DocumentUrl() | BinaryContent():
+            return 'document_input'
+        case _:
+            return 'uploaded_file_input'
+
+
 def _unsupported_media_type(media_type: str, kind: FileInputKind, supported: frozenset[str]) -> str | None:
     judged_as = registered_media_type(media_type)
     if kind == 'document':
@@ -101,7 +132,7 @@ def _unsupported_media_type(media_type: str, kind: FileInputKind, supported: fro
     elif not judged_as.startswith(f'{kind}/'):
         # Of another kind, such as an `ImageUrl` given as a PDF, which the adapter sends as what it downloads as.
         return None
-    return None if judged_as in supported else f'{media_type} files'
+    return None if media_type_supported(media_type, supported) else f'{media_type} files'
 
 
 def unsupported_file_note(item: SendableFile, unsupported: str) -> str:

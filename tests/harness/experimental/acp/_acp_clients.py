@@ -90,6 +90,28 @@ class RecordingClientBase(Client):
     async def complete_elicitation(self, elicitation_id: str, **kwargs: object) -> None:
         raise NotImplementedError  # pragma: no cover - unused
 
+    # Unused in test client base; subclasses override when exercising MCP-over-ACP.
+    async def mcp_message(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, object] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
+        **kwargs: object,
+    ) -> schema.MessageMcpResponse:
+        raise NotImplementedError  # pragma: no cover
+
+    # Unused in test client base; subclasses override when asserting auth status updates.
+    async def auth_status_update(
+        self,
+        state: str,
+        accounts: list[schema.AuthAccount] | None = None,
+        **kwargs: object,
+    ) -> None:
+        return None  # pragma: no cover
+
     async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
         raise RequestError.method_not_found(method)  # pragma: no cover - unused
 

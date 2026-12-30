@@ -59,7 +59,7 @@ def test_worktree_with_non_ascii_repository_path(
     current = current_worktree()
     assert current is not None
     assert current.path == worktree.path
-    assert current.branch == 'clai-encoding'
+    assert current.branch == 'pax-encoding'
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='checks native POSIX text decoding for Git output')

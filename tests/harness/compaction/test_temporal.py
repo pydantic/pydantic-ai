@@ -14,6 +14,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -29,10 +30,14 @@ from pydantic_ai.messages import (
     CompactionPart,
     CompactionStartEvent,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     TextPart,
     ToolCallPart,
+    ToolKind,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -40,7 +45,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 
 pytest.importorskip('temporalio')
 
-from temporalio import workflow
+from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
@@ -50,17 +55,20 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.compaction import (
+    ClampOversizedMessages,
     CompactOnRequest,
+    InContextCompaction,
     RelevanceCompaction,
     SummarizingCompaction,
     TieredCompaction,
 )
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-compaction'),
     skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]
@@ -72,7 +80,7 @@ def _summary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     raise UnexpectedModelBehavior('invalid summary')
 
 
-def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
@@ -283,6 +291,70 @@ async def test_temporal_composed_strategy_emits_one_pair_from_the_workflow() -> 
     assert _events == ['compaction_start', 'compaction_end']
 
 
+class _CountsArgs(TypedDict):
+    counts: dict[str, int]
+
+
+class _CountsCallPart(ToolCallPart[_CountsArgs], kind=ToolKind('test_temporal', 'counts', args=_CountsArgs)): ...
+
+
+clamping_agent = Agent(
+    FunctionModel(_answer),
+    name='clamp_replay',
+    capabilities=[
+        ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50),
+        TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+    ],
+)
+_clamped_calls: list[str] = []
+
+
+@workflow.defn
+class ClampReplayWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [clamping_agent]
+
+    @workflow.run
+    async def run(self) -> None:
+        counts = {f'k{i}': i for i in range(500)}
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('count')]),
+            ModelResponse(parts=[_CountsCallPart('count', {'counts': counts}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('count', 'ok', tool_call_id='c1')]),
+        ]
+        result = await clamping_agent.run('continue', message_history=history)
+        response, request = result.all_messages()[1:3]
+        (call,), (returned,) = response.parts, request.parts
+        assert type(call) is ToolCallPart and isinstance(returned, ToolReturnPart)
+        assert call.tool_call_id == returned.tool_call_id == 'c1'
+        _clamped_calls.append(call.args_as_json_str())
+
+
+async def test_temporal_replays_a_clamped_typed_call() -> None:
+    """The clamp runs in workflow code, so a replay has to leave the same call, still paired with its return."""
+    _clamped_calls.clear()
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(client, task_queue='clamp-replay', workflows=[ClampReplayWorkflow], workflow_runner=runner):
+            handle = await client.start_workflow(
+                ClampReplayWorkflow.run,
+                id=uuid4().hex,
+                task_queue='clamp-replay',
+                execution_timeout=timedelta(seconds=30),
+            )
+            await handle.result()
+            recorded = await handle.fetch_history()
+        await Replayer(
+            workflows=[ClampReplayWorkflow], workflow_runner=runner, plugins=[PydanticAIPlugin()]
+        ).replay_workflow(recorded)
+
+    first, replayed = _clamped_calls
+    assert first == replayed
+    assert json.loads(first)['_clamped'].count('[clamped:') == 1
+
+
 def _judge_unneeded(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Judges every step unneeded, so each one that can be is dropped."""
     return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0, 'still_matters': 0})])
@@ -383,3 +455,120 @@ async def test_temporal_replays_judgements_an_earlier_release_recorded_as_a_bare
         ).replay_workflow(recorded)
 
     assert _judge_usage == [0]
+
+
+_IN_CONTEXT_SUMMARY = 'The user asked the assistant to explore the repository, which it did.'
+
+_record_requests: list[tuple[str, bool]] = []
+"""The first prompt of each record request the model answered, and whether it answered in an activity."""
+_cancelled: list[bool] = []
+"""Whether each suspended record the model cancelled was cancelled in an activity."""
+_in_context_results: list[str] = []
+"""The history each run of `InContextCompactionWorkflow` returned, a replay's included."""
+
+
+def _respond_with_record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Answer the record request with a record, or a suspended one when the history starts with `suspend`."""
+    last = messages[-1].parts[-1]
+    if not (isinstance(last, UserPromptPart) and '<compaction>' in str(last.content)):
+        return ModelResponse(parts=[TextPart('done')])
+    first = messages[0].parts[0]
+    assert isinstance(first, UserPromptPart) and isinstance(first.content, str)
+    _record_requests.append((first.content, activity.in_activity()))
+    record = TextPart(f'<summary>{_IN_CONTEXT_SUMMARY}</summary>')
+    return ModelResponse(parts=[record], state='suspended' if first.content == 'suspend' else 'complete')
+
+
+class _CancellingModel(FunctionModel):
+    async def cancel_suspended_response(self, response: ModelResponse) -> None:
+        _cancelled.append(activity.in_activity())
+
+
+in_context_agent = Agent(
+    _CancellingModel(_respond_with_record, model_name='in_context'),
+    name='in_context_compaction',
+    deps_type=type(None),
+    capabilities=[
+        CompactionThreshold(tokens=1),
+        InContextCompaction[None](),
+        TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+    ],
+)
+
+
+@workflow.defn
+class InContextCompactionWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [in_context_agent]
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(prompt)]),
+            ModelResponse(parts=[TextPart('explored the repository ' * 50)]),
+        ]
+        result = await in_context_agent.run('continue', message_history=history)
+        _in_context_results.append(result.all_messages_json().decode())
+        return _in_context_results[-1]
+
+
+def _parts(messages_json: str) -> list[ModelRequestPart | ModelResponsePart]:
+    return [part for message in ModelMessagesTypeAdapter.validate_json(messages_json) for part in message.parts]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize(
+    ('prompt', 'summaries', 'activities'),
+    [
+        ('explore', [_IN_CONTEXT_SUMMARY], ['model_request', 'model_request']),
+        ('suspend', [], ['model_request', 'model_cancel_suspended_response', 'model_request']),
+    ],
+)
+async def test_temporal_records_the_in_context_record_request_and_replays_it(
+    prompt: str, summaries: list[str], activities: list[str]
+) -> None:
+    """`InContextCompaction`'s record request is a model activity, and so is cancelling a suspended record.
+
+    Core sends it with the run's durable model, so it's recorded like the run's own request. The replay reads the
+    recorded responses: it doesn't ask the model again, and compacts the history as the run did.
+    """
+    _record_requests.clear()
+    _cancelled.clear()
+    _in_context_results.clear()
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client, task_queue='in-context-compaction', workflows=[InContextCompactionWorkflow], workflow_runner=runner
+        ):
+            handle = await client.start_workflow(
+                InContextCompactionWorkflow.run,
+                prompt,
+                id=uuid4().hex,
+                task_queue='in-context-compaction',
+                execution_timeout=timedelta(seconds=30),
+            )
+            compacted = await handle.result()
+            recorded = await handle.fetch_history()
+
+        assert [
+            event.activity_task_scheduled_event_attributes.activity_type.name
+            for event in recorded.events
+            if event.HasField('activity_task_scheduled_event_attributes')
+        ] == [f'agent__in_context_compaction__{name}' for name in activities]
+        assert [part.content for part in _parts(compacted) if isinstance(part, CompactionPart)] == summaries
+        assert _record_requests == [(prompt, True)]
+        assert _cancelled == ([True] if prompt == 'suspend' else [])
+
+        await Replayer(
+            workflows=[InContextCompactionWorkflow], workflow_runner=runner, plugins=[PydanticAIPlugin()]
+        ).replay_workflow(recorded)
+
+    # The same history, but for the timestamps the replay's run stamps anew.
+    first, replayed = (
+        [(part.part_kind, getattr(part, 'content', None)) for part in _parts(run)] for run in _in_context_results
+    )
+    assert replayed == first
+    assert _record_requests == [(prompt, True)]
+    assert _cancelled == ([True] if prompt == 'suspend' else [])

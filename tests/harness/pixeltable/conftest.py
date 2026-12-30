@@ -6,6 +6,11 @@ from collections.abc import Iterator
 import pytest
 
 
+@pytest.fixture(scope='session', autouse=True)
+def _start_pixeltable(pixeltable_catalog: None) -> None:
+    """Start Pixeltable once for every test in this directory, including those that never request `root`."""
+
+
 @pytest.fixture
 def root() -> Iterator[str]:
     import pixeltable as pxt

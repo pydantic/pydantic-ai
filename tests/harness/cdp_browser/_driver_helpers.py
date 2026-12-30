@@ -118,7 +118,7 @@ def drive_report(result: AgentRunResult[str]) -> str:
 
 
 def page_state(messages: list[ModelMessage]) -> StructuredContent:
-    """The one `<page_state>` item in the prompt of a text or tiebreak run."""
+    """The one `<page_state>` item in the prompt of a decision, text or tiebreak run."""
     [state] = [
         item
         for message in messages

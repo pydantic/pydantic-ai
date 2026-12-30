@@ -33,7 +33,7 @@ def test_researcher_constructs_under_dbos_durability() -> None:
 
 def _researcher(subagent_name: str) -> Researcher[None]:
     sub_researcher = SubAgent(Agent(name=subagent_name, description='Research a focused sub-question on the web'))
-    return Researcher(subagents=[sub_researcher])
+    return Researcher(sub_agents=[sub_researcher])
 
 
 def test_two_researchers_pin_combine_semantics() -> None:

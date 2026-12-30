@@ -129,6 +129,10 @@
       "symbol": "MoonshotAIModelName"
     },
     {
+      "path": "pydantic_ai_slim/pydantic_ai/providers/sarvam.py",
+      "symbol": "SarvamModelName"
+    },
+    {
       "path": "pydantic_ai_slim/pydantic_ai/realtime/elevenlabs.py",
       "symbol": "LatestElevenLabsRealtimeModelNames"
     },
@@ -143,6 +147,10 @@
     {
       "path": "pydantic_ai_slim/pydantic_ai/realtime/settings.py",
       "symbol": "KnownRealtimeTranscriptionModelName"
+    },
+    {
+      "path": "pydantic_ai_slim/pydantic_ai/transcription/__init__.py",
+      "symbol": "KnownTranscriptionModelName"
     }
   ],
   "growing_collections": [

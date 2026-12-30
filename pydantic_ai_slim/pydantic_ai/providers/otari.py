@@ -69,6 +69,8 @@ class OtariProvider(_OpenAISDKProvider):
     when `base_url` or the `OTARI_BASE_URL` environment variable is set.
     """
 
+    credential_env_vars = ('OTARI_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'otari'
@@ -137,7 +139,7 @@ class OtariProvider(_OpenAISDKProvider):
             openai_client: An existing `AsyncOpenAI` client to use. Cannot be combined with `base_url` or `region`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
-        api_key = secret_value(api_key) or os.getenv('OTARI_API_KEY')
+        api_key = secret_value(api_key) or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `OTARI_API_KEY` environment variable or pass it via '

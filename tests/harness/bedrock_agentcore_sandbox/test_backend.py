@@ -94,7 +94,11 @@ async def test_calls_a_second_attempt_would_change_make_only_one(fake_agentcore:
         session = botocore.session.get_session()
         built = [
             session.create_client(
-                'bedrock-agentcore', aws_access_key_id='id', aws_secret_access_key='secret', **settings
+                'bedrock-agentcore',
+                aws_access_key_id='id',
+                aws_secret_access_key='secret',
+                region_name=settings['region_name'],
+                config=settings['config'],
             )
             for settings in fake_agentcore.clients
         ]
@@ -363,7 +367,7 @@ async def test_files_and_output_travel_in_chunks(
     assert fake_agentcore.calls.count('executeCode') == 4
     fake_agentcore.calls.clear()
     assert await backend.read_bytes(path) == b'0123456789'
-    assert fake_agentcore.calls == ['executeCode'] * 4  # A stat, then three 4-byte reads.
+    assert fake_agentcore.calls == ['executeCode'] * 3  # Three 4-byte reads, with no `stat` before them.
     fake_agentcore.calls.clear()
     assert (await backend.run(['cat', path])).stdout == '0123456789'
     # Past the 4-byte inline limit, so the output is read back in chunks too.
@@ -391,6 +395,39 @@ async def test_a_read_stops_at_the_size_the_file_had(
     assert await backend.read_bytes(str(path)) == b'0123456789more'
 
 
+@pytest.mark.parametrize(
+    ('content', 'calls'), [(b'0123', 1), (b'01234567', 2), (b'', 1)], ids=['small', 'whole-chunks', 'empty']
+)
+async def test_a_read_takes_one_call_per_chunk(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch, content: bytes, calls: int
+) -> None:
+    # The size comes back with the first chunk, so no `stat` precedes it, and a file ending on a chunk boundary
+    # needs no further call to find its end.
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    backend = BedrockAgentCoreSandboxBackend()
+    path = fake_agentcore.home / 'note'
+    path.write_bytes(content)
+    fake_agentcore.calls.clear()
+    assert await backend.read_bytes(str(path)) == content
+    assert fake_agentcore.calls == ['executeCode'] * calls
+
+
+async def test_a_read_stops_at_the_size_the_kernel_reported(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What a file growing between the kernel sizing it and reading it looks like.
+    backend = BedrockAgentCoreSandboxBackend()
+    path = fake_agentcore.home / 'growing.log'
+    path.write_bytes(b'0123')
+
+    async def grown(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
+        assert operation == 'read'
+        return {'data': base64.b64encode(b'0123more').decode(), 'eof': True, 'size': 4}
+
+    monkeypatch.setattr(backend, '_code', grown)
+    assert await backend.read_bytes(str(path)) == b'0123'
+
+
 @pytest.mark.parametrize(('data', 'eof'), [(b'01234', False), (b'', False)], ids=['oversized', 'stalled'])
 async def test_a_read_reply_that_breaks_the_request_is_refused(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch, data: bytes, eof: bool
@@ -401,11 +438,9 @@ async def test_a_read_reply_that_breaks_the_request_is_refused(
     path.write_bytes(b'0123456789')
 
     async def forged(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
-        if operation == 'read':
-            return {'data': base64.b64encode(data).decode(), 'eof': eof}
-        return await code(adapter, operation, **arguments)
+        assert operation == 'read'
+        return {'data': base64.b64encode(data).decode(), 'eof': eof, 'size': 10}
 
-    code = backend._code  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(backend, '_code', forged)
     with pytest.raises(WorkspaceError, match='byte read of'):
         await backend.read_bytes(str(path))
@@ -420,8 +455,8 @@ async def test_inline_output_beyond_the_request_is_refused(
 
     async def forged(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
         if operation == 'finished':
-            out = base64.b64encode(b'01234').decode()
-            return {'exit_code': '0', 'size': 5, 'out': out, 'err': '', 'replaced': False}
+            stdout = base64.b64encode(b'01234').decode()
+            return {'exit_code': '0', 'size': 5, 'stdout': stdout, 'stderr': '', 'replaced': False}
         return await code(adapter, operation, **arguments)
 
     monkeypatch.setattr(backend, '_code', forged)
@@ -512,7 +547,7 @@ async def test_a_command_that_left_no_exit_code_fails(fake_agentcore: FakeAgentC
     backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.queue_code_reply(
-        '{"ok": {"exit_code": null, "size": 0, "out": null, "err": null, "replaced": false}}'
+        '{"ok": {"exit_code": null, "size": 0, "stdout": null, "stderr": null, "replaced": false}}'
     )
     with pytest.raises(WorkspaceError, match='ended without recording an exit code'):
         await backend.run(['true'])
@@ -522,7 +557,9 @@ async def test_an_exit_code_that_is_not_a_number_fails(fake_agentcore: FakeAgent
     backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     # What a process the command left in the background leaves when it rewrites the status file.
-    fake_agentcore.queue_code_reply('{"ok": {"exit_code": "abc", "size": 0, "out": "", "err": "", "replaced": false}}')
+    fake_agentcore.queue_code_reply(
+        '{"ok": {"exit_code": "abc", "size": 0, "stdout": "", "stderr": "", "replaced": false}}'
+    )
     with pytest.raises(WorkspaceError, match="recorded an exit code that is not a number: 'abc'"):
         await backend.run(['true'])
 

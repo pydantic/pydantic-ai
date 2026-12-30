@@ -1085,3 +1085,25 @@ async def test_zai_tool_stream_streams_tool_call_arguments(
 
     assert zai_request_fields(request_capture) == expected_request_fields
     assert events == expected_events
+
+
+async def test_zai_max_tokens_limits_output(
+    allow_model_requests: None, zai_api_key: str, request_capture: RequestCapture
+):
+    """The `max_tokens` setting goes out as `max_tokens`, the only output limit Z.AI honours.
+
+    Z.AI's chat completions endpoint silently ignores `max_completion_tokens`, so a request carrying it runs
+    to its natural end. The recorded response stops at the limit with `finish_reason='length'`.
+    """
+    provider = ZaiProvider(api_key=zai_api_key, http_client=request_capture.client)
+    agent = Agent(
+        ZaiModel('glm-4.5-flash', provider=provider), model_settings=ModelSettings(max_tokens=8, thinking=False)
+    )
+
+    result = await agent.run('Write a 150-word story about a lighthouse keeper.')
+
+    body = request_capture.body('/chat/completions')
+    assert body['max_tokens'] == 8
+    assert 'max_completion_tokens' not in body
+    assert result.response.finish_reason == 'length'
+    assert result.usage.output_tokens == 8

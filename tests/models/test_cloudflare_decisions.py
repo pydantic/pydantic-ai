@@ -128,6 +128,8 @@ Impact = Annotated[
     WithJsonSchema(
         {
             'type': 'integer',
+            'minimum': 0,
+            'maximum': 2,
             'anyOf': [
                 {'const': 0, 'description': 'No service impact'},
                 {'const': 1, 'description': 'Some users affected'},
@@ -441,6 +443,26 @@ async def test_transport_error(transport_error: httpx2.TransportError, category:
         )
         with pytest.raises(category, match=str(transport_error)):
             await model.decide(DecisionRequest(state='state', questions={'q': NoulQuestion()}), {})
+
+
+async def test_transport_error_redacts_echoed_header_value():
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        model = CloudflareDecisionsModel(
+            '@cf/cloudflare/clef',
+            provider=CloudflareProvider(api_key='token', account_id='account', http_client=client),
+        )
+        with pytest.raises(ModelConnectionError) as exc_info:
+            await model.decide(DecisionRequest(state='state', questions={'q': NoulQuestion()}), {})
+    assert exc_info.value.message == "LocalProtocolError: Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, httpx2.LocalProtocolError)
 
 
 async def test_transport_status_error():

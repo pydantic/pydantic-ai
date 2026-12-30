@@ -6,13 +6,15 @@ and type, the response headers (so a 429's `Retry-After` reaches `retry_after`),
 
 The upgrades are real: each model dials, through the `websockets` client, a local server that rejects the upgrade
 with the case's response. The HTTP requests are served by an `httpx2.MockTransport`.
+
+The redirect tests check that a dial through `RealtimeConnect` follows a redirect only to the same scheme, host and port.
 """
 
 from __future__ import annotations as _annotations
 
 import platform
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, assert_never
 from unittest import mock
 
@@ -28,7 +30,6 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     import httpx2
-    import websockets
     from google.genai import live as genai_live
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.asyncio.server import ServerConnection, serve
@@ -37,10 +38,11 @@ with try_import() as imports_successful:
 
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.xai import XaiProvider
-    from pydantic_ai.realtime import RealtimeModel, WebRTCSession
+    from pydantic_ai.realtime import RealtimeError, RealtimeModel, WebRTCSession, _websocket
     from pydantic_ai.realtime.azure import AzureRealtimeModel
     from pydantic_ai.realtime.elevenlabs import ElevenLabsRealtimeModel
     from pydantic_ai.realtime.elevenlabs_agents import ElevenLabsAgentsRealtimeModel
@@ -50,6 +52,9 @@ with try_import() as imports_successful:
     from pydantic_ai.realtime.xai import XaiRealtimeModel
 
     from .test_elevenlabs_agents import AGENT_ID, RestRecorder, agent_json
+
+with try_import() as fishaudio_imports_successful:
+    from pydantic_ai.realtime.fishaudio_agents import FishAudioAgentsRealtimeModel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider dependencies not installed')
 
@@ -112,6 +117,12 @@ def _azure_provider(http_client: httpx2.AsyncClient | None = None) -> AzureProvi
 
 def _elevenlabs_agents_model(http_client: httpx2.AsyncClient) -> ElevenLabsAgentsRealtimeModel:
     return ElevenLabsAgentsRealtimeModel(AGENT_ID, provider=ElevenLabsProvider(api_key='k', http_client=http_client))
+
+
+def _fishaudio_agents_model(http_client: httpx2.AsyncClient) -> FishAudioAgentsRealtimeModel:
+    return FishAudioAgentsRealtimeModel(
+        'agent_fish_test', provider=FishAudioProvider(api_key='k', http_client=http_client)
+    )
 
 
 MODELS: dict[str, Callable[[], RealtimeModel]] = {
@@ -475,13 +486,20 @@ async def rejector() -> AsyncIterator[Rejector]:
         _never_accepted, '127.0.0.1', 0, process_request=rejector.process_request, server_header=None
     ) as server:
         host, port = next(iter(server.sockets)).getsockname()[:2]
+        realtime_connect = _websocket.RealtimeConnect
 
-        def dial(uri: str, **kwargs: Any) -> websocket_connect:
+        def dial(uri: str, **kwargs: Any) -> _websocket.RealtimeConnect:
+            return realtime_connect(f'ws://{host}:{port}', **kwargs)
+
+        def genai_dial(uri: str, **kwargs: Any) -> websocket_connect:
             # `google-genai` passes a TLS context for its `wss://` URL; the local server is plain text.
             kwargs.pop('ssl', None)
             return websocket_connect(f'ws://{host}:{port}', **kwargs)
 
-        with mock.patch.object(websockets, 'connect', dial), mock.patch.object(genai_live, 'ws_connect', dial):
+        with (
+            mock.patch.object(_websocket, 'RealtimeConnect', dial),
+            mock.patch.object(genai_live, 'ws_connect', genai_dial),
+        ):
             yield rejector
 
 
@@ -496,9 +514,103 @@ async def test_rejected_upgrade(case: UpgradeCase, rejector: Rejector) -> None:
     assert describe(exc_info.value) == case.expected
 
 
+Target = Literal['same host', 'another host', 'another port', 'another scheme']
+
+
+@dataclass
+class RedirectServer:
+    port: int
+    landed: list[str] = field(default_factory=list[str])
+    target: Target = 'same host'
+
+    def process_request(self, connection: ServerConnection, request: Request) -> Response | None:
+        if request.path.startswith('/landed'):
+            self.landed.append(request.path)
+            return None
+        location = {
+            'same host': f'ws://127.0.0.1:{self.port}/landed',
+            'another host': f'ws://localhost:{self.port}/landed',
+            'another port': f'ws://127.0.0.1:{self.port + 1}/landed',
+            'another scheme': f'wss://127.0.0.1:{self.port}/landed',
+        }[self.target]
+        return Response(307, 'Redirect', Headers([('Location', location)]), b'')
+
+
+async def _close(connection: ServerConnection) -> None:
+    await connection.close()
+
+
+@pytest.fixture
+async def server() -> AsyncIterator[RedirectServer]:
+    redirects = RedirectServer(port=0)
+    async with serve(_close, '127.0.0.1', 0, process_request=redirects.process_request, server_header=None) as running:
+        redirects.port = next(iter(running.sockets)).getsockname()[1]
+        yield redirects
+
+
+def _pinned(server: RedirectServer) -> Callable[..., _websocket.RealtimeConnect]:
+    """The real `RealtimeConnect`, aimed at the local server whatever URL the model builds."""
+    dial = _websocket.RealtimeConnect
+
+    def pinned(uri: str, **kwargs: Any) -> _websocket.RealtimeConnect:
+        return dial(f'ws://127.0.0.1:{server.port}/start', **kwargs)
+
+    return pinned
+
+
+def _assert_redirect(server: RedirectServer, target: Target, error: pytest.ExceptionInfo[RealtimeError]) -> None:
+    assert server.landed == (['/landed'] if target == 'same host' else [])
+    if target != 'same host':
+        assert 'redirects to another scheme, host or port' in str(error.value)
+
+
+@pytest.mark.parametrize('target', ['same host', 'another host', 'another port', 'another scheme'])
+@pytest.mark.parametrize('model_name', ['openai', 'azure', 'elevenlabs', 'xai', 'openai_live', 'elevenlabs_agents'])
+async def test_dial_follows_a_redirect_only_within_the_same_host(
+    model_name: str, target: Target, server: RedirectServer
+) -> None:
+    server.target = target
+    with mock.patch.object(_websocket, 'RealtimeConnect', _pinned(server)):
+        with pytest.raises(RealtimeError) as exc_info:
+            async with MODELS[model_name]().connect(
+                messages=MESSAGES, model_settings=None, model_request_parameters=ModelRequestParameters()
+            ):
+                pass  # pragma: no cover
+    _assert_redirect(server, target, exc_info)
+
+
+@pytest.mark.parametrize('target', ['same host', 'another host', 'another port', 'another scheme'])
+@pytest.mark.parametrize('model_name', ['openai', 'openai_live'])
+async def test_sideband_follows_a_redirect_only_within_the_same_host(
+    model_name: str, target: Target, server: RedirectServer
+) -> None:
+    server.target = target
+    model = (
+        OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(api_key='sk-test'))
+        if model_name == 'openai'
+        else OpenAILiveModel('gpt-live-1', provider=OpenAIProvider(api_key='sk-test'))
+    )
+    with mock.patch.object(_websocket, 'RealtimeConnect', _pinned(server)):
+        with pytest.raises(RealtimeError) as exc_info:
+            async with model.connect_webrtc(
+                WebRTCSession(provider_name='openai', session_id='call_1'),
+                messages=MESSAGES,
+                model_settings=None,
+                model_request_parameters=ModelRequestParameters(),
+            ):
+                pass  # pragma: no cover
+    _assert_redirect(server, target, exc_info)
+
+
 SDP_OFFER = 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n'
 
-SignalingCall = Literal['openai_client_secret', 'openai_webrtc_offer', 'azure_hang_up', 'elevenlabs_agents_preflight']
+SignalingCall = Literal[
+    'openai_client_secret',
+    'openai_webrtc_offer',
+    'azure_hang_up',
+    'elevenlabs_agents_preflight',
+    'fishaudio_agents_preflight',
+]
 
 
 @dataclass(frozen=True)
@@ -591,6 +703,38 @@ SIGNALING_CASES = [
             }
         ),
     ),
+    SignalingCase(
+        id='fishaudio-agents-preflight-401',
+        call='fishaudio_agents_preflight',
+        rejection=Rejection(401, b'invalid key'),
+        expected=snapshot(
+            {
+                'class': 'ModelAuthenticationError',
+                'status_code': 401,
+                'provider_error_code': None,
+                'provider_error_type': None,
+                'retry_after': None,
+                'body': 'invalid key',
+                'headers': {'content-length': '11'},
+            }
+        ),
+    ),
+    SignalingCase(
+        id='fishaudio-agents-preflight-429',
+        call='fishaudio_agents_preflight',
+        rejection=Rejection(429, b'slow down', (*RETRY_AFTER_5, *REPEATED_SET_COOKIE)),
+        expected=snapshot(
+            {
+                'class': 'ModelRateLimitError',
+                'status_code': 429,
+                'provider_error_code': None,
+                'provider_error_type': None,
+                'retry_after': 5.0,
+                'body': 'slow down',
+                'headers': {'retry-after': '5', 'set-cookie': 'a=1, b=2', 'content-length': '9'},
+            }
+        ),
+    ),
 ]
 
 
@@ -605,7 +749,21 @@ def platform_cached() -> None:
     platform.platform()
 
 
-@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SIGNALING_CASES])
+@pytest.mark.parametrize(
+    'case',
+    [
+        pytest.param(
+            case,
+            id=case.id,
+            marks=(
+                pytest.mark.skipif(not fishaudio_imports_successful(), reason='livekit not installed')
+                if case.call == 'fishaudio_agents_preflight'
+                else ()
+            ),
+        )
+        for case in SIGNALING_CASES
+    ],
+)
 async def test_rejected_signaling_request(case: SignalingCase, platform_cached: None) -> None:
     rejection = case.rejection
     transport = httpx2.MockTransport(
@@ -625,6 +783,11 @@ async def test_rejected_signaling_request(case: SignalingCase, platform_cached: 
                     await model.hang_up(WebRTCSession(provider_name='azure', session_id='rtc_x'))
                 case 'elevenlabs_agents_preflight':
                     async with _elevenlabs_agents_model(http_client).connect(
+                        messages=MESSAGES, model_settings=None, model_request_parameters=ModelRequestParameters()
+                    ):
+                        pass  # pragma: no cover
+                case 'fishaudio_agents_preflight':
+                    async with _fishaudio_agents_model(http_client).connect(
                         messages=MESSAGES, model_settings=None, model_request_parameters=ModelRequestParameters()
                     ):
                         pass  # pragma: no cover

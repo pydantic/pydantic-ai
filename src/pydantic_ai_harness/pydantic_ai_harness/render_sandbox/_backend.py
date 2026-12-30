@@ -46,6 +46,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
 )
@@ -64,7 +65,8 @@ from ._commands import client_scope, prepare_command, run_command
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SANDBOX_TIMEOUT = 3_600
+# The most Render allows, as for `ModalSandbox`, so a long run is not cut off with its files.
+DEFAULT_SANDBOX_TIMEOUT = 86_400
 _READINESS_TIMEOUT = 60.0
 _OPERATION_TIMEOUT = 30.0
 # Render allows 100 API requests a minute; readiness polling stays well under that.
@@ -190,32 +192,34 @@ class RenderSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         async with self._lock:
             if self._resolved_working_dir is not None:
                 return self._resolved_working_dir
-            if self._ref is None:
-                # Record the paid sandbox's ref even if this caller is cancelled meanwhile.
-                await run_to_completion(lambda: self._create(client))
-            assert self._ref is not None
-            try:
-                async with asyncio.timeout(_READINESS_TIMEOUT):  # noqa: TID251  (not converted to anyio yet)
-                    while True:
-                        sandbox = await client.sandboxes.from_id(self._ref.id)
-                        if sandbox.status == 'running':
-                            break
-                        if sandbox.status in ('errored', 'terminated'):
-                            raise WorkspaceUnavailableError(f'Render sandbox is {sandbox.status}')
-                        await asyncio.sleep(_POLL_INTERVAL)  # noqa: TID251  (not converted to anyio yet)
-                resolve = prepare_command(
-                    command_argv(self._resolve_script(), shell=True), working_dir='/', env=self._env
-                )
-                result = await run_command(
-                    client, self._ref.id, resolve, timeout=_OPERATION_TIMEOUT, stop_client=self._client
-                )
-            except RateLimitError:
-                raise
-            except ClientError as error:
-                raise WorkspaceUnavailableError('Render sandbox is missing or access was rejected') from error
-            except TimeoutError as error:
-                raise TimeoutError('Render sandbox readiness exceeded its deadline') from error
-            self._resolved_working_dir = self._canonical_dir(result)
+            with lifecycle_span(self, 'render', attach=self._ref is not None):
+                if self._ref is None:
+                    # Record the paid sandbox's ref even if this caller is cancelled meanwhile.
+                    await run_to_completion(lambda: self._create(client))
+                assert self._ref is not None
+                try:
+                    async with asyncio.timeout(_READINESS_TIMEOUT):  # noqa: TID251  (not converted to anyio yet)
+                        while True:
+                            sandbox = await client.sandboxes.from_id(self._ref.id)
+                            if sandbox.status == 'running':
+                                break
+                            if sandbox.status in ('errored', 'terminated'):
+                                raise WorkspaceUnavailableError(f'Render sandbox is {sandbox.status}')
+                            await asyncio.sleep(_POLL_INTERVAL)  # noqa: TID251  (not converted to anyio yet)
+                    resolve = prepare_command(
+                        command_argv(self._resolve_script(), shell=True), working_dir='/', env=self._env
+                    )
+                    result = await run_command(
+                        client, self._ref.id, resolve, timeout=_OPERATION_TIMEOUT, stop_client=self._client
+                    )
+                except RateLimitError:
+                    raise
+                except ClientError as error:
+                    raise WorkspaceUnavailableError('Render sandbox is missing or access was rejected') from error
+                except TimeoutError as error:
+                    raise TimeoutError('Render sandbox readiness exceeded its deadline') from error
+                resolved = self._canonical_dir(result)
+            self._resolved_working_dir = resolved
             self._working_dir_pending = False
             return self._resolved_working_dir
 

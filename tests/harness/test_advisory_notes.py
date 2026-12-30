@@ -18,12 +18,14 @@ import sys
 from functools import cache
 from pathlib import Path
 
+import pytest
+
 from pydantic_ai.messages import CAPABILITY_PART_TYPES, CapabilityPart, CapabilityPartRendering
 
 # Walking the packages imports many modules, which would cost against the collection budget if done at import time (see
-# `tests/AGENTS.md`, "Test cost"), so everything below walks inside the tests, and `capability_cases` is imported there.
+# `tests/AGENTS.md`, "Test cost"), so the walk runs in a module fixture, and `capability_cases` is imported there.
 
-_OPTIONAL_PACKAGES = ('pydantic_ai_pax', 'pydantic_clai2')
+_OPTIONAL_PACKAGES = ('pydantic_ai_pax',)
 """Packages that also declare kinds, installed next to the harness or not."""
 
 _FOLLOWS = re.compile(
@@ -57,6 +59,12 @@ def _registered_kinds() -> dict[str, type[CapabilityPart]]:
     # packages' kinds count, whatever ran first.
     roots = {package_name.split('.')[0] for package_name in (*packages, *_OPTIONAL_PACKAGES)}
     return {kind: cls for kind, cls in sorted(CAPABILITY_PART_TYPES.items()) if cls.__module__.split('.')[0] in roots}
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _walk_the_packages() -> None:
+    """Pay for the walk once per worker in setup shared beyond one test, rather than in whichever test runs first."""
+    _registered_kinds()
 
 
 def _data_notes() -> list[tuple[str, str]]:

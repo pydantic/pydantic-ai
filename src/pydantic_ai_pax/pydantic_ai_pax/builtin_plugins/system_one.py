@@ -8,6 +8,7 @@ entry), else `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY`.
 """
 
 from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from typing import Annotated, TypeVar
 
 from pydantic import Field, TypeAdapter
@@ -21,6 +22,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
@@ -28,7 +30,7 @@ from pydantic_ai_harness._judge import claim_request, claimed_request_limits
 from pydantic_ai_harness._usage import has_request_room
 from pydantic_ai_harness.smart_search import SmartSearch
 from pydantic_ai_pax.models.decision_model import decision_model
-from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
+from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, SessionEnd
 
 _PROBABILITIES = TypeAdapter(dict[str, float])
 OutputT = TypeVar('OutputT')
@@ -51,7 +53,8 @@ async def _ask(
     try:
         claim_request(ctx)
         try:
-            return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(ctx.usage_limits))
+            with second_model_prompt():
+                return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(ctx.usage_limits))
         finally:
             ctx.usage.requests -= 1  # The nested run counted its own request.
     except UserError as exc:  # Such as more options than the model takes.
@@ -97,9 +100,13 @@ class SystemOnePlugin(Plugin[NoSettings, DepsT]):
     def __init__(self, host: PluginHost[DepsT], settings: NoSettings) -> None:
         super().__init__(host, settings)
         self.model: Model | None = None
+        self._models = AsyncExitStack()
 
     async def prepare(self) -> None:
-        self.model = await decision_model(self.host)
+        self.model = await decision_model(self.host, self._models)
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        await self._models.aclose()
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if self.model is None:

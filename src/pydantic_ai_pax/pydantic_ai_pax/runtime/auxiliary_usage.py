@@ -21,20 +21,13 @@ from pydantic import TypeAdapter
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
+from pydantic_ai_pax.runtime.sessions_db import SessionsDb, is_lock_error
 
 UNKNOWN_MODEL = 'unknown'
 """Fallback label for a response with no `model_name` and no price data."""
 
 _RUN_USAGE = TypeAdapter(RunUsage)
 _UNPRICED = TypeAdapter(list[str])
-
-
-def is_lock_error(exc: sqlite3.OperationalError) -> bool:
-    """Whether `exc` is SQLite reporting lock contention (`SQLITE_BUSY` or `SQLITE_LOCKED`)."""
-    # One raised by hand rather than by SQLite carries no code; it is no lock either.
-    code = getattr(exc, 'sqlite_errorcode', None)
-    return code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 @dataclass(kw_only=True)
@@ -99,32 +92,12 @@ class AuxiliaryUsageStore:
 
     @contextmanager
     def _connection(self, *, create: bool) -> Generator[sqlite3.Connection | None]:
-        if not create and not self.database.exists():
-            yield None
-            return
-        if create:
-            ensure_private_file(self.database)
-        conn = sqlite3.connect(self.database, timeout=10)
-        try:
-            if create:
-                conn.execute('PRAGMA journal_mode=WAL')
-                conn.execute(
-                    'CREATE TABLE IF NOT EXISTS auxiliary_usage ('
-                    'conversation_id TEXT NOT NULL, source TEXT NOT NULL, sort_order INTEGER NOT NULL, '
-                    'usage_json TEXT NOT NULL, unpriced_json TEXT NOT NULL, '
-                    'PRIMARY KEY (conversation_id, source))'
-                )
-            with conn:
-                yield conn
-        finally:
-            conn.close()
-
-    @staticmethod
-    def _has_table(conn: sqlite3.Connection, name: str) -> bool:
-        return (
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
-            is not None
-        )
+        with SessionsDb(self.database, create=create).connection(
+            'CREATE TABLE IF NOT EXISTS auxiliary_usage (conversation_id TEXT NOT NULL, source TEXT NOT NULL, '
+            'sort_order INTEGER NOT NULL, usage_json TEXT NOT NULL, unpriced_json TEXT NOT NULL, '
+            'PRIMARY KEY (conversation_id, source))'
+        ) as conn:
+            yield conn
 
     async def get(self, conversation_id: str) -> tuple[AuxiliaryUsage, ...]:
         """Return persisted auxiliary usage for `conversation_id`, in first-recorded source order."""
@@ -132,7 +105,7 @@ class AuxiliaryUsageStore:
 
     def _get(self, conversation_id: str) -> tuple[AuxiliaryUsage, ...]:
         with self._connection(create=False) as conn:
-            if conn is None or not self._has_table(conn, 'auxiliary_usage'):
+            if conn is None or not SessionsDb.has_table(conn, 'auxiliary_usage'):
                 return ()
             rows = conn.execute(
                 'SELECT source, usage_json, unpriced_json FROM auxiliary_usage '
@@ -179,7 +152,7 @@ class AuxiliaryUsageStore:
                 assert conn is not None
                 conn.execute('BEGIN IMMEDIATE')
                 if only_if_saved and (
-                    not self._has_table(conn, 'conversations')
+                    not SessionsDb.has_table(conn, 'conversations')
                     or conn.execute('SELECT 1 FROM conversations WHERE id = ?', (conversation_id,)).fetchone() is None
                 ):
                     return None
@@ -227,6 +200,6 @@ class AuxiliaryUsageStore:
 
     def _delete(self, conversation_id: str) -> None:
         with self._connection(create=False) as conn:
-            if conn is None or not self._has_table(conn, 'auxiliary_usage'):
+            if conn is None or not SessionsDb.has_table(conn, 'auxiliary_usage'):
                 return
             conn.execute('DELETE FROM auxiliary_usage WHERE conversation_id = ?', (conversation_id,))

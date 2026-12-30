@@ -38,13 +38,13 @@ import logging
 from collections.abc import AsyncGenerator
 from datetime import datetime
 
+import anyio.lowlevel
 from pymongo import AsyncMongoClient, ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._mongo_driver_info import harness_driver_info
 from pydantic_ai_harness.media import MediaStore, externalize_media, restore_media
 from pydantic_ai_harness.media._mongo import MongoMediaStore
@@ -332,15 +332,15 @@ class MongoStepStore:
 
     async def _load_messages(self, docs: list[_MongoDocument]) -> tuple[dict[str, str], dict[str, str]]:
         """The stored messages and instructions the snapshot documents reference, each by SHA-256."""
-        msg_refs, inst_refs = collect_snapshot_refs(doc.get('messages') for doc in docs)
+        message_refs, instruction_refs = collect_snapshot_refs(doc.get('messages') for doc in docs)
         stored_messages: dict[str, str] = {}
-        async for doc in self._find_message_docs(msg_refs):
+        async for doc in self._find_message_docs(message_refs):
             # A message that isn't text is left out, so reading its snapshot fails as a missing message.
             if isinstance(message := doc.get('message'), str):
                 stored_messages[str(doc['_id'])] = message
         stored_instructions: dict[str, str] = {}
-        if inst_refs:
-            async for doc in find_message_docs(self._db['snapshot_instructions'], inst_refs):
+        if instruction_refs:
+            async for doc in find_message_docs(self._db['snapshot_instructions'], instruction_refs):
                 if isinstance(instructions := doc.get('instructions'), str):
                     stored_instructions[str(doc['_id'])] = instructions
         return stored_messages, stored_instructions
@@ -387,9 +387,7 @@ class MongoStepStore:
         messages_json: object = restore_instructions(json.loads(messages_text), stored_instructions)
         if self._media_store is not None:
             messages_json = await restore_media(messages_json, media_store=self._media_store)
-        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-            messages_json, context=STORED_HISTORY_CONTEXT
-        )
+        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
         return ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
@@ -429,6 +427,8 @@ class MongoStepStore:
         stored_messages, stored_instructions = await self._load_messages(docs)
         snapshots: list[ContinuableSnapshot] = []
         for doc in docs:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
                 snapshots.append(await self._snapshot_from_doc(run_id, doc, stored_messages, stored_instructions))
             except Exception:

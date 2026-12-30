@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.keenable import (
     HttpKeenableClient,
     KeenableSearch,
@@ -36,6 +35,7 @@ from pydantic_ai_harness.keenable import (
     KeenableSource,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._web_fetch_fallback import fetch_through_core_web_fetch
 
 
 @pytest.fixture(autouse=True)
@@ -197,6 +197,16 @@ class TestKeenableSearch:
         assert '`get_page`' in instructions
         assert 'untrusted' in instructions
 
+    async def test_web_fetch_tool_is_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` sends `web_fetch` only without native fetch, and runs Keenable's `get_page` for it."""
+        client = FakeClient(page={'url': 'https://a.dev', 'title': 'A', 'content': 'hello page'})
+        native, local, returned = await fetch_through_core_web_fetch(
+            KeenableSearch[object](client=client).web_fetch_tool(), 'https://a.dev'
+        )
+        assert (native, local) == ([], ['web_fetch'])
+        assert client.urls == ['https://a.dev']
+        assert returned.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'A'}]}
+
     @pytest.mark.parametrize(('native_web_search', 'sent_tools'), [(False, ['web_search']), (True, [])])
     async def test_web_search_tool_is_a_core_web_search_fallback(self, native_web_search: bool, sent_tools: list[str]):
         client = FakeClient(results=[_result('https://example.com/one', 'One')])
@@ -272,15 +282,6 @@ class TestKeenableSearch:
         assert capability.max_results == 2
         assert isinstance(capability.get_toolset(), KeenableSearchToolset)
 
-    def test_num_results_is_a_deprecated_alias(self):
-        with pytest.warns(HarnessDeprecationWarning, match=r'`KeenableSearch\(num_results=\.\.\.\)` has been renamed'):
-            capability = KeenableSearch[None](num_results=3)
-        assert (capability.max_results, capability.num_results) == (3, None)
-        with pytest.warns(HarnessDeprecationWarning, match=r'`KeenableSearch\(num_results=\.\.\.\)` has been renamed'):
-            assert KeenableSearch[None].from_spec(num_results=3).max_results == 3
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            KeenableSearch[None](max_results=4, num_results=3)
-
 
 class TestKeenableSearchToolset:
     """Unit tests over a fake client.
@@ -290,6 +291,33 @@ class TestKeenableSearchToolset:
     cannot be relied on to produce.
     """
 
+    @pytest.mark.parametrize('url', ['https://a.dev', 'HTTP://a.dev:8080/p?q#f', 'https://[::1]/'])
+    async def test_keeps_absolute_web_citations(self, url: str) -> None:
+        output = await _toolset(FakeClient(results=[_result(url)])).web_search('q')
+        assert [source['url'] for source in output.metadata['sources']] == [url]
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'javascript:void(0)',
+            'javascript://a.dev/%0aalert(1)',
+            'data:text/html,x',
+            'file:///etc/passwd',
+            'ftp://a.dev',
+            '/relative',
+            'https:///missing',
+            'https://[bad',
+            'https://a.dev:bad',
+            'https://a.dev:65536',
+            'https://a.dev\\@b.dev',
+            'https://a.dev/\x00',
+            'https://a.dev/\x7f',
+        ],
+    )
+    async def test_drops_non_web_or_malformed_citations(self, url: str) -> None:
+        output = await _toolset(FakeClient(results=[_result(url)])).web_search('q')
+        assert output.metadata['sources'] == []
+
     async def test_web_search_requests_max_results_and_trims_to_it(self):
         client = FakeClient(results=[_result(f'https://example.com/{i}') for i in range(10)])
 
@@ -297,19 +325,6 @@ class TestKeenableSearchToolset:
 
         assert client.max_results == [3]
         assert len(returned.metadata['sources']) == 3
-
-    async def test_toolset_num_results_is_a_deprecated_alias(self):
-        client = FakeClient(results=[_result('https://example.com/one')])
-        with pytest.warns(HarnessDeprecationWarning, match=r'`KeenableSearchToolset\(num_results=\.\.\.\)`'):
-            toolset = KeenableSearchToolset[None](
-                client=client, num_results=2, max_snippet_chars=500, max_page_chars=10_000
-            )
-        await toolset.web_search('cats')
-        assert client.max_results == [2]
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            KeenableSearchToolset[None](
-                client=client, max_results=5, num_results=2, max_snippet_chars=500, max_page_chars=10_000
-            )
 
     async def test_toolset_max_results_defaults_to_five(self):
         client = FakeClient(results=[_result('https://example.com/one')])

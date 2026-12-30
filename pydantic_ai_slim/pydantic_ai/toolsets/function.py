@@ -16,7 +16,7 @@ from .._instructions import (
     resolve_instruction_function,
     validate_instruction_name,
 )
-from .._run_context import AgentDepsT, RunContext, ToolNamePath
+from .._run_context import AgentDepsT, RunContext, ToolNamePath, tool_function_scope
 from ..exceptions import ModelRetry, UserError
 from ..messages import InstructionChangePolicy, InstructionPart, ToolKind, ToolKindLike, ToolPartKind, ToolUIVisibility
 from ..tools import (
@@ -35,6 +35,8 @@ from ..tools import (
     ToolFuncPlain,
     ToolParams,
     ToolPrepareFunc,
+    _validate_max_retries,  # pyright: ignore[reportPrivateUsage]
+    _validate_timeout,  # pyright: ignore[reportPrivateUsage]
 )
 from .abstract import AbstractToolset, ToolsetTool
 
@@ -101,8 +103,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             max_retries: The maximum number of retries for each tool during a run.
                 If `None`, inherits the agent's default retry count at runtime.
                 Applies to all tools, unless overridden when adding a tool.
+                A negative value raises [`UserError`][pydantic_ai.exceptions.UserError].
             timeout: Timeout in seconds for tool execution. If a tool takes longer than this,
                 a retry prompt is returned to the model. Individual tools can override this with their own timeout.
+                Zero or a negative value raises [`UserError`][pydantic_ai.exceptions.UserError].
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tools: `False` runs them
                 outside their durable unit, in workflow code, and `True` keeps the engine's default placement.
@@ -151,6 +155,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 [`dynamic`][pydantic_ai.messages.InstructionPart.dynamic], a function (sync or async, with
                 or without `RunContext`), or a sequence of these.
         """
+        _validate_max_retries(max_retries)
+        _validate_timeout(timeout)
         self.max_retries = max_retries
         self.timeout = timeout
         self.durable = durable
@@ -938,7 +944,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_def=tool_def,
             max_retries=max_retries,
             args_validator=tool.function_schema.validator,
-            args_validator_func=tool.args_validator,
+            args_validator_func=tool.function_schema.adapt_args_validator(tool.args_validator),
             call_func=tool.function_schema.call,
             is_async=tool.function_schema.is_async,
             timeout=tool_def.timeout,
@@ -953,14 +959,16 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         # Per-tool timeout takes precedence over toolset timeout. Read it off the tool definition, which a
         # `prepare` function may have changed since `_tool_for` built the tool.
         timeout = tool.tool_def.timeout if tool.tool_def.timeout is not None else self.timeout
-        if timeout is not None:
-            try:
-                with anyio.fail_after(timeout), _utils.abandon_threads_on_cancel():
-                    return await tool.call_func(tool_args, ctx)
-            except TimeoutError:
-                raise ModelRetry(f'Timed out after {timeout} seconds.') from None
-        else:
-            return await tool.call_func(tool_args, ctx)
+        # A run the function starts, such as a sub-agent, isn't asked about by this run's `resolve_model_settings`.
+        with tool_function_scope():
+            if timeout is not None:
+                try:
+                    with anyio.fail_after(timeout), _utils.abandon_threads_on_cancel():
+                        return await tool.call_func(tool_args, ctx)
+                except TimeoutError:
+                    raise ModelRetry(f'Timed out after {timeout} seconds.') from None
+            else:
+                return await tool.call_func(tool_args, ctx)
 
 
 def _exposed_tool_name(original_name: str, tool_name_path: ToolNamePath) -> str:

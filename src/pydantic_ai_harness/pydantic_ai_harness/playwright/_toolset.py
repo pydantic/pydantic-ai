@@ -154,6 +154,27 @@ together when it changed. Pinned in the `[playwright]` extra as
   Re-check: run `test_page_content_loads_no_refused_url` and
   `test_another_contexts_document_is_passed_on_unchanged` in
   `tests/harness/playwright/test_playwright_chromium.py`.
+- Playwright's Chromium switches sit in its driver bundle
+  `driver/package/lib/coreBundle.js` as `disabledFeatures = [` with one quoted name
+  per line (comments between) up to `].filter(`, it appends a launch's own `args`
+  after its `--disable-features`, and Chromium keeps only the last
+  `--disable-features`. `Reporting` and `NetworkErrorLogging` are the feature names
+  that turn off Reporting API and NEL uploads. Verified 2026-12-12 against 1.61.0
+  through 1.66.0 and Chromium 159. Source:
+  <https://source.chromium.org/chromium/chromium/src/+/main:services/network/public/cpp/features.cc>.
+  Re-check: run `test_the_installed_bundle_lists_playwrights_features` and
+  `test_a_launched_browser_queues_no_report`, or grep the bundle for
+  `disabledFeatures = [`.
+- `launch_persistent_context` is the only launch that takes a profile. The context it
+  returns has a `browser`, whose `new_context()` works and whose `close()` ends both
+  contexts and the process. Verified 2026-12-24 against 1.61.0, 1.65.2 and 1.66.0 with
+  Chromium 159. Source:
+  <https://playwright.dev/python/docs/api/class-browsertype#browser-type-launch-persistent-context>.
+  Re-check: run `test_a_page_opens_no_desktop_app`.
+- A headless launch runs `chrome-headless-shell`, which opens no desktop apps. Verified
+  2026-12-24 against 1.65.2 and Chromium 159. Source:
+  <https://playwright.dev/python/docs/browsers#chromium-headless-shell>. Re-check: run
+  the `headless` case of `test_a_page_opens_no_desktop_app`.
 """
 
 from __future__ import annotations
@@ -163,6 +184,7 @@ import itertools
 import json
 import re
 import sys
+import tempfile
 import warnings
 from collections import deque
 from collections.abc import Awaitable
@@ -186,6 +208,7 @@ from pydantic_ai_harness._browser_egress import (
     BLANK_PAGE as _BLANK_PAGE,
     DEFAULT_ALLOWLIST_REACH as DEFAULT_ALLOWLIST_REACH,
     DEFAULT_RESOLVED_KINDS as DEFAULT_RESOLVED_KINDS,
+    DESKTOP_APP_BLOCK,
     EgressPolicy as EgressPolicy,
     EgressRequest as EgressRequest,
     RequestKind as RequestKind,
@@ -198,6 +221,8 @@ from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
+    import playwright  # only to find the driver bundle
+
     # `TargetClosedError` is not re-exported from `playwright.async_api`; see the module docstring.
     from playwright._impl._errors import TargetClosedError as TargetClosedError
     from playwright.async_api import (
@@ -425,12 +450,51 @@ and hands the original only that copy. Like the original, it reports an error as
 promise.
 """
 
-_ENFORCED_POLICY_LAUNCH_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
-"""Chromium switches a browser the session launches gets under an enforced policy.
+_ENFORCED_POLICY_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
+"""Chromium switches a browser the session launches always gets under an enforced policy."""
 
-Not `--disable-features`: Playwright passes its own list under that switch, and Chromium
-keeps only the last one, so a second list would replace Playwright's.
-"""
+_PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'package' / 'lib' / 'coreBundle.js'
+_PLAYWRIGHT_FEATURE = re.compile(r'"(\w+)",?')
+
+
+_FEATURE_SWITCHES: dict[anyio.Path, tuple[str, ...]] = {}
+"""The `--disable-features` switch read from each driver bundle, which cannot change within a process."""
+
+
+def _feature_switches(bundle: str) -> tuple[str, ...] | None:
+    """Playwright's `--disable-features` from its driver `bundle` plus Reporting and NEL, or `None` if not read exactly."""
+    listed, _, rest = bundle.partition('disabledFeatures = [')[2].partition(']')
+    lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
+    matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
+    if not rest.startswith('.filter(') or not matches or not all(matches):
+        return None
+    features = ','.join(match.group(1) for match in matches if match)
+    return (f'--disable-features={features},Reporting,NetworkErrorLogging',)
+
+
+async def _enforced_policy_launch_args() -> tuple[str, ...]:
+    """Chromium switches a browser the session launches gets under an enforced policy.
+
+    Chromium keeps only the last `--disable-features`, so the one added here repeats the list in Playwright's
+    driver bundle before turning off the Reporting API and Network Error Logging, whose reports skip the route
+    guard. A bundle whose list isn't exactly one quoted name per line leaves Playwright's switch, and those
+    reports, in place, with a warning.
+    """
+    if (switches := _FEATURE_SWITCHES.get(_PLAYWRIGHT_BUNDLE)) is None:
+        try:
+            switches = _feature_switches(await _PLAYWRIGHT_BUNDLE.read_text('utf-8'))
+        except OSError:
+            switches = None
+        if switches is None:
+            warnings.warn(
+                f"Playwright's disabled features could not be read from {_PLAYWRIGHT_BUNDLE}, so the browser keeps "
+                'the Reporting API and Network Error Logging, whose reports skip the egress policy.',
+                stacklevel=2,
+            )
+            switches = ()
+        _FEATURE_SWITCHES[_PLAYWRIGHT_BUNDLE] = switches
+    return (*_ENFORCED_POLICY_ARGS, *switches)
+
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
 """Run in each dedicated script context, nested ones included, under an enforced policy.
@@ -1080,9 +1144,10 @@ class PlaywrightBrowserSession:
         page = await session.ensure_page()
     ```
 
-    `cdp_url` can also be a function, sync or async, that takes no arguments and
-    returns the endpoint: the first connect calls it, and its result is reused
-    until the session is entered again.
+    `storage_state` and `cdp_url` can each be a function, sync or async, that
+    takes no arguments and returns the value for this session: the first launch
+    calls them under the launch lock, and their results are reused until the
+    session is entered again.
     """
 
     def __init__(
@@ -1090,7 +1155,7 @@ class PlaywrightBrowserSession:
         *,
         policy: EgressPolicy | None = None,
         headless: bool = True,
-        storage_state: StorageState | None = None,
+        storage_state: StorageState | Callable[[], StorageState | None | Awaitable[StorageState | None]] | None = None,
         cdp_url: str | Callable[[], str | Awaitable[str]] | None = None,
         cdp_context: CdpContextMode = 'new',
         auto_install_chromium: bool = False,
@@ -1107,7 +1172,11 @@ class PlaywrightBrowserSession:
         self.policy = policy if policy is not None else EgressPolicy()
         """Egress policy the route guard enforces, and the default for a toolset built on this session."""
         self._headless = headless
-        self._storage_state = storage_state
+        self._storage_state_function: Callable[[], StorageState | None | Awaitable[StorageState | None]] | None = (
+            storage_state if callable(storage_state) else None
+        )
+        self._storage_state: StorageState | None = None if callable(storage_state) else storage_state
+        self._storage_state_resolved: bool = not callable(storage_state)
         self._cdp_url_function = None if cdp_url is None or isinstance(cdp_url, str) else cdp_url
         self._cdp_url = cdp_url if isinstance(cdp_url, str) else None
         self._cdp_context: CdpContextMode = cdp_context
@@ -1140,6 +1209,7 @@ class PlaywrightBrowserSession:
         self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
         self._proxy_stack = AsyncExitStack()
+        self._profile_stack = AsyncExitStack()
         self._proxy: ProxySettings | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
@@ -1171,6 +1241,31 @@ class PlaywrightBrowserSession:
         operation's span cannot be recovered from the OpenTelemetry context there.
         The toolset publishes it here for the length of an operation instead.
         """
+
+    async def _resolve_storage_state_unlocked(self) -> StorageState | None:
+        """Resolve a dynamic `storage_state` function while `_launch_lock` is held; failures are not cached."""
+        if self._storage_state_resolved:
+            return self._storage_state
+        assert self._storage_state_function is not None
+        raw = self._storage_state_function()
+        resolved = await self._bounded(raw) if isinstance(raw, Awaitable) else raw
+        if resolved is not None and not isinstance(resolved, dict):
+            raise UserError(
+                f'`storage_state` callable must return a storage state dict or `None`, got {type(resolved).__name__}.'
+            )
+        self._storage_state = resolved
+        self._storage_state_resolved = True
+        return resolved
+
+    async def _resolve_cdp_url_unlocked(self) -> str | None:
+        """Resolve a dynamic `cdp_url` function while `_launch_lock` is held; failures are not cached."""
+        if self._cdp_url is None and self._cdp_url_function is not None:
+            endpoint = self._cdp_url_function()
+            resolved: object = await self._bounded(endpoint) if isinstance(endpoint, Awaitable) else endpoint
+            if not isinstance(resolved, str) or not resolved.strip():
+                raise UserError('`cdp_url` callable must return a non-empty URL string.')
+            self._cdp_url = resolved
+        return self._cdp_url
 
     def record(self, event: BrowserEvent) -> None:
         """Log a browser event and attach it to the operation that was running.
@@ -1277,8 +1372,8 @@ class PlaywrightBrowserSession:
                         # fix a capability that was never started, so this one ends
                         # the run rather than becoming a tool result.
                         raise RuntimeError(
-                            'PlaywrightBrowser is not running: PlaywrightBrowser.wrap_run must be active before any '
-                            'browser tool.'
+                            'PlaywrightBrowser is not running: browser tools need a run with PlaywrightBrowser active, '
+                            'or an entered PlaywrightBrowserSession.'
                         )
                     await self._launch()
             if self.launch_error is not None:
@@ -1402,6 +1497,9 @@ class PlaywrightBrowserSession:
         is the documented exception.
         """
         assert self._driver_cm is not None
+        # Resolve storage state before starting the driver or launching/attaching to a browser,
+        # so an invalid resolver fails closed without launching Chromium or provisioning a remote browser.
+        await self._resolve_storage_state_unlocked()
         if self._driver is None:
             self._driver = await self._driver_cm.__aenter__()
             self._driver_entered = True
@@ -1412,6 +1510,7 @@ class PlaywrightBrowserSession:
             stale = self._browser
             await self._bounded(stale.close())
             self._browser = None
+            await self._profile_stack.aclose()
         self._browser_context_id = None
         self._frame_ids.clear()
         self._targets.clear()
@@ -1457,11 +1556,21 @@ class PlaywrightBrowserSession:
             # On before the page exists, so the page's own requests are paused from the start.
             await self._check_every_request([])
             pages = [await self._bounded(context.new_page())]
+            await self._close_startup_window(browser)
             await self._track_pages(pages)
         for page in pages:
             self._wire_page(page)
             self.pages.append(page)
         self.page = pages[0]
+
+    async def _close_startup_window(self, browser: PlaywrightBrowserHandle) -> None:
+        """Close the window a launched browser opened in a context of its own, now that the session has one open."""
+        if self._cdp_url is not None:
+            return
+        for context in browser.contexts:
+            if context is not self._context:
+                for page in context.pages:
+                    await self._bounded(page.close())
 
     @staticmethod
     def _off_web_tab_message(urls: Sequence[str]) -> str:
@@ -1728,8 +1837,8 @@ class PlaywrightBrowserSession:
     ) -> None:
         # Chromium rejects a message whose id is still in flight, so each gets its own.
         for index, session_id in enumerate(reversed(path)):
-            msg_id = message_id if index == 0 and message_id is not None else next(self._message_ids)
-            message = json.dumps({'id': msg_id, 'method': method, 'params': params})
+            resolved_message_id = message_id if index == 0 and message_id is not None else next(self._message_ids)
+            message = json.dumps({'id': resolved_message_id, 'method': method, 'params': params})
             method, params = 'Target.sendMessageToTarget', {'sessionId': session_id, 'message': message}
         await cdp.send(method, params)
 
@@ -1875,29 +1984,21 @@ class PlaywrightBrowserSession:
         and the sandbox is what keeps a compromised renderer inside the browser.
         A browser reached over `cdp_url` is already running, so its own
         configuration decides this. Under an enforced policy, a launched browser also
-        gets `_ENFORCED_POLICY_LAUNCH_ARGS`, and `_launch_proxy` decides what it
+        gets `_enforced_policy_launch_args`, and `_launch_proxy` decides what it
         connects through.
         """
-        if self._cdp_url is None and self._cdp_url_function is not None:
-            endpoint = self._cdp_url_function()
-            self._cdp_url = await self._bounded(endpoint) if isinstance(endpoint, Awaitable) else endpoint
-        if self._cdp_url is not None:
+        cdp_url = await self._resolve_cdp_url_unlocked()
+        if cdp_url is not None:
             try:
                 # Without `no_defaults`, Playwright makes the default context save downloads to
                 # its own temporary directory and emulates focus in the user's tabs.
                 return await pw.chromium.connect_over_cdp(
-                    self._cdp_url, timeout=self._launch_timeout_ms, no_defaults=self._cdp_context == 'default'
+                    cdp_url, timeout=self._launch_timeout_ms, no_defaults=self._cdp_context == 'default'
                 )
             except PlaywrightError as exc:
-                raise PlaywrightError(_without_endpoint_credentials(str(exc), self._cdp_url)) from exc
+                raise PlaywrightError(_without_endpoint_credentials(str(exc), cdp_url)) from exc
         if await anyio.Path(pw.chromium.executable_path).exists():
-            return await pw.chromium.launch(
-                headless=self._headless,
-                chromium_sandbox=self._chromium_sandbox,
-                timeout=self._launch_timeout_ms,
-                args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
-                proxy=await self._launch_proxy(),
-            )
+            return await self._launch_chromium(pw)
         # Binary genuinely absent: raise a clear install hint, or fetch it when
         # opted in. A launch failure with the binary present (sandbox, missing
         # system libs, no display) is left to surface as its own error rather than
@@ -1910,6 +2011,44 @@ class PlaywrightBrowserSession:
             # the failed operation. Neither reaches a developer reading a terminal.
             warnings.warn(self.launch_error, BrowserUnavailableWarning, stacklevel=2)
         return browser
+
+    async def _launch_chromium(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle:
+        """Launch Chromium, with a window on a profile holding `DESKTOP_APP_BLOCK` under an enforced policy.
+
+        Only `launch_persistent_context` takes a profile, and the context it opens is left unused. A headless launch runs
+        `chrome-headless-shell`, which opens no desktop apps.
+        """
+        args = await _enforced_policy_launch_args() if self.policy.enforced() else ()
+        proxy = await self._launch_proxy()
+        if self._headless or not self.policy.enforced():
+            return await pw.chromium.launch(
+                headless=self._headless,
+                chromium_sandbox=self._chromium_sandbox,
+                timeout=self._launch_timeout_ms,
+                args=args,
+                proxy=proxy,
+            )
+        async with AsyncExitStack() as stack:
+            directory = await anyio.to_thread.run_sync(
+                partial(tempfile.TemporaryDirectory[str], prefix='pydantic-ai-chromium-', ignore_cleanup_errors=True)
+            )
+            stack.push_async_callback(anyio.to_thread.run_sync, directory.cleanup)
+            profile = directory.name
+            settings = anyio.Path(profile) / 'Default'
+            await settings.mkdir()
+            await (settings / 'Preferences').write_text(json.dumps(DESKTOP_APP_BLOCK), 'utf-8')
+            context = await pw.chromium.launch_persistent_context(
+                profile,
+                headless=False,
+                chromium_sandbox=self._chromium_sandbox,
+                timeout=self._launch_timeout_ms,
+                args=args,
+                proxy=proxy,
+            )
+            # Chromium launched, so its profile is kept until that browser is closed.
+            self._profile_stack.push_async_exit(stack.pop_all())
+        assert context.browser is not None
+        return context.browser
 
     async def _launch_proxy(self) -> ProxySettings | None:
         """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
@@ -1956,13 +2095,7 @@ class PlaywrightBrowserSession:
         """
         install_output = await _auto_install_chromium()
         if install_output is None:
-            return await pw.chromium.launch(
-                headless=self._headless,
-                chromium_sandbox=self._chromium_sandbox,
-                timeout=self._launch_timeout_ms,
-                args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
-                proxy=await self._launch_proxy(),
-            )
+            return await self._launch_chromium(pw)
         self.launch_error = f'{_CHROMIUM_MISSING_MESSAGE}\nAuto-install failed:\n{install_output[-300:]}'
         return None
 
@@ -2205,6 +2338,9 @@ class PlaywrightBrowserSession:
         self._driver_cm = async_playwright()
         self._driver = None
         self._driver_entered = False
+        if self._storage_state_function is not None:
+            self._storage_state = None
+            self._storage_state_resolved = False
         if self._cdp_url_function is not None:
             self._cdp_url = None
         self.launch_error = None
@@ -2265,6 +2401,7 @@ class PlaywrightBrowserSession:
                     raise
             finally:
                 self._proxy = None
+                await self._profile_stack.aclose()
                 await self._proxy_stack.aclose()
 
 

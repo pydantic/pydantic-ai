@@ -2,24 +2,27 @@
 
 A repository can ship `.pax/mcp_servers.json` (with `.clai/mcp_servers.json` fallback) and Claude Code's `.mcp.json`. A stdio server
 runs a program, so a cloned repository must not be able to start one by shipping either.
-Trust is recorded on the user side, keyed by the file's path and a SHA-256 of its bytes: any
-edit makes the file untrusted again, and a repository cannot trust itself. A symlinked file
+Trust is recorded on the user side, keyed by the file's path and a SHA-256 of its bytes, and of each
+repository file its stdio servers run or name (`_runs`): any edit to either makes the file untrusted
+again, and a repository cannot trust itself. A symlinked file
 (or `.pax`/`.clai` folder) is never trusted, so a repository cannot borrow trust given to a file
 elsewhere. Files are opened with `O_NOFOLLOW` where the platform has it, so a symlink swapped
 in after the check is not read. This follows Code Puppy's `/mcp trust`.
 """
 
 import hashlib
-import os
-import stat
+from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pydantic_ai_pax.config.credential_store import write_private
-from pydantic_ai_pax.config.hooks import project_program
+from pydantic_ai_pax.config.hooks import command_files, project_program
+from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.config.project_settings import find_project_file
+from pydantic_ai_pax.config.settings_store import file_sha256
 from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer, StdioServer
 from pydantic_ai_pax.paths import config_dir
 
@@ -39,7 +42,8 @@ class UserFile(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True, hide_input_in_errors=True)
     servers: Servers = Field(default_factory=dict[str, StdioServer | HTTPServer | SSEServer])
     trusted_projects: dict[str, str] = Field(default_factory=dict[str, str])
-    """Absolute project file path to the SHA-256 accepted by `/mcp trust`."""
+    """Absolute project file path, or that path, a NUL, and a repository file its servers run, to the SHA-256
+    `/mcp trust` accepted."""
 
 
 class ProjectFile(BaseModel):
@@ -62,10 +66,10 @@ class ClaudeProjectFile(BaseModel):
         return self.mcpServers
 
 
-_MCP_SOURCES: tuple[tuple[tuple[Path, ...], type[ProjectFile | ClaudeProjectFile]], ...] = (
-    (PAX_MCP_FILES, ProjectFile),
-    ((CLAUDE_MCP_FILE,), ClaudeProjectFile),
-)
+_MCP_SOURCES = (PAX_MCP_FILES, (CLAUDE_MCP_FILE,))
+
+LOG_LIMIT = 1_000_000
+"""Bytes a server's log may reach before its next start moves it to `NAME.log.1`."""
 
 
 class MCPStore:
@@ -82,6 +86,26 @@ class MCPStore:
     def workspace(self) -> Path:
         """The session's directory: project files are found from it, and stdio servers start in it."""
         return self._workspace or Path.cwd()
+
+    def log_path(self, name: str) -> Path:
+        """Where the server's stderr and lifecycle lines go."""
+        return self.logs / f'{name}.log'
+
+    def rotate_log(self, name: str) -> None:
+        """Move a log over `LOG_LIMIT` bytes to `NAME.log.1`, replacing the previous one; call before the server starts.
+
+        One another process still holds open on Windows stays.
+        """
+        path = self.log_path(name)
+        with suppress(OSError):
+            if path.stat().st_size > LOG_LIMIT:
+                path.replace(_previous(path))
+
+    def forget_log(self, name: str) -> None:
+        """Remove the server's logs; one a running process still holds open on Windows stays."""
+        for path in (self.log_path(name), _previous(self.log_path(name))):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
 
     def load(self) -> UserFile:
         """The saved file, or an empty one. A malformed file fails loudly with its path."""
@@ -111,33 +135,42 @@ class MCPStore:
 
     def project_files(self) -> list[Path]:
         """The nearest file of each project MCP source (`.pax/mcp_servers.json` or its `.clai/` fallback, and `.mcp.json`)."""
-        return list(self._project_files())
-
-    def _project_files(self) -> dict[Path, type[ProjectFile | ClaudeProjectFile]]:
-        found = ((find_project_file(self.workspace, names), model) for names, model in _MCP_SOURCES)
-        return {path: model for path, model in found if path is not None}
+        found = (find_project_file(self.workspace, names) for names in _MCP_SOURCES)
+        return [path for path in found if path is not None]
 
     def trust_state(self, path: Path) -> TrustState:
-        """Whether the file's current bytes are the ones the user accepted."""
-        accepted = self.load().trusted_projects.get(_key(path))
-        if accepted is None or not _regular(path):
+        """Whether the file's current bytes, and the repository files its servers run, are the ones the user accepted.
+
+        A run file with no recorded digest, as for a file accepted before Pax hashed them, was never accepted.
+        """
+        accepted = self.load().trusted_projects
+        if _key(path) not in accepted or not _regular(path):
             return 'untrusted'
         try:
-            current = _digest(_read_regular(path))
-        except OSError:
-            return 'changed'
-        return 'trusted' if accepted == current else 'changed'
+            result = self._read_trusted(path, accepted)
+        except ValueError:  # Accepted bytes that declare no valid servers run nothing.
+            return 'trusted'
+        return result if isinstance(result, str) else 'trusted'
 
-    def trust(self, *paths: Path) -> None:
-        """Accept the files' current bytes: all of them, or none when one is a symlink."""
-        if linked := [str(path) for path in paths if not _regular(path)]:
-            raise ValueError(f'{", ".join(linked)}: a symlink; only a file inside the repository can be trusted.')
+    def trust(self, *paths: Path, reviewed: Mapping[Path, bytes | str] | None = None) -> None:
+        """Accept the files' bytes, as `reviewed` by `read` or else as they are now: all of them, or none.
+
+        The repository files their stdio servers run are accepted as they are now.
+        """
+        contents = reviewed if reviewed is not None else {path: self.read(path) for path in paths}
+        read = {path: contents.get(path, 'not reviewed') for path in paths}
+        files = {path: content for path, content in read.items() if isinstance(content, bytes)}
+        if unreadable := [f'{path}: {content}' for path, content in read.items() if path not in files]:
+            raise ValueError(f'Cannot trust a project MCP file: {"; ".join(unreadable)}')
+        digests: dict[str, str] = {}
+        for path, content in files.items():
+            digests[_key(path)] = _digest(content)
+            with suppress(ValueError):
+                digests |= {
+                    _runs_key(path, file): file_sha256(file) for file in self._runs(path, _servers(path, content))
+                }
         data = self.load()
-        try:
-            digests = {_key(path): _digest(_read_regular(path)) for path in paths}
-        except OSError as exc:
-            raise ValueError(f'Cannot trust a project MCP file: {exc}') from exc
-        trusted = {**data.trusted_projects, **digests}
+        trusted = {**_without(data.trusted_projects, digests.keys()), **digests}
         self.save(data.model_copy(update={'trusted_projects': trusted}))
 
     def revoke(self, *paths: Path) -> list[Path]:
@@ -145,15 +178,14 @@ class MCPStore:
         data = self.load()
         revoked = [path for path in paths if _key(path) in data.trusted_projects]
         if revoked:
-            keys = {_key(path) for path in revoked}
-            trusted = {k: v for k, v in data.trusted_projects.items() if k not in keys}
+            trusted = _without(data.trusted_projects, {_key(path) for path in revoked})
             self.save(data.model_copy(update={'trusted_projects': trusted}))
         return revoked
 
     def revoke_project_files(self) -> list[Path]:
         """Withdraw acceptance for every active or shadowed project MCP file for `workspace`; the paths that had it."""
         candidates: list[Path] = []
-        for names, _ in _MCP_SOURCES:
+        for names in _MCP_SOURCES:
             for name in names:
                 found = find_project_file(self.workspace, name)
                 if found is None:
@@ -162,12 +194,12 @@ class MCPStore:
                 candidates.extend(root / other for other in names)
         return self.revoke(*dict.fromkeys(candidates))
 
-    def review(self, path: Path) -> str:
-        """A project file's text, to read before trusting it, or why it cannot be read."""
+    def read(self, path: Path) -> bytes | str:
+        """A project file's bytes, to review and then `trust`, or why it cannot be read."""
         if not _regular(path):
             return 'A symlink, which is never trusted.'
         try:
-            return _read_regular(path).decode(errors='replace')
+            return read_regular_file(path, follow_symlinks=False)
         except OSError as exc:
             return f'Cannot read it: {exc}'
 
@@ -178,29 +210,52 @@ class MCPStore:
         holding `.mcp.json`, `.pax`, or `.clai`, not the session's subdirectory.
         """
         accepted = self.load().trusted_projects
-        loaded = ((path, _read_trusted(path, model, accepted)) for path, model in self._project_files().items())
-        return {path: servers for path, servers in loaded if servers is not None}
+        loaded = ((path, self._read_trusted(path, accepted)) for path in self.project_files())
+        return {path: servers for path, servers in loaded if not isinstance(servers, str)}
+
+    def _read_trusted(self, path: Path, accepted: Mapping[str, str]) -> Servers | Literal['changed', 'untrusted']:
+        """The file's servers when its bytes, and the repository files they run, are the accepted ones; else why not.
+
+        The file's bytes are read once, so it cannot be swapped between the hash check and parsing.
+        """
+        content = self.read(path)
+        if not isinstance(content, bytes) or accepted.get(_key(path)) != _digest(content):
+            return 'changed'
+        servers = _servers(path, content)
+        runs = {_runs_key(path, file): file_sha256(file) for file in self._runs(path, servers)}
+        if any(accepted.get(key, digest) != digest for key, digest in runs.items()):
+            return 'changed'
+        return servers if runs.keys() <= accepted.keys() else 'untrusted'
+
+    def _runs(self, path: Path, servers: Servers) -> list[Path]:
+        """The repository files the stdio `servers` of the project file at `path` run, from the folder each starts in.
+
+        A server's `command`, and each argument naming a repository file, such as the script `uv run` or an
+        interpreter runs, whichever launcher runs it; `command_files` cannot tell a script from a file it writes.
+        """
+        root = project_root(path)
+        files = (
+            file
+            for server in servers.values()
+            if isinstance(server, StdioServer)
+            for file in command_files([server.command, *server.args], root, self.workspace / (server.cwd or ''))
+        )
+        return list(dict.fromkeys(files))
 
 
-def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], accepted: dict[str, str]) -> Servers | None:
-    """The file's servers when its bytes are the accepted ones.
+def project_root(path: Path) -> Path:
+    """The folder holding `.pax`/`.clai` for `.pax/mcp_servers.json` (or `.clai/`), or the one holding `.mcp.json`."""
+    return path.parent if path.name == CLAUDE_MCP_FILE.name else path.parent.parent
 
-    The bytes are read once, so the file cannot be swapped between the hash check and parsing.
-    """
-    if not _regular(path):
-        return None
-    try:
-        content = _read_regular(path)
-    except OSError:
-        return None
-    if accepted.get(_key(path)) != _digest(content):
-        return None
+
+def _servers(path: Path, content: bytes) -> Servers:
+    """The servers a project file's bytes declare, each stdio `command` taken from its project folder by `project_program`."""
+    model = ClaudeProjectFile if path.name == CLAUDE_MCP_FILE.name else ProjectFile
     try:
         servers = model.model_validate_json(content).servers
     except ValidationError as exc:
         raise ValueError(f'{path}: {exc}') from exc
-    # The folder holding `.pax`/`.clai` for `.pax/mcp_servers.json` (or `.clai/mcp_servers.json`), or the folder holding `.mcp.json`.
-    root = path.parent.parent if model is ProjectFile else path.parent
+    root = project_root(path)
     return {
         name: server.model_copy(update={'command': project_program(server.command, root)})
         if isinstance(server, StdioServer)
@@ -209,24 +264,27 @@ def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], acce
     }
 
 
+def _previous(log: Path) -> Path:
+    return log.with_name(f'{log.name}.1')
+
+
 def _key(path: Path) -> str:
     return str(path.absolute())
 
 
+def _runs_key(path: Path, file: Path) -> str:
+    """The key of `file`, run by the project file at `path`: trusted only as that file's, never as a project file."""
+    return f'{_key(path)}\0{_key(file)}'
+
+
+def _without(trusted: Mapping[str, str], keys: Iterable[str]) -> dict[str, str]:
+    """`trusted` without the project files `keys` name, and the files they run."""
+    files = {key.partition('\0')[0] for key in keys}
+    return {key: digest for key, digest in trusted.items() if key.partition('\0')[0] not in files}
+
+
 def _regular(path: Path) -> bool:
     return not (path.is_symlink() or path.parent.is_symlink())
-
-
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-"""`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
-
-
-def _read_regular(path: Path) -> bytes:
-    """The file's bytes; an `OSError` when it is now a symlink, or anything but a regular file."""
-    with os.fdopen(os.open(path, _OPEN_FLAGS), 'rb') as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise OSError(f'{path} is not a regular file')
-        return file.read()
 
 
 def _digest(content: bytes) -> str:

@@ -1,6 +1,7 @@
 """The built-in `posthog` plugin: its settings menu, its `/keys` reference, and the connection it builds."""
 
 import io
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -41,10 +42,10 @@ from pydantic_ai_pax.builtin_plugins.posthog import (
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart
+from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
@@ -239,7 +240,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
         'include_instructions': False,
     }
     assert b'phx_new' not in shell.path.read_bytes()
-    raw = load_codex_credentials(account='posthog')
+    raw = load_credentials(account='posthog')
     assert raw is not None and 'phx_new' not in raw
     capability = shell.capability()
     assert not capability.include_instructions and not capability.read_only and capability.auth is None
@@ -255,7 +256,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 
 
 async def test_reopening_repicks_a_saved_key_and_region_without_reinstalling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     api_keys.save_key(name='SHARED_POSTHOG', value='shared-secret')
     shell = Shell(tmp_path, {'url': EU_URL, 'read_only': False})
@@ -281,7 +282,7 @@ async def test_reopening_repicks_a_saved_key_and_region_without_reinstalling(
     assert bearer() == 'Bearer replaced', 'replacing the key in /keys reaches the next request without a reload'
     assert await async_bearer() == 'Bearer replaced', 'async clients resolve it too, off the event loop'
     with pytest.raises(ValueError, match='used by posthog'):
-        api_keys.rename_key(name='SHARED_POSTHOG', new_name='OTHER')
+        api_keys.rename_key(name='SHARED_POSTHOG', new_name='OTHER', store=store)
 
 
 async def test_custom_region_url_is_validated_as_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -409,10 +410,10 @@ async def test_saved_key_auth_fails_closed() -> None:
         bearer()
     with pytest.raises(UserError, match='PostHog has no key'):
         await async_bearer()
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     with pytest.raises(UserError, match=f'{KEY} is missing'):
         bearer()
-    save_codex_credentials(account='posthog', value='{"token": "inline-secret"}')
+    save_credentials(account='posthog', value='{"token": "inline-secret"}')
     with pytest.raises(UserError, match='key choice is invalid'):
         bearer()
 
@@ -420,7 +421,7 @@ async def test_saved_key_auth_fails_closed() -> None:
 async def test_fastmcp_4_connections_accept_saved_key_auth() -> None:
     """FastMCP 4 connects with `httpx2`, which rejected a legacy `httpx.Auth` as an invalid `auth`."""
     api_keys.save_key(name=KEY, value='phx_saved')
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     bearers: list[str] = []
 
     def mcp(request: httpx2.Request) -> httpx2.Response:
@@ -454,11 +455,13 @@ def test_menu_validates_resets_and_flags_a_missing_key() -> None:
     assert source.reset(rows['read_only']) == 'Reset Tools.'
     assert source.current(rows['read_only']) == 'true'
     assert source.current(rows['features']) == 'every group'
-    assert source.reset(rows['key']).startswith('The API key has no default')
     api_keys.save_key(name=KEY, value='saved')
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     rows = {row.key: row for row in source.rows()}
     assert rows['key'].note == '' and source.current(rows['key']) == KEY
+    assert source.reset(rows['key']).startswith('PostHog no longer uses a /keys entry')
+    assert source.current(rows['key']) == '(none)' and KEY in api_keys.load_keys(), 'the key itself stays in /keys'
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     api_keys.delete_key(name=KEY)
     assert {row.key: row for row in source.rows()}['key'].note == 'needs a key'
     browser = PostHogSource(PluginHost[None](name='posthog', console=Console(), settings={'auth': 'browser'}))
@@ -466,7 +469,7 @@ def test_menu_validates_resets_and_flags_a_missing_key() -> None:
 
 
 async def test_missing_key_warns_on_load_but_keeps_the_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    save_codex_credentials(account='posthog', value='{"token": {"name": "DELETED"}}')
+    save_credentials(account='posthog', value='{"token": {"name": "DELETED"}}')
     shell = Shell(tmp_path, terminal=False)
     script(monkeypatch, lists=[])
     await shell.loader.enable('posthog')
@@ -495,7 +498,7 @@ async def test_edits_saved_before_the_menu_fails_still_apply(tmp_path: Path, mon
 async def test_a_corrupt_key_reference_still_loads_so_the_menu_can_fix_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    save_codex_credentials(account='posthog', value='{"token": "inline-secret"}')
+    save_credentials(account='posthog', value='{"token": "inline-secret"}')
     shell = Shell(tmp_path)
     script(monkeypatch, lists=[])
     await shell.loader.enable('posthog')
@@ -522,7 +525,7 @@ async def test_status_command_in_key_mode(tmp_path: Path) -> None:
     commands = shell.commands
     assert 'has no key yet' in await commands.execute_async('/posthog')
     api_keys.save_key(name=KEY, value='saved')
-    save_codex_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     assert await commands.execute_async('/posthog') == f'PostHog (read-only, {US_URL}) connects with {KEY} from /keys.'
     api_keys.delete_key(name=KEY)
     assert f'PostHog uses {KEY}, which is missing from /keys.' in await commands.execute_async('/posthog')
@@ -767,3 +770,18 @@ async def test_turning_it_on_in_the_plugins_menu_opens_its_settings_menu(
 class Redraw:
     def replace_items(self, items: object) -> None:
         pass
+
+
+async def test_session_start_checks_the_key_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_loop: list[bool] = []
+
+    def usable() -> str:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return 'PostHog has no key yet.'
+
+    monkeypatch.setattr(posthog, '_usable_key', usable)
+    output = io.StringIO()
+    host = PluginHost[None](name='posthog', console=Console(file=output), settings={'auth': 'key'})
+    await load_plugin(posthog.PostHogPlugin, host).dispatch(SessionStart(agent=Agent(TestModel())))
+    assert on_loop == [False]
+    assert 'PostHog has no key yet.' in output.getvalue()

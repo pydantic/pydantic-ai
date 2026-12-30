@@ -28,7 +28,7 @@ from pydantic_ai.settings import ModelSettings
 
 from ...conftest import RequestCapture, try_import
 from ..conftest import AnthropicModelFactory, message_shape
-from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
     from anthropic.types.beta import BetaTextBlock, BetaUsage

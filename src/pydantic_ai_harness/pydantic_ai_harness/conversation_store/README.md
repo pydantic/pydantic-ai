@@ -11,8 +11,6 @@
 > )
 > ```
 >
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 SQLite, PostgreSQL and MongoDB backends of Pydantic AI's `ConversationStore`, for saving a chat and loading it
 again later. [Storing conversations](https://pydantic.dev/docs/ai/core-concepts/persistence/#using-a-conversation-store)
 covers how a conversation store works; this README covers what each backend stores and how.
@@ -91,16 +89,27 @@ at or above `media_threshold_bytes` (64 KiB by default) are externalized like st
 [Persisting media](../step_persistence/#persisting-media)). The constructors take the same connection arguments as the matching
 [step store](../step_persistence/#backends), except that `PostgresConversationStore` also accepts a `connection=`:
 
-- `SqliteConversationStore(database= or connection=)`: tables `conversation_records`, `conversation_entries`,
+- `SqliteConversationStore(database= or connection=, search_index=False)`: tables `conversation_records`, `conversation_entries`,
   `conversation_messages`, and `conversation_branches`. A save writes its new entries and the record in one
   transaction. Deleting a conversation also deletes the entries and messages no other conversation's history or
-  branches use, including the branches it left.
-- `PostgresConversationStore(pool, table='step_persistence')`, or with `connection=` in place of `pool`: tables `{table}_conv_records`,
+  branches use, including the branches it left. Pass `search_index=True` (requires SQLite FTS5) to also maintain
+  `conversation_entry_search`, `conversation_entry_search_state`, and their FTS5 virtual tables for
+  [`ConversationSearch`](../conversation_search/), and call `await store.reindex_search()` to backfill existing
+  entries or refresh stale rows after an upgrade that changes rendering or tokenization. Every store writing to an
+  indexed database must set `search_index=True`, or unindexed saves leave the index stale until the next
+  `reindex_search()`. Once those tables and triggers exist in a database, deleting conversations from it requires
+  SQLite compiled with FTS5 even through a `search_index=False` store until the trigger and search tables are dropped.
+- `PostgresConversationStore(pool, table='step_persistence', search_index=False)`, or with `connection=` in place of `pool`: tables `{table}_conv_records`,
   `{table}_conv_entries`, `{table}_conv_messages`, and `{table}_conv_branches`, which don't clash with `PostgresStepStore`'s, so the two
   can share a prefix. Saves and deletes work as for SQLite. A save, branch or fork that continues from
   an entry a concurrent delete is removing raises `ConversationConflict`; a message the delete is removing is written again.
   On a pool, each write sets `READ COMMITTED` itself, so a race with another write raises `ConversationConflict` or
   succeeds even on a pool that defaults to a stricter isolation level, where it would fail with a serialization error.
+  Pass `search_index=True` to also maintain `{table}_conv_entry_search` and `{table}_conv_entry_state` with
+  `GIN (tsv)` indexes (cleaned up via `ON DELETE CASCADE`), and call `await store.reindex_search()` to backfill
+  existing entries or refresh stale rows after an upgrade that changes rendering or tokenization. Every store
+  writing to an indexed database must set `search_index=True`, or unindexed saves leave the index stale until the
+  next `reindex_search()`.
 - `MongoConversationStore(client= or db_url=, database=...)`: collections `conversation_records`,
   `conversation_entries`, and `conversation_messages`. The store uses no transactions, so deleting a conversation
   deletes only its record: without one, it can't tell an entry no conversation uses from one a concurrent save or

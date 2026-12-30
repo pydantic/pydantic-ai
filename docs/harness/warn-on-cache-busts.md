@@ -7,8 +7,6 @@ description: "Catch prompt cache busts in Pydantic AI: warn when the cached pref
 
 Warn when a conversation's prompt cache hit collapses between model requests, within a run or across the runs that continue it. A collapse usually means the cacheable prefix moved, so the provider charged again for tokens it could have served from cache.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Warn On Cache Busts: notice when the prompt cache stops hitting
@@ -86,9 +84,6 @@ Models such as Anthropic's (including on the Bedrock and Vertex AI SDK clients),
 - `min_missed_ratio` (default `0.05`): only warn when a request falls short of the established prefix by more than this fraction of it. The default only keeps provider rounding out. It must be at least `0.0` and less than `1.0`, since a request can't miss more than the whole prefix.
 - `min_missed_tokens` (default `2000`): only warn when a request falls short of the established prefix by at least this many tokens, which keeps small partial misses on small prefixes out. Lower both to catch smaller regressions, such as in a test with a small prompt.
 - `warn` (default `True`): emit `CacheBustWarning` and `CacheNotEnabledWarning` via `warnings.warn`. Set `False` in host applications (such as terminal UIs) that consume `CacheBustDetectedEvent` and `CacheNotEnabledEvent` from the run's event stream instead of printing Python warnings to stderr; `warn=False` only suppresses `warnings.warn` and still emits both events.
-- `collapse_ratio`: deprecated, with a `HarnessDeprecationWarning`. It warned when a request read back less than this fraction of the established prefix, and is still honored as `min_missed_ratio=1 - collapse_ratio`; pass that instead.
-- `min_prefix_tokens`: deprecated, with a `HarnessDeprecationWarning`, and still honored as a floor on the established prefix. `min_missed_tokens` implies a prefix at least that large; pass it instead.
-- `cache_ttl_seconds`: deprecated and ignored, with a `HarnessDeprecationWarning`. The retention window now comes from the model, as described above; remove the argument. To classify against a longer window, request it through the model's settings (such as `anthropic_cache='1h'`) or a `CachePoint(ttl='1h')`.
 
 ## Events
 
@@ -132,7 +127,7 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 ## Composition
 
 - The monitor only implements `for_run` and `after_model_request`; it adds no tools, instructions, or model settings, so it composes with any other capability, toolset, or `ToolSearch` setup without interference.
-- The marks live on the `WarnOnCacheBusts` instance the agent was built with, keyed by conversation; `for_run` binds each run to its conversation's marks. Reuse one instance across many `Agent.run` calls: runs of the same conversation share a mark, runs of different conversations are judged apart.
+- The marks live on the `WarnOnCacheBusts` instance the agent was built with, keyed by conversation; each run binds to its conversation's marks on its first response, and keeps that binding and its request count in per-run capability state. Reuse one instance across many `Agent.run` calls: runs of the same conversation share a mark, runs of different conversations are judged apart.
 - With Pydantic AI's instrumentation enabled on the same agent, each keeps its own marks and both report the same collapses: instrumentation as span attributes (and, for `unexpected` collapses, a span event), this capability as a warning.
 
 ## Scope
@@ -141,6 +136,10 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 - **Cache busts need an established cache.** A run that never establishes a cache never emits a `CacheBustWarning`; only the `CacheNotEnabledWarning` above can fire.
 - **History rewritten by a history processor can warn.** Harness compaction strategies (such as `ClearToolResults` or `SummarizingCompaction`) rewrite messages the provider already cached, which moves the prefix like any other rewrite; only provider-native compaction, recognized by its `CompactionPart`, is classified `compacted`. Silence the warning around the runs where compaction is expected, as shown above.
 - **Marks are in-process memory.** They are held on the capability instance, so a conversation continued through a different instance, a different process, or a different worker starts from a clean mark; nothing is persisted or shared.
+
+## Telemetry
+
+`WarnOnCacheBusts` emits no spans of its own. It reads each response's cache usage, which core records on the model request span, and reports a collapse as a Python warning: `CacheBustWarning` for an unexpected or unknown reason, and `CacheNotEnabledWarning` when a request long enough to cache goes to a model whose prompt caching isn't configured. It adds no events or callbacks, and makes no model or network calls.
 
 ## API reference
 

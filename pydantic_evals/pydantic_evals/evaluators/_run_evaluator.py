@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import traceback
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
+from opentelemetry.trace import get_current_span
 from pydantic import (
     ConfigDict,
     TypeAdapter,
@@ -11,6 +13,7 @@ from pydantic import (
 )
 from typing_extensions import TypeVar
 
+from pydantic_ai._instrumentation import record_exception, set_error_status
 from pydantic_evals._utils import logfire_span
 
 from .context import EvaluatorContext
@@ -53,6 +56,8 @@ async def run_evaluator(
     evaluator: Evaluator[InputsT, OutputT, MetadataT],
     ctx: EvaluatorContext[InputsT, OutputT, MetadataT],
     retry: RetryConfig | None = None,
+    *,
+    include_content: bool = True,
 ) -> list[EvaluationResult] | EvaluatorFailure:
     """Run an evaluator and return the results.
 
@@ -63,6 +68,8 @@ async def run_evaluator(
         evaluator: The evaluator to run.
         ctx: The context containing the inputs, outputs, and metadata for evaluation.
         retry: The retry configuration to use for running the evaluator.
+        include_content: When False, the evaluator's span records only the type of an exception it raises,
+            not its message and stack trace, which can quote the inputs and output being evaluated.
 
     Returns:
         A list of evaluation results, or an evaluator failure if an exception is raised during its execution.
@@ -81,6 +88,8 @@ async def run_evaluator(
     evaluator_name = evaluator.get_default_evaluation_name()
     source = evaluator.as_spec()
 
+    details: list[EvaluationResult] = []
+    error: Exception | None = None
     try:
         # Keep `_span_name='evaluator: {evaluator_name}'` stable: existing logfire
         # queries filter on the span name, so only the user-facing msg_template changes.
@@ -88,39 +97,60 @@ async def run_evaluator(
             'Calling evaluator: {evaluator_name}',
             evaluator_name=evaluator_name,
             _span_name='evaluator: {evaluator_name}',
-        ):
-            raw_results = await evaluate(ctx)
-
+        ) as evaluator_span:
             try:
-                results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(raw_results)
-            except ValidationError as e:
-                raise ValueError(f'{evaluator!r}.evaluate returned a value of an invalid type: {raw_results!r}.') from e
+                raw_results = await evaluate(ctx)
 
-            results = _convert_to_mapping(results, scalar_name=evaluator_name)
-
-            details: list[EvaluationResult] = []
-            for name, result in results.items():
-                if not isinstance(result, EvaluationReason):
-                    result = EvaluationReason(value=result)
-                details.append(
-                    EvaluationResult(
-                        name=name,
-                        value=result.value,
-                        reason=result.reason,
-                        source=source,
-                        evaluator_version=evaluator_version,
-                    )
+                # NumPy and pandas checks return `numpy.bool_`, which validation would record as a float score.
+                converted_results = (
+                    {name: _convert_bool_like(result) for name, result in raw_results.items()}
+                    if isinstance(raw_results, Mapping)
+                    else _convert_bool_like(raw_results)
                 )
+
+                try:
+                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(converted_results)
+                except ValidationError as e:
+                    raise ValueError(
+                        f'{evaluator!r}.evaluate returned a value of an invalid type: {raw_results!r}.'
+                    ) from e
+
+                results = _convert_to_mapping(results, scalar_name=evaluator_name)
+
+                for name, result in results.items():
+                    if not isinstance(result, EvaluationReason):
+                        result = EvaluationReason(value=result)
+                    details.append(
+                        EvaluationResult(
+                            name=name,
+                            value=result.value,
+                            reason=result.reason,
+                            source=source,
+                            evaluator_version=evaluator_version,
+                        )
+                    )
+            except Exception as e:
+                if include_content:
+                    raise
+                # An exception leaving the span is recorded with its message and stack trace, so record its type here.
+                # Without `logfire`, `logfire-api` opens no span, and the current span is someone else's.
+                if evaluator_span.is_recording():
+                    span = get_current_span()
+                    record_exception(span, e, include_content=False)
+                    set_error_status(span, e, include_content=False)
+                error = e
     except Exception as e:
+        error = e
+
+    if error is not None:
         return EvaluatorFailure(
             name=evaluator_name,
-            error_message=f'{type(e).__name__}: {e}',
-            error_stacktrace=traceback.format_exc(),
+            error_message=f'{type(error).__name__}: {error}',
+            error_stacktrace=''.join(traceback.format_exception(error)),
             source=source,
-            error_type=type(e).__name__,
+            error_type=type(error).__name__,
             evaluator_version=evaluator_version,
         )
-
     return details
 
 
@@ -129,6 +159,35 @@ async def run_evaluator(
 _EVALUATOR_OUTPUT_ADAPTER = TypeAdapter[EvaluatorOutput](
     EvaluatorOutput, config=ConfigDict(revalidate_instances='always')
 )
+
+
+@runtime_checkable
+class _ArrayLike(Protocol):
+    """Anything with `ndim` and `item()`, such as a NumPy scalar or array, matched without importing NumPy."""
+
+    @property
+    def ndim(self) -> int: ...
+
+    def item(self) -> object: ...
+
+
+_ValueT = TypeVar('_ValueT')
+
+
+def _convert_bool_like(value: _ValueT) -> _ValueT | bool:
+    """Convert a zero-dimensional boolean, such as `numpy.bool_`, to `bool`, also as an `EvaluationReason.value`.
+
+    Any other value is returned as it is, for validation to accept or reject.
+    """
+    if isinstance(value, EvaluationReason):
+        converted = _convert_bool_like(value.value)
+        return value if converted is value.value else replace(value, value=converted)
+    # Plain values skip the runtime protocol check.
+    if not isinstance(value, (bool, int, float, str)) and isinstance(value, _ArrayLike) and value.ndim == 0:
+        item = value.item()
+        if isinstance(item, bool):
+            return item
+    return value
 
 
 def _convert_to_mapping(

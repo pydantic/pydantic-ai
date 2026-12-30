@@ -58,6 +58,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
     require_asyncio,
     running_on_asyncio,
     safe_credential_reason,
@@ -438,28 +439,35 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
                 # Checked here, not in `get_sandbox`: a sandbox the caller passed in is returned as is.
                 require_asyncio(_ASYNCIO_ONLY)
                 ref = self._ref
-                sandbox = await self._attach(ref.id) if ref is not None else await self._create()
-                if ref is None:
-                    # Recorded at creation, so the id can be found whatever ends the run before it is stored.
-                    logger.info('Created E2B sandbox %s', sandbox.sandbox_id)
-                # Record the new sandbox before setup, so a failed mkdir still leaves
-                # a ref the caller can use to clean up the billed sandbox.
-                self._sandbox = sandbox
-                now = time.monotonic()
-                self._expires_at = now + self._initial_timeout
-                self._deadline = now + self._sandbox_timeout
-                self._ref = WorkspaceRef(provider='e2b', id=sandbox.sandbox_id)
-                self._working_dir_pending = ref is None and self._working_dir is not None
-            if self._working_dir_pending:
-                assert self._working_dir is not None
-                # Retried on every acquisition until it succeeds, so one failed mkdir does not leave
-                # later commands running in a missing directory.
-                with anyio.CancelScope(shield=True):
-                    async with self._sdk_errors(sandbox.sandbox_id, 'Could not create working_dir', self._working_dir):
-                        await sandbox.files.make_dir(self._working_dir, user=self._user)
-                self._working_dir_pending = False
+                with lifecycle_span(self, 'e2b', attach=ref is not None):
+                    sandbox = await self._attach(ref.id) if ref is not None else await self._create()
+                    if ref is None:
+                        # Recorded at creation, so the id can be found whatever ends the run before it is stored.
+                        logger.info('Created E2B sandbox %s', sandbox.sandbox_id)
+                    # Record the new sandbox before setup, so a failed mkdir still leaves
+                    # a ref the caller can use to clean up the billed sandbox.
+                    self._sandbox = sandbox
+                    now = time.monotonic()
+                    self._expires_at = now + self._initial_timeout
+                    self._deadline = now + self._sandbox_timeout
+                    self._ref = WorkspaceRef(provider='e2b', id=sandbox.sandbox_id)
+                    self._working_dir_pending = ref is None and self._working_dir is not None
+                    await self._make_pending_working_dir(sandbox)
+            else:
+                await self._make_pending_working_dir(sandbox)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
+
+    async def _make_pending_working_dir(self, sandbox: e2b.AsyncSandbox) -> None:
+        if not self._working_dir_pending:
+            return
+        assert self._working_dir is not None
+        # Retried on every acquisition until it succeeds, so one failed mkdir does not leave
+        # later commands running in a missing directory.
+        with anyio.CancelScope(shield=True):
+            async with self._sdk_errors(sandbox.sandbox_id, 'Could not create working_dir', self._working_dir):
+                await sandbox.files.make_dir(self._working_dir, user=self._user)
+        self._working_dir_pending = False
 
     @property
     def ref(self) -> WorkspaceRef | None:

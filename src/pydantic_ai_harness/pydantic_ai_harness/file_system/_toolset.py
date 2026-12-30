@@ -36,11 +36,10 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored, warn_argument_renamed
 from pydantic_ai_harness._workspace import raise_tool_failure, supports_commands, workspace_path
 from pydantic_ai_harness.file_system._access import AccessPatterns
 from pydantic_ai_harness.file_system._changes import Change, count_lines, skip_lines, split_lines
-from pydantic_ai_harness.file_system._command_search import run_posix_search
+from pydantic_ai_harness.file_system._command_search import TOO_LARGE, run_posix_search
 from pydantic_ai_harness.file_system._content import (
     MAX_DECODE_PIXELS,
     MAX_MEDIA_BYTES,
@@ -70,7 +69,13 @@ from pydantic_ai_harness.file_system._events import (
 )
 from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS, cut_around_search, cut_match_line
 from pydantic_ai_harness.file_system._matching import glob_match, glob_parts, linear_time_search, matching_lines
-from pydantic_ai_harness.file_system._ripgrep import Record, RipgrepNotFoundError, Unreadable, run_ripgrep
+from pydantic_ai_harness.file_system._ripgrep import (
+    Record,
+    RipgrepNotFoundError,
+    Unreadable,
+    ripgrep_files_over,
+    run_ripgrep,
+)
 from pydantic_ai_harness.file_system._tool_kinds import FILE_SYSTEM_TOOL_KINDS
 from pydantic_ai_harness.file_system._workspace_search import SEARCH_TIMEOUT, realpath_snippet
 
@@ -98,7 +103,10 @@ FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NA
 """Every tool `FileSystem` can register, in registration order."""
 
 _MAX_SEARCH_FILE_BYTES = 10 << 20
-"""Avoid remote full-file downloads for large files during Python-side content searches."""
+"""Largest file `search_files` searches; larger ones are skipped and named in a note, whichever way it searches."""
+
+_MAX_SKIPPED_LISTED = 1000
+"""Files over `_MAX_SEARCH_FILE_BYTES` an `rg` search counts; past it, its note says the list is incomplete."""
 
 _MAX_READ_FILE_BYTES = 64 << 20
 """Largest file `read_file` and `file_info` read whole.
@@ -182,8 +190,11 @@ _NOT_A_REGULAR_FILE = 'not a regular file'
 
 _NOT_A_REGULAR_FILE_REASON = 'The path is not a regular file (a FIFO, socket, or device); use a regular file.'
 
-_SOCKET_OPEN_ERRNOS = frozenset({errno.ENXIO, errno.EOPNOTSUPP})
-"""How opening a socket to read it fails before core checks the file type: `ENXIO` on Linux, `EOPNOTSUPP` on macOS.
+_SPECIAL_FILE_READ_ERRNOS = frozenset({errno.ENXIO, errno.EOPNOTSUPP, errno.EINVAL})
+"""How reading a special file fails before core checks its type.
+
+Opening a socket gives `ENXIO` on Linux and `EOPNOTSUPP` on macOS; a kernel file such as
+`/proc/self/clear_refs` gives `EINVAL`.
 
 Only reads of the target catch these: elsewhere the same errno can mean an unsupported operation.
 """
@@ -418,7 +429,6 @@ def _search_files_arguments(
     hidden_flag: list[str],
 ) -> list[str]:
     """The `rg` arguments of a `search_files` call, filtered by `--glob` unless `fnmatch` matches its glob instead."""
-    command_glob = include_glob.removeprefix(prefix + '/') if include_glob and prefix != '.' else include_glob
     return [
         '--line-number',
         '--with-filename',
@@ -428,12 +438,50 @@ def _search_files_arguments(
         '--max-columns',
         str(_MAX_MATCH_COLUMNS),
         '--max-columns-preview',
-        *(_ripgrep_glob(command_glob, hidden_flag) if command_glob and not fnmatch_only else hidden_flag),
+        '--max-filesize',
+        str(_MAX_SEARCH_FILE_BYTES),
+        *_search_files_filters(include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag),
         '--regexp',
         pattern,
         '--',
         *targets,
     ]
+
+
+def _search_files_filters(
+    include_glob: str | None, *, prefix: str, fnmatch_only: bool, hidden_flag: list[str]
+) -> list[str]:
+    """The `rg` arguments that choose which files a `search_files` call searches."""
+    command_glob = include_glob.removeprefix(prefix + '/') if include_glob and prefix != '.' else include_glob
+    return _ripgrep_glob(command_glob, hidden_flag) if command_glob and not fnmatch_only else hidden_flag
+
+
+def _skipped_note(skipped: list[str], *, incomplete: bool = False) -> str:
+    """The note ending a `search_files` result that skipped files too large or unreadable, naming the first ten.
+
+    `incomplete` marks a list that may leave out some of the files skipped.
+    """
+    shown = [*skipped[:10], *(['...'] if len(skipped) > 10 or incomplete else [])]
+    return (
+        f'[{len(skipped)} files skipped (too large or unreadable): {", ".join(shown)}'
+        f'{" (list incomplete)" if incomplete else ""}]'
+    )
+
+
+def _search_limit() -> str:
+    """`_MAX_SEARCH_FILE_BYTES` as a note states it."""
+    mib = _MAX_SEARCH_FILE_BYTES / (1 << 20)
+    return f'{mib:g} MiB' if mib >= 1 else f'{_MAX_SEARCH_FILE_BYTES} bytes'
+
+
+def _unlisted_note() -> str:
+    """The caveat for a search whose files over the size limit could not be listed, so may have been skipped."""
+    return f'[files over {_search_limit()} may have been skipped and could not be listed]'
+
+
+def _over_search_limit(entry: FileEntry) -> bool:
+    """Whether `entry` is a file `search_files` skips for being over `_MAX_SEARCH_FILE_BYTES`."""
+    return entry.size is not None and entry.size > _MAX_SEARCH_FILE_BYTES
 
 
 def _grep_regex(pattern: str, *, ignore_case: bool, literal: bool) -> str:
@@ -545,8 +593,8 @@ def _sort_key(path: str) -> list[str]:
     return path.split('/')
 
 
-def _model_safe_filename(filename: str | bytes, root: str, *, paths: WorkspacePaths = posixpath) -> str:
-    """Return the path relative to the workspace root.
+def _model_safe_filename(filename: str | bytes, root: str, *, start: str, paths: WorkspacePaths = posixpath) -> str:
+    """Return the path relative to `start`: the working directory for the model, the root for an event.
 
     Paths not inside the root become `_OUTSIDE_WORKSPACE`; values that are
     not paths at all become `_NOT_A_PATH`.
@@ -559,21 +607,21 @@ def _model_safe_filename(filename: str | bytes, root: str, *, paths: WorkspacePa
         return raw
     path = paths.normpath(raw)
     if _contains(paths, root, path):
-        return _relative(paths, path, root)
+        return _relative(paths, path, start)
     return _OUTSIDE_WORKSPACE
 
 
-def _sanitize_recoverable_error(error: BaseException, root: str, *, paths: WorkspacePaths = posixpath) -> str:
+def _sanitize_recoverable_error(error: BaseException, root: str, *, cwd: str, paths: WorkspacePaths = posixpath) -> str:
     """Render a recoverable error without exposing absolute paths outside the root.
 
     Errors without an OS-supplied `filename` keep their original message.
     OS errors keep `errno` and `strerror`, with the path rewritten relative
-    to `root` (see `_model_safe_filename` for the fallback placeholders).
+    to `cwd`, as the model's own paths are (see `_model_safe_filename` for the fallback placeholders).
     """
     if not isinstance(error, OSError) or error.filename is None:
         return str(error)
 
-    filename = _model_safe_filename(error.filename, root, paths=paths)
+    filename = _model_safe_filename(error.filename, root, start=cwd, paths=paths)
     return f'[Errno {error.errno}] {error.strerror}: {filename!r}'
 
 
@@ -592,7 +640,9 @@ def _recoverable(
         except WorkspaceError as exc:
             raise_tool_failure(exc)
         except _RECOVERABLE_ERRORS as exc:
-            raise ModelRetry(_sanitize_recoverable_error(exc, scope.bounds.root, paths=scope.paths)) from exc
+            raise ModelRetry(
+                _sanitize_recoverable_error(exc, scope.bounds.root, cwd=scope.bounds.cwd, paths=scope.paths)
+            ) from exc
         except OSError as exc:
             reason = _recoverable_reason(exc)
             if reason is None:
@@ -617,6 +667,20 @@ def _recoverable_reason(error: OSError) -> str | None:
 
 _DIFF_SOURCE_BYTES = 4 * MAX_DIFF_SOURCE_CHARS
 """Bytes that can hold `MAX_DIFF_SOURCE_CHARS` of UTF-8; a longer file is past the bound whatever it holds."""
+
+
+def _over_read_cap(entry: FileEntry) -> bool:
+    """Whether `entry` is a file too large to read: `read_file` never reports a hash past this size."""
+    return entry.size is not None and entry.size > _MAX_READ_FILE_BYTES
+
+
+def _refuse_unverifiable_hash(path: str, entry: FileEntry | None, expected_hash: str | None) -> None:
+    """Refuse an `expected_hash` for a file too large to read, so too large to check it against."""
+    if expected_hash is not None and entry is not None and _over_read_cap(entry):
+        raise ValueError(
+            f'Conflict: file {path!r} is over {_MAX_READ_FILE_BYTES} bytes, too large to check '
+            '`expected_hash` against. Omit `expected_hash` for this file.'
+        )
 
 
 def _hidden_found(scope: _Scope, walked: Sequence[FileEntry], resolved: str, parts: Sequence[str]) -> int:
@@ -689,20 +753,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         id: str | None = None,
         content_hashes: bool = True,
         tools: Sequence[str] = DEFAULT_TOOL_NAMES,
-        protected_patterns: Sequence[str] | None = None,
-        cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
         max_media_bytes: int = MAX_MEDIA_BYTES,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
-        if cwd is not None:
-            warn_argument_ignored('FileSystemToolset', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=3)
-        if protected_patterns is not None:
-            if read_only_patterns is not None:
-                raise TypeError('Pass `read_only_patterns` only: `protected_patterns` is its deprecated name.')
-            warn_argument_renamed('FileSystemToolset', 'protected_patterns', 'read_only_patterns')
-            read_only_patterns = protected_patterns
         # A workspace path, absolute or relative to the workspace's working directory, resolved
         # against the workspace a call acts on; `None` bounds calls by the working directory itself.
         self._root_spelling = root_spelling(root_dir)
@@ -904,7 +959,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         location instead of assuming the event came from its own root.
         """
         return _EventLocation(
-            path=_model_safe_filename(resolved, scope.bounds.root, paths=scope.paths), root_dir=scope.bounds.root
+            path=_model_safe_filename(resolved, scope.bounds.root, start=scope.bounds.root, paths=scope.paths),
+            root_dir=scope.bounds.root,
         )
 
     async def _safe_resolve(self, scope: _Scope, path: str, *, write: bool = False, check_allowed: bool = True) -> str:
@@ -937,11 +993,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         )
 
     async def _read_target(self, scope: _Scope, resolved: str) -> bytes:
-        """The bytes of the file a tool call names, refusing a socket the way core refuses a FIFO."""
+        """The bytes of the file a tool call names, refusing a socket or kernel file the way core refuses a FIFO."""
         try:
             return await scope.workspace.read_bytes(resolved)
         except OSError as exc:
-            if exc.errno in _SOCKET_OPEN_ERRNOS:
+            if exc.errno in _SPECIAL_FILE_READ_ERRNOS:
                 raise ModelRetry(_NOT_A_REGULAR_FILE_REASON) from exc
             raise
 
@@ -1225,7 +1281,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         )
 
     async def _announced_state(
-        self, scope: _Scope, resolved: str, path: str, *, exists: bool, expected_hash: str | None
+        self, scope: _Scope, resolved: str, path: str, *, entry: FileEntry | None, expected_hash: str | None
     ) -> tuple[str | None, str | None]:
         """The text a listener is shown a write replacing, and the hash the write is then guarded with.
 
@@ -1237,10 +1293,15 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         text is `None` when it cannot be shown: a file the workspace refuses to
         read is announced as headers alone, marked as cut, and written unguarded,
         while an `expected_hash` it cannot check propagates the error; past
-        `MAX_DIFF_SOURCE_CHARS` it would not be diffed.
+        `MAX_DIFF_SOURCE_CHARS` it would not be diffed. A file `entry` shows is past
+        `_MAX_READ_FILE_BYTES` is not read: it is announced and written the same way
+        as one the workspace refuses to read, and an `expected_hash` for it is refused.
         """
-        if not exists:
+        if entry is None:
             return '', _ABSENT_HASH
+        if _over_read_cap(entry):
+            _refuse_unverifiable_hash(path, entry, expected_hash)
+            return None, None
         try:
             raw = await scope.workspace.read_bytes(resolved)
         except WorkspaceReadOnlyError:
@@ -1287,7 +1348,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             try:
                 parent_entry = await scope.workspace.stat(parent)
             except FileNotFoundError as exc:
-                parent_rel = scope.relative(parent, scope.bounds.root)
+                parent_rel = scope.relative(parent, scope.bounds.cwd)
                 raise FileNotFoundError(
                     f"Parent directory '{parent_rel}' does not exist. Create the parent directory first."
                 ) from exc
@@ -1298,12 +1359,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             if not parent_entry.is_dir:
                 raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
 
+            # Refused here too, as outside a run `_announced_state` is not called.
+            _refuse_unverifiable_hash(path, entry, expected_hash)
             # Outside a run nothing is announced: the diff is for listeners, and the
             # check of `expected_hash` just before the write is the whole contract.
             guard = expected_hash if entry is not None else None
             if ctx is not None:
                 old, guard = await self._announced_state(
-                    scope, resolved, path, exists=entry is not None, expected_hash=expected_hash
+                    scope, resolved, path, entry=entry, expected_hash=expected_hash
                 )
                 change = Change.propose(
                     **self._event_location(scope, resolved), operation='write', old=old, new=content
@@ -1438,6 +1501,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             entry = await self._stat(scope, resolved)
             if entry is None or entry.is_dir:
                 raise FileNotFoundError(f'File not found: {path}')
+            if _over_read_cap(entry):
+                raise ValueError(f'{path} is over {_MAX_READ_FILE_BYTES} bytes, too large for edit_file to edit.')
             raw = await scope.workspace.read_bytes(resolved)
             if is_binary(raw):
                 raise ValueError(f'{path} is a binary file; edit_file only edits text files.')
@@ -1638,10 +1703,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             scope, ctx, resolved, pattern, hits, capped=capped, unit='matches', walk_cut=walk_cut
         )
         if skipped:
-            results.append(
-                f'[{len(skipped)} files skipped (too large or unreadable): {", ".join(skipped[:10])}'
-                f'{", ..." if len(skipped) > 10 else ""}]'
-            )
+            results.append(_skipped_note(skipped))
         return _with_walk_notice(results, walk_cut, hidden_count)
 
     async def _files_to_search(
@@ -1679,7 +1741,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         # That includes a named file target, whose real path `_safe_resolve` checked only for denials.
         if not await self._readable_entry(scope, file.path):
             return None
-        if file.size is not None and file.size > _MAX_SEARCH_FILE_BYTES:
+        if _over_search_limit(file):
             skipped.append(scope.relative(file.path, scope.bounds.cwd))
             return None
         try:
@@ -1689,6 +1751,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             raise
         except (WorkspaceError, OSError):
             # A single inaccessible file should not hide matches in the rest of the tree.
+            skipped.append(scope.relative(file.path, scope.bounds.cwd))
+            return None
+        if len(raw) > _MAX_SEARCH_FILE_BYTES:
+            # A workspace that reports no size, as `FileEntry.size` allows, is only caught here, once it's read.
             skipped.append(scope.relative(file.path, scope.bounds.cwd))
             return None
         if is_binary(raw):
@@ -1708,26 +1774,22 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         target = '.' if entry.is_dir else scope.paths.basename(resolved)
         prepare, permitted = self._batch_authorizer(scope, cwd)
         prefix = scope.relative(cwd, scope.bounds.root)
-        include_hidden = bool(include_glob and _explicit_hidden(include_glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(include_glob and _explicit_hidden(include_glob))
         # `rg --glob` anchors a glob with a `/` in it and its `*` stops at `/`, so `src/*.py` would
         # miss `src/pkg/m.py`. Such a glob is matched with `fnmatch` below instead, as without `rg`,
         # unless it uses syntax only `rg` understands.
         fnmatch_only = bool(include_glob and '/' in include_glob and not _RG_ONLY_GLOB.search(include_glob))
-        targets = [target]
         hidden_flag = _ripgrep_hidden(include_glob)
-        if (
-            include_glob
-            and fnmatch_only
-            and entry.is_dir
-            and (directories := _directories_holding(include_glob, prefix))
-        ):
-            # `rg` searches only the directories the glob's matches are in, so matches elsewhere cannot
-            # fill its output cap. They are targets, not a `--glob`, which would override ignore files.
-            targets = [d for d in directories if await self._stat(scope, scope.paths.join(cwd, d)) is not None]
-
+        if not entry.is_dir and _over_search_limit(entry):
+            # Neither `rg --max-filesize` nor the POSIX search skips a file named outright, so it is skipped here.
+            return await self._search_named_file_over_limit(scope, ctx, resolved, pattern, include_glob, prefix)
+        size_notes: list[str] = []
+        caveats: list[str] = []
         try:
             if scope.bounds.lacks_ripgrep:
                 raise RipgrepNotFoundError
+            targets = await self._ripgrep_targets(scope, entry, cwd, target, include_glob, prefix, fnmatch_only)
             if not targets:  # None of the glob's directories exists.
                 hits, capped, unreadable = [], False, []
             else:
@@ -1757,6 +1819,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     ),
                     prepare=prepare,
                 )
+                size_notes, caveats = await self._ripgrep_too_large_notes(
+                    scope,
+                    entry,
+                    cwd,
+                    targets,
+                    include_glob=include_glob,
+                    prefix=prefix,
+                    fnmatch_only=fnmatch_only,
+                    hidden_flag=hidden_flag,
+                    include_hidden=include_hidden,
+                )
         except RipgrepNotFoundError:
             _fall_back_from_ripgrep(scope)
             hits, capped, unreadable = await run_posix_search(
@@ -1766,6 +1839,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 explicit_file=not entry.is_dir,
                 pattern=pattern,
                 include_hidden=include_hidden,
+                max_file_bytes=_MAX_SEARCH_FILE_BYTES,
                 limit=self._max_search_results,
                 accept=functools.partial(
                     self._selected_match,
@@ -1779,10 +1853,147 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 ),
                 prepare=prepare,
             )
+            unreadable, size_notes = await self._posix_too_large_notes(
+                scope, cwd, unreadable, include_glob=include_glob, prefix=prefix, include_hidden=include_hidden
+            )
         results = await self._finish_content_search(
             scope, ctx, resolved, pattern, hits, capped=capped, unit='lines or search output byte limit'
         )
-        return self._with_unreadable(scope, cwd, results or ['No matches found.'], unreadable)
+        # A caveat states the limit rather than a result, so a search without matches still says so.
+        lines = [*([*results, *size_notes] or ['No matches found.']), *caveats]
+        return self._with_unreadable(scope, cwd, lines, unreadable)
+
+    async def _ripgrep_targets(
+        self,
+        scope: _Scope,
+        entry: FileEntry,
+        cwd: str,
+        target: str,
+        include_glob: str | None,
+        prefix: str,
+        fnmatch_only: bool,
+    ) -> list[str]:
+        """The paths `rg` searches for `search_files`, below `cwd`."""
+        if (
+            include_glob
+            and fnmatch_only
+            and entry.is_dir
+            and (directories := _directories_holding(include_glob, prefix))
+        ):
+            # `rg` searches only the directories the glob's matches are in, so matches elsewhere cannot
+            # fill its output cap. They are targets, not a `--glob`, which would override ignore files.
+            return [d for d in directories if await self._stat(scope, scope.paths.join(cwd, d)) is not None]
+        return [target]
+
+    async def _search_named_file_over_limit(
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        resolved: str,
+        pattern: str,
+        include_glob: str | None,
+        prefix: str,
+    ) -> str:
+        """The result of a `search_files` call naming a file over the size limit: a note that it was skipped."""
+        results = await self._finish_content_search(scope, ctx, resolved, pattern, [], capped=False, unit='lines')
+        # As in the walk, a hidden file the caller named is named in the note too.
+        notes = await self._too_large_notes(
+            scope,
+            scope.paths.dirname(resolved),
+            [Record(path=scope.paths.basename(resolved), text='')],
+            glob=include_glob,
+            prefix=prefix,
+            include_hidden=True,
+        )
+        return '\n'.join([*results, *notes]) or 'No matches found.'
+
+    async def _ripgrep_too_large_notes(
+        self,
+        scope: _Scope,
+        entry: FileEntry,
+        cwd: str,
+        targets: list[str],
+        *,
+        include_glob: str | None,
+        prefix: str,
+        fnmatch_only: bool,
+        hidden_flag: list[str],
+        include_hidden: bool,
+    ) -> tuple[list[str], list[str]]:
+        """The note naming the files an `rg` search left out for being over the size limit, if it left any out.
+
+        And, where they can't be named, a caveat stating the limit instead.
+        """
+        if not entry.is_dir:  # A file named outright that is over the limit is not searched at all.
+            return [], []
+        if scope.workspace.platform == 'windows':
+            # Without a shell, the files' sizes cannot be checked in the workspace, so the files are not named.
+            return [], [f"[files over {_search_limit()} aren't searched on this workspace and aren't named]"]
+        records, incomplete = await ripgrep_files_over(
+            scope.workspace,
+            _search_files_filters(include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag),
+            targets,
+            cwd=cwd,
+            max_bytes=_MAX_SEARCH_FILE_BYTES,
+            limit=_MAX_SKIPPED_LISTED,
+        )
+        notes = await self._too_large_notes(
+            scope,
+            cwd,
+            records,
+            incomplete=incomplete,
+            # The same checks as a match in these files would have passed.
+            glob=include_glob if fnmatch_only else None,
+            prefix=prefix,
+            include_hidden=include_hidden or bool(hidden_flag),
+        )
+        # With nothing it may name, an incomplete list is only a caveat after the result: none is known skipped.
+        return notes, [] if notes or not incomplete else [_unlisted_note()]
+
+    async def _posix_too_large_notes(
+        self,
+        scope: _Scope,
+        cwd: str,
+        unreadable: list[Unreadable],
+        *,
+        include_glob: str | None,
+        prefix: str,
+        include_hidden: bool,
+    ) -> tuple[list[Unreadable], list[str]]:
+        """The paths a POSIX search could not read, and the note naming the files it skipped as over the size limit."""
+        too_large = [Record(path=skip.path, text='') for skip in unreadable if skip.reason == TOO_LARGE]
+        notes = await self._too_large_notes(
+            scope, cwd, too_large, glob=include_glob, prefix=prefix, include_hidden=include_hidden
+        )
+        return [skip for skip in unreadable if skip.reason != TOO_LARGE], notes
+
+    async def _too_large_notes(
+        self,
+        scope: _Scope,
+        cwd: str,
+        records: list[Record],
+        *,
+        incomplete: bool = False,
+        glob: str | None,
+        prefix: str,
+        include_hidden: bool,
+    ) -> list[str]:
+        """The note naming the files of `records` that `glob`, the patterns and hidden-path rules let a search show.
+
+        A file the search may not show is left out, so the note never reveals it.
+        """
+        if not records:
+            return []
+        prepare, permitted = self._batch_authorizer(scope, cwd)
+        await prepare(records)
+        skipped = [
+            path
+            for record in records
+            if _glob_selects(glob, prefix, record)
+            and permitted(record)
+            and (path := self._ripgrep_entry(scope, cwd, record, include_hidden=include_hidden)) is not None
+        ]
+        return [_skipped_note(skipped, incomplete=incomplete)] if skipped else []
 
     async def _selected_match(
         self,
@@ -1815,8 +2026,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """
         by_reason: dict[str, list[str | None]] = {}
         for entry in unreadable:
-            path = scope.absolute(cwd, entry.path)
-            by_reason.setdefault(entry.reason, []).append(self._walk_entry(scope, path, cwd, include_hidden=True))
+            path = self._ripgrep_entry(scope, cwd, Record(path=entry.path, text=''), include_hidden=True)
+            by_reason.setdefault(entry.reason, []).append(path)
         for reason, paths in by_reason.items():
             named = [path for path in paths if path is not None]
             shown = ', '.join(named[:_MAX_UNREADABLE_NAMED]) + (', ...' if len(named) > _MAX_UNREADABLE_NAMED else '')
@@ -2161,7 +2372,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         else:
             cwd, target = scope.paths.dirname(resolved), posixpath.join('.', scope.paths.basename(resolved))
         prepare, permitted = self._batch_authorizer(scope, cwd)
-        include_hidden = bool(glob and _explicit_hidden(glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(glob and _explicit_hidden(glob))
         hidden_flag = _ripgrep_hidden(glob)
         regex = _grep_regex(pattern, ignore_case=ignore_case, literal=literal)
         arguments = _grep_arguments(
@@ -2479,7 +2691,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if entry.size is not None:
             parts.append(f'size: {entry.size} bytes')
 
-        if not entry.is_dir and entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
+        if not entry.is_dir and _over_read_cap(entry):
             parts.append(f'contents: not read (over {_MAX_READ_FILE_BYTES} bytes)')
         elif not entry.is_dir:
             try:
@@ -2493,7 +2705,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 parts.append(f'hash: {bytes_hash(raw)}')
 
         if (target := await self._symlink_target(scope, resolved)) is not None:
-            parts.append(f'symlink_target: {_model_safe_filename(target, scope.bounds.root, paths=scope.paths)}')
+            shown = _model_safe_filename(target, scope.bounds.root, start=scope.bounds.cwd, paths=scope.paths)
+            parts.append(f'symlink_target: {shown}')
 
         return '\n'.join(parts)
 

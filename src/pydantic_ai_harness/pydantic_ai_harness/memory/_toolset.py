@@ -12,11 +12,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, Literal, NoReturn, TypeVar
 
 from opentelemetry.trace import Span
+from opentelemetry.util.types import AttributeValue
 from typing_extensions import TypedDict
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.exceptions import ToolFailed, UserError
-from pydantic_ai.messages import InstructionChangePolicy, InstructionPart
+from pydantic_ai.messages import InstructionChangePolicy, InstructionPart, StatePart
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import (
@@ -26,7 +27,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._durable import RetryRequest, raise_retry, retry_as_result
-from pydantic_ai_harness._run_capability import find_run_capability
+from pydantic_ai_harness._run_capability import find_run_capability, recording_ctx
 from pydantic_ai_harness._workspace import in_working_dir, raise_tool_failure
 from pydantic_ai_harness.artifact_scanning._scanner import ArtifactScanResult, record_flagged
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -66,8 +67,21 @@ _READ_TRUNCATION_MARKER = (
 WITHHELD_SNIPPET = '[withheld: an artifact scan flagged this file]'
 
 
-MEMORY_DATA_PREFIX = '<memory>\n'
-MEMORY_DATA_SUFFIX = '\n</memory>'
+_DIGEST_KEY_PREFIX = 'memory:sha256:'
+"""What a `MemoryState` key starts with, before a digest of the capability's `id`, when no key can hold the `id`."""
+
+
+def memory_state_key(capability_id: str | None) -> str:
+    """The `MemoryState` key of the `Memory` with this `id`: the `id` itself, or a digest of one no key can hold.
+
+    Not the scope, which can hold a tenant's `namespace` and the `agent_name`, neither of which the model is shown.
+    """
+    key = capability_id or 'memory'
+    try:
+        StatePart(key=key, content='')
+    except UserError:
+        return _DIGEST_KEY_PREFIX + hashlib.sha256(key.encode()).hexdigest()
+    return key
 
 
 MEMORY_ORIGIN = 'pydantic-ai-harness.memory.v1'
@@ -106,13 +120,18 @@ def directory_instruction(capability: Memory[AgentDepsT], store: MemoryStore, sc
         return None
     text = f'Memory files are in `{directory}/` in the workspace; read them with the file-reading tool.'
     guidance = capability.get_instructions()
-    budget = snapshot_content_budget(capability.max_tokens, guidance if isinstance(guidance, str) else None)
+    budget = snapshot_content_budget(
+        capability.max_tokens, guidance if isinstance(guidance, str) else None, memory_state_key(capability.id)
+    )
     return text if budget - len(text) > 0 else None
 
 
-def snapshot_content_budget(max_tokens: int, guidance: str | None) -> int:
-    """Characters left for the injected snapshot once the guidance and its delimiters are counted."""
-    return max_tokens * 4 - len(guidance or '') - len(MEMORY_DATA_PREFIX) - len(MEMORY_DATA_SUFFIX)
+def snapshot_content_budget(max_tokens: int, guidance: str | None, key: str) -> int:
+    """Characters left for the injected snapshot once the guidance and its frame, with the state `key`, are counted."""
+    # Imported here: `_capability` imports this module.
+    from pydantic_ai_harness.memory._capability import memory_frame_overhead
+
+    return max_tokens * 4 - len(guidance or '') - memory_frame_overhead(key)
 
 
 def run_workspace_directory(store: MemoryStore, scope: str) -> str | None:
@@ -313,7 +332,7 @@ def scan_memory(
     result = capability.scanner.scan(content, source=f'memory:{name}')
     if not result.flagged:
         return None
-    record_flagged(ctx.tracer, result, artifact='memory', action=action, include_content=ctx.trace_include_content)
+    record_flagged(ctx, capability, result, action=action)
     return result
 
 
@@ -459,10 +478,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         path = f'{scope}/{name}'
         operation = _operation(ctx, scope, 'write', path, {'content': content, 'file': file, 'old_text': old_text})
         scope_hash = _scope_hash(scope)
-        with ctx.tracer.start_as_current_span(
-            'memory.write', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.write', attributes=_base_attributes(store, scope_hash)
         ) as span:
-            _set_span_base(span, store, scope_hash)
             try:
                 previous_mutation = await store.get_operation(operation)
                 if previous_mutation is not None:
@@ -564,10 +582,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
     async def _read_memory(self, ctx: RunContext[AgentDepsT], file: str) -> str:
         name = normalize_filename(file)
         store, scope = self._resolve_scope(ctx)
-        with ctx.tracer.start_as_current_span(
-            'memory.read', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.read', attributes=_base_attributes(store, _scope_hash(scope))
         ) as span:
-            _set_span_base(span, store, _scope_hash(scope))
             try:
                 memory_file = await store.read(f'{scope}/{name}', max_chars=self._capability.max_memory_size)
                 if memory_file is None:
@@ -605,10 +622,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         store, scope = self._resolve_scope(ctx)
         path = f'{scope}/{name}'
         operation = _operation(ctx, scope, 'delete', path, {'file': file})
-        with ctx.tracer.start_as_current_span(
-            'memory.delete', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.delete', attributes=_base_attributes(store, _scope_hash(scope))
         ) as span:
-            _set_span_base(span, store, _scope_hash(scope))
             try:
                 previous_mutation = await store.get_operation(operation)
                 if previous_mutation is not None:
@@ -672,10 +688,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         capability = self._capability
         store, scope = self._resolve_scope(ctx)
         prefix = f'{scope}/'
-        with ctx.tracer.start_as_current_span(
-            'memory.search', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.search', attributes=_base_attributes(store, _scope_hash(scope))
         ) as span:
-            _set_span_base(span, store, _scope_hash(scope))
             try:
                 if isinstance(store, SearchableMemoryStore):
                     result = await store.search(
@@ -869,18 +884,22 @@ def _scope_hash(scope: str) -> str:
     return hashlib.sha256(scope.encode()).hexdigest()[:16]
 
 
-def _set_span_base(span: Span, store: MemoryStore, scope_hash: str) -> None:
-    if span.is_recording():
-        span.set_attributes({'memory.backend': type(store).__name__, 'memory.scope_hash': scope_hash})
+def _base_attributes(store: MemoryStore, scope_hash: str) -> dict[str, AttributeValue]:
+    return {'pydantic_ai.memory.backend': type(store).__name__, 'pydantic_ai.memory.scope_hash': scope_hash}
 
 
 def _set_span_result(span: Span, outcome: str, **attributes: str | int | bool) -> None:
     if span.is_recording():
         span.set_attributes(
-            {'memory.outcome': outcome, **{f'memory.{key}': value for key, value in attributes.items()}}
+            {
+                'pydantic_ai.memory.outcome': outcome,
+                **{f'pydantic_ai.memory.{key}': value for key, value in attributes.items()},
+            }
         )
 
 
 def _set_span_error(span: Span, exc: Exception) -> None:
     if span.is_recording():
-        span.set_attributes({'memory.outcome': 'error', 'memory.exception_type': type(exc).__name__})
+        span.set_attributes(
+            {'pydantic_ai.memory.outcome': 'error', 'pydantic_ai.memory.exception_type': type(exc).__name__}
+        )

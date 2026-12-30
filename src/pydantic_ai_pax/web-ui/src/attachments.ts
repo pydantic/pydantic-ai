@@ -42,13 +42,17 @@ export async function readImages(files: readonly File[], attached: readonly Atta
 async function readImage(file: File): Promise<Attachment> {
   const name = file.name || 'Pasted image'
   const picture = await decode(file)
-  if (picture) {
-    const scale = Math.min(1, MAX_SIDE / Math.max(picture.width, picture.height))
-    if (scale < 1 || !SERVER_TYPES.has(file.type)) return { id: String(++count), name, url: draw(picture, scale, file.type) }
-  } else if (!SERVER_TYPES.has(file.type)) {
-    throw new Error(`${name} is not an image Pax can read. Use PNG, JPEG, GIF, WebP, BMP, or TIFF.`)
+  try {
+    if (picture) {
+      const scale = Math.min(1, MAX_SIDE / Math.max(picture.width, picture.height))
+      if (scale < 1 || !SERVER_TYPES.has(file.type)) return { id: String(++count), name, url: draw(picture, scale, file.type) }
+    } else if (!SERVER_TYPES.has(file.type)) {
+      throw new Error(`${name} is not an image Pax can read. Use PNG, JPEG, GIF, WebP, BMP, or TIFF.`)
+    }
+    return { id: String(++count), name, url: await dataUrl(file) }
+  } finally {
+    if (picture?.image instanceof ImageBitmap) picture.image.close()
   }
-  return { id: String(++count), name, url: await dataUrl(file) }
 }
 
 /** `file` as the browser draws it, or `null` when it cannot; an SVG, which `createImageBitmap` refuses, through an `<img>`. */
@@ -74,7 +78,6 @@ function draw(picture: { image: CanvasImageSource; width: number; height: number
   canvas.width = Math.max(1, Math.round(picture.width * scale))
   canvas.height = Math.max(1, Math.round(picture.height * scale))
   canvas.getContext('2d')?.drawImage(picture.image, 0, 0, canvas.width, canvas.height)
-  if (picture.image instanceof ImageBitmap) picture.image.close()
   return type === 'image/jpeg' ? canvas.toDataURL('image/jpeg', 0.92) : canvas.toDataURL('image/png')
 }
 

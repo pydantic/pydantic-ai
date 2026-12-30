@@ -314,16 +314,19 @@ async def test_prompt_frame_stays_visible_during_tools(
             pipe.send_text('next message')
             await drafted.wait()
             assert any(line.startswith('❯ next message') for line in frame)
-            pipe.send_text('\r/set display.thinking false\rretained draft')
+            # Option+S, the steer key, is the explicit follow-up after the turn, as Return steers by default.
+            pipe.send_text('\x1bs/set display.thinking false\rretained draft')
             await queued.wait()
-            follow_up = next(row for row, line in enumerate(frame) if 'Follow-up: next message' in line)
-            command = next(row for row, line in enumerate(frame) if 'Command: /set display.thinking false' in line)
+            follow_up = next(row for row, line in enumerate(frame) if 'Follow-up (after turn): next message' in line)
+            command = next(
+                row for row, line in enumerate(frame) if 'Command (after turn): /set display.thinking false' in line
+            )
             editor_top = next(row for row, line in enumerate(frame) if 'Working ' in line)
             assert follow_up < command < editor_top
             indicator = next(row for row, line in enumerate(frame) if 'Working ' in line)
             draft = next(row for row, line in enumerate(frame) if 'retained draft' in line)
             assert editor_top == indicator
-            assert 'Return to queue · Option+S to steer' in frame[editor_top]
+            assert 'Return to send at next checkpoint · Option+S to queue after turn' in frame[editor_top]
             assert draft == editor_top + 1
             assert calls == 1
             assert store.load().thinking

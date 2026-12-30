@@ -11,17 +11,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import get_args
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
-from playwright.async_api import Browser, Error, async_playwright
+from playwright.async_api import Browser, BrowserType, Error, async_playwright
 
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai_harness.playwright import (
@@ -33,6 +35,7 @@ from pydantic_ai_harness.playwright import (
     RequestKind,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._socks_client import PUBLIC_ADDRESS, dial_public_on_loopback
 
 _installed: dict[str, bool] = {}
 
@@ -86,10 +89,14 @@ def server() -> Iterator[_Server]:
             state.requests.append(f'{self.command} {url.path}')
             if url.path == '/forward':
                 self.send_response(int(query['status']))
-                self.send_header('Location', f'http://127.0.0.1:{state.port}/refused')
+                self.send_header('Location', query.get('to', f'http://127.0.0.1:{state.port}/refused'))
                 self.end_headers()
                 return
             self.send_response(200)
+            if url.path == '/reporting':
+                self.send_header('Reporting-Endpoints', f'default="http://127.0.0.1:{state.port}/refused"')
+                self.send_header('NEL', '{"report_to": "default", "max_age": 60, "failure_fraction": 1.0}')
+                self.send_header('Content-Security-Policy', "img-src 'none'; report-to default")
             if url.path in _RULE_HEADERS:
                 self.send_header('Speculation-Rules', _RULE_HEADERS[url.path])
             if url.path in _RULE_FILES:
@@ -132,18 +139,25 @@ def policy(request: pytest.FixtureRequest) -> EgressPolicy:
 
 @asynccontextmanager
 async def _browser(
-    policy: EgressPolicy, monkeypatch: pytest.MonkeyPatch
+    policy: EgressPolicy, monkeypatch: pytest.MonkeyPatch, *, headless: bool = True
 ) -> AsyncGenerator[PlaywrightBrowserToolset[None]]:
     # `.test` names need a resolver rule inside Chromium, and the session takes no launch arguments,
     # so the rule joins the switches it launches with.
-    launch_args = toolset_module._ENFORCED_POLICY_LAUNCH_ARGS  # pyright: ignore[reportPrivateUsage]
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(
         toolset_module,
-        '_ENFORCED_POLICY_LAUNCH_ARGS',
+        '_ENFORCED_POLICY_ARGS',
         (*launch_args, '--host-resolver-rules=MAP *.test 127.0.0.1'),
     )
-    async with PlaywrightBrowserSession(policy=policy, chromium_sandbox=False) as session:
+    # Under the default policy Chromium sends `.test` names to the launch proxy, which skips that rule and dials what
+    # the `no_real_dns` stub answers. The proxy's policy check keeps the stub's public address, and only the dial
+    # goes to loopback, as the rule does for the other policies.
+    dialed = dial_public_on_loopback(monkeypatch)
+    async with PlaywrightBrowserSession(policy=policy, headless=headless, chromium_sandbox=False) as session:
         yield PlaywrightBrowserToolset[None](session=session)
+    # Chromium took the launch proxy: only the address block launches one, and only the stub's address is dialed.
+    if policy.block_private_addresses:
+        assert dialed and set(dialed) == {PUBLIC_ADDRESS}
 
 
 def _urls(server: _Server, status: int) -> tuple[str, str]:
@@ -391,6 +405,84 @@ async def test_another_context_is_left_alone_while_the_session_starts(server: _S
 
     assert failures == []
     assert 'theirs' not in recorded
+
+
+async def test_a_launched_browser_queues_no_report(server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, _ = _urls(server, 307)
+    launched: list[Browser] = []
+    launch = BrowserType.launch
+
+    async def recording(self: BrowserType, **kwargs: object) -> Browser:
+        launched.append(browser := await launch(self, **kwargs))  # pyright: ignore[reportArgumentType]
+        return browser
+
+    monkeypatch.setattr(BrowserType, 'launch', recording)
+    # Chromium keeps the Reporting API to secure contexts.
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(
+        toolset_module,
+        '_ENFORCED_POLICY_ARGS',
+        (*launch_args, f'--unsafely-treat-insecure-origin-as-secure={origin}'),
+    )
+    reports: list[object] = []
+
+    def added(event: object) -> None:
+        reports.append(event)
+
+    async with _browser(_POLICIES['allowlist'], monkeypatch) as toolset:
+        await toolset.navigate(f'{origin}/reporting?body={quote("<img src=/blocked.png>")}')
+        (page,) = [page for context in launched[0].contexts for page in context.pages if page.url.startswith(origin)]
+        cdp = await page.context.new_cdp_session(page)
+        cdp.on('Network.reportingApiReportAdded', added)
+        await cdp.send('Network.enable')  # pyright: ignore[reportUnknownMemberType]
+        # Enabling replays every report already queued.
+        await cdp.send('Network.enableReportingApi', {'enable': True})  # pyright: ignore[reportUnknownMemberType]
+
+    assert reports == []
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Chromium finds the desktop app launcher on `PATH` only on Linux')
+@pytest.mark.parametrize(
+    ('script', 'headless'),
+    [
+        pytest.param("location.href = 'mailto:a@b.test'", False, id='location'),
+        pytest.param("location.href = 'mailto:a@b.test'", True, id='headless'),
+        pytest.param("open('mailto:a@b.test')", False, id='popup'),
+        pytest.param(
+            "document.body.append(Object.assign(document.createElement('iframe'), {src: 'mailto:a@b.test'}))",
+            False,
+            id='frame',
+        ),
+        pytest.param("location.href = '/forward?status=302&to=mailto:a@b.test'", False, id='redirect'),
+        pytest.param(
+            """location.href = '/page?body=<meta http-equiv=refresh content="0;url=mailto:a@b.test">'""",
+            False,
+            id='refresh',
+        ),
+    ],
+)
+async def test_a_page_opens_no_desktop_app(
+    script: str, headless: bool, server: _Server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    opened = tmp_path / 'opened'
+    # Stands in for every launcher Chromium runs, so nothing opens on the machine running the test.
+    for name in ('xdg-email', 'xdg-open', 'xdg-settings', 'xdg-mime'):
+        (tmp_path / name).write_text(f'#!/bin/sh\ncase "$1" in mailto:*) echo "$1" >> {opened};; esac\n')
+        (tmp_path / name).chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
+    # A display that draws no windows.
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(toolset_module, '_ENFORCED_POLICY_ARGS', (*launch_args, '--ozone-platform=headless'))
+    origin, _ = _urls(server, 302)
+    async with _browser(_POLICIES['allowlist'], monkeypatch, headless=headless) as toolset:
+        await toolset.navigate(origin)
+        await toolset.execute_js(f'setTimeout(() => {{ {script} }}); 0')
+        # real-wait: Chromium gives no signal that it will not open an app
+        await asyncio.sleep(1)
+        # The browser is still usable.
+        assert 'LOOPBACK-CONTENT' in str(await toolset.navigate(origin))
+
+    assert not opened.exists()
 
 
 @pytest.mark.parametrize('attached', [False, True], ids=['launched', 'attached'])

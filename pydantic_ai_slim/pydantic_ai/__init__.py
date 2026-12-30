@@ -1,7 +1,7 @@
 from importlib.metadata import version as _metadata_version
 
 from ._cancel import CancellationToken
-from ._json_schema import UseEnumMemberDocstrings
+from ._json_schema import UseAsRubric, UseEnumMemberDocstrings
 from .agent import (
     Agent,
     AgentModelSettings,
@@ -64,9 +64,11 @@ from .exceptions import (
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     PartialRubricWarning,
     PydanticAIDeprecationWarning,
+    RequestLimitApproachingWarning,
     RequestTimeoutSetting,
     RetryModelRequest,
     RunCancelled,
@@ -75,6 +77,7 @@ from .exceptions import (
     SkipToolExecution,
     SkipToolValidation,
     ToolFailed,
+    ToolRetriesExceeded,
     TransportPhase,
     UndrainedPendingMessagesError,
     UnexpectedModelBehavior,
@@ -124,6 +127,7 @@ from .messages import (
     CompactionReason,
     CompactionRecord,
     CompactionStartEvent,
+    CompactionSurvival,
     ContentCitationAnchor,
     CustomEvent,
     DataCapabilityPart,
@@ -190,6 +194,7 @@ from .messages import (
     SpeechPartDelta,
     SpeechTimestamp,
     SpeechTimestampGranularity,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
@@ -243,6 +248,7 @@ from .output import (
     NativeOutput,
     PendingModelResponse,
     PromptedOutput,
+    Rubric,
     StructuredDict,
     TextOutput,
     ToolOutput,
@@ -287,6 +293,12 @@ from .toolsets import (
     ToolsetTool,
     WrapperToolset,
 )
+from .transcription import (
+    Transcriber,
+    TranscriptionModel,
+    TranscriptionResult,
+    TranscriptionSettings,
+)
 from .usage import RequestUsage, RunUsage, UsageLimits
 
 __all__: tuple[str, ...] = (
@@ -319,6 +331,11 @@ __all__: tuple[str, ...] = (
     'ImageGenerationSettings',
     'ImageGenerationResult',
     'GeneratedImage',
+    # transcription
+    'Transcriber',
+    'TranscriptionModel',
+    'TranscriptionSettings',
+    'TranscriptionResult',
     # concurrency
     'AbstractConcurrencyLimiter',
     'AnyConcurrencyLimit',
@@ -361,10 +378,13 @@ __all__: tuple[str, ...] = (
     'FallbackExceptionGroup',
     'IncompleteToolCall',
     'OutputTokenLimitExceeded',
+    'OutputRetriesExceeded',
+    'ToolRetriesExceeded',
     'RunCancelled',
     'RunTimedOut',
     'MessageHistoryMutatedWarning',
     'DeprecatedModelWarning',
+    'RequestLimitApproachingWarning',
     'PartialRubricWarning',
     'EnumDocstringsUnavailableWarning',
     'PydanticAIDeprecationWarning',
@@ -384,6 +404,7 @@ __all__: tuple[str, ...] = (
     'AudioMediaType',
     'AudioUrl',
     'SpeechPart',
+    'StatePart',
     'SpeechPartDelta',
     'SpeechTimestamp',
     'SpeechTimestampGranularity',
@@ -413,6 +434,7 @@ __all__: tuple[str, ...] = (
     'CapabilityPart',
     'CapabilityPartRendering',
     'CapabilityPartSource',
+    'CompactionSurvival',
     'CapabilitySource',
     'CapabilityPartVoice',
     'Authority',
@@ -523,6 +545,7 @@ __all__: tuple[str, ...] = (
     'ToolApproved',
     'ToolDenied',
     'UseEnumMemberDocstrings',
+    'UseAsRubric',
     # toolsets
     'AbstractToolset',
     'AgentToolset',
@@ -568,6 +591,7 @@ __all__: tuple[str, ...] = (
     'StructuredDict',
     'Choice',
     'Choices',
+    'Rubric',
     'BoolCriteria',
     # template
     'TemplateStr',

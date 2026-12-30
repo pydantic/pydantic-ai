@@ -260,6 +260,13 @@ class DynamicToolsetCallToolParams:
     tool_args: dict[str, Any]
     ctx: RunContext[Any]
     tool_def: ToolDefinition | None = None
+    discovered_fingerprint: str | None = None
+    """An opaque fingerprint of the definition the dynamic toolset itself returned when the run discovered the tool.
+
+    The unit refuses the call when the tool it rebuilds doesn't match it. A custom transport passes it through to the
+    unit unchanged and never builds one itself. A transport that doesn't carry it leaves the check out, as for
+    payloads recorded before it existed.
+    """
 
 
 DurableOperationId: TypeAlias = (
@@ -418,10 +425,13 @@ class ParameterTransports:
 
     # When a subclass overrides `prepare_function_call`, the shared dispatch dumps function tool
     # arguments whose schema takes a `Json` value or a secret before `function_call`'s transport
-    # dumps them, with the `by_alias` and `round_trip` that transport dumps them with. Pydantic AI's
-    # own engines set these; see `_engine_support.dump_function_call_args`. Other subclasses get the
-    # defaults: a model nested in such an argument dumps by alias, which `revalidate_function_call`
-    # always reads back, as Pydantic validates by alias.
+    # dumps them, with the `by_alias` that transport dumps them with. Pydantic AI's own engines set
+    # these; see `_engine_support.dump_function_call_args`. Other subclasses get the defaults: a model
+    # nested in such an argument dumps by alias, which `revalidate_function_call` always reads back,
+    # as Pydantic validates by alias. `round_trip` is the engine's own choice, not a copy of its
+    # transport's dump: it also dumps each argument whose schema has computed fields, without them,
+    # keeping the fields a file item's caller set. An engine turns it on only where the change to
+    # what it records can't break the replay of a run in flight.
     _function_args_by_alias: ClassVar[bool | None] = True
     _function_args_round_trip: ClassVar[bool] = False
 
