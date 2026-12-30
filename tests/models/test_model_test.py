@@ -1148,6 +1148,40 @@ def test_json_schema_number_generation():
 
 
 @pytest.mark.parametrize(
+    'schema,forbidden',
+    [
+        pytest.param({'type': 'integer', 'maximum': 2, 'exclusiveMaximum': True}, 2, id='int-one-sided-max'),
+        pytest.param({'type': 'integer', 'minimum': 2, 'exclusiveMinimum': True}, 2, id='int-one-sided-min'),
+        pytest.param(
+            {'type': 'integer', 'maximum': 2, 'exclusiveMaximum': True, 'multipleOf': 2},
+            2,
+            id='int-one-sided-max-multiple-of',
+        ),
+        pytest.param(
+            {'type': 'integer', 'minimum': 2, 'exclusiveMinimum': True, 'multipleOf': 2},
+            2,
+            id='int-one-sided-min-multiple-of',
+        ),
+        pytest.param({'type': 'number', 'maximum': 2, 'exclusiveMaximum': True}, 2.0, id='num-one-sided-max'),
+        pytest.param({'type': 'number', 'minimum': 2, 'exclusiveMinimum': True}, 2.0, id='num-one-sided-min'),
+        pytest.param(
+            {'type': 'number', 'minimum': 0, 'maximum': 2, 'exclusiveMinimum': True},
+            0.0,
+            id='num-two-sided-min',
+        ),
+        pytest.param(
+            {'type': 'number', 'minimum': 0, 'maximum': 2, 'exclusiveMaximum': True},
+            2.0,
+            id='num-two-sided-max',
+        ),
+    ],
+)
+def test_draft4_exclusive_bounds_never_generate_excluded_bound(schema: dict[str, Any], forbidden: int | float) -> None:
+    for seed in range(5):
+        assert _JsonSchemaTestData(schema, seed=seed).generate() != forbidden
+
+
+@pytest.mark.parametrize(
     ('min_length', 'max_length', 'expected'),
     [
         pytest.param(3, 3, snapshot(['aaa', '~~~', 'aba', 'bcb', '~}~']), id='fixed'),
