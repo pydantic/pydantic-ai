@@ -831,7 +831,7 @@ class TestBuildSchemaTypes:
             assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
-    # needs py3.14 skipif
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
     @pytest.mark.parametrize(
         ('arguments', 'error'),
         [
@@ -840,22 +840,24 @@ class TestBuildSchemaTypes:
             pytest.param({'text': 'hi {{name}}'}, "Cannot access property 'name'", id='unknown-deps-field'),
         ],
     )
-    def test_lazy_type_checking_only_hint_refuses_what_a_quoted_hint_does(self, arguments: dict[str, Any], error: str):
+    def test_lazy_type_checking_only_hint_refuses_what_a_quoted_hint_does(
+        self, arguments: dict[str, object], error: str
+    ):
         """A lazily evaluated `TYPE_CHECKING`-only hint leaves the other arguments checked, as a quoted one does.
 
         Not a VCR test: the arguments are checked while the agent is built, before any model request.
         """
 
         @dataclass
-        class LazyPriced(AbstractCapability[Any]):
+        class LazyPriced(AbstractCapability[object]):
             label: str = 'x'
-            text: TemplateStr[Any] | str = ''
+            text: TemplateStr[object] | str = ''
             rate: Decimal | None = None
 
         @dataclass
-        class QuotedPriced(AbstractCapability[Any]):
+        class QuotedPriced(AbstractCapability[object]):
             label: str = 'x'
-            text: TemplateStr[Any] | str = ''
+            text: TemplateStr[object] | str = ''
             rate: 'Decimal | None' = None
 
         for capability_type in (LazyPriced, QuotedPriced):
@@ -868,7 +870,7 @@ class TestBuildSchemaTypes:
                 )
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
-    # needs py3.14 skipif
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
     def test_lazy_type_checking_only_hint_renders_a_template_as_a_quoted_hint_does(self):
         """A valid template is rendered for a capability with a lazily evaluated hint, as for a quoted one.
 
@@ -880,19 +882,19 @@ class TestBuildSchemaTypes:
             name: str
 
         @dataclass
-        class LazyPriced(AbstractCapability[Any]):
-            text: TemplateStr[Any] | str = ''
+        class LazyPriced(AbstractCapability[object]):
+            text: TemplateStr[object] | str = ''
             rate: Decimal | None = None
 
-            def get_instructions(self) -> TemplateStr[Any] | str:
+            def get_instructions(self) -> TemplateStr[object] | str:
                 return self.text
 
         @dataclass
-        class QuotedPriced(AbstractCapability[Any]):
-            text: TemplateStr[Any] | str = ''
+        class QuotedPriced(AbstractCapability[object]):
+            text: TemplateStr[object] | str = ''
             rate: 'Decimal | None' = None
 
-            def get_instructions(self) -> TemplateStr[Any] | str:
+            def get_instructions(self) -> TemplateStr[object] | str:
                 return self.text
 
         for capability_type in (LazyPriced, QuotedPriced):
