@@ -154,7 +154,7 @@ with try_import() as imports_successful:
     from pydantic_ai_harness.repo_context import RepoContext
     from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
-    from tests.workspace_fakes import LoggedLocalWorkspace
+    from tests.workspace_fakes import LoggedWorkspace
 
     from .hatchet_worker import (
         OutputT,
@@ -897,7 +897,7 @@ def _build_repo_context(hatchet: Hatchet, directory: Path) -> Scenario:
     agent = Agent(
         TestModel(),
         name='repo_context',
-        capabilities=[LoggedLocalWorkspace(directory, log), RepoContext(), durability],
+        capabilities=[LoggedWorkspace(directory, log), RepoContext(), durability],
     )
     return _scenario(hatchet, agent, durability, calls)
 

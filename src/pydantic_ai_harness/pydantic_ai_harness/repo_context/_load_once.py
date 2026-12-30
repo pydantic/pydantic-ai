@@ -23,8 +23,8 @@ Question: TypeAlias = tuple[_Method, str]
 """A workspace call that changes nothing, and the path it's about."""
 
 _MOST_AT_ONCE = 8
-"""How many calls run side by side: by default an SSH server refuses more than 10 sessions on a connection, and drops
-connections past 10 that are still logging in."""
+"""How many calls run side by side: a conservative default rather than a property of `RepoContext`. By default an SSH
+server refuses more than 10 sessions on a connection, and drops connections past 10 that are still logging in."""
 
 
 ReserveUnit: TypeAlias = Callable[[], Awaitable[UnitRunner | None]]

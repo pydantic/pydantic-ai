@@ -49,7 +49,7 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import Instrumented
 from tests.harness._recording_durability import RecordingDurability
-from tests.workspace_fakes import LoggedLocalWorkspace
+from tests.workspace_fakes import LoggedWorkspace
 
 from ..capability_cases import DURABLE_DBOS, engine_table
 from ._durable_cases import BuiltInEngineSuite, suite_cases
@@ -619,7 +619,7 @@ async def test_dbos_recovers_a_repo_context_load_recorded_before_a_patch(
         TestModel(call_tools=[], custom_output_text='done'),
         name='repo_agent',
         deps_type=type(None),
-        capabilities=[LocalWorkspace[None](repo), RepoContext[None](), DBOSDurability[None]()],
+        capabilities=[LoggedWorkspace(repo), RepoContext[None](), DBOSDurability[None]()],
         tools=[Tool(_child_workflow_tool, metadata={'dbos': {'child_workflow': {}}})] if probes_units_late else [],
     )
     engine = DBOSEngine()
@@ -648,6 +648,37 @@ async def test_dbos_recovers_a_repo_context_load_recorded_before_a_patch(
     for after in range(1, len(upgraded.units)):
         recovered = await engine.recover(upgraded, after=after)
         assert (recovered.output, recovered.units) == ('done', upgraded.units)
+
+
+@pytest.mark.parametrize('defer_loading', [False, True], ids=['always-on', 'deferred'])
+async def test_dbos_records_no_concurrent_unit_for_a_repo_context_load_on_this_machine(
+    dbos: DBOS, repo: Path, defer_loading: bool
+) -> None:
+    """A unit costs DBOS a workflow and a step, which saves nothing when no call is a round trip to another machine.
+
+    Not a VCR test: it pins the steps DBOS records as a run starts, not a model's behavior.
+    """
+    agent = Agent(
+        TestModel(call_tools=[], custom_output_text='done'),
+        name=f'local_repo_agent_{defer_loading}',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace[None](repo, read_only=True),
+            RepoContext[None](defer_loading=defer_loading),
+            DBOSDurability[None](),
+        ],
+    )
+    engine = DBOSEngine()
+    recorded = await engine.run(agent, 'go')
+    assert recorded.output == 'done'
+    assert 'DBOS.patch-pydantic_ai_harness:repo_context_load_once' in recorded.units
+    assert 'DBOS.patch-pydantic_ai_harness:repo_context_look_ahead' not in recorded.units
+    assert 'concurrent_unit' not in recorded.units
+    assert recorded.units.count('capability__workspace.call') == (1 if defer_loading else 7)
+    assert await DBOS.list_workflows_async(workflow_id_prefix=f'{recorded.id}-unit-') == []
+    for after in range(1, len(recorded.units)):
+        recovered = await engine.recover(recorded, after=after)
+        assert (recovered.output, recovered.units) == ('done', recorded.units)
 
 
 async def test_dbos_replay_exports_no_spans_for_a_repo_context_load(
@@ -689,7 +720,7 @@ async def test_dbos_replay_exports_no_spans_for_a_repo_context_load(
     assert workspace_spans() == []
 
 
-def _instructed_agent(name: str, workspace: LoggedLocalWorkspace, seen: list[str]) -> Agent[None, str]:
+def _instructed_agent(name: str, workspace: LoggedWorkspace, seen: list[str]) -> Agent[None, str]:
     """An agent that loads `workspace`'s instruction files and appends the instructions each request has to `seen`."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -752,7 +783,7 @@ async def test_dbos_a_crash_among_calls_made_side_by_side_keeps_each_answer(
                 await event.wait()
             raise _ProcessCrash
 
-    workspace = LoggedLocalWorkspace(app, on_call)
+    workspace = LoggedWorkspace(app, on_call)
     seen: list[str] = []
     run = _workflow(_instructed_agent(f'crashed_repo_{len(batch)}_{crash_at}', workspace, seen))
     workflow_id = str(uuid.uuid4())
@@ -809,7 +840,7 @@ async def test_dbos_an_error_from_a_call_made_side_by_side_keeps_its_type(
         if call == ('stat', 'AGENTS.md'):
             raise error
 
-    workspace = LoggedLocalWorkspace(repo, on_call)
+    workspace = LoggedWorkspace(repo, on_call)
     agent = _instructed_agent(f'failing_repo_{type(error).__name__}_{len(error.args)}', workspace, [])
 
     async def load() -> list[str]:

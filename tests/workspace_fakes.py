@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import posixpath
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -13,7 +14,6 @@ from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
-    LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     SupportsCommands,
     SupportsFilesystem,
@@ -23,6 +23,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
+from pydantic_ai.workspaces._host import HostWorkspaceBackend
 
 
 def _add_parent_directories(directories: set[str], path: str) -> None:
@@ -481,8 +482,8 @@ class ProviderWorkspaces(AbstractCapability[Any]):
         return ReadOnlyWorkspace(Workspace(backend)) if self.read_only else backend
 
 
-class LoggedLocalWorkspace(AbstractCapability[Any]):
-    """Supplies a local workspace that logs each path lookup and read in `calls`, by method and path in `root`.
+class LoggedWorkspace(AbstractCapability[Any]):
+    """Supplies the files in `root` as a remote workspace would, logging each lookup and read by method and path.
 
     `on_call` runs in each of them first, so a test can order them, fail one or stop the process at one.
     """
@@ -499,13 +500,20 @@ class LoggedLocalWorkspace(AbstractCapability[Any]):
             await self._on_call(call)
 
     def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        return _LoggedLocalWorkspaceBackend(self)
+        return _LoggedWorkspaceBackend(self)
 
 
-class _LoggedLocalWorkspaceBackend(LocalWorkspaceBackend):
-    def __init__(self, capability: LoggedLocalWorkspace) -> None:
+class _LoggedWorkspaceBackend(HostWorkspaceBackend):
+    # Not a `LocalWorkspaceBackend`, so it counts as a workspace on another machine.
+    _provider = 'logged'
+    _inherited_env = ()
+
+    def __init__(self, capability: LoggedWorkspace) -> None:
         super().__init__(working_dir=capability.root)
         self._capability = capability
+
+    def _open_for_read(self, target: Path) -> int:
+        return os.open(target, os.O_RDONLY)
 
     async def exists(self, path: str) -> bool:
         await self._capability.log('exists', path)

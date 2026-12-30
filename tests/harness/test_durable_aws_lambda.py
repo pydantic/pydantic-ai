@@ -22,7 +22,7 @@ from pydantic_ai import Agent
 from pydantic_ai.durable_exec.conformance import EngineRun
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.repo_context import RepoContext
-from tests.workspace_fakes import LoggedLocalWorkspace
+from tests.workspace_fakes import LoggedWorkspace
 
 from ..capability_cases import DURABLE_AWS_LAMBDA, engine_table
 from ._durable_cases import BuiltInEngineSuite, suite_cases
@@ -140,7 +140,7 @@ async def test_repo_context_makes_its_calls_one_at_a_time(tmp_path: Path, monkey
     """
     (tmp_path / '.git').mkdir()
     (tmp_path / 'CLAUDE.md').write_text('Rules.', encoding='utf-8')
-    workspace = LoggedLocalWorkspace(tmp_path)
+    workspace = LoggedWorkspace(tmp_path)
     engine = AWSLambdaEngine()
     agent = Agent(
         TestModel(custom_output_text='done'),

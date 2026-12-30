@@ -38,12 +38,15 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    WindowsWorkspaceBackend,
     Workspace,
     lowest_authority_under,
 )
 from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness._workspace import (
     in_working_dir,
+    innermost_backend,
     require_workspace,
     resolves_symlinks,
     stat_or_none,
@@ -526,7 +529,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
         if patch_id in (_LOOK_AHEAD_PATCH, _LOAD_ONCE_PATCH):
-            return self.autoload_instructions or self.nested_traversal
+            loads = self.autoload_instructions or self.nested_traversal
+            return loads and (patch_id == _LOAD_ONCE_PATCH or not _looking_ahead_only_adds_records(ctx))
         # The nested-traversal patches are only asked with nested traversal on.
         return patch_id == _PREPARE_ON_ACTIVATE_PATCH or self.nested_traversal
 
@@ -609,9 +613,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             durability = ctx.durability
             return durability.is_suspension_error(error) or isinstance(error, durability.nondeterminism_error_types)
 
-        if not self._needs_replay_patch(ctx, _LOOK_AHEAD_PATCH):
+        if not self._needs_replay_patch(ctx, _LOAD_ONCE_PATCH):
             return workspace
-        if await replay_patched(ctx, _LOOK_AHEAD_PATCH):
+        if self._needs_replay_patch(ctx, _LOOK_AHEAD_PATCH) and await replay_patched(ctx, _LOOK_AHEAD_PATCH):
             # Asked after the patch: the answer can be a recorded step too, which a run from before the patch lacks.
             looks_ahead, reserve_unit = await _concurrent_calls(ctx)
             return LoadOnceWorkspace(workspace, looks_ahead=looks_ahead, ends_run=ends_run, reserve_unit=reserve_unit)
@@ -641,8 +645,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 questions.append(('realpath', workspace_path(Path(root))))
             for source in self.extra_sources:
                 questions.append(('stat', str(await extra_source_path(workspace, source))))
-            for filename in self.filenames[:1]:
-                questions += file_questions(working_dir / filename)
+            if self.filenames:
+                # A later filename is asked about only once the ones before it are missing.
+                questions += file_questions(working_dir / self.filenames[0])
         await workspace.ask_together(questions)
 
     async def _autoload(self, state: _RunState, workspace: Workspace) -> None:
@@ -1468,6 +1473,21 @@ async def _own_git_state(
     if marker is None:
         return 'clone' if recorded_submodules is None else None
     return 'clone' if marker.is_dir else 'submodule'
+
+
+def _looking_ahead_only_adds_records(ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether calls made side by side would add durable records and save no round trip.
+
+    DBOS records a workflow and a step for each such call, which pays off only when the workspace is on another machine.
+    A replay gets the same answer: the workspace's ref is recorded, and a capability builds the same backend for it.
+    """
+    durability = BaseDurabilityCapability.from_run_context(ctx)
+    return (
+        durability is not None
+        and durability.engine_name == 'DBOS'
+        and durability.in_durable_context
+        and isinstance(innermost_backend(ctx.workspace), (LocalWorkspaceBackend, WindowsWorkspaceBackend))
+    )
 
 
 async def _concurrent_calls(ctx: RunContext[AgentDepsT]) -> tuple[bool, ReserveUnit | None]:

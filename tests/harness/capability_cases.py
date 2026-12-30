@@ -209,12 +209,13 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
 
 
-_LOOK_AHEAD_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_look_ahead'
-"""The DBOS patch step that gates `RepoContext` making independent workspace calls side by side as it loads a run's
-files, asked before its other patches."""
+_LOAD_ONCE_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_load_once'
+"""The DBOS patch step that gates `RepoContext` looking up each path once as it loads a run's files, asked before its
+other patches. On a same-machine workspace, DBOS isn't asked `_LOOK_AHEAD_PATCH_UNIT`'s patch."""
 
 _LOOK_AHEAD_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_look_ahead'
-"""The step AWS Lambda, Absurd and pgtask record the same patch as."""
+"""The step AWS Lambda, Absurd and pgtask record the patch as that gates `RepoContext` making independent workspace calls
+side by side, asked in place of the one for looking up each path once."""
 
 _NESTED_AUTHORITY_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nested_file_authority'
 """The DBOS patch step that gates `RepoContext`'s nested-file authority, which a durable run records."""
@@ -1345,12 +1346,11 @@ CASES: dict[str, CapabilityCase] = {
             streams=True,
             dbos=(
                 'capability__workspace.call',
-                _LOOK_AHEAD_PATCH_STEP,
+                _LOAD_ONCE_PATCH_STEP,
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
                 _STATE_PATCH_STEP,
-                *('concurrent_unit',) * 5,
-                *_workspace_steps(20),
+                *_workspace_steps(25),
             ),
             temporal=(
                 *('capability__workspace__call',) * 12,
@@ -1511,7 +1511,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
-            # and `RepoContext` asks its own four (calls made side by side, nested-file authority, `.gitmodules` and
+            # and `RepoContext` asks its own four (how it makes a load's calls, nested-file authority, `.gitmodules` and
             # keyed state) after the first three workspace calls, then reads `.gitmodules`.
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
@@ -1519,12 +1519,11 @@ CASES: dict[str, CapabilityCase] = {
                 'DBOS.patch-pydantic_ai_harness.coder.bundled_skills',
                 SKILLS_NAME_CLASH_STEP,
                 *_workspace_steps(3),
-                _LOOK_AHEAD_PATCH_STEP,
+                _LOAD_ONCE_PATCH_STEP,
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
                 _STATE_PATCH_STEP,
-                *('concurrent_unit',) * 7,
-                *_workspace_steps(46),
+                *_workspace_steps(51),
             ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
