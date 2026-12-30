@@ -612,6 +612,10 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### Protoface {#protoface}
+
+[Protoface](https://protoface.com) serves DeepSeek, GLM and Kimi models through an [OpenAI-compatible Chat Completions API](https://docs.protoface.com/guides/llm-inference). Use [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] with `protoface` as the provider name and `https://llm.protoface.com/v1` as the base URL. Read your Protoface API key from `PROTOFACE_API_KEY` and pass it as `api_key`. Select a model ID from the [model catalog](https://llm.protoface.com/v1/models), such as `deepseek/deepseek-v4.1-flash-1214`, for [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel], following [Other endpoints](#other-endpoints).
+
 ### Rapid-MLX {#rapid-mlx}
 
 [Rapid-MLX](https://rapidmlx.com) runs open models locally on Apple Silicon Macs and serves an [OpenAI-compatible Chat Completions API](https://rapidmlx.com/docs/openai-compatible-server) at `http://127.0.0.1:8000/v1`. Install it, start a model by its [alias](https://rapidmlx.com/models/), and pass the alias as the model name:
