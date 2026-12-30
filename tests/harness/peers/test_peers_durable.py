@@ -70,19 +70,19 @@ class _SuspendingDurability(RecordingDurability):
         durable_container_noun='workflow',
         control_flow_error_types=(_FakeSuspendError,),
         nondeterminism_error_types=(_FakeNondeterminismError,),
-        _suspends_by_ending_run=True,
+        keeps_tasks_across_waits=False,
     )
 
 
 class _HatchetLikeEvictingDurability(RecordingDurability):
-    """Mirrors Hatchet: `_suspends_by_ending_run=True` with empty `control_flow_error_types`."""
+    """Mirrors Hatchet: `keeps_tasks_across_waits=False` with empty `control_flow_error_types`."""
 
     engine_spec = DurabilityEngineSpec(
         engine_name='FakeHatchet',
         durable_unit_noun='task',
         durable_container_noun='task',
         control_flow_error_types=(),
-        _suspends_by_ending_run=True,
+        keeps_tasks_across_waits=False,
     )
 
 

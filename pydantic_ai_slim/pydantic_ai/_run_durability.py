@@ -94,8 +94,7 @@ class RunDurability:
         a run that isn't durable waits in process, and its tasks run on meanwhile. It doesn't say whether
         `ctx.in_flight` is available, which some engines refuse.
         """
-        spec = self._spec
-        return spec is None or not spec._suspends_by_ending_run  # pyright: ignore[reportPrivateUsage]
+        return (spec := self._spec) is None or spec.keeps_tasks_across_waits
 
     @property
     def runs_function_tools_inline(self) -> bool:

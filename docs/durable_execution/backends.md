@@ -403,9 +403,9 @@ lasts. Other waiters, including the DBOS, Prefect, AWS Lambda, Absurd and pgtask
 
 AWS Lambda, Absurd, pgtask and Hatchet park a run by ending it, which cancels any task the run still has
 running, so [`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
-is `False` on them. It reads a private spec field set on those four engines, so it's `True` for an
-engine outside Pydantic AI and Pydantic AI Harness even if that engine parks by ending the run; ask on
-the [issue tracker](https://github.com/pydantic/pydantic-ai/issues) if yours needs it.
+is `False` on them. If your engine parks a run that way, set
+[`keeps_tasks_across_waits=False`][pydantic_ai.durable_exec.DurabilityEngineSpec.keeps_tasks_across_waits] in its
+spec.
 [`ctx.durability.suspends_by_ending_run`][pydantic_ai.tools.RunDurability.suspends_by_ending_run] is
 read from `control_flow_error_types` instead, the errors an engine suspends the container with.
 

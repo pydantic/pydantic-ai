@@ -125,8 +125,8 @@ async def _before_park(token: str) -> None:
     way to keep histories recorded without it replaying, as Temporal's `workflow.patched` does. Waiters that don't call
     it still work; the run then waits without announcing it.
 
-    On an engine that parks a run by ending it (`DurabilityEngineSpec._suspends_by_ending_run`), this is also where the
-    run's `'drain'` in-flight work is to finish before the run parks, each piece bounded by its tool's timeout, once
+    On an engine that parks a run by ending it (`DurabilityEngineSpec.keeps_tasks_across_waits=False`), this is also
+    where the run's `'drain'` in-flight work is to finish before the run parks, each piece bounded by its tool's timeout, once
     `ctx.in_flight` is available there (https://github.com/pydantic/pydantic-ai/issues/16537): that is the decided
     behavior for Absurd and pgtask. Until then `ctx.in_flight` is refused on those engines, so no such work exists.
     Making it live takes two changes: the Absurd and pgtask waiters have to call this, which needs the same answer

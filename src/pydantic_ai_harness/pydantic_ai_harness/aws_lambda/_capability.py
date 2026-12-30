@@ -112,7 +112,7 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         # Steps are keyed by sequence, and a callback wait or a durable sleep ends the invocation.
         steps_identified_by_start_order=True,
         # A callback wait or a durable sleep raises `SuspendExecution`, which ends the invocation and with it the run.
-        _suspends_by_ending_run=True,
+        keeps_tasks_across_waits=False,
         # Raised by SDK 2.0 and later only; SDK 1.x does not check a replayed step's identity.
         nondeterminism_error_types=(NonDeterministicExecutionError,),
         # A step that fails once its retries are spent is checkpointed, so a resumed invocation raises it again.

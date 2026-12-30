@@ -49,7 +49,7 @@ HATCHET_ENGINE_SPEC = DurabilityEngineSpec(
     # Hatchet evicts a durable task that has waited past its eviction policy's idle time (15 minutes by default),
     # cancelling its code, and replays it from its event log once the wait ends, so tasks the run has running
     # don't survive a wait.
-    _suspends_by_ending_run=True,
+    keeps_tasks_across_waits=False,
     # The durable task's event log records a child task's failure, so a replay gets it back.
     _records_unit_failures=True,
 )

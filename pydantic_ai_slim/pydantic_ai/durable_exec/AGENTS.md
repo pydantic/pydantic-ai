@@ -55,15 +55,16 @@ unit noun, durable container noun, codec, unsupported runtime toolset kinds, wra
 toolset lifecycles, tool-call result upgrade policy, discovery policy, sequential tool policy,
 tool config key, cancellation-token policy, the errors it cancels, suspends or fails a diverged replay
 with (`cancellation_error_types`, `control_flow_error_types`, `nondeterminism_error_types`), how a
-codec failure becomes terminal (`serialization_failure`), and whether container code replays and runs on a loop
-other threads can wake (`replays_orchestrator_code`, `thread_wakeable_loop`) deliberately. Use `IDENTITY_CODEC`
+codec failure becomes terminal (`serialization_failure`), whether container code replays and runs on a loop
+other threads can wake (`replays_orchestrator_code`, `thread_wakeable_loop`), and whether tasks survive a wait
+(`keeps_tasks_across_waits`) deliberately. Use `IDENTITY_CODEC`
 when the engine SDK serializes Python values itself. Use `JSON_CODEC` when the integration must
 reduce values to JSON-compatible payloads before journaling them.
 
 Capabilities adapt to the engine through `RunContext.durability`, a `RunDurability` that answers from
 those fields while the container runs the code and is neutral elsewhere: `active`, `replays_code`
 (`replays_orchestrator_code`), `thread_wakeable_loop`, `suspends_by_ending_run` (a non-empty
-`control_flow_error_types`), `runs_function_tools_inline` (`'function'` missing from
+`control_flow_error_types`), `keeps_tasks_across_waits`, `runs_function_tools_inline` (`'function'` missing from
 `wrapped_toolset_kinds`), `nondeterminism_error_types`, and `name` and `container_noun` for messages. A
 field declared wrong misleads every capability that reads it.
 
