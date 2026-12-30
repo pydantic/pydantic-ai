@@ -8416,6 +8416,17 @@ def _keyword_only_tool(x: int, *rest: int, y: int = 2) -> str:
     return f'{x} {rest} {y}'
 
 
+class _TreeNode(BaseModel):
+    children: list['_TreeNode'] = []
+
+
+def _recursive_var_positional_tool(*nodes: _TreeNode) -> str:
+    return f'{nodes}'
+
+
+_TREE_ARGS: dict[str, object] = {'nodes': [{'children': [{}]}]}
+
+
 @pytest.mark.parametrize('as_json', [False, True])
 @pytest.mark.parametrize(
     'function,args,expected',
@@ -8425,6 +8436,12 @@ def _keyword_only_tool(x: int, *rest: int, y: int = 2) -> str:
         (_only_var_positional_tool, {}, '()'),
         (_var_keyword_tool, {'x': 1, 'z': 3}, "1 () {'z': 3}"),
         (_keyword_only_tool, {'x': 1}, '1 () 2'),
+        (_recursive_var_positional_tool, {}, '()'),
+        (
+            _recursive_var_positional_tool,
+            _TREE_ARGS,
+            '(_TreeNode(children=[_TreeNode(children=[])]),)',
+        ),
     ],
 )
 async def test_tool_call_may_omit_var_positional(
@@ -8467,6 +8484,17 @@ def test_omitted_var_positional_is_a_new_list_per_call():
     first, second = validator.validate_python({}), validator.validate_json('{}')
     assert first == second == {'x': 0, 'rest': []}
     assert first['rest'] is not second['rest']
+
+
+def test_omitted_var_positional_revalidates_by_name():
+    """Arguments keyed by Python name may leave `*args` out too, next to an aliased parameter. Not a VCR test: it checks local argument validation."""
+
+    def scale(factor: Annotated[int, Field(alias='by')], *values: int) -> str:
+        return f'{factor} {values}'  # pragma: no cover
+
+    function_schema = Tool(scale).function_schema
+    assert function_schema.revalidate({'factor': 2}) == {'factor': 2, 'values': []}
+    assert function_schema.revalidate({'factor': 2, 'values': [3]}) == {'factor': 2, 'values': [3]}
 
 
 @pytest.mark.parametrize('rest', [None, 'no', ['no']])
