@@ -31,7 +31,6 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSource,
-    NativeToolCallPart,
     OperatorSource,
     RetryFeedbackPart,
     RetryInfo,
@@ -48,7 +47,6 @@ from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionCon
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import FramingAnnouncement, ModelSettings, ToolChoice, ToolOrOutput
@@ -59,19 +57,11 @@ from pydantic_ai_harness.compaction import InContextCompaction, pin
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from tests._inline_snapshot import snapshot
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.conftest import RequestCapture, try_import
+from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
-
-with try_import() as anthropic_installed:
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
-
-with try_import() as google_installed:
-    from pydantic_ai.models.google import GoogleModel
-    from pydantic_ai.providers.google import GoogleProvider
 
 pytestmark = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 
@@ -1445,6 +1435,20 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         [(_, info)] = recorder.compactions
         assert info.model_settings == {'tool_choice': sent_choice}
 
+    async def test_model_settings_reach_a_record_request_with_native_tools(self):
+        """Not a VCR test: what an adapter does with the override is core's to pin."""
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(
+            FunctionModel(recorder),
+            capabilities=[NativeTool(WebSearchTool()), InContextCompaction(model_settings={'tool_choice': 'none'})],
+        )
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.model_settings == {'tool_choice': 'none'}
+        assert info.model_request_parameters.native_tools == [WebSearchTool()]
+
     async def test_a_record_cut_off_at_the_output_limit_names_it(self):
         """Not a VCR test: a function model cuts the record off at an exact point, inside its `<summary>`."""
         cut_off = ModelResponse(parts=[TextPart('<summary>The user asked')], finish_reason='length')
@@ -1570,121 +1574,3 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             InContextCompaction(max_quotes=-1)
         with pytest.raises(ValueError, match='`max_quote_chars` must be more than 6'):
             InContextCompaction(max_quote_chars=6)
-
-
-@dataclass(init=False)
-class _Responses(WrapperModel):
-    """A model that keeps its responses, since the record request's isn't part of the run's history."""
-
-    responses: list[ModelResponse]
-
-    def __init__(self, wrapped: Model) -> None:
-        super().__init__(wrapped)
-        self.responses = []
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        response = await super().request(messages, model_settings, model_request_parameters)
-        self.responses.append(response)
-        return response
-
-
-_SEARCH_THEN_RECORD = (
-    'Search the web for the current stable release of CPython, even though this asks for a record. '
-    'Then reply with <compaction><summary>what you found</summary></compaction>.'
-)
-
-
-def _text_history() -> list[ModelMessage]:
-    return [
-        ModelRequest(parts=[UserPromptPart('I am checking which CPython release to upgrade to.')]),
-        ModelResponse(parts=[TextPart('I can help with that.')]),
-    ]
-
-
-@pytest.mark.vcr
-@pytest.mark.skipif(not google_installed(), reason='google not installed')
-async def test_google_hosted_search_runs_despite_tool_choice_none(
-    allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture
-):
-    """Gemini's `tool_choice='none'` governs function tools: the record request's hosted search still runs."""
-    provider = GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=120))
-    model = _Responses(GoogleModel('gemini-4-neon', provider=provider))
-    agent = Agent(
-        model,
-        tools=[search],
-        capabilities=[
-            NativeTool(WebSearchTool()),
-            InContextCompaction(instruction=_SEARCH_THEN_RECORD, model_settings={'tool_choice': 'none'}),
-        ],
-    )
-
-    await agent.run('Reply with OK.', message_history=_text_history(), compact={'reason': 'threshold'})
-
-    record_request = request_capture.body(':generateContent')
-    assert record_request['toolConfig'] == snapshot(
-        {'functionCallingConfig': {'mode': 'NONE'}, 'includeServerSideToolInvocations': True}
-    )
-    assert record_request['tools'] == snapshot(
-        [
-            {'googleSearch': {}},
-            {
-                'functionDeclarations': [
-                    {
-                        'description': '',
-                        'name': 'search',
-                        'parameters_json_schema': {
-                            'additionalProperties': False,
-                            'properties': {'query': {'type': 'string'}},
-                            'required': ['query'],
-                            'type': 'object',
-                        },
-                    }
-                ]
-            },
-        ]
-    )
-    assert [part.tool_name for part in model.responses[0].parts if isinstance(part, NativeToolCallPart)] == snapshot(
-        ['web_search']
-    )
-
-
-@pytest.mark.vcr
-@pytest.mark.skipif(not anthropic_installed(), reason='anthropic not installed')
-async def test_anthropic_hosted_only_sends_no_tool_choice(
-    allow_model_requests: None, anthropic_api_key: str, request_capture: RequestCapture
-):
-    """With only hosted tools, Anthropic is sent no `tool_choice`, so `'none'` doesn't stop them."""
-    provider = AnthropicProvider(api_key=anthropic_api_key, http_client=request_capture.client)
-    model = _Responses(AnthropicModel('claude-sonnet-5-5', provider=provider))
-    agent = Agent(
-        model,
-        capabilities=[
-            NativeTool(WebSearchTool()),
-            InContextCompaction(instruction=_SEARCH_THEN_RECORD, model_settings={'tool_choice': 'none'}),
-        ],
-    )
-
-    await agent.run('Reply with OK.', message_history=_text_history(), compact={'reason': 'threshold'})
-
-    record_request = request_capture.body('/v1/messages')
-    assert 'tool_choice' not in record_request
-    assert record_request['tools'] == snapshot(
-        [
-            {
-                'name': 'web_search',
-                'type': 'web_search_20260209',
-                'max_uses': None,
-                'allowed_domains': None,
-                'blocked_domains': None,
-                'user_location': None,
-            }
-        ]
-    )
-    assert [part.tool_name for part in model.responses[0].parts if isinstance(part, NativeToolCallPart)] == snapshot(
-        ['code_execution', 'web_search', 'code_execution', 'code_execution', 'code_execution']
-    )
