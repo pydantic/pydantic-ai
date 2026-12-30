@@ -167,8 +167,7 @@ def test_stav_openai_client_with_region() -> None:
 
 
 _BILL = {'cost': 0.0084, 'cost_currency': 'EUR'}
-_USAGE = {'prompt_tokens': 12, 'completion_tokens': 3, 'total_tokens': 15, **_BILL}
-_RESPONSES_USAGE = {'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, **_BILL}
+_FREE_BILL = {'cost': 0, 'cost_currency': 'EUR'}
 
 
 def _sse(events: list[dict[str, Any]]) -> httpx2.Response:
@@ -176,23 +175,24 @@ def _sse(events: list[dict[str, Any]]) -> httpx2.Response:
     return httpx2.Response(200, content=body, headers={'content-type': 'text/event-stream'})
 
 
-def _billed_answer(api: Literal['chat', 'responses'], stream: bool) -> httpx2.Response:
+def _billed_answer(api: Literal['chat', 'responses'], stream: bool, bill: dict[str, Any]) -> httpx2.Response:
     """A Stav answer carrying its bill on `usage`, where Stav's docs say each API and mode reports it."""
     model = 'mistral-ai/mistral-large-4'
     if api == 'chat':
+        usage = {'prompt_tokens': 12, 'completion_tokens': 3, 'total_tokens': 15, **bill}
         chunk = {'id': 'chatcmpl-1', 'object': 'chat.completion.chunk', 'created': 0, 'model': model}
         if not stream:
             message = {'index': 0, 'message': {'role': 'assistant', 'content': 'Paris'}, 'finish_reason': 'stop'}
             return httpx2.Response(
                 200,
-                json={**chunk, 'object': 'chat.completion', 'choices': [message], 'usage': _USAGE},
+                json={**chunk, 'object': 'chat.completion', 'choices': [message], 'usage': usage},
             )
         # The bill arrives on the last chunk, which has no choices.
         return _sse(
             [
                 {**chunk, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'Paris'}}]},
                 {**chunk, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
-                {**chunk, 'choices': [], 'usage': _USAGE},
+                {**chunk, 'choices': [], 'usage': usage},
             ]
         )
     message: dict[str, Any] = {
@@ -209,7 +209,7 @@ def _billed_answer(api: Literal['chat', 'responses'], stream: bool) -> httpx2.Re
         'model': model,
         'status': 'completed',
         'output': [message],
-        'usage': _RESPONSES_USAGE,
+        'usage': {'input_tokens': 12, 'output_tokens': 3, 'total_tokens': 15, **bill},
     }
     if not stream:
         return httpx2.Response(200, json=response)
@@ -236,24 +236,27 @@ def _billed_answer(api: Literal['chat', 'responses'], stream: bool) -> httpx2.Re
 @pytest.mark.parametrize('api', ['chat', 'responses'])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize(
-    ('provider_name', 'expected'),
-    [('stav', _BILL), ('openai', {})],
+    ('provider_name', 'bill', 'expected'),
+    [('stav', _BILL, _BILL), ('stav', _FREE_BILL, _FREE_BILL), ('openai', _BILL, {})],
 )
 async def test_stav_bill_in_provider_details(
     allow_model_requests: None,
     api: Literal['chat', 'responses'],
     stream: bool,
     provider_name: str,
+    bill: dict[str, Any],
     expected: dict[str, Any],
 ):
-    """Stav's billed `usage.cost` and `usage.cost_currency` reach `provider_details`, streamed or not.
+    """Stav's billed `usage.cost` and `usage.cost_currency` reach `provider_details`, streamed or not, a cost of 0 included.
 
     The same answer from an OpenAI-compatible API whose profile doesn't name these fields keeps them out.
 
     Not a VCR test: recording needs a Stav workspace, and the claim is about where fields of the response body
     end up, which a mock transport serves as Stav's docs describe them.
     """
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: _billed_answer(api, stream))) as client:
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _: _billed_answer(api, stream, bill))
+    ) as client:
         provider = (
             StavProvider(api_key='api-key', http_client=client)
             if provider_name == 'stav'
