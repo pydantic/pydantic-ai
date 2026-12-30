@@ -226,7 +226,7 @@ async def _stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncI
 
 
 class _CaptureStreamPending(AbstractCapability[None]):
-    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
         assert ctx.pending_messages is not None
         _current().stream_pending.extend(
             part.content
@@ -675,10 +675,11 @@ async def test_dbos_native_address_client_unambiguous_keys_and_malformed_payload
     await asyncio.wait_for(records.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
     assert records.captured_run_id is not None
 
-    # Inject 17 malformed payloads AHEAD of the valid message with max_per_read=1:
-    # mid-run reads stay bounded, and closing still drains past all malformed rows without stranding the valid message!
+    # Inject 20 malformed payloads AHEAD of the valid message with max_per_read=1:
+    # mid-run reads hit the 17-skip cap (returning empty) while `close_if_empty` drains past the remaining
+    # malformed rows and still delivers the valid message instead of closing and stranding it!
     topic = _run_topic(wf_id, records.captured_run_id, 'a:b')
-    for i in range(17):
+    for i in range(20):
         await DBOS.send_async(wf_id, {'not': f'valid-{i}'}, topic)
     # Distinct `(address, message_id)` pairs with overlapping colons do not collide.
     client = DBOSClient(system_database_url=dbos_url)
@@ -754,8 +755,28 @@ async def test_dbos_native_duplicate_address_terminal_failures_and_timeout(
         client.destroy()
 
 
+_multi_addr_agent: Agent[None, str] = Agent(
+    FunctionModel(_native_model),
+    name='dbos_inbox_multi_addr',
+    deps_type=type(None),
+    capabilities=[
+        DBOSDurability[None](),
+        Inbox[None](address=lambda ctx: 'room-a', id='inbox-a'),
+        Inbox[None](address=lambda ctx: 'room-b', id='inbox-b'),
+    ],
+)
+_multi_addr_agent.tool_plain(name='wait_step')(wait_step)
+
+
+@DBOS.workflow()
+async def multi_address_inbox_workflow(prompt: str) -> str:
+    return (await _multi_addr_agent.run(prompt)).output
+
+
 @DBOS.workflow()
 async def reopen_transport_workflow() -> str:
+    wf_id = DBOS.workflow_id
+    assert wf_id is not None
     transport = DBOSInboxTransport()
     await transport.open_run('r-reopen', address=None)
     # Calling reopen_run while already open is a no-op.
@@ -764,10 +785,33 @@ async def reopen_transport_workflow() -> str:
     # Calling close_if_empty / read while closed is a no-op.
     assert await transport.read('r-reopen', address=None, max_messages=5, at_end=False) == ()
     assert await transport.close_if_empty('r-reopen', address=None) == ()
-    # Reopen preserves run state and returns to phase='open'.
+    # Simulate a racing sender whose payload landed on generation 0 after close (and received 'not_running').
+    await DBOS.send_async(
+        wf_id,
+        {'id': 'rejected-gen0', 'text': 'must-not-deliver'},
+        _run_topic(wf_id, 'r-reopen', None),
+    )
+    # Reopen rotates to generation 1 so generation 0's rejected payload is never delivered.
     await transport.reopen_run('r-reopen', address=None)
+    assert await transport.read('r-reopen', address=None, max_messages=5, at_end=False) == []
+    # New sends target generation 1 and are accepted & delivered.
+    assert await send_to_run(wf_id, 'after-reopen', message_id='gen1-msg') == 'accepted'
+    delivered = await transport.read('r-reopen', address=None, max_messages=5, at_end=False)
+    assert [m.content for m in delivered] == ['after-reopen']
     assert await transport.drain_on_pause('r-reopen', address=None) == []
     return 'reopened-ok'
+
+
+async def test_dbos_native_multi_address_in_same_run(dbos: DBOS, records: _Records) -> None:
+    wf_id = f'dbos-multi-addr-{uuid.uuid4()}'
+    with SetWorkflowID(wf_id):
+        handle = await DBOS.start_workflow_async(multi_address_inbox_workflow, 'start')
+    await asyncio.wait_for(records.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+    assert await send_to_run(wf_id, 'for-a', message_id='ma', address='room-a') == 'accepted'
+    assert await send_to_run(wf_id, 'for-b', message_id='mb', address='room-b') == 'accepted'
+    records.release_tool.set()
+    assert await handle.get_result() == 'start|for-a|for-b'
 
 
 async def test_dbos_native_validation_and_missing_workflow(dbos: DBOS) -> None:

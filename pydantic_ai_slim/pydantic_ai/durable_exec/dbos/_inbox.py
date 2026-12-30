@@ -70,8 +70,8 @@ def _state_key(address: str | None) -> str:
     return f'{_STATE_PREFIX}:{_scope(address)}'
 
 
-def _run_topic(workflow_id: str, run_id: str, address: str | None) -> str:
-    return f'{_TOPIC_PREFIX}:{_scope(address)}:{workflow_id}:{run_id}'
+def _run_topic(workflow_id: str, run_id: str, address: str | None, generation: int = 0) -> str:
+    return f'{_TOPIC_PREFIX}:{_scope(address)}:{workflow_id}:{run_id}:{generation}'
 
 
 def _verdict_key(run_id: str, address: str | None, seq: int) -> str:
@@ -100,18 +100,18 @@ class DBOSInboxTransport(InboxTransport):
     """Native DBOS transport for [`Inbox`][pydantic_ai.capabilities.Inbox]."""
 
     def __init__(self) -> None:
-        self._runs: dict[tuple[str, str], _DBOSRunState] = {}
+        self._runs: dict[tuple[str, str, str | None], _DBOSRunState] = {}
 
-    def _get_run(self, run_id: str) -> _DBOSRunState | None:
+    def _get_run(self, run_id: str, address: str | None) -> _DBOSRunState | None:
         workflow_id = DBOS.workflow_id
         if workflow_id is None:
             return None
-        return self._runs.get((workflow_id, run_id))
+        return self._runs.get((workflow_id, run_id, address))
 
-    def _pop_run(self, run_id: str) -> None:
+    def _pop_run(self, run_id: str, address: str | None) -> None:
         workflow_id = DBOS.workflow_id
         if workflow_id is not None:
-            self._runs.pop((workflow_id, run_id), None)
+            self._runs.pop((workflow_id, run_id, address), None)
 
     async def open_run(self, run_id: str, *, address: str | None) -> None:
         workflow_id = DBOS.workflow_id
@@ -132,7 +132,7 @@ class DBOSInboxTransport(InboxTransport):
             state_key=state_key,
             closed_key=_closed_key(run_id, address),
         )
-        self._runs[(workflow_id, run_id)] = run
+        self._runs[(workflow_id, run_id, address)] = run
         await DBOS.set_event_async(
             state_key,
             {'phase': 'open', 'run_id': run_id, 'topic': topic},
@@ -174,13 +174,13 @@ class DBOSInboxTransport(InboxTransport):
         max_messages: int,
         at_end: bool,
     ) -> Sequence[InboxMessage]:
-        run = self._get_run(run_id)
+        run = self._get_run(run_id, address)
         if run is None or run.closed:
             return ()
         return await self._recv_batch(run, max_messages=max_messages)
 
     async def close_if_empty(self, run_id: str, *, address: str | None) -> Sequence[InboxMessage]:
-        run = self._get_run(run_id)
+        run = self._get_run(run_id, address)
         if run is None or run.closed:
             return ()
         run.close_seq += 1
@@ -209,9 +209,12 @@ class DBOSInboxTransport(InboxTransport):
         return ()
 
     async def reopen_run(self, run_id: str, *, address: str | None) -> None:
-        run = self._get_run(run_id)
+        run = self._get_run(run_id, address)
         if run is None or not run.closed:
             return
+        # Rotate to a fresh generation topic so any message rejected after the previous close stays stranded
+        # on the closed generation's topic and is never delivered after reopening.
+        run.topic = _run_topic(run.workflow_id, run.run_id, run.address, generation=run.close_seq)
         run.closed = False
         await DBOS.set_event_async(
             run.state_key,
@@ -219,11 +222,11 @@ class DBOSInboxTransport(InboxTransport):
         )
 
     async def drain_on_pause(self, run_id: str, *, address: str | None) -> Sequence[InboxMessage]:
-        run = self._get_run(run_id)
+        run = self._get_run(run_id, address)
         if run is None:
             return ()
         if run.closed:
-            self._pop_run(run_id)
+            self._pop_run(run_id, address)
             return ()
         run.close_seq += 1
         seq = run.close_seq
@@ -239,11 +242,11 @@ class DBOSInboxTransport(InboxTransport):
             run.state_key,
             {'phase': 'closed', 'run_id': run_id, 'ids': ids},
         )
-        self._pop_run(run_id)
+        self._pop_run(run_id, address)
         return leftovers
 
     def abort_run(self, run_id: str, *, address: str | None) -> None:
-        self._pop_run(run_id)
+        self._pop_run(run_id, address)
 
 
 def _as_event_dict(value: Any) -> dict[str, Any] | None:
@@ -298,6 +301,38 @@ def _status_from_closed_ids(message_id: str, ids: object) -> Literal['accepted',
     if isinstance(ids, list) and message_id in ids:
         return 'accepted'
     return 'not_running'
+
+
+async def _resolve_after_send(
+    workflow_id: str,
+    *,
+    message_id: str,
+    address: str | None,
+    sent_run_id: str,
+    topic: str,
+    state_key: str,
+    timeout_seconds: float,
+    client: DBOSClient | None,
+) -> SendToRunStatus:
+    now = _as_event_dict(await _get_event(workflow_id, state_key, 0, client=client))
+    if now is None:  # pragma: no cover
+        return 'not_running'
+    phase = now.get('phase')
+    if now.get('run_id') == sent_run_id and phase == 'closed':
+        return _status_from_closed_ids(message_id, now.get('ids'))
+    if now.get('run_id') != sent_run_id or now.get('topic') != topic:
+        closed_ids = await _get_event(workflow_id, _closed_key(sent_run_id, address), 0, client=client)
+        return _status_from_closed_ids(message_id, closed_ids)
+    if phase == 'open':
+        return 'accepted'
+
+    verdict_key = _verdict_key(sent_run_id, address, int(now['n']))
+    verdict = await _wait_for_verdict(workflow_id, verdict_key, timeout_seconds=timeout_seconds, client=client)
+    if verdict is None:
+        return 'not_running'
+    if verdict.get('status') == 'reopened':
+        return 'accepted'
+    return _status_from_closed_ids(message_id, verdict.get('ids'))
 
 
 async def send_to_run(
@@ -369,23 +404,13 @@ async def send_to_run(
     else:
         await client.send_async(workflow_id, payload, topic, idempotency_key=key, serialization_type=portable)
 
-    now = _as_event_dict(await _get_event(workflow_id, state_key, 0, client=client))
-    if now is None:  # pragma: no cover
-        return 'not_running'
-    if now.get('run_id') != sent_run_id:
-        closed_ids = await _get_event(workflow_id, _closed_key(sent_run_id, address), 0, client=client)
-        return _status_from_closed_ids(message_id, closed_ids)
-
-    phase = now.get('phase')
-    if phase == 'open':
-        return 'accepted'
-    if phase == 'closed':
-        return _status_from_closed_ids(message_id, now.get('ids'))
-
-    verdict_key = _verdict_key(sent_run_id, address, int(now['n']))
-    verdict = await _wait_for_verdict(workflow_id, verdict_key, timeout_seconds=timeout_seconds, client=client)
-    if verdict is None:
-        return 'not_running'
-    if verdict.get('status') == 'reopened':
-        return 'accepted'
-    return _status_from_closed_ids(message_id, verdict.get('ids'))
+    return await _resolve_after_send(
+        workflow_id,
+        message_id=message_id,
+        address=address,
+        sent_run_id=sent_run_id,
+        topic=topic,
+        state_key=state_key,
+        timeout_seconds=timeout_seconds,
+        client=client,
+    )

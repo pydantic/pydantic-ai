@@ -854,7 +854,7 @@ async def test_thread_enqueue_during_end_of_run_close_raises_user_error(blockbus
     """A concurrent thread calling `run.enqueue()` while `drain_at_end` closes blocks on `_lock` and raises `UserError`."""
     # The test callback intentionally blocks on a `threading.Event` inside the synchronous closer to hold
     # the concurrency window open, so deactivate blockbuster for this test.
-    if blockbuster is not None:  # pragma: no branch
+    if blockbuster is not None:  # pragma: lax no cover
         blockbuster.deactivate()
     turns: list[list[str]] = []
     in_closer = threading.Event()

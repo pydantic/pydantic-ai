@@ -7,7 +7,7 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, ClassVar, Protocol, Self, runtime_checkable
 
 from pydantic_ai._capability_state import CapabilityState
-from pydantic_ai._enqueue import run_queue
+from pydantic_ai._enqueue import PendingMessageQueue, run_queue
 from pydantic_ai._inbox import InboxMessage, InboxTransport
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.capabilities.abstract import AbstractCapability
@@ -160,51 +160,37 @@ class Inbox(AbstractCapability[AgentDepsT]):
             else:
                 enqueue_ctx.enqueue(*message.content, priority='asap', enqueue_id=message.id)
 
-    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Register the inbox collector when active at run start or loaded mid-run."""
-        state = self._state(ctx)
-        if state.unregister is not None:  # pragma: no cover
-            return
-        assert ctx.run_id is not None
-        run_id = ctx.run_id
-        queue = run_queue(ctx)
+    def _activate_source(
+        self, ctx: RunContext[AgentDepsT], state: _InboxState, queue: PendingMessageQueue, run_id: str
+    ) -> None:
+        resolved_address = self._resolve_address(ctx, default_to_run_id=True)
+        assert resolved_address is not None
 
-        if self.source is not None:
-            resolved_address = self._resolve_address(ctx, default_to_run_id=True)
-            assert resolved_address is not None
-
-            async def collect_source(run_ctx: RunContext[Any], at_end: bool) -> int:
-                state.read_seq += 1
-                phase = 'end' if at_end else 'before'
-                read_key = f'{run_id}:{state.read_seq}:{phase}:{run_ctx.run_step}'
-                read_ctx = (
-                    replace(run_ctx, _capability=None)
-                    if self._effective_authority == 'operator'
-                    else replace(run_ctx, _capability=self)
-                )
-                batch = await self._read_source(read_ctx, resolved_address, read_key, at_end)
-                self._enqueue_batch(run_ctx, batch)
-                return len(batch)
-
-            state.run_id = run_id
-            state.address = resolved_address
-            state.unregister = queue.register_incoming_collector(collect_source)
-            return
-
-        transport = ctx.durability._inbox_transport()  # pyright: ignore[reportPrivateUsage]
-        if transport is None:
-            if ctx.durability.active:
-                engine = ctx.durability.name or 'this durable engine'
-                raise UserError(
-                    f'`Inbox()` without a `source` is not supported under {engine}. '
-                    'Pass a custom `InboxSource` via `Inbox(source=...)` instead.'
-                )
-            raise UserError(
-                '`Inbox()` without a `source` requires a supported durable execution engine '
-                '(such as Temporal or DBOS). Outside durable execution, use `AgentRun.enqueue()` or '
-                'pass a custom `source=`.'
+        async def collect_source(run_ctx: RunContext[Any], at_end: bool) -> int:
+            state.read_seq += 1
+            phase = 'end' if at_end else 'before'
+            read_key = f'{run_id}:{state.read_seq}:{phase}:{run_ctx.run_step}'
+            read_ctx = (
+                replace(run_ctx, _capability=None)
+                if self._effective_authority == 'operator'
+                else replace(run_ctx, _capability=self)
             )
+            batch = await self._read_source(read_ctx, resolved_address, read_key, at_end)
+            self._enqueue_batch(run_ctx, batch)
+            return len(batch)
 
+        state.run_id = run_id
+        state.address = resolved_address
+        state.unregister = queue.register_incoming_collector(collect_source)
+
+    async def _activate_transport(
+        self,
+        ctx: RunContext[AgentDepsT],
+        state: _InboxState,
+        queue: PendingMessageQueue,
+        run_id: str,
+        transport: InboxTransport,
+    ) -> None:
         resolved_address = self._resolve_address(ctx, default_to_run_id=False)
         await transport.open_run(run_id, address=resolved_address)
 
@@ -250,6 +236,32 @@ class Inbox(AbstractCapability[AgentDepsT]):
             on_pause=on_pause,
             on_reopen_async=reopen_async,
         )
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Register the inbox collector when active at run start or loaded mid-run."""
+        state = self._state(ctx)
+        if state.unregister is not None:  # pragma: no cover
+            return
+        assert ctx.run_id is not None
+        queue = run_queue(ctx)
+        if self.source is not None:
+            self._activate_source(ctx, state, queue, ctx.run_id)
+            return
+
+        transport = ctx.durability._inbox_transport()  # pyright: ignore[reportPrivateUsage]
+        if transport is None:
+            if ctx.durability.active:
+                engine = ctx.durability.name or 'this durable engine'
+                raise UserError(
+                    f'`Inbox()` without a `source` is not supported under {engine}. '
+                    'Pass a custom `InboxSource` via `Inbox(source=...)` instead.'
+                )
+            raise UserError(
+                '`Inbox()` without a `source` requires a supported durable execution engine '
+                '(such as Temporal or DBOS). Outside durable execution, use `AgentRun.enqueue()` or '
+                'pass a custom `source=`.'
+            )
+        await self._activate_transport(ctx, state, queue, ctx.run_id, transport)
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Unregister the collector and drain/close any active native transport on unload or run exit."""

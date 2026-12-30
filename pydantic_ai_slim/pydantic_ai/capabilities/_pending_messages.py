@@ -234,6 +234,18 @@ _MAX_EMPTY_END_DRAINS = 8
 """Cap consecutive duplicate-only or already-held end-of-run drains so a non-advancing source cannot spin forever."""
 
 
+async def _drain_local_redirect(
+    ctx: RunContext[Any],
+    queue: PendingMessageQueue,
+) -> tuple[bool, ModelRequestNode[Any, Any] | None]:
+    """Drain locally queued messages without closing; return `(had_drained, redirect)`."""
+    leftover_asap, when_idle = queue.drain_at_end(close_if_empty=False)
+    drained = [*leftover_asap, *when_idle]
+    if not drained:
+        return False, None
+    return True, await _resolve_end_redirect(ctx, drained, leftover_asap, when_idle)
+
+
 async def _drain_end_loop(
     ctx: RunContext[Any],
     queue: PendingMessageQueue,
@@ -245,17 +257,10 @@ async def _drain_end_loop(
         read_count = await queue.collect_incoming(ctx, at_end=True)
         # Drain locally queued items first (including `when_idle`) so async inbox transports like DBOS
         # are never closed while a local message is about to continue the run.
-        leftover_asap, when_idle = queue.drain_at_end(close_if_empty=False)
-        drained = [*leftover_asap, *when_idle]
-        if drained:
-            redirect = await _resolve_end_redirect(ctx, drained, leftover_asap, when_idle)
-            if redirect is not None:
-                return redirect
-            empty_drains += 1
-            continue
-
-        close_if_empty = read_count == 0 or empty_drains >= _MAX_EMPTY_END_DRAINS
-        if not close_if_empty:
+        had_local, redirect = await _drain_local_redirect(ctx, queue)
+        if redirect is not None:
+            return redirect
+        if had_local or (read_count > 0 and empty_drains < _MAX_EMPTY_END_DRAINS):
             empty_drains += 1
             continue
 

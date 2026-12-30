@@ -8,7 +8,6 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
 
 import pytest
 
@@ -209,7 +208,7 @@ async def _stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncI
 
 
 class _CaptureStreamPending(AbstractCapability[None]):
-    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
         s = _state()
         assert ctx.pending_messages is not None
         s.stream_pending.extend(

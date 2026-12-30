@@ -517,7 +517,7 @@ def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
 class _EmptyInboxSource:
     async def read(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[object],
         *,
         address: str,
         read_key: str,
