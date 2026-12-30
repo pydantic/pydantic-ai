@@ -54,6 +54,8 @@ except ImportError:  # pragma: lax no cover
 if sys.version_info >= (3, 14):  # pragma: lax no cover
     pytest.skip('temporalio sandbox is incompatible with Python 3.14', allow_module_level=True)
 
+pytestmark = [pytest.mark.xdist_group(name='temporal-inbox')]
+
 _UPDATE_EVENT_TYPES = frozenset(
     {
         EventType.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
@@ -541,8 +543,14 @@ def test_receiver_duplicate_open_and_address_checks() -> None:
     with pytest.raises(UserError, match='must not be empty'):
         receiver(_InboxUpdate(text='', message_id='retry-me', address='room-1'))
     assert receiver(_InboxUpdate(text='valid', message_id='retry-me', address='room-1')) == 'accepted'
+    # Explicit address and explicit run_id target the same run and share one per-run dedup set.
+    assert receiver(_InboxUpdate(text='dup-via-run-id', message_id='retry-me', address='r1')) == 'accepted'
     assert [m.content for m in receiver.drain('r1', max_messages=5)] == ['valid']
     receiver.close('r1', address='room-1')
+    # Address-less and explicit run_id targeting the single active run share the same per-run dedup set.
+    assert receiver(_InboxUpdate(text='first-r2', message_id='m2', address=None)) == 'accepted'
+    assert receiver(_InboxUpdate(text='dup-r2', message_id='m2', address='r2')) == 'accepted'
+    assert [m.content for m in receiver.drain('r2', max_messages=5)] == ['first-r2']
     receiver.close('r2', address=None)
 
 
@@ -694,13 +702,14 @@ async def test_temporal_native_preserves_accepted_messages_on_deferred_pause_and
         assert shared.stream_pending == ['mid-stream']
 
 
-async def test_temporal_sequential_cross_run_dedup_and_concurrent_runs(
+async def test_temporal_sequential_per_run_dedup_and_concurrent_runs(
     temporal_env: WorkflowEnvironment, shared: _Shared
 ) -> None:
     async with await _run_worker(
         temporal_env.client, _multi_agent, _addr_agent, workflows=[SequentialRunsWorkflow, ConcurrentRunsWorkflow]
     ):
-        # Sequential runs: retry of s1 during run2 is deduped at workflow level and does not leak into run2.
+        # Sequential runs: deduplication is per-run (matching DBOS and enqueue_id), so reusing message_id 's1'
+        # in run 2 is accepted AND delivered to run 2 rather than silently dropped.
         run1_started, run1_release = asyncio.Event(), asyncio.Event()
         run2_started, run2_release = asyncio.Event(), asyncio.Event()
         shared.sequential_gates = [(run1_started, run1_release), (run2_started, run2_release)]
@@ -710,12 +719,13 @@ async def test_temporal_sequential_cross_run_dedup_and_concurrent_runs(
         )
         await asyncio.wait_for(run1_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         assert await send_to_run(temporal_env.client, seq_id, 'for-run1', message_id='s1') == 'accepted'
+        assert await send_to_run(temporal_env.client, seq_id, 'dup-in-run1', message_id='s1') == 'accepted'
         run1_release.set()
         await asyncio.wait_for(run2_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        assert await send_to_run(temporal_env.client, seq_id, 'retry-of-s1', message_id='s1') == 'accepted'
+        assert await send_to_run(temporal_env.client, seq_id, 'for-run2-reused', message_id='s1') == 'accepted'
         assert await send_to_run(temporal_env.client, seq_id, 'for-run2', message_id='s2') == 'accepted'
         run2_release.set()
-        assert await seq_handle.result() == ['run1|for-run1', 'run2|for-run2']
+        assert await seq_handle.result() == ['run1|for-run1', 'run2|for-run2-reused|for-run2']
 
         # Concurrent runs: omitting address fails; targeting custom address and run_id both work.
         shared.tool_started.clear()

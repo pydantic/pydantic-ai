@@ -789,7 +789,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         assert waiter is not None
         return waiter
 
-    def inbox_transport(self) -> TemporalInboxTransport:
+    def _inbox_transport(self) -> TemporalInboxTransport:
         """Receive inbox messages durably via a run-scoped Temporal Workflow Update."""
         return TemporalInboxTransport()
 

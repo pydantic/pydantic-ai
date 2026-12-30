@@ -2285,8 +2285,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         return None
 
-    def inbox_transport(self) -> InboxTransport | None:
-        """The native transport for [`Inbox`][pydantic_ai.capabilities.Inbox] in this engine's durable runs, or `None`.
+    def _inbox_transport(self) -> InboxTransport | None:
+        """Internal native transport for [`Inbox`][pydantic_ai.capabilities.Inbox] in this engine's durable runs, or `None`.
 
         When `None`, `Inbox()` without a custom `source=` raises a
         [`UserError`][pydantic_ai.exceptions.UserError].

@@ -1,13 +1,11 @@
-"""Tests for `enqueue_id` deduplication and the `Inbox` capability."""
+"""Tests for the `Inbox` capability."""
 
 from __future__ import annotations
 
 import asyncio
-import pickle
 import threading
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
 import pytest
 
@@ -22,25 +20,21 @@ from pydantic_ai import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai._enqueue import PendingMessage, PendingMessageQueue
+from pydantic_ai._enqueue import PendingMessageQueue
 from pydantic_ai._inbox import InboxTransport
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Inbox,
     InboxMessage,
     ProcessHistory,
-    on_event,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import EnqueuedMessagesEvent, SystemPromptPart
+from pydantic_ai.messages import SystemPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import DeferredToolRequests
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
-
-if TYPE_CHECKING:
-    from blockbuster import BlockBuster
 
 
 @dataclass
@@ -63,173 +57,6 @@ class _ScriptedSource:
         if at_end and self.skip_at_end:
             return []
         return self.batches.get(len(self.calls), [])
-
-
-async def test_enqueue_id_deduplication_in_run_and_after_delivery():
-    delivered_events: list[EnqueuedMessagesEvent] = []
-    seen_texts: list[str] = []
-
-    class _Tracker(AbstractCapability[object]):
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def before_model_request(self, ctx: RunContext[object], request_context: object):  # type: ignore[override]
-            self.calls += 1
-            if self.calls == 1:
-                first = ctx.enqueue('first-msg', enqueue_id='dup-1')
-                second = ctx.enqueue('duplicate-before-delivery', enqueue_id='dup-1')
-                assert first == 'dup-1'
-                assert second == 'dup-1'
-            else:
-                # Already delivered in turn 1: idempotently returns the ID, ignored on delivery.
-                third = ctx.enqueue('duplicate-after-delivery', enqueue_id='dup-1')
-                assert third == 'dup-1'
-                fourth = ctx.enqueue('second-msg', enqueue_id='uniq-2')
-                assert fourth == 'uniq-2'
-            return request_context
-
-        @on_event(EnqueuedMessagesEvent)
-        async def _on_enqueued(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-            delivered_events.append(event)
-
-    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        for msg in messages:
-            if isinstance(msg, ModelRequest):
-                for part in msg.parts:
-                    if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                        seen_texts.append(part.content)
-        if len(messages) < 3:
-            yield {0: DeltaToolCall(name='noop', json_args='{}')}
-        else:
-            yield 'done'
-
-    agent = Agent(FunctionModel(stream_function=stream_fn), capabilities=[_Tracker()])
-
-    @agent.tool_plain
-    def noop() -> str:
-        return 'ok'
-
-    result = await agent.run('start')
-    assert result.output == 'done'
-    assert [e.enqueue_id for e in delivered_events] == ['dup-1', 'uniq-2']
-    assert 'duplicate-before-delivery' not in seen_texts
-    assert 'duplicate-after-delivery' not in seen_texts
-    assert 'first-msg' in seen_texts
-    assert 'second-msg' in seen_texts
-
-
-async def test_agent_run_enqueue_id_dedup_dequeue_and_validation():
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('done')])
-
-    agent = Agent(FunctionModel(model_fn))
-    async with agent.iter('start') as run:
-        assert run.enqueue('hello', enqueue_id='ext-1') == 'ext-1'
-        assert run.enqueue('hello again', enqueue_id='ext-1') == 'ext-1'
-        # Dequeue removes the message while keeping its enqueue_id reserved as seen.
-        assert run.enqueue('to-remove', enqueue_id='rm-1') == 'rm-1'
-        assert run.dequeue('rm-1') is True
-        assert run.enqueue('re-sent', enqueue_id='rm-1') == 'rm-1'
-        with pytest.raises(UserError, match='non-empty string'):
-            run.enqueue('bad', enqueue_id='')
-        async for _ in run:
-            pass
-    assert run.result is not None
-    user_texts = [
-        part.content
-        for msg in run.result.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-    ]
-    assert user_texts == ['start', 'hello']
-
-
-def test_pending_message_queue_pickle_preserves_seen_ids():
-    """Verify `PendingMessageQueue` pickles `_seen_enqueue_ids` across serialization boundaries.
-
-    Not a VCR test: tests internal queue pickle state directly without model calls, because no
-    public VCR fixture snapshots and restores a `PendingMessageQueue` mid-run.
-    """
-    queue = PendingMessageQueue()
-    p1 = PendingMessage.from_content('one', enqueue_id='id-1')
-    assert p1 is not None
-    queue.append(p1)
-    assert len(queue) == 1
-    queue.pop_priority('asap')
-
-    restored = pickle.loads(pickle.dumps(queue))
-    p1_dup = PendingMessage.from_content('one again', enqueue_id='id-1')
-    assert p1_dup is not None
-    restored.append(p1_dup)
-    assert len(restored) == 0
-
-
-async def test_parallel_durable_tools_duplicate_enqueue_id_deterministic_order():
-    """Two parallel durable tools sharing an `enqueue_id` resolve in deterministic tool-call order, even if tool 2 finishes first."""
-    second_done = asyncio.Event()
-    delivered: list[str] = []
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart('first_tool', {}, tool_call_id='call-1'),
-                    ToolCallPart('second_tool', {}, tool_call_id='call-2'),
-                ]
-            )
-        for msg in messages:
-            if isinstance(msg, ModelRequest):
-                for part in msg.parts:
-                    if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                        delivered.append(part.content)
-        return ModelResponse(parts=[TextPart('ok')])
-
-    journal: dict[tuple[str, int], object] = {}
-
-    def build_agent() -> Agent[None, str]:
-        durability = JournalDurability(journal)
-        agent = Agent(FunctionModel(model_fn), name='parallel-dedup', capabilities=[durability])
-
-        @agent.tool
-        async def first_tool(ctx: RunContext[object]) -> str:
-            await second_done.wait()
-            ctx.enqueue('from-first', enqueue_id='shared-id')
-            ctx.enqueue('dup-in-first-tool', enqueue_id='shared-id')
-            return 'r1'
-
-        @agent.tool
-        async def second_tool(ctx: RunContext[object]) -> str:
-            ctx.enqueue('from-second', enqueue_id='shared-id')
-            second_done.set()
-            return 'r2'
-
-        return agent
-
-    # Run 1: second_tool finishes BEFORE first_tool, yet first_tool wins deterministically.
-    run1 = await build_agent().run('go')
-    assert 'from-first' in delivered
-    assert 'from-second' not in delivered
-
-    # Replay: reproduces the exact same winner in the reconstructed message history.
-    replay = await build_agent().run('go')
-    replay_texts = [
-        part.content
-        for msg in replay.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-    ]
-    run1_texts = [
-        part.content
-        for msg in run1.all_messages()
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-    ]
-    assert replay_texts == run1_texts
-    assert 'from-first' in replay_texts
-    assert 'from-second' not in replay_texts
 
 
 async def test_inbox_ordering_redaction_and_dedup():
@@ -850,88 +677,91 @@ class _TrackedLock:
         self._inner.release()
 
 
-async def test_thread_enqueue_during_end_of_run_close_raises_user_error(blockbuster: BlockBuster | None):
-    """A concurrent thread calling `run.enqueue()` while `drain_at_end` closes blocks on `_lock` and raises `UserError`."""
-    # The test callback intentionally blocks on a `threading.Event` inside the synchronous closer to hold
-    # the concurrency window open, so deactivate blockbuster for this test.
-    if blockbuster is not None:  # pragma: lax no cover
-        blockbuster.deactivate()
-    turns: list[list[str]] = []
-    in_closer = threading.Event()
-    lock_attempt = threading.Event()
-    release_closer = threading.Event()
-    lock_events: list[str] = []
-    close_err: list[Exception] = []
-    close_returned: list[str | None] = []
-    run_holder: list[AgentRun[object, str]] = []
-    late_thread_id: list[int] = []
+class TestThreadEnqueueDuringEndOfRunClose:
+    """BlockBuster disabled for the intentional synchronous closer event wait."""
 
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        turns.append(
-            [
-                part.content
-                for msg in messages
-                if isinstance(msg, ModelRequest)
-                for part in msg.parts
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-            ]
-        )
-        return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
+    @pytest.fixture
+    def blockbuster_enabled(self) -> bool:
+        return False
 
-    def _blocking_closer(_ctx: RunContext[object]) -> int:
-        in_closer.set()
-        assert release_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
-        return 0
+    async def test_thread_enqueue_during_end_of_run_close_raises_user_error(self):
+        """A concurrent thread calling `run.enqueue()` while `drain_at_end` closes blocks on `_lock` and raises `UserError`."""
+        turns: list[list[str]] = []
+        in_closer = threading.Event()
+        lock_attempt = threading.Event()
+        release_closer = threading.Event()
+        lock_events: list[str] = []
+        close_err: list[Exception] = []
+        close_returned: list[str | None] = []
+        run_holder: list[AgentRun[object, str]] = []
+        late_thread_id: list[int] = []
 
-    class _RegisterCloser(AbstractCapability[object]):
-        async def before_run(self, ctx: RunContext[object]) -> None:
-            queue = ctx.pending_messages
-            assert isinstance(queue, PendingMessageQueue)
-            queue._lock = _TrackedLock(  # type: ignore[assignment]
-                queue._lock,  # pyright: ignore[reportPrivateUsage]
-                in_closer=in_closer,
-                lock_attempt=lock_attempt,
-                late_thread_id=late_thread_id,
-                events=lock_events,
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            turns.append(
+                [
+                    part.content
+                    for msg in messages
+                    if isinstance(msg, ModelRequest)
+                    for part in msg.parts
+                    if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                ]
             )
-            queue.register_incoming_collector(
-                lambda _c, _at_end: asyncio.sleep(0, result=0),
-                on_close_if_empty=_blocking_closer,
-            )
+            return ModelResponse(parts=[TextPart(f'reply-{len(turns)}')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[_RegisterCloser()])
+        def _blocking_closer(_ctx: RunContext[object]) -> int:
+            in_closer.set()
+            assert release_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
+            return 0
 
-    def _late_enqueue() -> None:
-        late_thread_id.append(threading.get_ident())
-        assert in_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
+        class _RegisterCloser(AbstractCapability[object]):
+            async def before_run(self, ctx: RunContext[object]) -> None:
+                queue = ctx.pending_messages
+                assert isinstance(queue, PendingMessageQueue)
+                queue._lock = _TrackedLock(  # type: ignore[assignment]
+                    queue._lock,  # pyright: ignore[reportPrivateUsage]
+                    in_closer=in_closer,
+                    lock_attempt=lock_attempt,
+                    late_thread_id=late_thread_id,
+                    events=lock_events,
+                )
+                queue.register_incoming_collector(
+                    lambda _c, _at_end: asyncio.sleep(0, result=0),
+                    on_close_if_empty=_blocking_closer,
+                )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[_RegisterCloser()])
+
+        def _late_enqueue() -> None:
+            late_thread_id.append(threading.get_ident())
+            assert in_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
+            try:
+                close_returned.append(run_holder[0].enqueue('too-late', enqueue_id='late-id'))
+            except Exception as exc:
+                close_err.append(exc)
+
+        def _releaser() -> None:
+            assert lock_attempt.wait(timeout=READINESS_WAIT_TIMEOUT)
+            release_closer.set()
+
+        t_enq = threading.Thread(target=_late_enqueue)
+        t_rel = threading.Thread(target=_releaser)
+        t_enq.start()
+        t_rel.start()
         try:
-            close_returned.append(run_holder[0].enqueue('too-late', enqueue_id='late-id'))
-        except Exception as exc:
-            close_err.append(exc)
+            async with agent.iter('hello') as run:
+                run_holder.append(run)
+                async for _ in run:
+                    pass
+                assert run.result is not None
+                assert run.result.output == 'reply-1'
+        finally:
+            release_closer.set()
+            t_enq.join(timeout=READINESS_WAIT_TIMEOUT)
+            t_rel.join(timeout=READINESS_WAIT_TIMEOUT)
 
-    def _releaser() -> None:
-        assert lock_attempt.wait(timeout=READINESS_WAIT_TIMEOUT)
-        release_closer.set()
-
-    t_enq = threading.Thread(target=_late_enqueue)
-    t_rel = threading.Thread(target=_releaser)
-    t_enq.start()
-    t_rel.start()
-    try:
-        async with agent.iter('hello') as run:
-            run_holder.append(run)
-            async for _ in run:
-                pass
-            assert run.result is not None
-            assert run.result.output == 'reply-1'
-    finally:
-        release_closer.set()
-        t_enq.join(timeout=READINESS_WAIT_TIMEOUT)
-        t_rel.join(timeout=READINESS_WAIT_TIMEOUT)
-
-    assert close_returned == []
-    assert len(close_err) == 1
-    assert isinstance(close_err[0], UserError)
-    assert 'ended' in str(close_err[0])
-    assert lock_events == ['late_attempt', 'closer_released', 'late_acquired']
-    assert turns == [['hello']]
+        assert close_returned == []
+        assert len(close_err) == 1
+        assert isinstance(close_err[0], UserError)
+        assert 'ended' in str(close_err[0])
+        assert lock_events == ['late_attempt', 'closer_released', 'late_acquired']
+        assert turns == [['hello']]

@@ -57,10 +57,9 @@ class InboxMessage:
 
 
 class InboxTransport(ABC):
-    """What a durable execution engine implements so [`Inbox`][pydantic_ai.capabilities.Inbox] can read messages without a custom source.
+    """Internal engine-facing transport contract for [`Inbox`][pydantic_ai.capabilities.Inbox].
 
-    An engine returns one from its durability capability's
-    [`inbox_transport()`][pydantic_ai.durable_exec.BaseDurabilityCapability.inbox_transport].
+    Built-in durable engines implement this privately via `BaseDurabilityCapability._inbox_transport()`.
     """
 
     async def open_run(self, run_id: str, *, address: str | None) -> None:
@@ -91,9 +90,8 @@ class InboxTransport(ABC):
     def close_if_empty_sync(self, run_id: str, *, address: str | None) -> Sequence[InboxMessage] | None:
         """Close `run_id` synchronously under the queue lock if supported, returning any late leftovers.
 
-        Return `None` when closing requires awaiting durable engine I/O (in which case
-        [`close_if_empty`][pydantic_ai._inbox.InboxTransport.close_if_empty] is awaited before closing
-        the local queue).
+        Return `None` when closing requires awaiting durable engine I/O (in which case `close_if_empty`
+        is awaited before closing the local queue).
         """
         return None
 

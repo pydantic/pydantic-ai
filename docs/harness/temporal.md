@@ -1046,10 +1046,16 @@ async def steer(client: Client, workflow_id: str) -> None:
 
 `send_to_run` invokes a run-scoped Temporal Workflow Update so callers learn synchronously whether
 an active run buffered the message (`'accepted'`) or no matching run is currently accepting
-messages (`'not_running'`). Idle runs incur zero Update history events. When running multiple
-concurrent agents inside one workflow, pass `address=` to both `Inbox(address=...)` and
-`send_to_run(..., address=...)`. For application-owned authorization, typed parts (such as
-`PeerMessagePart`), or cross-engine mailbox transactions, pass a custom
+messages (`'not_running'`). `message_id` is deduplicated for the lifetime of the targeted run, and
+idle runs incur zero Update history events. When running multiple concurrent agents inside one
+workflow, pass `address=` to both `Inbox(address=...)` and `send_to_run(..., address=...)`.
+
+If the run pauses on `DeferredToolRequests`, accepted messages are recorded in the paused history.
+If the run instead pauses on `PendingModelResponse`, exits a finalized `run_stream()`, or fails
+with an error, buffered messages remain on the closed `AgentRun.pending_messages` — which is
+readable via `agent.iter()`, not via `agent.run()` or `run_stream()`. For application-owned
+recovery across those exits, typed parts (such as `PeerMessagePart`), authorization, or
+cross-engine mailbox transactions, pass a custom
 [`InboxSource`][pydantic_ai.capabilities.InboxSource] instead (see
 [Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
 

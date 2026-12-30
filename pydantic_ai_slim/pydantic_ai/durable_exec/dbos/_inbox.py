@@ -353,12 +353,18 @@ async def send_to_run(
     learns whether an active run accepted the message (`'accepted'`) or no matching run is currently
     accepting messages (`'not_running'`). Sends during normal execution return `'accepted'`
     immediately without waiting for in-flight model requests or tools; only a send racing with the
-    run's end-of-run close waits briefly for the workflow's close verdict.
+    run's end-of-run close waits briefly for the workflow's close verdict. If the run pauses on
+    `DeferredToolRequests`, accepted messages are recorded in the paused history; if the run pauses
+    on `PendingModelResponse`, exits a finalized `run_stream()`, or terminates with an error,
+    buffered messages remain on the closed `AgentRun.pending_messages` (readable via `agent.iter()`,
+    not via `agent.run()` or `run_stream()`), so use a custom `InboxSource` if you need
+    application-level recovery across those exits.
 
     Args:
         workflow_id: ID of the DBOS workflow running the agent.
         text: Message text to fold into the active run.
-        message_id: Caller-chosen non-empty identifier used for idempotency and as `enqueue_id`.
+        message_id: Caller-chosen non-empty identifier deduplicated within the target run and passed
+            as `enqueue_id`.
         address: Optional address matching `Inbox(address=...)`. Omit when `Inbox()` has no custom
             `address`.
         client: Optional `DBOSClient` when sending from a process that did not launch DBOS.

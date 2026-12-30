@@ -609,12 +609,18 @@ async def steer(workflow_id: str) -> None:
 
 Each run opens a per-run notification topic and uses a closing-flag handshake over DBOS events so
 `send_to_run` returns `'accepted'` or `'not_running'` without blocking on in-flight model or tool
-steps. Rejected messages stay isolated on the finished run's topic and never leak into a later run.
-For application-owned authorization, typed parts (such as `PeerMessagePart`), UI inspection, or
-cross-engine mailbox transactions, pass an application-owned
+steps. `message_id` is deduplicated for the lifetime of the targeted run, and rejected messages
+stay isolated on the finished run's topic so they never leak into a later run. When nesting
+multiple agents in one DBOS workflow, give each a distinct `Inbox(address=...)`.
+
+If the run pauses on `DeferredToolRequests`, accepted messages are recorded in the paused history.
+If the run instead pauses on `PendingModelResponse`, exits a finalized `run_stream()`, or fails
+with an error, buffered messages remain on the closed `AgentRun.pending_messages` — which is
+readable via `agent.iter()`, not via `agent.run()` or `run_stream()`. For application-owned
+recovery across those exits, authorization, typed parts (such as `PeerMessagePart`), UI
+inspection, or cross-engine mailbox transactions, pass an application-owned
 [`InboxSource`][pydantic_ai.capabilities.InboxSource] instead (see
 [Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
-When nesting multiple agents in one DBOS workflow, give each a distinct `Inbox(address=...)`.
 
 
 ## Step Configuration

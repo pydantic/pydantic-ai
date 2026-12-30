@@ -505,6 +505,17 @@ CapabilityLoadRecord: TypeAlias = CapabilityLoadDeltaPart | ToolAvailabilityDelt
 """A part recording a capability load from code: the load itself, or the reveal of the capability's tools."""
 
 
+@dataclass(frozen=True)
+class _IncomingCollector:
+    """Registered `Inbox` collector callbacks for a single run."""
+
+    collect: Callable[[RunContext[Any], bool], Any]
+    close_if_empty: Callable[[RunContext[Any]], int]
+    close_if_empty_async: Callable[[RunContext[Any]], Any] | None
+    on_pause: Callable[[RunContext[Any]], Any]
+    reopen_async: Callable[[RunContext[Any]], Any] | None
+
+
 class PendingMessageQueue(list[PendingMessage]):
     """A run's pending messages with thread-safe append and drain operations."""
 
@@ -528,16 +539,7 @@ class PendingMessageQueue(list[PendingMessage]):
         self._lock = threading.RLock()
         self._on_append: list[Callable[[], None]] = []
         self._seen_enqueue_ids: set[str] = {pending.enqueue_id for pending in self} | set(seen_enqueue_ids)
-        # Active `Inbox` collectors for this run: `(collect, on_close_if_empty, on_close_if_empty_async, on_pause)`.
-        self._incoming_collectors: list[
-            tuple[
-                Callable[[RunContext[Any], bool], Any],
-                Callable[[RunContext[Any]], int],
-                Callable[[RunContext[Any]], Any] | None,
-                Callable[[RunContext[Any]], Any],
-                Callable[[RunContext[Any]], Any] | None,
-            ]
-        ] = []
+        self._incoming_collectors: list[_IncomingCollector] = []
         # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
         # put next to each call's return and before the prompt in it, so a later delivery in the same step puts its
         # content after those.
@@ -590,7 +592,13 @@ class PendingMessageQueue(list[PendingMessage]):
         on_reopen_async: Callable[[RunContext[Any]], Any] | None = None,
     ) -> Callable[[], None]:
         """Register an inbox collector and return a callback that unregisters it."""
-        entry = (collect, on_close_if_empty, on_close_if_empty_async, on_pause, on_reopen_async)
+        entry = _IncomingCollector(
+            collect=collect,
+            close_if_empty=on_close_if_empty,
+            close_if_empty_async=on_close_if_empty_async,
+            on_pause=on_pause,
+            reopen_async=on_reopen_async,
+        )
         with self._lock:
             self._incoming_collectors.append(entry)
 
@@ -603,7 +611,7 @@ class PendingMessageQueue(list[PendingMessage]):
     async def collect_incoming(self, ctx: RunContext[Any], *, at_end: bool) -> int:
         """Run registered inbox collectors in registration order, returning raw messages read."""
         with self._lock:
-            collectors = [collect for collect, _, _, _, _ in self._incoming_collectors]
+            collectors = [entry.collect for entry in self._incoming_collectors]
         total = 0
         for collect in collectors:
             total += int(await collect(ctx, at_end))
@@ -612,7 +620,7 @@ class PendingMessageQueue(list[PendingMessage]):
     async def drain_incoming_on_pause(self, ctx: RunContext[Any]) -> None:
         """Drain buffered native inbox messages before pausing or ending a stream so accepted items aren't lost."""
         with self._lock:
-            handlers = [on_pause for _, _, _, on_pause, _ in self._incoming_collectors]
+            handlers = [entry.on_pause for entry in self._incoming_collectors]
         for on_pause in handlers:
             maybe_coro = on_pause(ctx)
             if maybe_coro is not None:
@@ -621,7 +629,7 @@ class PendingMessageQueue(list[PendingMessage]):
     def close_incoming_if_empty(self, ctx: RunContext[Any]) -> int:
         """Synchronously close empty native receivers, or drain and return count if late messages arrived."""
         with self._lock:
-            closers = [on_close for _, on_close, _, _, _ in self._incoming_collectors]
+            closers = [entry.close_if_empty for entry in self._incoming_collectors]
         drained = 0
         for on_close in closers:
             drained += on_close(ctx)
@@ -631,7 +639,9 @@ class PendingMessageQueue(list[PendingMessage]):
         """Asynchronously close empty native receivers that require engine I/O, returning any late arrivals."""
         with self._lock:
             closers = [
-                on_close_async for _, _, on_close_async, _, _ in self._incoming_collectors if on_close_async is not None
+                entry.close_if_empty_async
+                for entry in self._incoming_collectors
+                if entry.close_if_empty_async is not None
             ]
         drained = 0
         for on_close_async in closers:
@@ -641,7 +651,7 @@ class PendingMessageQueue(list[PendingMessage]):
     async def reopen_incoming_async(self, ctx: RunContext[Any]) -> None:
         """Reopen async native receivers if a concurrent local enqueue redirected the run after async close."""
         with self._lock:
-            reopeners = [on_reopen for _, _, _, _, on_reopen in self._incoming_collectors if on_reopen is not None]
+            reopeners = [entry.reopen_async for entry in self._incoming_collectors if entry.reopen_async is not None]
         for on_reopen in reopeners:
             await on_reopen(ctx)
 

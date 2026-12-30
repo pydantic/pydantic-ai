@@ -264,7 +264,11 @@ store takes the same connection arguments as the matching step store and can sha
 Import them from `pydantic_ai_harness.temporal`, `pydantic_ai_harness.dbos` and `pydantic_ai_harness.prefect`
 (extras `[temporal]`, `[dbos]` and `[prefect]`). These modules re-export `pydantic_ai.durable_exec.<engine>`,
 where the code lives until Pydantic AI v3. Both paths give the same objects and the same recorded workflow,
-activity, step and task names, so existing `pydantic_ai.durable_exec.*` imports keep working until v3. The
+activity, step and task names, so existing `pydantic_ai.durable_exec.*` imports keep working until v3. For
+folding mid-run external messages into an active workflow carrying `Inbox()`, use
+`pydantic_ai_harness.temporal.send_to_run` or `pydantic_ai_harness.dbos.send_to_run` (returning
+`'accepted' | 'not_running'` with per-run `message_id` deduplication), or pass a custom `InboxSource` to
+`Inbox(source=...)` on any durable engine. The
 deprecated `TemporalAgent`, `DBOSAgent`, `PrefectAgent`, `PrefectFunctionToolset` and `PrefectMCPToolset` are
 only on the core path. See the [Temporal](https://pydantic.dev/docs/ai/harness/temporal/),
 [DBOS](https://pydantic.dev/docs/ai/harness/dbos/) and

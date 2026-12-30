@@ -48,8 +48,8 @@ class _InboxReceiver:
         """Buffers of accepted messages awaiting drain, keyed by `run_id`."""
         self.by_address: dict[str, str] = {}
         """Custom `address -> run_id` index for runs configured with `Inbox(address=...)`."""
-        self.seen_ids: set[tuple[str, str]] = set()
-        """Workflow-wide deduplication set of `(address_scope, message_id)` so retries never leak across sequential runs or consume buffer slots."""
+        self.seen_ids: dict[str, set[str]] = {}
+        """Per-run deduplication sets keyed by `run_id`, matching `enqueue_id` and DBOS semantics."""
 
     def open(self, run_id: str, *, address: str | None) -> None:
         if run_id in self.active_runs or run_id in self.by_address:
@@ -59,9 +59,11 @@ class _InboxReceiver:
                 raise UserError(f'Another active `Inbox` run in this workflow already uses address {address!r}.')
             self.by_address[address] = run_id
         self.active_runs[run_id] = []
+        self.seen_ids[run_id] = set()
 
     def close(self, run_id: str, *, address: str | None) -> None:
         self.active_runs.pop(run_id, None)
+        self.seen_ids.pop(run_id, None)
         if address is not None and self.by_address.get(address) == run_id:
             del self.by_address[address]
 
@@ -93,10 +95,10 @@ class _InboxReceiver:
                     non_retryable=True,
                 )
             run_id = next(iter(self.active_runs))
-        dedup_key = (update.address or '', update.message_id)
-        if dedup_key not in self.seen_ids:
+        run_seen = self.seen_ids[run_id]
+        if update.message_id not in run_seen:
             message = InboxMessage(id=update.message_id, content=update.text)
-            self.seen_ids.add(dedup_key)
+            run_seen.add(update.message_id)
             self.active_runs[run_id].append(message)
         return 'accepted'
 
@@ -165,18 +167,19 @@ async def send_to_run(
     Uses a Temporal Workflow Update so the caller learns immediately whether an active run accepted
     the message into its buffer (`'accepted'`) or no matching run is currently accepting messages
     (`'not_running'`, including when the run or workflow has already completed or has not yet entered
-    `Inbox`). `'accepted'` guarantees the message was buffered in workflow history; if the run
-    pauses on `DeferredToolRequests`, accepted messages are recorded in the paused history, and on
-    `PendingModelResponse` or finalized `run_stream()` exits they remain in the run's pending
-    messages. It does not guarantee the model finished processing if the workflow fails or is
-    cancelled.
+    `Inbox`). `'accepted'` guarantees the message was buffered in workflow history for the active run;
+    if the run pauses on `DeferredToolRequests`, accepted messages are recorded in the paused history.
+    If the run pauses on `PendingModelResponse`, exits a finalized `run_stream()`, or terminates with
+    an error, buffered messages remain on the closed `AgentRun.pending_messages` (readable via
+    `agent.iter()`, not via `agent.run()` or `run_stream()`), so use a custom `InboxSource` if you
+    need application-level recovery across those exits.
 
     Args:
         client: Temporal client connected to the workflow's namespace.
         workflow_id: ID of the Temporal workflow running the agent.
         text: Message text to fold into the active run.
-        message_id: Caller-chosen non-empty identifier deduplicated across the workflow and passed as
-            `enqueue_id`.
+        message_id: Caller-chosen non-empty identifier deduplicated within the target run and passed
+            as `enqueue_id`.
         address: Optional target run address (matching `Inbox(address=...)` or the run's `run_id`).
             When omitted, targets the workflow's single active `Inbox` run.
 

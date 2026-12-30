@@ -757,7 +757,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         """Wait for external events durably, with a DBOS message the workflow receives with `DBOS.recv_async`."""
         return DBOSExternalEventWaiter(self.name)
 
-    def inbox_transport(self) -> DBOSInboxTransport:
+    def _inbox_transport(self) -> DBOSInboxTransport:
         """Receive inbox messages durably via DBOS notifications and a closing-flag handshake."""
         return _DBOS_INBOX_TRANSPORT
 

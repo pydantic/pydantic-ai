@@ -1505,7 +1505,6 @@ the queue or mailbox table (for example, Postgres). `Inbox` runs `source.read()`
 
 ```python {title="inbox_source.py"}
 from collections.abc import Sequence
-from typing import Any
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Inbox, InboxMessage
@@ -1519,7 +1518,7 @@ class QueueSource:
 
     async def read(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[object],
         *,
         address: str,
         read_key: str,

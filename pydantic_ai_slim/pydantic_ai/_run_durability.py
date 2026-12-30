@@ -143,4 +143,4 @@ class RunDurability:
         capability = self._capability
         if capability is None or not capability.in_durable_context:
             return None
-        return capability.inbox_transport()
+        return capability._inbox_transport()  # pyright: ignore[reportPrivateUsage]
