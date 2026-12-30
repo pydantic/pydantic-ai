@@ -513,6 +513,7 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_pax/builtin_plugins/posthog.py::client': Site(
         'application', 'Connects to the PostHog MCP server the plugin configures, with the saved key.'
     ),
+    'pydantic_ai_pax/builtin_plugins/sandbox/providers/agent37.py::Agent37Provider._client': _SANDBOX,
     'pydantic_ai_pax/builtin_plugins/sandbox/providers/boxd.py::BoxdProvider._client': _SANDBOX,
     'pydantic_ai_pax/builtin_plugins/sandbox/providers/daytona.py::DaytonaProvider._client': _SANDBOX,
     'pydantic_ai_pax/builtin_plugins/sandbox/providers/e2b.py::E2BProvider._client': _SANDBOX,
@@ -569,6 +570,15 @@ CLASSIFIED: dict[str, Site] = {
     ),
     'pydantic_ai_pax/mcp/tokens.py::OAuthSignIn.sign_in': Site(
         'application', 'OAuth sign-in to an MCP server from Pax settings, run by `/mcp auth`.'
+    ),
+    'pydantic_ai_pax/models/claude_code.py::_auth': Site(
+        'application', "Runs `claude auth status` or `claude auth logout` for Claude Code's login."
+    ),
+    'pydantic_ai_pax/models/claude_code.py::install_sdk': Site(
+        'operator', 'Runs `uv` or `pip` to install the Claude Agent SDK for `/login claude-agent`.'
+    ),
+    'pydantic_ai_pax/models/claude_code.py::start_login': Site(
+        'application', "Starts `claude auth login` for Claude Code's browser sign-in."
     ),
     'pydantic_ai_pax/models/compatible.py::discover': Site(
         'operator', 'Lists the models an OpenAI- or Anthropic-compatible endpoint the user adds serves.'
