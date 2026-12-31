@@ -2682,7 +2682,15 @@ Found 1 match(es) for 'required' in 1 persisted messages:
             assert 'No matches' in rendered
         quartz_rendered = await _search(SnapshotHistorySource(store), 'QUARTZ', conversation_id='chat-1')
         assert quartz_rendered.count('decided on QUARTZ db') == 1
-        assert 'search_conversation_history' not in quartz_rendered
+        # Searching a prompt from a run that invoked the tool includes its call & return in the window,
+        # proving `_shown` strips both the tagged `ToolCallPart` and tagged `ToolReturnPart` from excerpts.
+        later_run_rendered = await _search(
+            SnapshotHistorySource(store), 'retry', conversation_id='chat-1', context_lines=5
+        )
+        assert 'check retry' in later_run_rendered
+        assert 'search_conversation_history' not in later_run_rendered
+        assert 'RETRY_ECHO_TOKEN' not in later_run_rendered
+        assert 'decided on QUARTZ db' not in later_run_rendered
 
         # Unstamped legacy search tool parts remain searchable as before.
         legacy = [

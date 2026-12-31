@@ -2184,6 +2184,11 @@ class TestDeltaSnapshots:
         # Match is at message 1 (t1) inside messages 0-2, not message 0 (t0).
         assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-2]\n' in rendered
         assert 'ECHO_NEEDLE' not in rendered
+        # Wider window (`messages 0-3`) spans both the tagged call (msg 2) and tagged return (msg 3): both are stripped.
+        wide = await _search(_toolset(store, context_lines=2), 'QUARTZ')
+        assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-3]\n' in wide
+        assert 'search_conversation_history' not in wide
+        assert 'ECHO_NEEDLE' not in wide
 
     async def test_format_fingerprint_invalidates_pre_echo_index(self, tmp_path: Path) -> None:
         database = tmp_path / 'fingerprint.db'
