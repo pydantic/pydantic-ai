@@ -60,7 +60,11 @@ is the piece most often got wrong by re-sending a prompt instead of resuming, wh
 calls. **A conversation ID is a key, not a credential**, and the store enforces that for you rather
 than you doing it by hand: pass the caller's `scope=` to `load`, `save` and `delete`, and a
 conversation saved under another scope is treated as one the store doesn't have, so a guessed ID
-can't reach another owner's. Concurrent writers go through `revision`: `save` raises
+can't reach another owner's. To transfer a conversation to another scope, call
+`move(id, source_scope=..., scope=...)` between runs (never mid-run), deriving both scopes from
+your own authentication and authorization policy; `source_scope` is matched strictly (unlike `fork`,
+`source_scope=None` matches only unscoped conversations), and moving advances `revision`, so reload
+with `load(id, scope=<new scope>)` before the next run. Concurrent writers go through `revision`: `save` raises
 `ConversationConflict` when someone else saved in between, so load it again and rerun the turn only
 if repeating its tool calls is safe. Reach for a version column or a per-conversation lock only if
 you store a `Conversation` without a `ConversationStore`. See

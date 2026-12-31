@@ -609,11 +609,20 @@ class ConversationStoreContract:
         self, backend: Backend
     ) -> None:
         store = backend.store
-        conversation = Conversation(messages=[_prompt('one'), ModelResponse(parts=[TextPart('two')])])
+        original_messages: list[ModelMessage] = [_prompt('one'), ModelResponse(parts=[TextPart('two')])]
+        conversation = Conversation(messages=list(original_messages))
+        await store.save(conversation, scope='alice')
+        left_tip = (await _saved(store, conversation)).head_id
+        assert left_tip is not None
+        conversation = await store.branch(
+            conversation.conversation_id, at=1, expected_revision=conversation.revision, scope='alice'
+        )
+        conversation.messages.append(ModelResponse(parts=[TextPart('two-b')]))
         await store.save(conversation, scope='alice')
         await store.update(conversation.conversation_id, title='Alpha', metadata={'tag': 'v1'}, scope='alice')
         before = await store.read_record(conversation.conversation_id)
         assert before is not None
+        assert before.branches == [left_tip]
 
         with pytest.raises(UserError, match='not in the store'):
             await store.move(conversation.conversation_id, source_scope='bob', scope='carol')
@@ -626,6 +635,7 @@ class ConversationStoreContract:
         assert moved.updated_at == before.updated_at
         assert moved.title == 'Alpha'
         assert moved.metadata == {'tag': 'v1'}
+        assert moved.branches == [left_tip]
 
         assert await store.load(conversation.conversation_id, scope='alice') is None
         assert [r.conversation_id for r in await store.list_conversations(scope='alice')] == []
@@ -633,6 +643,10 @@ class ConversationStoreContract:
         assert loaded is not None
         assert loaded.revision == moved.revision
         assert loaded.messages == conversation.messages
+        returned_branch = await store.branch(
+            conversation.conversation_id, from_entry=left_tip, expected_revision=loaded.revision, scope='bob'
+        )
+        assert returned_branch.messages == original_messages
         assert [r.conversation_id for r in await store.list_conversations(scope='bob')] == [
             conversation.conversation_id
         ]

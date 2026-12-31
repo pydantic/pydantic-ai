@@ -3212,14 +3212,19 @@ async def test_move_changes_scope_enforces_exact_source_scope_and_preserves_stat
 
     # Wrong `source_scope` (including `None`, and even when `scope` equals the current scope) raises the
     # same `UserError` as a missing conversation, never leaking existence or the current scope.
+    conv1_errors: list[str] = []
     for bad_id, bad_source, dest in [
         ('missing', 'alice', 'bob'),
         ('conv-1', 'bob', 'carol'),
         ('conv-1', None, 'bob'),
         ('conv-1', 'bob', 'alice'),
     ]:
-        with pytest.raises(UserError, match=f'Conversation {bad_id!r} is not in the store.'):
+        with pytest.raises(UserError) as exc_info:
             await store.move(bad_id, source_scope=bad_source, scope=dest)
+        assert str(exc_info.value) == f'Conversation {bad_id!r} is not in the store.'
+        if bad_id == 'conv-1':
+            conv1_errors.append(str(exc_info.value))
+    assert len(set(conv1_errors)) == 1
 
     # No-op when `scope == source_scope` and the record matches: revision stays unchanged.
     same = await store.move('conv-1', source_scope='alice', scope='alice')
@@ -3354,13 +3359,13 @@ async def test_move_rechecks_source_scope_after_conflict(
         expected_revision: str | None,
     ) -> None:
         nonlocal raced
-        if not raced and record.scope == 'bob':
-            raced = True
-            monkeypatch.setattr(store, 'write_record', real_write)
-            if competing == 'move':
-                await store.move('contested', source_scope='alice', scope='carol')
-            else:
-                await store.delete('contested', scope='alice')
+        assert record.scope == 'bob'
+        raced = True
+        monkeypatch.setattr(store, 'write_record', real_write)
+        if competing == 'move':
+            await store.move('contested', source_scope='alice', scope='carol')
+        else:
+            await store.delete('contested', scope='alice')
         await real_write(record, new_entries=new_entries, expected_revision=expected_revision)
 
     monkeypatch.setattr(store, 'write_record', _compete_before_write)

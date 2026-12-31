@@ -737,11 +737,14 @@ class ConversationStore(ABC):
         Only a conversation whose stored [`scope`][pydantic_ai.conversation_store.ConversationRecord.scope]
         equals `source_scope` is moved. A missing conversation and one in another scope raise the same
         `UserError`, so a guessed `conversation_id` doesn't reveal whether it exists or what scope it belongs
-        to. Pass `source_scope=None` only to move an unscoped conversation (`scope is None`).
+        to. Unlike [`fork`][pydantic_ai.conversation_store.ConversationStore.fork], `source_scope=None`
+        matches only unscoped conversations rather than any scope, and `scope=None` clears the scope.
 
         Moving advances the conversation's [`revision`][pydantic_ai.conversation.Conversation.revision] so a
         concurrent `save` loaded under the old scope conflicts instead of writing back into it, while leaving
-        `updated_at`, `title`, `metadata`, and the stored history unchanged. If `scope` already equals
+        `updated_at`, `title`, `metadata`, `branches`, and the stored history unchanged. Reload the
+        conversation with [`load`][pydantic_ai.conversation_store.ConversationStore.load] under the new
+        `scope` before the next run so it carries the updated revision. If `scope` already equals
         `source_scope`, the stored record is returned unchanged without advancing its revision. Move
         conversations between runs rather than mid-run so an in-progress run's final `save` doesn't conflict.
 
@@ -752,7 +755,7 @@ class ConversationStore(ABC):
             conversation_id: The conversation to move.
             scope: The new scope to assign (`None` clears the scope).
             source_scope: The exact scope the conversation must currently have (`None` matches only unscoped
-                conversations).
+                conversations, unlike `fork`).
 
         Returns:
             The record as stored after the move.
