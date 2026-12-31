@@ -16,11 +16,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import TracebackType
+from typing import get_type_hints
 
 import anyio
 import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
+from pydantic import TypeAdapter
 
 import pydantic_ai_harness.conversation_search._toolset as conversation_search_toolset
 from pydantic_ai import Agent, AgentSpec, RunContext
@@ -414,9 +416,14 @@ class TestDynamicScopeValidationAndSchemas:
             'with.'
         )
 
-        # AgentSpec schema generation still succeeds cleanly with the dynamic scope union.
+        # AgentSpec schema generation succeeds (omitting ConversationSearch because `source` is not spec-representable),
+        # and `_ScopeSchema` publishes only the string literals while dropping the callable hook branch.
         schema = AgentSpec.model_json_schema_with_capabilities([ConversationSearch])
-        assert '$defs' in schema
+        assert 'spec_params_ConversationSearch' not in schema['$defs']
+        scope_annotation = get_type_hints(ConversationSearch, include_extras=True)['scope']
+        assert TypeAdapter(scope_annotation).json_schema() == snapshot(
+            {'enum': ['conversation', 'all'], 'type': 'string'}
+        )
 
 
 class TestDynamicScopeAuthorizationAndNarrowing:
@@ -961,6 +968,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
                 exc: BaseException | None,
                 tb: TracebackType | None,
             ) -> bool:
+                await anyio.lowlevel.checkpoint()
                 boundary_exited.append('cleaned_up')
                 return False
 

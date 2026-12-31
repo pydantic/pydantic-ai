@@ -116,7 +116,6 @@ from pydantic_ai_harness.conversation_search._scope import (
     combine_notices,
     format_denied_message,
     format_dynamic_scope_prefix,
-    is_async_callable,
     run_with_scope_hook,
 )
 from pydantic_ai_harness.conversation_search._source import (
@@ -250,11 +249,6 @@ _DYNAMIC_SCOPE_NOTE = (
 
 _DYNAMIC_READ_SCOPE_NOTE = '\n\nAccess is checked per call and may be limited to this conversation or unavailable.'
 
-_DYNAMIC_BROWSE_SCOPE_NOTE = (
-    '\n\nCoverage (this conversation, all in-scope conversations, or none) is decided per call '
-    'and stated in each result.'
-)
-
 SearchScope = Literal['all', 'conversation']
 """How much of the store one search may reach.
 
@@ -351,10 +345,42 @@ def resolve_timezone(timezone: tzinfo | TimezoneResolver[AgentDepsT], ctx: RunCo
     return _validate_tzinfo(resolved)
 
 
+def _is_async_callable(obj: object) -> bool:
+    """Whether `obj` is a coroutine or async-generator function (or callable object with one as `__call__`)."""
+    call_attr = getattr(obj, '__call__', None)
+    return (
+        inspect.iscoroutinefunction(obj)
+        or inspect.isasyncgenfunction(obj)
+        or inspect.iscoroutinefunction(call_attr)
+        or inspect.isasyncgenfunction(call_attr)
+    )
+
+
+def _check_same_source_kind(
+    outer: HistorySource | SearchableHistorySource,
+    candidate: HistorySource | SearchableHistorySource,
+    origin: str,
+) -> None:
+    """Verify `candidate` matches `outer`'s `SearchableHistorySource` vs plain `HistorySource` kind."""
+    searchable = isinstance(outer, SearchableHistorySource)
+    if isinstance(candidate, SearchableHistorySource) != searchable:
+        expected = 'support `SearchableHistorySource`' if searchable else 'be a plain `HistorySource`'
+        raise UserError(f'{origin}, a {type(candidate).__name__}, must {expected} like {type(outer).__name__}.')
+
+
+def _check_for_run_is_async(source: HistorySource | SearchableHistorySource) -> None:
+    """Reject a `RunScopedHistorySource` whose `for_run` is not `async def` rather than silently bypassing it."""
+    if isinstance(source, RunScopedHistorySource) and not inspect.iscoroutinefunction(source.for_run):
+        raise UserError(
+            f'{type(source).__name__}.for_run must be an `async def` returning a `RunScope`, '
+            'as `RunScopedHistorySource` requires.'
+        )
+
+
 def check_scope(scope: SearchScope | ScopeHook[AgentDepsT]) -> None:
     """Reject an unknown `scope` or an `async def` hook: only `'all'`, `'conversation'`, or a CM hook is valid."""
     if callable(scope):
-        if is_async_callable(scope):
+        if _is_async_callable(scope):
             raise UserError(
                 'Dynamic `scope` must be a callable returning an async context manager '
                 '(e.g. decorated with `@asynccontextmanager`), not an `async def` function.'
@@ -1378,13 +1404,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         searchable = isinstance(source, SearchableHistorySource)
         if searchable:
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
-        if isinstance(source, RunScopedHistorySource) and not inspect.iscoroutinefunction(source.for_run):
-            # The protocol check only sees that a `for_run` attribute exists. Searching without the scope it would
-            # set could widen the search, so a source whose `for_run` isn't async is refused, not ignored.
-            raise UserError(
-                f'{type(source).__name__}.for_run must be an `async def` returning a `RunScope`, '
-                'as `RunScopedHistorySource` requires.'
-            )
+        _check_for_run_is_async(source)
         check_allow_read(source, allow_read=allow_read)
         check_allow_browse(source, allow_browse=allow_browse)
         check_timezone(timezone)
@@ -1436,7 +1456,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
         if self._browsable:
             browse_scope_note = _scope_note(
-                scope, conversation_note=_CONVERSATION_BROWSE_SCOPE_NOTE, dynamic_note=_DYNAMIC_BROWSE_SCOPE_NOTE
+                scope, conversation_note=_CONVERSATION_BROWSE_SCOPE_NOTE, dynamic_note=_DYNAMIC_SCOPE_NOTE
             )
             self.add_function(
                 self.browse_conversation_history,
@@ -1675,27 +1695,15 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             on_timeout=lambda: f'The history read stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing.',
         )
 
-    def _validate_override_source(self, override: HistorySource | SearchableHistorySource) -> None:
-        searchable = isinstance(self._source, SearchableHistorySource)
-        if isinstance(override, SearchableHistorySource) != searchable:
-            outer = type(self._source).__name__
-            expected = 'support `SearchableHistorySource`' if searchable else 'be a plain `HistorySource`'
-            raise UserError(
-                f'Dynamic `scope` returned a `HistoryAccess` whose source, a {type(override).__name__}, '
-                f'must {expected} like {outer}.'
-            )
-        if isinstance(override, RunScopedHistorySource) and not inspect.iscoroutinefunction(override.for_run):
-            raise UserError(
-                f'{type(override).__name__}.for_run must be an `async def` returning a `RunScope`, '
-                'as `RunScopedHistorySource` requires.'
-            )
-
     async def _resolve_access_source(
         self, ctx: RunContext[AgentDepsT], access: HistoryAccess
     ) -> tuple[HistorySource | SearchableHistorySource, str | None]:
         base = self._source
         if access.source is not None:
-            self._validate_override_source(access.source)
+            _check_same_source_kind(
+                self._source, access.source, 'Dynamic `scope` returned a `HistoryAccess` whose source'
+            )
+            _check_for_run_is_async(access.source)
             base = access.source
         if not isinstance(base, RunScopedHistorySource):
             if access.source is not None:
@@ -1705,18 +1713,11 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         scope = await base.for_run(ctx)
         # The toolset was configured for the outer source's kind (ranked by the source, or
         # scanned and ranked here), so a scope of the other kind would silently change both.
-        searchable = isinstance(base, SearchableHistorySource)
-        if isinstance(scope.source, SearchableHistorySource) != searchable:
-            outer = type(base).__name__
-            expected = 'support `SearchableHistorySource`' if searchable else 'be a plain `HistorySource`'
-            raise UserError(
-                f'{outer}.for_run returned a `RunScope` whose source, a {type(scope.source).__name__}, '
-                f'must {expected} like {outer}.'
-            )
+        _check_same_source_kind(base, scope.source, f'{type(base).__name__}.for_run returned a `RunScope` whose source')
         if access.source is not None:
             check_allow_read(scope.source, allow_read=self._readable)
             check_allow_browse(scope.source, allow_browse=self._browsable)
-        return scope.source, combine_notices(access.notice, scope.notice, clip=callable(self._scope))
+        return scope.source, combine_notices(access.notice, scope.notice)
 
     def _scope_prefix(self, effective_scope: SearchScope, notice: str | None) -> str | None:
         if callable(self._scope):

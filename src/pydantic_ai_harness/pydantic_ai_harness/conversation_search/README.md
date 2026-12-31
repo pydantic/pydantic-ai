@@ -401,7 +401,7 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 
 When access depends on runtime state that can change between runs or even between tool calls (such as a private thread that later becomes shared, a Slack channel's visibility, or a shared database advisory lock), pass an async context manager hook as `scope`:
 
-```python
+```python {run_agent="skip - requires ChatDeps"}
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
