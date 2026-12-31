@@ -105,10 +105,13 @@ Search excerpts clip long parts so several hits fit cheaply in context. Pass `al
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai_harness import ConversationSearch, ConversationStoreHistorySource
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
+from pydantic_ai_harness.conversation_store import SqliteConversationStore
 
+store = SqliteConversationStore(database='chats.db', search_index=True)
 agent = Agent(
-    'openai:gpt-5.4',
+    '{{ openai:medium }}',
     capabilities=[
         ConversationSearch(
             ConversationStoreHistorySource(store, conversation_scope='user-123'),
@@ -125,7 +128,7 @@ With `allow_read=True`, each search result header carries an opaque `ref`, and m
 - `part`: optional 0-based part index inside the target message to page through a single clipped part in full.
 - `offset`: optional starting character offset inside `part` (requires `part` when greater than `0`); each page includes `Next`, `Previous`, and evenly spaced jump offsets when more text remains.
 
-Each call is bounded to a fixed character budget (`READ_MAX_CHARS`, exempt from `ToolOutputLimits`), renders messages through `render_history_as_data`, and re-verifies the active run's scope, `conversation_id`, `conversation_scope`, and rewritten-state rules server-side before returning any content. `read_conversation_history` is supported on plain `HistorySource` implementations and the exact built-in searchable sources (`ConversationStoreHistorySource`, `SqliteIndexedHistorySource`, `LogfireHistorySource`); subclasses and custom `SearchableHistorySource` implementations stay search-only.
+Each call is bounded to 8,000 characters (exempt from `ToolOutputLimits`), renders messages through `render_history_as_data`, and re-verifies the active run's scope, `conversation_id`, `conversation_scope`, and rewritten-state rules server-side before returning any content. `read_conversation_history` is supported on plain `HistorySource` implementations and the exact built-in searchable sources (`ConversationStoreHistorySource`, `SqliteIndexedHistorySource`, `LogfireHistorySource`); passing `allow_read=True` with subclasses or custom `SearchableHistorySource` implementations raises `UserError`.
 
 ## Conversation Search or Work Log
 

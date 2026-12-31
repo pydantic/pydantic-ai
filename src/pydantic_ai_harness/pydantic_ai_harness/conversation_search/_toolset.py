@@ -514,6 +514,16 @@ def _supports_read(source: HistorySource | SearchableHistorySource) -> bool:
     return read_backend_of(source) is not None
 
 
+def check_allow_read(source: HistorySource | SearchableHistorySource, *, allow_read: bool) -> None:
+    """Reject `allow_read=True` when `source` does not support `read_conversation_history`."""
+    if allow_read and not _supports_read(source):
+        raise UserError(
+            f'`allow_read=True` is not supported for {type(source).__name__}. '
+            'Use a plain `HistorySource` or one of the built-in searchable sources '
+            '(`ConversationStoreHistorySource`, `SqliteIndexedHistorySource`, `LogfireHistorySource`).'
+        )
+
+
 def _read_tool_name(ctx: RunContext[AgentDepsT], *, registered: bool) -> str | None:
     """The active `read_conversation_history` tool name in `ctx`, or `None` when disabled or hidden."""
     if not registered:
@@ -878,8 +888,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 f'{type(source).__name__}.for_run must be an `async def` returning a `RunScope`, '
                 'as `RunScopedHistorySource` requires.'
             )
+        check_allow_read(source, allow_read=allow_read)
         self._source = source
-        self._readable = allow_read and _supports_read(source)
+        self._readable = allow_read
         self._max_scanned_messages = max_scanned_messages
         # One warning per instance, so a retrying model does not repeat it on every call. A
         # `ConversationSearch` hands its own flag in here and reads it back, since it builds a
@@ -974,6 +985,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             part: Optional 0-based part index inside the target message to read in full or from `offset`.
             offset: Starting character offset inside `part` (requires `part` when greater than 0).
         """
+        if not self._readable:
+            raise UserError(f'`{READ_TOOL_NAME}` is not enabled on this toolset. Pass `allow_read=True` to enable it.')
         return await self._read(ctx, ref, part, offset)
 
     async def _read(

@@ -24,6 +24,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     ConversationSearchToolset,
     SearchScope,
     SearchWhen,
+    check_allow_read,
     check_scope,
     check_search_when,
     with_searched_at,
@@ -183,8 +184,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """Expose `read_conversation_history` alongside `search_conversation_history` for supported sources.
 
     Defaults to `False` to preserve the single-tool surface for existing agents. Set `allow_read=True` to
-    include `ref` handles in search results and register `read_conversation_history` (subclasses and custom
-    `SearchableHistorySource` implementations stay search-only).
+    include `ref` handles in search results and register `read_conversation_history`. Passing `allow_read=True`
+    with a custom `SearchableHistorySource` or a subclass of a built-in searchable source raises `UserError`.
     """
 
     id: str | None = 'conversation_search'
@@ -210,6 +211,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         check_scope(self.scope)
         check_search_when(self.search_when)
+        check_allow_read(self.source, allow_read=self.allow_read)
         if self.domain is not None and self.search_when != 'always':
             raise UserError("`domain` is only used with `search_when='always'`.")
         if self.domain is not None and not self.domain.strip():

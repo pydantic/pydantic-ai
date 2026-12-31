@@ -457,7 +457,9 @@ class TestReadSecurityAndValidation:
         stale_fts = _encode_json_ref({'v': 1, 'k': 'run', 'r': 'r1', 'i': 0, 'h': 'a' * 16, 'd': 'around'})
         assert await fts_ts.read_conversation_history(_ctx('c1'), stale_fts) == _NOT_FOUND
 
-    async def test_unbound_callable_scope_and_mismatched_run_scope_raise_user_error(self) -> None:
+    async def test_unbound_callable_scope_and_mismatched_run_scope_raise_user_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         store = InMemoryConversationStore()
         await store.save(
             Conversation(conversation_id='c1', messages=[ModelRequest(parts=[UserPromptPart('hello')])]),
@@ -478,34 +480,28 @@ class TestReadSecurityAndValidation:
         assert 'hello' in await ts.read_conversation_history(ada_ctx, ref)
         assert await ts.read_conversation_history(bob_ctx, ref) == _NOT_FOUND
 
-        # Calling `_locate` via a RunScopedHistorySource returning an unbound exact `ConversationStoreHistorySource` raises UserError.
-        class _BypassRunScope(ConversationStoreHistorySource[str]):
-            async def for_run(self, ctx: RunContext[str]) -> RunScope:
-                return RunScope(scoped_source)
+        # A `for_run` returning an unbound callable `ConversationStoreHistorySource` raises UserError on read.
+        bypass_source = ConversationStoreHistorySource[str](store, conversation_scope=_resolve)
 
+        async def _return_unbound(_ctx: RunContext[str]) -> RunScope:
+            return RunScope(scoped_source)
+
+        monkeypatch.setattr(bypass_source, 'for_run', _return_unbound)
         bypass_ts = ConversationSearchToolset[str](
-            _BypassRunScope(store, conversation_scope=_resolve),
-            tool_id='bypass',
-            max_matches=5,
-            context_lines=0,
-            scope='all',
-            allow_read=True,
+            bypass_source, tool_id='bypass', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         with pytest.raises(UserError, match='for_run'):
             await bypass_ts.read_conversation_history(ada_ctx, ref)
 
-        # A RunScopedHistorySource returning the wrong kind of source on read raises UserError.
-        class _BadRunScope(ConversationStoreHistorySource[str]):
-            async def for_run(self, ctx: RunContext[str]) -> RunScope:
-                return RunScope(SnapshotHistorySource(InMemoryStepStore()))
+        # A `for_run` returning the wrong kind of source on read raises UserError.
+        bad_source = ConversationStoreHistorySource[str](store, conversation_scope='ada')
 
+        async def _return_wrong_kind(_ctx: RunContext[str]) -> RunScope:
+            return RunScope(SnapshotHistorySource(InMemoryStepStore()))
+
+        monkeypatch.setattr(bad_source, 'for_run', _return_wrong_kind)
         bad_ts = ConversationSearchToolset[str](
-            _BadRunScope(store, conversation_scope='ada'),
-            tool_id='bad',
-            max_matches=5,
-            context_lines=0,
-            scope='all',
-            allow_read=True,
+            bad_source, tool_id='bad', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         with pytest.raises(UserError, match='support `SearchableHistorySource`'):
             await bad_ts.read_conversation_history(ada_ctx, ref)
@@ -788,7 +784,9 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert 'messages 5-9' in rb_page
         assert 'Later (' not in rb_page and 'Earlier (' not in rb_page
 
-    async def test_custom_and_overridden_searchable_sources_stay_search_only(self) -> None:
+    async def test_custom_and_overridden_searchable_sources_reject_allow_read_and_stay_search_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         class _CustomSearchable:
             async def search(
                 self,
@@ -868,6 +866,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         class _SilentSubStoreSource(ConversationStoreHistorySource[None]):
             pass
 
+        forged = _encode_json_ref({'v': 1, 'k': 'cs', 'c': 'c1', 'e': 'e1', 'd': 'around'})
         for source in (
             _CustomSearchable(),
             _DualCustom(),
@@ -877,29 +876,33 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             _RedactingFtsSource(SqliteStepStore(database=':memory:')),
             _RedactingLogfireSource(_FakeLogfireClient([]), service_name='svc', environment='prod', agents='all'),
         ):
-            ts = ConversationSearchToolset[None](
-                source, tool_id='ro', max_matches=5, context_lines=0, scope='all', allow_read=True
-            )
+            name = type(source).__name__
+            with pytest.raises(UserError, match=name):
+                ConversationSearch(source, scope='all', allow_read=True)
+            with pytest.raises(UserError, match=name):
+                ConversationSearchToolset[None](
+                    source, tool_id='ro', max_matches=5, context_lines=0, scope='all', allow_read=True
+                )
+            # Default `allow_read=False` works search-only, and direct `read_conversation_history` calls refuse.
+            ts = ConversationSearchToolset[None](source, tool_id='ro', max_matches=5, context_lines=0, scope='all')
             assert 'read_conversation_history' not in ts.tools
             out = await ts.search_conversation_history(_ctx(), 'secret')
             assert 'ref: ' not in out
+            with pytest.raises(UserError, match='allow_read=True'):
+                await ts.read_conversation_history(_ctx(), forged)
 
-        # Even if a RunScopedHistorySource returns a subclass overriding `search()`, read fails closed.
-        class _SwappingRunScope(ConversationStoreHistorySource[None]):
-            async def for_run(self, ctx: RunContext[None]) -> RunScope:
-                return RunScope(_RedactingStoreSource(store, conversation_scope='ada'))
+        # Even if `for_run` returns a subclass overriding `search()`, search and read both fail closed.
+        swap_source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
 
+        async def _return_redacting(_ctx: RunContext[None]) -> RunScope:
+            return RunScope(_RedactingStoreSource(store, conversation_scope='ada'))
+
+        monkeypatch.setattr(swap_source, 'for_run', _return_redacting)
         swap_ts = ConversationSearchToolset[None](
-            _SwappingRunScope(store, conversation_scope='ada'),
-            tool_id='swap',
-            max_matches=5,
-            context_lines=0,
-            scope='all',
-            allow_read=True,
+            swap_source, tool_id='swap', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         out = await swap_ts.search_conversation_history(_ctx(), 'secret')
         assert '[REDACTED]' in out and 'ref: ' not in out
-        forged = _encode_json_ref({'v': 1, 'k': 'cs', 'c': 'c1', 'e': 'e1', 'd': 'around'})
         assert await swap_ts.read_conversation_history(_ctx(), forged) == _NOT_FOUND
 
     async def test_filter_tools_prefix_tools_tool_output_limits_echo_hygiene_and_durability(
@@ -1031,9 +1034,9 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         )
 
     async def test_read_deadline_timeout_returns_graceful_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        class _SlowSource:
+        class _YieldingSource:
             async def list_runs(self) -> list[RunRecord]:
-                await anyio.Event().wait()
+                await anyio.lowlevel.checkpoint()
                 return []  # pragma: no cover
 
             async def run_history(self, *, run_id: str) -> list[ModelMessage]:
@@ -1041,14 +1044,14 @@ class TestDeepMatchPagingBudgetAndSubclasses:
 
         monkeypatch.setattr(
             'pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS',
-            0.01,
+            0,
         )
         ts = ConversationSearchToolset[None](
-            _SlowSource(), tool_id='slow', max_matches=5, context_lines=0, scope='all', allow_read=True
+            _YieldingSource(), tool_id='slow', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         ref = _encode_json_ref({'v': 1, 'k': 'run', 'r': 'r1', 'i': 0, 'h': '0' * 16, 'd': 'around'})
         out = await ts.read_conversation_history(_ctx(), ref)
-        assert out == 'The history read stopped after 0.01 seconds without finishing.'
+        assert out == 'The history read stopped after 0 seconds without finishing.'
 
     async def test_plain_history_source_deep_match_and_step_persistence_end_to_end(self) -> None:
         store = InMemoryStepStore()
@@ -1102,7 +1105,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             ),
             scope='ada',
         )
-        # 1. Default `allow_read=False` omits `read_conversation_history` and `ref:` (preserving single-tool surface).
+        # 1. Default `allow_read=False` omits `read_conversation_history` and `ref:`, and direct read raises UserError.
         cap_default = ConversationSearch(
             ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all'
         )
@@ -1111,6 +1114,10 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert 'read_conversation_history' not in ts_default.tools
         default_out = await ts_default.search_conversation_history(_ctx(), 'QUARTZ')
         assert 'optout QUARTZ' in default_out and 'ref: ' not in default_out
+        with pytest.raises(UserError, match='allow_read=True'):
+            await ts_default.read_conversation_history(
+                _ctx(), _encode_json_ref({'v': 1, 'k': 'cs', 'c': 'c1', 'e': 'e1', 'd': 'around'})
+            )
 
         # 2. Oversized conversation_id (10k chars) and oversized element attribute (9k-char tool_name) stay <= 8,000 chars.
         step_store = InMemoryStepStore()

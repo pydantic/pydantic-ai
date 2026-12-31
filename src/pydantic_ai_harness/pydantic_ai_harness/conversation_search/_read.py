@@ -7,7 +7,7 @@ import binascii
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Annotated, Literal, Protocol, runtime_checkable
+from typing import Annotated, Literal, Protocol, TypeAlias, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -30,6 +30,23 @@ from pydantic_ai_harness.conversation_search._source import HistoryMatch, messag
 
 ReadDirection = Literal['around', 'before', 'after']
 """Which way a read window expands from its target message."""
+
+PartFilter: TypeAlias = Callable[[ModelRequestPart | ModelResponsePart], bool]
+"""Predicate deciding whether a request or response part is shown in recalled excerpts and reads."""
+
+
+class HeaderFormatter(Protocol):
+    """Formatter matching `_excerpt_header`'s keyword signature for read page headers."""
+
+    def __call__(
+        self,
+        *labels: str,
+        timestamp: datetime | None = None,
+        first: int | None,
+        count: int,
+        title: str | None = None,
+    ) -> str: ...  # pragma: no cover
+
 
 MAX_REF_CHARS = 1024
 """Maximum length of an encoded read reference (enforced on both minting and decoding)."""
@@ -268,6 +285,7 @@ def dropped_part_indices(original: ModelMessage, kept: ModelMessage) -> frozense
 
 
 def _single_part_message(message: ModelMessage, part_index: int) -> ModelMessage:
+    # Branch on `ModelRequest` so Pyright narrows `message.parts` to the matching part sequence type.
     if isinstance(message, ModelRequest):
         return replace(message, parts=[message.parts[part_index]])
     return replace(message, parts=[message.parts[part_index]])
@@ -278,7 +296,7 @@ def _part_raw_text(
     part_index: int,
     *,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    shown: PartFilter,
 ) -> tuple[str, str] | None:
     """Return `(role, unescaped_text)` for `message.parts[part_index]` as `render_relabeled_history_as_data` sees it."""
     captured: list[tuple[str, str]] = []
@@ -305,7 +323,7 @@ def _render_part_slice(
     end: int,
     *,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    shown: PartFilter,
 ) -> str:
     """Render `message.parts[part_index]` sliced to raw `[start:end]` through `render_relabeled_history_as_data`."""
     return render_relabeled_history_as_data(
@@ -326,7 +344,7 @@ def _fit_part_slice(
     budget: int,
     *,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    shown: PartFilter,
 ) -> tuple[str, int]:
     """Return `(rendered, emitted_end)` for the largest raw slice `[start:emitted_end]` fitting within `budget`.
 
@@ -370,7 +388,7 @@ def deep_match_hints(
     hit_ref: str,
     read_tool: str,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    shown: PartFilter,
     excerpt_chars: int,
     short_excerpt_chars: int,
     short_roles: tuple[str, ...],
@@ -448,8 +466,8 @@ def _format_part_page(
     offset: int,
     read_tool: str,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
-    format_header: Callable[..., str],
+    shown: PartFilter,
+    format_header: HeaderFormatter,
     section_label: str,
 ) -> str:
     """Render one character-offset page of `located.messages[target_index].original.parts[part_index]`."""
@@ -501,7 +519,7 @@ def _render_message_full(
     message: ModelMessage,
     *,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    shown: PartFilter,
 ) -> str:
     return render_relabeled_history_as_data(
         [message],
@@ -526,7 +544,7 @@ def _visible_part_lengths(
     entry: LocatedMessage,
     *,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    shown: PartFilter,
 ) -> list[tuple[int, int]]:
     visible: list[tuple[int, int]] = []
     for idx in range(len(entry.original.parts)):
@@ -552,7 +570,7 @@ def _render_target_within_budget(
     budget: int,
     read_tool: str,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    shown: PartFilter,
 ) -> tuple[str, list[str]]:
     """Render the target message within `budget` (including continuation hints and any omitted-parts marker)."""
     visible_parts = _visible_part_lengths(entry, tag=tag, shown=shown)
@@ -637,7 +655,7 @@ def _assemble_window_page(
     rendered_by_idx: dict[int, str],
     part_hints: Sequence[str],
     read_tool: str,
-    format_header: Callable[..., str],
+    format_header: HeaderFormatter,
     section_label: str,
     mint_ref: Callable[[int, ReadDirection], str | None],
 ) -> str:
@@ -663,8 +681,8 @@ def _try_add_neighbor(
     part_hints: Sequence[str],
     read_tool: str,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
-    format_header: Callable[..., str],
+    shown: PartFilter,
+    format_header: HeaderFormatter,
     section_label: str,
     mint_ref: Callable[[int, ReadDirection], str | None],
 ) -> bool:
@@ -706,8 +724,8 @@ def _expand_neighbors(
     part_hints: Sequence[str],
     read_tool: str,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
-    format_header: Callable[..., str],
+    shown: PartFilter,
+    format_header: HeaderFormatter,
     section_label: str,
     mint_ref: Callable[[int, ReadDirection], str | None],
 ) -> None:
@@ -738,8 +756,8 @@ def _format_window_page(
     *,
     read_tool: str,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
-    format_header: Callable[..., str],
+    shown: PartFilter,
+    format_header: HeaderFormatter,
     section_label: str,
 ) -> str:
     """Render a message window around `located.target_index` within `READ_MAX_CHARS`."""
@@ -803,8 +821,8 @@ def render_read_page(
     offset: int,
     read_tool: str,
     tag: RegisteredTag,
-    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
-    format_header: Callable[..., str],
+    shown: PartFilter,
+    format_header: HeaderFormatter,
     section_label: str,
 ) -> str:
     """Render either a single-part offset page or a directional message window within `READ_MAX_CHARS`."""

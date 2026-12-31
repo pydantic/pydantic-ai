@@ -284,10 +284,10 @@ Across all sources, search and read tool calls and returns are tagged with `CONV
 `CONVERSATION_READ_KIND` and excluded from indexing and excerpts so past searches and reads do not echo back (history
 saved without `tool_kind` stays searchable as before), and when the active run's latest request carries a timestamp the
 search result opens with `Searched at: YYYY-MM-DD HH:MM UTC`. For plain `HistorySource` and the exact built-in
-searchable sources (subclasses and custom `SearchableHistorySource` implementations stay search-only), pass
-`allow_read=True` on `ConversationSearch` (default `False` to preserve the single-tool surface) to also register
-`read_conversation_history(ref, part=None, offset=0)`, exempt from `ToolOutputLimits`, bounded per call to
-`READ_MAX_CHARS`, with top `Earlier`/`Later` scroll refs and server-side scope/fingerprint re-authorization on every
+searchable sources (passing `allow_read=True` on subclasses or custom `SearchableHistorySource` implementations raises
+`UserError`), pass `allow_read=True` on `ConversationSearch` (default `False` to preserve the single-tool surface) to
+also register `read_conversation_history(ref, part=None, offset=0)`, exempt from `ToolOutputLimits`, bounded per call
+to 8,000 characters, with top `Earlier`/`Later` scroll refs and server-side scope/fingerprint re-authorization on every
 call.
 
 To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
