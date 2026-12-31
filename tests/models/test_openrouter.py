@@ -3842,3 +3842,16 @@ def test_openrouter_usage_cost_from_reported_cost(usage: dict[str, Any], cost: D
     )
     request_usage = _map_openrouter_usage(response, 'openrouter', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1')
     assert request_usage.cost == cost
+
+
+async def test_openrouter_web_search_empty_allowed_domains(allow_model_requests: None) -> None:
+    """An explicitly empty allowlist stays forwarded, matching the OpenAI Responses and Groq mappings."""
+    mock_client = MockOpenAI.create_mock(_openrouter_completion('done'))
+    model = OpenRouterModel('x-ai/grok-4.7', provider=OpenRouterProvider(openai_client=mock_client))
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))])
+
+    result = await agent.run('hello')
+    assert result.output == 'done'
+    tools = get_mock_chat_completion_kwargs(mock_client)[0]['tools']
+    (web_search,) = [tool for tool in tools if tool['type'] == 'openrouter:web_search']
+    assert web_search['parameters']['allowed_domains'] == []
