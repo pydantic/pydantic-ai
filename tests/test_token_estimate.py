@@ -258,6 +258,7 @@ async def _history_and_sent(
     ],
 )
 async def test_lowered_statement_from_an_earlier_window_is_counted(capability: AbstractCapability[object]):
+    """Not VCR: it pins the estimate a replayed workflow decides with, which no provider response shows."""
     history, sent = await _history_and_sent(capability, ['a', 'b'])
 
     assert sent == 1
@@ -265,6 +266,7 @@ async def test_lowered_statement_from_an_earlier_window_is_counted(capability: A
 
 
 async def test_lowered_statement_before_repeated_empty_baselines_is_counted():
+    """Not VCR: it pins the estimate of a saved history, which no provider response shows."""
     history, _ = await _history_and_sent(_Notes().with_authority('user'), ['a'])
     # A saved history can hold an empty baseline on each request after its append-mode blocks were withdrawn.
     for _ in range(2):
@@ -320,6 +322,7 @@ def _estimate_without_lowered(messages: list[ModelMessage]) -> int:
 
 @pytest.mark.parametrize('name', HISTORIES)
 async def test_both_counts_are_equal_while_the_engine_is_not_asked(name: str):
+    """Not VCR: it pins when the two counts agree, without making a request."""
     history = HISTORIES[name]
     for start in range(len(history)):
         for end in range(start, len(history) + 1):
@@ -331,7 +334,10 @@ async def test_both_counts_are_equal_while_the_engine_is_not_asked(name: str):
 
 
 async def test_a_lowered_statement_before_a_compaction_in_the_same_request_is_asked_about():
-    """The statement's turn is still sent, so it's counted now and wasn't before."""
+    """The statement's turn is still sent, so it's counted now and wasn't before.
+
+    Not VCR: it pins the two counts of a hand-built history, without making a request.
+    """
     messages: list[ModelMessage] = [ModelRequest(parts=[_UNNAMED, _SUMMARY])]
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
@@ -342,7 +348,10 @@ async def test_a_lowered_statement_before_a_compaction_in_the_same_request_is_as
 
 
 def test_only_histories_with_a_lowered_statement_before_a_window_change_estimate():
-    """Each history's count before and after the lowered-statement patch."""
+    """Each history's count before and after the lowered-statement patch.
+
+    Not VCR: it pins the two counts of hand-built histories, without making a request.
+    """
     assert {
         name: (_estimate_without_lowered(history), estimate_token_count(history, len))
         for name, history in HISTORIES.items()
