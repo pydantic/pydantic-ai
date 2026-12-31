@@ -676,6 +676,27 @@ agent = Agent(model)
 
 If port 8000 is taken, the server listens on the next free port, and its startup banner prints the URL. `GET http://127.0.0.1:8000/v1/models` lists the model the server is serving. Aliases such as `qwen3.5-9b-4bit` have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share. The server checks no API key unless you start it with `--api-key` or `RAPID_MLX_API_KEY`; then pass the same key as `api_key`. The [Rapid-MLX guide for Pydantic AI](https://rapidmlx.com/docs/pydantic-ai) has a multi-turn tool example.
 
+### SpicyAPI {#spicyapi}
+
+[SpicyAPI](https://spicyapi.ai/) serves chat models from Anthropic, OpenAI, Google, DeepSeek, xAI, Alibaba (Qwen), Z.ai (GLM), and MiniMax through an [OpenAI-compatible Chat Completions API](https://docs.spicyapi.ai/docs/migrate-from-openai) at `https://api.spicyapi.ai/v1`. Create an API key (`sk-spicy-...`) in the [SpicyAPI console](https://spicyapi.ai/console/keys) (`SPICY_API_KEY` in their documentation) and pass it as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'spicyapi',
+    base_url='https://api.spicyapi.ai/v1',
+    api_key='your-spicy-api-key',
+)
+model = OpenAIChatModel('deepseek/v4.1-flash/chat', provider=provider)
+agent = Agent(model)
+...
+```
+
+SpicyAPI names chat models `<vendor>/<model>/chat` (for example, `deepseek/v4.1-flash/chat`, `anthropic/claude-sonnet-5.5/chat`, and `openai/gpt-6.2-sol/chat`), so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://api.spicyapi.ai/v1/models` lists the current model IDs and requires your API key; SpicyAPI also publishes a [public model catalog](https://spicyapi.ai/models).
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
