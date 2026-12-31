@@ -612,7 +612,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
     ) -> list[ModelMessage]:
         """Strip untrusted client parts, refusing a `resume` that leaves a pending tool call without a result.
 
-        With a client-held history and a non-empty `resume`, a pending tool call that no result answers
+        For the parts stripped from every adapter's client-submitted messages, see
+        [`UIAdapter.sanitize_messages`][pydantic_ai.ui.UIAdapter.sanitize_messages]. With a client-held
+        history and a non-empty `resume`, a pending tool call that no result answers
         is a `UserError` (a `RUN_ERROR` on the stream) rather than a stripped dangling tail: the AG-UI
         spec requires a `resume` to address every open interrupt, and this adapter applies the same rule
         to a deferred call still awaiting its result. The check runs here because
