@@ -1035,10 +1035,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         with pytest.raises(RuntimeError, match='db pool unavailable'):
             await ts_fail_enter.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
 
-    async def test_hook_suppressing_exception_or_failing_cleanup_behavior(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Query timeout whose `__aexit__` raises a cleanup error propagates that error instead of returning timeout text.
+    async def test_query_timeout_propagates_cleanup_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
 
         @asynccontextmanager
@@ -1053,9 +1050,8 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         )
         with pytest.raises(RuntimeError, match='cleanup error'):
             await ts_fail_cleanup.search_conversation_history(_none_ctx('c1'), 'needle')
-        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 60.0)
 
-        # Suppressing a normal query exception raises `UserError` instead of silently returning nothing.
+    async def test_hook_suppressing_query_exception_raises_user_error(self) -> None:
         class _BrokenSource:
             async def list_runs(self) -> list[RunRecord]:
                 raise RuntimeError('boom')
@@ -1073,7 +1069,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         with pytest.raises(UserError, match='suppressed an exception without returning a result'):
             await ts_suppress_err.search_conversation_history(_none_ctx('c1'), 'needle')
 
-        # Hook holding `anyio.move_on_after(0)` across `yield` (absorbing cancellation of `operate`) raises `UserError`.
+    async def test_self_cancelling_hook_absorbing_operate_raises_user_error(self) -> None:
         @asynccontextmanager
         async def _self_cancelling_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             with anyio.move_on_after(0):
@@ -1150,15 +1146,12 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         assert 'Replayed result.' in replayed.output
         assert hook_calls == ['entered']
 
-    async def test_hook_holding_anyio_task_group_across_yield_and_static_notice_unclipped(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_hook_holding_anyio_task_group_across_yield_on_success(self) -> None:
         store = InMemoryConversationStore()
         await _seed_conversations(store)
         source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
         cleanup_log: list[str] = []
 
-        # Hook holding an AnyIO task group across `yield` works on success and query timeout with strict LIFO nesting.
         @asynccontextmanager
         async def _task_group_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
@@ -1178,18 +1171,37 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         assert 'SECRET_ALPHA' in await ts_tg.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
         assert cleanup_log == ['tg_cleaned']
 
-        # Query timeout with a task group held across `yield` still completes cleanup cleanly.
+    async def test_hook_holding_anyio_task_group_across_yield_on_query_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
+        cleanup_log: list[str] = []
+
+        @asynccontextmanager
+        async def _task_group_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
+            try:
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(anyio.sleep_forever)
+                    try:
+                        yield HistoryAccess(scope='all')
+                    finally:
+                        tg.cancel_scope.cancel()
+            finally:
+                await anyio.lowlevel.checkpoint()
+                cleanup_log.append('tg_cleaned')
+
         ts_tg_timeout = ConversationSearchToolset[None](
             _YieldingPlainSource(), tool_id='tg-to', max_matches=5, context_lines=0, scope=_task_group_hook
         )
         assert 'The search stopped after 0 seconds' in await ts_tg_timeout.search_conversation_history(
             _none_ctx('c1'), 'needle'
         )
-        assert cleanup_log == ['tg_cleaned', 'tg_cleaned']
-        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 60.0)
+        assert cleanup_log == ['tg_cleaned']
 
-        # Static scope keeps `RunScope.notice` > 1,000 characters unclipped (no regression for non-hook users).
+    async def test_static_scope_keeps_long_run_scope_notice_unclipped(self) -> None:
+        store = InMemoryConversationStore()
+        await _seed_conversations(store)
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
         long_static_notice = 'STATIC_NOTICE_' + ('x' * 1_500) + '_END'
         static_noticed = _NoticedRunScopedSource(
             source, notice=long_static_notice, lock_state=[False], observed_in_lock=[]
