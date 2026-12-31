@@ -6,14 +6,17 @@ import asyncio
 import logging
 import signal
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Any, TypeVar
+from functools import partial
+from typing import Any, ParamSpec, TypeVar
 from uuid import uuid4
 
 import anyio
 import grpc._common
+import grpc.aio
+import hatchet_sdk.worker.worker
 import pytest
 from hatchet_sdk import ClientConfig, Hatchet, Standalone, TTLBasedIdempotencyConfig, Worker, embedded
 from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
@@ -29,6 +32,9 @@ from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
 
 T = TypeVar('T')
+P = ParamSpec('P')
+ResultT = TypeVar('ResultT')
+ChannelT = TypeVar('ChannelT')
 
 _logger = logging.getLogger(__name__)
 
@@ -91,6 +97,14 @@ def embedded_hatchet_worker(
     tmp_path_factory: pytest.TempPathFactory, build: Callable[[Hatchet], tuple[T, list[Any]]]
 ) -> Generator[T]:
     """An embedded Hatchet engine and a worker serving the workflows `build` returns, yielding what else it returns."""
+    # Entered before the SDK opens its first channel.
+    with uncompressed_replies():
+        yield from _embedded_hatchet_worker(tmp_path_factory, build)
+
+
+def _embedded_hatchet_worker(
+    tmp_path_factory: pytest.TempPathFactory, build: Callable[[Hatchet], tuple[T, list[Any]]]
+) -> Generator[T]:
     # A data directory of its own, so the tests never share a database with a developer's embedded engine, and
     # durable streams enabled for the tenant the engine creates in it. The engine reads the setting from the
     # environment it inherits.
@@ -135,6 +149,43 @@ def embedded_hatchet_worker(
                 sidecar.process.stdin.close()
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+
+
+@contextmanager
+def uncompressed_replies() -> Generator[None]:
+    """Keep the Hatchet SDK's requests uncompressed, so that the engine's replies are too.
+
+    grpc can hand a compressed reply to the deserializer without decompressing it
+    (https://github.com/grpc/grpc/issues/44267), which fails as "Wire format was corrupt" (#19876, #20139). The SDK
+    compresses every request with gzip and has no setting to turn that off, and the engine compresses a reply only
+    when the request was compressed. Remove this once every grpcio version the tests run on has the fix.
+    """
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # The SDK looks both constructors up on their modules each time it opens a channel.
+        monkeypatch.setattr(grpc, 'insecure_channel', _without_default_compression(grpc.insecure_channel))
+        monkeypatch.setattr(grpc.aio, 'insecure_channel', _without_default_compression(grpc.aio.insecure_channel))
+        # The worker spawns its action listener in a new interpreter, which these patches don't reach by themselves.
+        monkeypatch.setattr(
+            hatchet_sdk.worker.worker,
+            'worker_action_listener_process',
+            partial(_with_uncompressed_replies, hatchet_sdk.worker.worker.worker_action_listener_process),
+        )
+        yield
+
+
+def _without_default_compression(
+    create: Callable[[str, Sequence[tuple[str, str | int]]], ChannelT],
+) -> Callable[[str, Sequence[tuple[str, str | int]]], ChannelT]:
+    def create_uncompressed(target: str, options: Sequence[tuple[str, str | int]]) -> ChannelT:
+        return create(target, [option for option in options if option[0] != 'grpc.default_compression_algorithm'])
+
+    return create_uncompressed
+
+
+def _with_uncompressed_replies(function: Callable[P, ResultT], *args: P.args, **kwargs: P.kwargs) -> ResultT:
+    """Call `function` under `uncompressed_replies`: a module-level function, so a spawned process can unpickle it."""
+    with uncompressed_replies():
+        return function(*args, **kwargs)
 
 
 @contextmanager
