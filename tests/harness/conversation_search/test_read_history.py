@@ -14,7 +14,8 @@ import html
 import json
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -54,10 +55,14 @@ from pydantic_ai_harness.conversation_search import (
     ConversationSearchToolset,
     ConversationStoreHistorySource,
     HistoryMatch,
+    HistoryMatches,
     LogfireHistorySource,
     RunScope,
     SnapshotHistorySource,
     SqliteIndexedHistorySource,
+)
+from pydantic_ai_harness.conversation_search._fts import (
+    _SqliteSearchIndex,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.conversation_store import SqliteConversationStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
@@ -137,8 +142,9 @@ class _FakeLogfireClient:
         sql: str,
         *,
         min_timestamp: datetime | None = None,
+        max_timestamp: datetime | None = None,
         limit: int | None = None,
-        environment: Sequence[str] | None = None,
+        environment: str | list[str] | None = None,
     ) -> dict[str, object]:
         self.sqls.append(sql)
         # Filter simply by run_id and conversation_id if present in SQL predicates.
@@ -416,21 +422,42 @@ class TestReadSecurityAndValidation:
         run_ref = _encode_json_ref({'v': 1, 'k': 'run', 'r': 'r1', 'i': 0, 'h': '0' * 16, 'd': 'around'})
         assert await ada_ts.read_conversation_history(_ctx(), run_ref) == _NOT_FOUND
 
-        # Race where record moves to another scope between `load_entries` and `read_record` fails closed.
-        orig_read_record = store.read_record
-        calls = 0
+        # Race where record moves to another tenant's scope (or disappears) between `load_entries` and `read_record` fails closed.
+        class _RacedRecordStore(InMemoryConversationStore):
+            def __init__(self, *, mode: str) -> None:
+                super().__init__()
+                self._mode = mode
+                self.armed = False
+                self._reads = 0
 
-        async def _raced_read_record(conversation_id: str) -> ConversationRecord | None:
-            nonlocal calls
-            calls += 1
-            rec = await orig_read_record(conversation_id)
-            if calls == 2:
-                return None
-            return rec
+            async def read_record(self, conversation_id: str) -> ConversationRecord | None:
+                rec = await super().read_record(conversation_id)
+                if not self.armed:
+                    return rec
+                self._reads += 1
+                if self._reads == 2 and rec is not None:
+                    return replace(rec, scope='bob') if self._mode == 'moved' else None
+                return rec
 
-        store.read_record = _raced_read_record  # type: ignore[method-assign]
-        assert await ada_ts.read_conversation_history(_ctx(), ada_ref) == _NOT_FOUND
-        store.read_record = orig_read_record  # type: ignore[method-assign]
+        for race_mode in ('moved', 'missing'):
+            raced_store = _RacedRecordStore(mode=race_mode)
+            await raced_store.save(
+                Conversation(
+                    conversation_id='c-ada', messages=[ModelRequest(parts=[UserPromptPart('ADA_SECRET_KEY')])]
+                ),
+                scope='ada',
+            )
+            raced_ts = ConversationSearchToolset[None](
+                ConversationStoreHistorySource[None](raced_store, conversation_scope='ada'),
+                tool_id=f'raced-{race_mode}',
+                max_matches=5,
+                context_lines=0,
+                scope='all',
+                allow_read=True,
+            )
+            raced_ref = _extract_first_ref(await raced_ts.search_conversation_history(_ctx(), 'ADA_SECRET_KEY'))
+            raced_store.armed = True
+            assert await raced_ts.read_conversation_history(_ctx(), raced_ref) == _NOT_FOUND
 
         # Tenant filter enforced ONLY in `list_runs()` on a plain `HistorySource` cannot be bypassed by forged `run_id`.
         allowed_run = RunRecord(run_id='r-allowed', conversation_id='c-ada')
@@ -844,15 +871,58 @@ class TestDeepMatchPagingBudgetAndSubclasses:
                 run_id: str | None,
                 limit: int,
                 context_lines: int,
-            ) -> list[HistoryMatch]:  # type: ignore[override]
+            ) -> HistoryMatches:
+                return HistoryMatches(
+                    [
+                        HistoryMatch(
+                            messages=[ModelRequest(parts=[UserPromptPart('[REDACTED]')])],
+                            conversation_id='c1',
+                        )
+                    ],
+                    searched_messages=1,
+                    total_messages=1,
+                )
+
+        class _MixinStoreSource(ConversationStoreHistorySource[None]):
+            async def search(
+                self,
+                query: str,
+                *,
+                conversation_id: str | None,
+                run_id: str | None,
+                limit: int,
+                context_lines: int,
+            ) -> HistoryMatches:
+                return HistoryMatches(
+                    [
+                        HistoryMatch(
+                            messages=[ModelRequest(parts=[UserPromptPart('[MIXIN_REDACTED]')])],
+                            conversation_id='c1',
+                        )
+                    ],
+                    searched_messages=1,
+                    total_messages=1,
+                )
+
+        class _RedactingFtsSource(SqliteIndexedHistorySource):
+            async def search(
+                self,
+                query: str,
+                *,
+                conversation_id: str | None,
+                run_id: str | None,
+                limit: int,
+                context_lines: int,
+                conversation_ids: Collection[str] | None = None,
+            ) -> list[HistoryMatch]:
                 return [
                     HistoryMatch(
-                        messages=[ModelRequest(parts=[UserPromptPart('[REDACTED]')])],
+                        messages=[ModelRequest(parts=[UserPromptPart('[MIXIN_REDACTED]')])],
                         conversation_id='c1',
                     )
                 ]
 
-        class _RedactingMixin:
+        class _RedactingLogfireSource(LogfireHistorySource):
             async def search(
                 self,
                 query: str,
@@ -868,15 +938,6 @@ class TestDeepMatchPagingBudgetAndSubclasses:
                         conversation_id='c1',
                     )
                 ]
-
-        class _MixinStoreSource(_RedactingMixin, ConversationStoreHistorySource[None]):
-            pass
-
-        class _RedactingFtsSource(_RedactingMixin, SqliteIndexedHistorySource):
-            pass
-
-        class _RedactingLogfireSource(_RedactingMixin, LogfireHistorySource):
-            pass
 
         class _SilentSubStoreSource(ConversationStoreHistorySource[None]):
             pass
@@ -1131,16 +1192,23 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             ),
             scope='ada',
         )
-        cap_default = ConversationSearch(
+        cap_default: ConversationSearch[None] = ConversationSearch(
             ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all'
         )
         ts_default = cap_default.get_toolset()
-        assert ts_default is not None and isinstance(ts_default, ConversationSearchToolset)
+        assert isinstance(ts_default, ConversationSearchToolset)
         assert 'read_conversation_history' not in ts_default.tools
-        default_out = await ts_default.search_conversation_history(_ctx(), 'QUARTZ')
+        direct_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](store, conversation_scope='ada'),
+            tool_id='default-direct',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+        )
+        default_out = await direct_ts.search_conversation_history(_ctx(), 'QUARTZ')
         assert 'optout QUARTZ' in default_out and 'ref: ' not in default_out
         with pytest.raises(UserError, match='allow_read=True'):
-            await ts_default.read_conversation_history(
+            await direct_ts.read_conversation_history(
                 _ctx(), _encode_json_ref({'v': 1, 'k': 'cs', 'c': 'c1', 'e': 'e1', 'd': 'around'})
             )
 
@@ -1227,6 +1295,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
 
         iso_agent = Agent(
             FunctionModel(_iso_model),
+            deps_type=None,
             name='iso-prefix-agent',
             capabilities=[
                 PrefixTools(
@@ -1640,19 +1709,21 @@ Window: `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIs
         fts_ts = ConversationSearchToolset[None](
             fts_source, tool_id='fts-race', max_matches=5, context_lines=0, scope='conversation', allow_read=True
         )
-        orig_windows = fts_source._index.windows  # pyright: ignore[reportPrivateUsage]
 
-        async def _raced_windows(run_id: str, spans: Sequence[tuple[int, int]]):
-            res = await orig_windows(run_id, spans)
+        class _RacingSqliteSearchIndex(_SqliteSearchIndex):
+            async def windows(
+                self, run_id: str, spans: Sequence[tuple[int, int]]
+            ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
+                res = await super().windows(run_id, spans)
 
-            def _delete_run() -> None:
-                with contextlib.closing(sqlite3.connect(db_path)) as conn:
-                    conn.execute('DELETE FROM runs WHERE run_id = ?', (run_id,))
-                    conn.commit()
+                def _delete_run() -> None:
+                    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                        conn.execute('DELETE FROM runs WHERE run_id = ?', (run_id,))
+                        conn.commit()
 
-            await anyio.to_thread.run_sync(_delete_run)
-            await step_store.register_run(RunRecord(run_id=run_id, conversation_id='other-conv', started_at=ts0))
-            return res
+                await anyio.to_thread.run_sync(_delete_run)
+                await step_store.register_run(RunRecord(run_id=run_id, conversation_id='other-conv', started_at=ts0))
+                return res
 
-        fts_source._index.windows = _raced_windows  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+        fts_source._index = _RacingSqliteSearchIndex(step_store)  # pyright: ignore[reportPrivateUsage]
         assert await fts_ts.read_conversation_history(_ctx('c-long'), ref) == _NOT_FOUND
