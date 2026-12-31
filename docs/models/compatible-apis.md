@@ -562,6 +562,27 @@ If the service returns responses that don't match the OpenAI API, such as tool c
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, such as [`system` messages mid-conversation](#mid-conversation-system-messages), and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### BetterToken {#bettertoken}
+
+[BetterToken](https://bettertoken.ai/en/) is a paid AI API gateway for text, image, and video models that exposes an [OpenAI-compatible Chat Completions API](https://docs.bettertoken.ai/) at `https://bettertoken.ai/v1`. Pass your BetterToken API key as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'bettertoken',
+    base_url='https://bettertoken.ai/v1',
+    api_key='your-bettertoken-api-key',
+)
+model = OpenAIChatModel('deepseek-pro', provider=provider)
+agent = Agent(model)
+...
+```
+
+BetterToken's model IDs have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share unless you configure a [model profile](#model-profile). For Anthropic models via the native Anthropic Messages API, use [`AnthropicProvider`][pydantic_ai.providers.anthropic.AnthropicProvider] with `base_url='https://bettertoken.ai'` (without `/v1`) and the same API key. See the [BetterToken documentation](https://docs.bettertoken.ai/) and [pricing catalog](https://bettertoken.ai/api/pricing) for current model IDs and usage-based pricing.
+
 ### GMI Cloud {#gmi-cloud}
 
 [GMI Cloud](https://www.gmicloud.ai/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) at `https://api.gmi-serving.com/v1`. Pass your [GMI Cloud API key](https://docs.gmicloud.ai/cluster-engine/user-management/api-keys) (`GMI_API_KEY` in their documentation) as `api_key`:
