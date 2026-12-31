@@ -76,12 +76,6 @@ class _Engine(JournalDurability):
         return await super()._patched(patch_id)
 
 
-@dataclass
-class _Notes(AbstractCapability[Any]):
-    def get_instructions(self) -> str:
-        return _RULE
-
-
 class _Declines(AbstractCapability[Any]):
     """Takes a requested compaction and compacts nothing."""
 
