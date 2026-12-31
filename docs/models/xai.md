@@ -348,6 +348,23 @@ xAI has no auto or flex tier, so `'auto'` and `'flex'` are omitted from the requ
 
 A priority request can be served at the default tier, and xAI bills the priority rate only when the response confirms `'priority'`. When xAI reports the tier that served a response, it's stored in [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details] `['service_tier']`.
 
+## Tracing {#tracing}
+
+The `xai-sdk` package creates OpenTelemetry spans of its own, and turns this on by default. Once your process has a global tracer provider, for example after [`logfire.configure()`][logfire.configure], each request [`XaiModel`][pydantic_ai.models.xai.XaiModel] sends produces two spans: the `chat <model>` span from [Pydantic AI's instrumentation](../logfire.md), and inside it a `chat.sample <model>` or `chat.stream <model>` span from the SDK. The SDK's span repeats the token usage, and records the messages and the response.
+
+!!! warning "`include_content=False` doesn't apply to the SDK's spans"
+    [`include_content=False`](../logfire.md#excluding-prompts-and-completions) keeps content out of the spans Pydantic AI creates. The prompts and responses still reach your traces through the SDK's spans until you turn those off, or turn off their content.
+
+If you instrument Pydantic AI, turn the SDK's spans off:
+
+```bash
+export XAI_SDK_DISABLE_TRACING=1
+```
+
+The SDK reads this variable when `xai_sdk` is imported, so set it before your program imports [`XaiModel`][pydantic_ai.models.xai.XaiModel]. Setting it later has no effect and raises no error.
+
+To keep the SDK's spans without the messages and responses, set `XAI_SDK_DISABLE_SENSITIVE_TELEMETRY_ATTRIBUTES=1` instead. See the xAI SDK's [telemetry documentation](https://github.com/xai-org/xai-sdk-python#telemetry--observability).
+
 ## Streaming cancellation
 
 !!! note "Transport cancellation"
