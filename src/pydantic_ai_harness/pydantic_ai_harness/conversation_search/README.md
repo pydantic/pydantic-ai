@@ -419,7 +419,7 @@ class ChatDeps:
 
 
 store = SqliteConversationStore(database='chats.db', search_index=True)
-default_source = ConversationStoreHistorySource[ChatDeps](store, conversation_scope='default')
+source = ConversationStoreHistorySource[ChatDeps](store, conversation_scope=lambda ctx: ctx.deps.user_id)
 shared_threads: set[str] = set()
 recall_disabled_threads: set[str] = set()
 
@@ -430,15 +430,14 @@ async def recall_access(ctx: RunContext[ChatDeps]) -> AsyncGenerator[HistoryAcce
         yield HistoryAccess(scope='none')
         return
     scope = 'conversation' if ctx.deps.thread_id in shared_threads else 'all'
-    source = ConversationStoreHistorySource[ChatDeps](store, conversation_scope=ctx.deps.user_id)
-    yield HistoryAccess(scope=scope, source=source)
+    yield HistoryAccess(scope=scope)
 
 
 agent = Agent(
     'openai:gpt-5',
     deps_type=ChatDeps,
     capabilities=[
-        ConversationSearch(default_source, scope=recall_access, allow_read=True, allow_browse=True),
+        ConversationSearch(source, scope=recall_access, allow_read=True, allow_browse=True),
     ],
 )
 ```
@@ -471,7 +470,7 @@ agent = Agent(
 
 ## Telemetry
 
-`ConversationSearch` emits no spans of its own. Each search is a tool call, so core's tool-execution span already records its duration, the query, and the result (content behind the usual instrumentation settings).
+`ConversationSearch` emits no spans of its own. Each search, read, and browse is a tool call, so core's `execute_tool` span already records its duration, arguments, and result (content behind the usual instrumentation settings). When `scope` is a dynamic hook, each tool call annotates its `execute_tool` span with `pydantic_ai.conversation_search.scope` (`'all'`, `'conversation'`, or `'none'`), recorded regardless of content-capture settings so operators can tell denied or narrowed recall from empty searches.
 
 ## Multiple instances
 

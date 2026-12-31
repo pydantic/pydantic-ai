@@ -164,6 +164,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     The capabilities can be listed in any order: the tool reads the store when called.
     """
 
+    telemetry_namespace = 'conversation_search'
+
     source: _Source
     """Where search results come from. Use `SnapshotHistorySource` over the store a
     `StepPersistence` capability writes to, or a `SearchableHistorySource` that searches its own

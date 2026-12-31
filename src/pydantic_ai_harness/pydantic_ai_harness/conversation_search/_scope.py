@@ -6,12 +6,14 @@ import inspect
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 import anyio
 
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 
 HistoryAccessScope: TypeAlias = Literal['all', 'conversation', 'none']
@@ -22,6 +24,15 @@ ACCESS_DENIED_MESSAGE = 'Conversation history is not available here.'
 
 MAX_NOTICE_CHARS = 1_000
 """Maximum characters kept from combined dynamic-scope notices so bounded read/browse outputs stay within 8,000 chars."""
+
+
+class _StandaloneConversationSearch(AbstractCapability[Any]):
+    """Stands in for a directly registered `ConversationSearchToolset` so tool-call span annotations carry its namespace."""
+
+    telemetry_namespace = 'conversation_search'
+
+
+_STANDALONE_CONVERSATION_SEARCH = _StandaloneConversationSearch()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -119,6 +130,9 @@ async def run_with_scope_hook(
     async with cm as access:
         if not isinstance(access, HistoryAccess):
             raise UserError(f'Dynamic `scope` hook must yield a `HistoryAccess`, got {type(access).__name__}.')
+        recording_ctx(ctx, _STANDALONE_CONVERSATION_SEARCH).instrumentation.annotate_tool_call(
+            {'pydantic_ai.conversation_search.scope': access.scope}
+        )
         with anyio.move_on_after(query_deadline) as query_scope:
             result = await operate(access)
         if query_scope.cancel_called:

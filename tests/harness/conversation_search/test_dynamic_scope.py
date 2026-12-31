@@ -22,9 +22,13 @@ import anyio
 import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, RunContext
+from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
@@ -38,6 +42,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import ConversationSearch
@@ -1388,3 +1393,68 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
 
         assert denied_res.output.count('Conversation history is not available here.') == 2
         assert 'ADA_ONLY_SECRET' not in denied_res.output
+
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_dynamic_scope_annotates_execute_tool_span_regardless_of_content_capture(
+        self, include_content: bool
+    ) -> None:
+        store = InMemoryConversationStore()
+        await _seed_conversations(store)
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+        @asynccontextmanager
+        async def _hook(ctx: RunContext[_AccessDeps]) -> AsyncGenerator[HistoryAccess]:
+            if ctx.deps.mode == 'none':
+                yield HistoryAccess(scope='none')
+            elif ctx.deps.mode == 'conversation':
+                yield HistoryAccess(scope='conversation')
+            else:
+                yield HistoryAccess(scope='all')
+
+        def _call_all_three(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [
+                part.model_response_str()
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            if not returns:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('search_conversation_history', {'query': 'SECRET_ALPHA'}),
+                        ToolCallPart('browse_conversation_history', {}),
+                    ]
+                )
+            if len(returns) == 2:
+                ref_match = _REF_RE.search(returns[0])
+                ref = (
+                    ref_match.group(1)
+                    if ref_match is not None
+                    else 'eyJ2IjoxLCJrIjoiY3MiLCJjIjoiYzEiLCJlIjoiZTEiLCJkIjoiYXJvdW5kIn0'
+                )
+                return ModelResponse(parts=[ToolCallPart('read_conversation_history', {'ref': ref})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        source = ConversationStoreHistorySource[_AccessDeps](store, conversation_scope='ada')
+        agent = Agent(
+            FunctionModel(_call_all_three),
+            deps_type=_AccessDeps,
+            capabilities=[
+                Instrumentation(InstrumentationSettings(tracer_provider=provider, include_content=include_content)),
+                ConversationSearch(source, scope=_hook, allow_read=True, allow_browse=True),
+            ],
+        )
+
+        for mode in ('all', 'conversation', 'none'):
+            exporter.clear()
+            await agent.run('recall', deps=_AccessDeps(mode=mode), conversation_id='shared-thread')
+            tool_spans = [s for s in exporter.get_finished_spans() if s.name.startswith('execute_tool')]
+            assert len(tool_spans) == 3
+            assert [(s.attributes or {}).get('pydantic_ai.conversation_search.scope') for s in tool_spans] == [
+                mode,
+                mode,
+                mode,
+            ]
