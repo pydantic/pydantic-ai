@@ -173,6 +173,9 @@ _ECHOED_QUERY_CHARS = 200
 _MAX_TITLE_CHARS = 80
 """Maximum length of a conversation title shown in an excerpt header."""
 
+_MAX_TITLE_SCAN_CHARS = 1_024
+"""Maximum prefix of a conversation title scanned during sanitization, bounding work on oversized titles."""
+
 _OWN_KINDS = frozenset({CONVERSATION_SEARCH_KIND.id})
 """Tool kinds of `ConversationSearch`'s own tools, excluded from indexing and recalled excerpts."""
 
@@ -413,9 +416,10 @@ def _sanitize_title(title: str | None) -> str | None:
     """Sanitize a conversation title for an excerpt header: strip control/format chars, clip, escape `<`, quote."""
     if title is None:
         return None
+    prefix = title[:_MAX_TITLE_SCAN_CHARS]
     cleaned = ''.join(
         ' ' if unicodedata.category(ch).startswith('C') or unicodedata.category(ch) in ('Zl', 'Zp') else ch
-        for ch in title
+        for ch in prefix
     )
     collapsed = ' '.join(cleaned.split())
     if not collapsed:

@@ -2851,7 +2851,7 @@ Found 1 match(es) for 'required' in 1 persisted messages:
         req = ModelRequest(parts=[UserPromptPart('hi')], timestamp=datetime(2026, 12, 31, 16, 45, tzinfo=UTC))
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[req])
         call = ToolCallPart('search_conversation_history', {'query': 'x'})
-        search_def = ToolDefinition(name='search_conversation_history', kind=CONVERSATION_SEARCH_KIND.id)
+        search_def = ToolDefinition(name='search_conversation_history', tool_kind=CONVERSATION_SEARCH_KIND.id)
         other_def = ToolDefinition(name='other_tool')
 
         # Activity returned a plain result without `Searched at:`: hook prepends it in workflow context.

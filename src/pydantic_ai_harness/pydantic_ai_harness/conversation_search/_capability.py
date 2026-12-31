@@ -232,7 +232,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Prepend `Searched at:` in workflow context when the tool ran inside an activity without `ctx.messages`."""
         if (
-            tool_def.kind == CONVERSATION_SEARCH_KIND.id
+            tool_def.tool_kind == CONVERSATION_SEARCH_KIND.id
             and isinstance(result, str)
             and not result.startswith('Searched at: ')
             and (searched_at := _latest_request_timestamp(ctx)) is not None
