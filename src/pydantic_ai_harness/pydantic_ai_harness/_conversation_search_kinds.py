@@ -13,3 +13,9 @@ CONVERSATION_SEARCH_KIND = ToolKind('conversation_search', 'search_conversation_
 """The kind of `ConversationSearch`'s `search_conversation_history` tool, whatever it is named.
 
 Its calls and returns are excluded from search indexing and recalled excerpts so past searches do not echo back."""
+
+CONVERSATION_READ_KIND = ToolKind('conversation_search', 'read_conversation_history')
+"""The kind of `ConversationSearch`'s `read_conversation_history` tool, whatever it is named.
+
+Its calls and returns are excluded from search indexing and recalled excerpts, and its bounded pages are exempt from
+`ToolOutputLimits`."""

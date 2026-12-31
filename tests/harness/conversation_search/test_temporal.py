@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from uuid import uuid4
 
@@ -63,7 +64,15 @@ def _agent(name: str, companion: AbstractCapability[None]) -> Agent[None, str]:
 def _echo_search_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     last = messages[-1]
     if isinstance(last, ModelRequest) and isinstance(last.parts[-1], ToolReturnPart):
-        return ModelResponse(parts=[TextPart(last.parts[-1].model_response_str())])
+        ret = last.parts[-1]
+        content = ret.model_response_str()
+        if ret.tool_name == 'search_conversation_history':
+            ref_match = re.search(r'ref: ([A-Za-z0-9_-]+)', content)
+            assert ref_match is not None
+            return ModelResponse(parts=[ToolCallPart('read_conversation_history', {'ref': ref_match.group(1)})])
+        prev_req = messages[-3]
+        assert isinstance(prev_req, ModelRequest) and isinstance(prev_req.parts[-1], ToolReturnPart)
+        return ModelResponse(parts=[TextPart(f'{prev_req.parts[-1].model_response_str()}\n===\n{content}')])
     return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'zebra'})])
 
 
@@ -162,7 +171,11 @@ async def test_search_under_temporal() -> None:
                 execution_timeout=timedelta(seconds=60),
             )
     assert outputs == ['ok', 'ok']
-    assert ada_out.startswith('Searched at: ')
-    assert bob_out.startswith('Searched at: ')
-    assert 'ada-chat' in ada_out and 'bob-chat' not in ada_out
-    assert 'bob-chat' in bob_out and 'ada-chat' not in bob_out
+    ada_search, ada_read = ada_out.split('\n===\n', 1)
+    bob_search, bob_read = bob_out.split('\n===\n', 1)
+    assert ada_search.startswith('Searched at: ')
+    assert bob_search.startswith('Searched at: ')
+    assert 'ada-chat' in ada_search and 'bob-chat' not in ada_search
+    assert 'bob-chat' in bob_search and 'ada-chat' not in bob_search
+    assert 'zebra for ada' in ada_read and 'bob-chat' not in ada_read
+    assert 'zebra for bob' in bob_read and 'ada-chat' not in bob_read

@@ -59,8 +59,18 @@ from pydantic_ai_harness._conversation_search_index import (
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
+from pydantic_ai_harness.conversation_search._read import (
+    LocatedHistory,
+    LocatedMessage,
+    RunRef,
+    SearchHit,
+    dropped_part_indices,
+    encode_run_ref,
+    message_fingerprint,
+)
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
+    SnapshotHistorySource,
     delta_keys,
     inherited_count,
     is_bookkeeping,
@@ -70,7 +80,12 @@ from pydantic_ai_harness.conversation_search._source import (
     part_hashes,
     without_compaction_artifacts,
 )
-from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
+from pydantic_ai_harness.conversation_search._toolset import (
+    DEFAULT_BM25_B,
+    DEFAULT_BM25_K1,
+    format_message,
+    without_rewritten_state,
+)
 from pydantic_ai_harness.media import MediaStore, restore_media
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
 from pydantic_ai_harness.step_persistence._messages import keyed_messages, restore_instructions
@@ -1815,6 +1830,26 @@ class SqliteIndexedHistorySource:
         would be if the matches were filtered afterwards. It replaces `conversation_id`, which must then be `None`.
         It is not part of `SearchableHistorySource`, so `ConversationSearch` never passes it.
         """
+        hits = await self._search_hits(
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=limit,
+            context_lines=context_lines,
+            conversation_ids=conversation_ids,
+        )
+        return [hit.match for hit in hits]
+
+    async def _search_hits(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+        conversation_ids: Collection[str] | None = None,
+    ) -> list[SearchHit]:
         if isinstance(conversation_ids, str):
             raise TypeError('`conversation_ids` takes a collection of conversation ids, not one id as a string.')
         if conversation_ids is not None and conversation_id is not None:
@@ -1830,6 +1865,37 @@ class SqliteIndexedHistorySource:
         await self._index.refresh([run.run_id for run in stated], every_run=every_run)
         windows = await self._index.read(lambda reader: _matches(reader, runs, stated, terms, limit, context_lines))
         return await self._reload(windows)
+
+    async def _locate(self, ref: RunRef, *, conversation_id: str | None) -> LocatedHistory | None:
+        """Authorize and locate `ref` inside the store for `read_conversation_history`."""
+        # Always verify run membership through `list_runs` (even under `scope='all'`) so scope stays enforced.
+        runs = await self._store.list_runs(conversation_id=conversation_id)
+        run = next((r for r in runs if r.run_id == ref.r), None)
+        if run is None:
+            return None
+        snapshot_source = SnapshotHistorySource(self._store)
+        raw_messages = await snapshot_source.run_history(run_id=run.run_id)
+        if ref.i >= len(raw_messages) or message_fingerprint(raw_messages[ref.i]) != ref.h:
+            return None
+        conv_runs = [r for r in runs if r.conversation_id == run.conversation_id]
+        kept_messages = (await without_rewritten_state(snapshot_source, conv_runs, {run.run_id: raw_messages}))[
+            run.run_id
+        ]
+        located_messages = [
+            LocatedMessage(original=orig, kept=kept, dropped_parts=dropped_part_indices(orig, kept))
+            for orig, kept in zip(raw_messages, kept_messages, strict=True)
+        ]
+        return LocatedHistory(
+            messages=located_messages,
+            target_index=ref.i,
+            direction=ref.d,
+            conversation_id=run.conversation_id,
+            run_id=run.run_id,
+            target_timestamp=kept_messages[ref.i].timestamp,
+            title=None,
+            boundary_label='run',
+            mint_ref=lambda idx, direction: encode_run_ref(run.run_id, idx, raw_messages[idx], direction),
+        )
 
     async def _scoped_runs(
         self, conversation_id: str | None, run_id: str | None, conversation_ids: Collection[str] | None
@@ -1847,7 +1913,7 @@ class SqliteIndexedHistorySource:
             raise ValueError('`SqliteIndexedHistorySource` cannot search a run id holding a NUL character.')
         return runs, stated
 
-    async def _reload(self, windows: list[_Window]) -> list[HistoryMatch]:
+    async def _reload(self, windows: list[_Window]) -> list[SearchHit]:
         """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""
         by_run: dict[str, list[_Window]] = {}
         for window in windows:
@@ -1864,21 +1930,30 @@ class SqliteIndexedHistorySource:
                 loaded[id(window)] = found
         # Read after the histories, so a run id reused before or during the reload is caught.
         registrations = await self._index.read(lambda reader: reader.registrations(list(by_run)))
-        matches: list[HistoryMatch] = []
+        hits: list[SearchHit] = []
         for window in windows:
             if (found := loaded.get(id(window))) is None:
                 continue
             keys, messages = found
             if keys != window.keys or registrations.get(window.run.run_id) != window.registration:
                 continue
-            matches.append(
-                HistoryMatch(
-                    # Filtered after the keys check, which compares the record as indexed.
-                    messages=_without_replaced(messages, window.replaced),
-                    conversation_id=window.run.conversation_id,
-                    run_id=window.run.run_id,
-                    first_index=window.start,
-                    timestamp=messages[window.match_offset].timestamp,
+            # Filtered after the keys check, which compares the record as indexed.
+            cleaned = _without_replaced(messages, window.replaced)
+            orig_match = messages[window.match_offset]
+            kept_match = cleaned[window.match_offset]
+            hits.append(
+                SearchHit(
+                    match=HistoryMatch(
+                        messages=cleaned,
+                        conversation_id=window.run.conversation_id,
+                        run_id=window.run.run_id,
+                        first_index=window.start,
+                        timestamp=orig_match.timestamp,
+                    ),
+                    ref=encode_run_ref(window.run.run_id, window.start + window.match_offset, orig_match),
+                    match_offset=window.match_offset,
+                    original_match_message=orig_match,
+                    dropped_part_indices=dropped_part_indices(orig_match, kept_match),
                 )
             )
-        return matches
+        return hits

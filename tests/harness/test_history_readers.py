@@ -45,6 +45,7 @@ READERS: dict[str, str] = {
     'pydantic_ai/result.py:_output_text': "the model's own output text, validated as output",
     'pydantic_ai/ui/ag_ui/_event_stream.py:_tool_return_content': 'serialized for the UI event stream',
     'pydantic_ai_harness/_message_text.py:user_prompt_text': 'text of one part, a building block',
+    'pydantic_ai_harness/conversation_search/_read.py:message_fingerprint': 'a 16-hex content digest for read refs, no history text',
     'pydantic_ai_harness/conversation_search/_toolset.py:_format_request_part': 'search index text, never sent to a model',
     'pydantic_ai_harness/conversation_search/_toolset.py:_format_response_part': 'search index text, never sent to a model',
     'pydantic_ai_harness/code_mode/_toolset.py:_describe_started_calls': 'names the nested calls a code run started',

@@ -176,11 +176,12 @@ async def _search(
 
 
 def _excerpts(rendered: str) -> list[str]:
-    """The result blocks of either kind of search, without scores or the header."""
+    """The result blocks of either kind of search, without scores, refs, or the header."""
     if not rendered.startswith('Found'):
         return []
     body = rendered.split(':\n\n', 1)[1]
-    return re.sub(r'\[score: [\d.]+ \| ', '[', body).split('\n\n---\n\n')
+    body = re.sub(r'\[score: [\d.]+ \| ', '[', body)
+    return re.sub(r' \| ref: [A-Za-z0-9_-]+(?=\]|\s*\|)', '', body).split('\n\n---\n\n')
 
 
 def _rows(database: Path, sql: str, parameters: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
@@ -2182,11 +2183,11 @@ class TestDeltaSnapshots:
         assert 'No matches' in await _search(toolset, 'ECHO_NEEDLE')
         rendered = await _search(toolset, 'QUARTZ')
         # Match is at message 1 (t1) inside messages 0-2, not message 0 (t0).
-        assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-2]\n' in rendered
+        assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-2 | ref: ' in rendered
         assert 'ECHO_NEEDLE' not in rendered
         # Wider window (`messages 0-3`) spans both the tagged call (msg 2) and tagged return (msg 3): both are stripped.
         wide = await _search(_toolset(store, context_lines=2), 'QUARTZ')
-        assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-3]\n' in wide
+        assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-3 | ref: ' in wide
         assert 'search_conversation_history' not in wide
         assert 'ECHO_NEEDLE' not in wide
 

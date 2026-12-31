@@ -1,0 +1,750 @@
+"""Stateless read references and bounded page rendering for `read_conversation_history`."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+
+from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai.framing import RegisteredTag
+from pydantic_ai.messages import (
+    BaseToolReturnPart,
+    CapabilityPart,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponsePart,
+    RetryFeedbackPart,
+    SystemPromptPart,
+    UserPromptPart,
+)
+from pydantic_ai_harness._history_bm25 import clip_window
+from pydantic_ai_harness.compaction._shared import describe_harness_data
+from pydantic_ai_harness.conversation_search._source import HistoryMatch, message_hash
+
+ReadDirection = Literal['around', 'before', 'after']
+"""Which way a read window expands from its target message."""
+
+MAX_REF_CHARS = 1024
+"""Maximum length of an encoded read reference (enforced on both minting and decoding)."""
+
+READ_MAX_CHARS = 8_000
+"""Maximum rendered characters returned by one `read_conversation_history` call."""
+
+_AROUND_OFFSETS: tuple[int, ...] = (-1, 1, -2, 2)
+_BEFORE_OFFSETS: tuple[int, ...] = (-1, -2, -3, -4)
+_AFTER_OFFSETS: tuple[int, ...] = (1, 2, 3, 4)
+_MAX_JUMP_HINTS = 4
+_MAX_DEEP_HINTS_PER_MATCH = 3
+_DEEP_MATCH_THRESHOLD = 4_000
+_MIN_PART_BUDGET = 250
+_MAX_SECTION_LABEL_CHARS = 200
+
+NOT_FOUND_MESSAGE = 'Entry not found or not accessible. Search again if the conversation was compacted or updated.'
+MALFORMED_REF_MESSAGE = 'Malformed ref. Pass the exact `ref` string from a search or read result.'
+
+
+class MalformedRefError(ValueError):
+    """Raised when a model-supplied `ref` cannot be decoded or fails strict schema validation."""
+
+
+class StoreRef(BaseModel):
+    """Stateless reference to one entry inside a `ConversationStore` conversation."""
+
+    model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
+
+    v: Literal[1] = 1
+    k: Literal['cs'] = 'cs'
+    c: str = Field(min_length=1, pattern=r'^[^\x00]+$')
+    e: str = Field(min_length=1, pattern=r'^[^\x00]+$')
+    d: ReadDirection = 'around'
+
+
+class RunRef(BaseModel):
+    """Stateless reference to one message position inside a persisted run."""
+
+    model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
+
+    v: Literal[1] = 1
+    k: Literal['run'] = 'run'
+    r: str = Field(min_length=1, pattern=r'^[^\x00]+$')
+    i: int = Field(ge=0)
+    h: str = Field(min_length=16, max_length=16)
+    d: ReadDirection = 'around'
+
+
+HistoryRef = Annotated[StoreRef | RunRef, Field(discriminator='k')]
+_REF_ADAPTER: TypeAdapter[HistoryRef] = TypeAdapter(HistoryRef)
+
+
+@dataclass(frozen=True, kw_only=True)
+class SearchHit:
+    """Internal search result pairing a public `HistoryMatch` with its optional read metadata."""
+
+    match: HistoryMatch
+    ref: str | None = None
+    match_offset: int = 0
+    original_match_message: ModelMessage | None = None
+    dropped_part_indices: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocatedMessage:
+    """One cleaned message in a located history, keeping stable pre-state-filter part positions."""
+
+    original: ModelMessage
+    kept: ModelMessage
+    dropped_parts: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocatedHistory:
+    """Authorized history resolved for one `read_conversation_history` call."""
+
+    messages: Sequence[LocatedMessage]
+    target_index: int
+    direction: ReadDirection
+    conversation_id: str | None
+    run_id: str | None
+    target_timestamp: datetime | None
+    title: str | None
+    boundary_label: Literal['conversation', 'run']
+    mint_ref: Callable[[int, ReadDirection], str | None]
+
+
+def message_fingerprint(message: ModelMessage) -> str:
+    """Short stable content fingerprint stored inside `RunRef` to catch shifted run indexes.
+
+    Clears message- and part-level timestamps before hashing so sources that reconstruct messages on
+    read (such as `LogfireHistorySource.otel_to_messages`, which stamps default `now_utc()` on rebuilt
+    messages and parts) match reliably across calls.
+    """
+    epoch = datetime.min.replace(tzinfo=UTC)
+    if isinstance(message, ModelRequest):
+        req_parts: list[ModelRequestPart] = [
+            replace(part, timestamp=epoch)
+            if isinstance(
+                part, BaseToolReturnPart | SystemPromptPart | UserPromptPart | RetryFeedbackPart | CapabilityPart
+            )
+            else part
+            for part in message.parts
+        ]
+        message = replace(message, parts=req_parts, timestamp=None)
+    else:
+        resp_parts: list[ModelResponsePart] = [
+            replace(part, timestamp=epoch) if isinstance(part, BaseToolReturnPart) else part for part in message.parts
+        ]
+        message = replace(message, parts=resp_parts, timestamp=epoch)
+    return message_hash(message)[:16]
+
+
+def encode_ref(ref: StoreRef | RunRef) -> str | None:
+    """Encode `ref` as compact URL-safe Base64, or `None` if it exceeds `MAX_REF_CHARS`."""
+    payload = ref.model_dump_json().encode('utf-8')
+    token = base64.urlsafe_b64encode(payload).decode('ascii').rstrip('=')
+    return token if len(token) <= MAX_REF_CHARS else None
+
+
+def encode_store_ref(conversation_id: str, entry_id: str, direction: ReadDirection = 'around') -> str | None:
+    """Mint a `StoreRef` token, returning `None` if inputs are invalid or the encoded ref exceeds `MAX_REF_CHARS`."""
+    try:
+        return encode_ref(StoreRef(c=conversation_id, e=entry_id, d=direction))
+    except ValidationError:
+        return None
+
+
+def encode_run_ref(run_id: str, index: int, message: ModelMessage, direction: ReadDirection = 'around') -> str | None:
+    """Mint a `RunRef` token, returning `None` if inputs are invalid or the encoded ref exceeds `MAX_REF_CHARS`."""
+    try:
+        return encode_ref(RunRef(r=run_id, i=index, h=message_fingerprint(message), d=direction))
+    except ValidationError:
+        return None
+
+
+def decode_ref(token: str) -> StoreRef | RunRef:
+    """Strictly decode and validate a model-supplied `ref` token, raising `MalformedRefError` on any error."""
+    if not token or len(token) > MAX_REF_CHARS or len(token) % 4 == 1:
+        raise MalformedRefError('invalid ref length')
+    padded = token + '=' * ((4 - len(token) % 4) % 4)
+    try:
+        raw_bytes = base64.b64decode(padded.encode('ascii'), altchars=b'-_', validate=True)
+        return _REF_ADAPTER.validate_json(raw_bytes)
+    except (UnicodeError, binascii.Error, ValidationError) as exc:
+        raise MalformedRefError('invalid ref payload') from exc
+
+
+def dropped_part_indices(original: ModelMessage, kept: ModelMessage) -> frozenset[int]:
+    """Return the indices of parts in `original.parts` not preserved by identity in `kept.parts`."""
+    if original is kept:
+        return frozenset()
+    kept_ids = {id(part) for part in kept.parts}
+    return frozenset(idx for idx, part in enumerate(original.parts) if id(part) not in kept_ids)
+
+
+def _single_part_message(message: ModelMessage, part_index: int) -> ModelMessage:
+    if isinstance(message, ModelRequest):
+        return replace(message, parts=[message.parts[part_index]])
+    return replace(message, parts=[message.parts[part_index]])
+
+
+def _part_raw_text(
+    message: ModelMessage,
+    part_index: int,
+    *,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+) -> tuple[str, str] | None:
+    """Return `(role, unescaped_text)` for `message.parts[part_index]` as `render_relabeled_history_as_data` sees it."""
+    captured: list[tuple[str, str]] = []
+
+    def _capture(role: str, text: str) -> range:
+        captured.append((role, text))
+        return range(0, 0)
+
+    render_relabeled_history_as_data(
+        [_single_part_message(message, part_index)],
+        tag=tag,
+        describe=describe_harness_data,
+        include_system=True,
+        include=shown,
+        excerpt=_capture,
+    )
+    return captured[0] if captured else None
+
+
+def _render_part_slice(
+    message: ModelMessage,
+    part_index: int,
+    start: int,
+    end: int,
+    *,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+) -> str:
+    """Render `message.parts[part_index]` sliced to raw `[start:end]` through `render_relabeled_history_as_data`."""
+    return render_relabeled_history_as_data(
+        [_single_part_message(message, part_index)],
+        tag=tag,
+        describe=describe_harness_data,
+        include_system=True,
+        include=shown,
+        excerpt=lambda _role, _text: range(start, end),
+    )
+
+
+def _fit_part_slice(
+    message: ModelMessage,
+    part_index: int,
+    start: int,
+    full_len: int,
+    budget: int,
+    *,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+) -> tuple[str, int]:
+    """Return `(rendered, emitted_end)` for the largest raw slice `[start:emitted_end]` fitting within `budget`.
+
+    Bounds the initial probe to `start + budget` so a huge part (e.g. tens of megabytes) is never rendered in full.
+    If even a 1-character slice exceeds `budget` (for example due to oversized element attributes), returns a short
+    placeholder within `budget` instead of overflowing.
+    """
+    hi = min(full_len, start + max(budget, 1))
+    probe = _render_part_slice(message, part_index, start, hi, tag=tag, shown=shown)
+    if len(probe) <= budget:
+        return probe, hi
+    lo = start + 1
+    first = _render_part_slice(message, part_index, start, lo, tag=tag, shown=shown)
+    if len(first) > budget:
+        return (
+            f'[part {part_index} omitted: element metadata exceeds the {READ_MAX_CHARS}-character read limit]',
+            full_len,
+        )
+    best_end = lo
+    best_rendered = first
+    lo += 1
+    hi -= 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = _render_part_slice(message, part_index, start, mid, tag=tag, shown=shown)
+        if len(candidate) <= budget:
+            best_end = mid
+            best_rendered = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_rendered, best_end
+
+
+def deep_match_hints(
+    message: ModelMessage,
+    *,
+    dropped_parts: frozenset[int],
+    terms: frozenset[str],
+    match_pos: int | None,
+    hit_ref: str,
+    read_tool: str,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    excerpt_chars: int,
+    short_excerpt_chars: int,
+    short_roles: tuple[str, ...],
+) -> list[str]:
+    """Hints pointing `read_conversation_history` straight at a matched term deep inside a long part."""
+    hints: list[str] = []
+    pos_desc = f'message {match_pos} ' if match_pos is not None else ''
+    for part_idx in range(len(message.parts)):
+        if part_idx in dropped_parts:
+            continue
+        info = _part_raw_text(message, part_idx, tag=tag, shown=shown)
+        if info is None:
+            continue
+        role, raw_text = info
+        cap = short_excerpt_chars if role in short_roles else excerpt_chars
+        window = clip_window(raw_text, cap, terms)
+        if window is None or window.start < _DEEP_MATCH_THRESHOLD:
+            continue
+        jump_offset = window.start - 500
+        hints.append(
+            f'Deep match in {pos_desc}part {part_idx} ({len(raw_text)} chars): '
+            f'call `{read_tool}(ref="{hit_ref}", part={part_idx}, offset={jump_offset})`'
+        )
+        if len(hints) == _MAX_DEEP_HINTS_PER_MATCH:
+            break
+    return hints
+
+
+def _clip_section_label(label: str) -> str:
+    """Bound a header's section label so an oversized run or conversation id cannot blow the read budget."""
+    if len(label) <= _MAX_SECTION_LABEL_CHARS:
+        return label
+    return label[: _MAX_SECTION_LABEL_CHARS - 3] + '...'
+
+
+def _jump_offsets(next_offset: int, full_len: int, page_size: int) -> list[int]:
+    """Up to `_MAX_JUMP_HINTS` evenly spaced offsets after `next_offset`, spaced by the actual page size."""
+    step_chars = max(page_size, 1)
+    if full_len - next_offset <= step_chars:
+        return []
+    starts = list(range(next_offset + step_chars, full_len, step_chars))
+    if len(starts) <= _MAX_JUMP_HINTS:
+        return starts
+    stride = (len(starts) - 1) / (_MAX_JUMP_HINTS - 1)
+    return [starts[round(idx * stride)] for idx in range(_MAX_JUMP_HINTS)]
+
+
+def _part_nav_lines(
+    *,
+    part_index: int,
+    offset: int,
+    emitted_end: int,
+    full_len: int,
+    target_ref: str | None,
+    read_tool: str,
+) -> list[str]:
+    nav_lines = [f'Part {part_index} (chars {offset}-{emitted_end} of {full_len}):']
+    if emitted_end < full_len and target_ref is not None:
+        next_hint = f'Next: `{read_tool}(ref="{target_ref}", part={part_index}, offset={emitted_end})`'
+        if jumps := _jump_offsets(emitted_end, full_len, emitted_end - offset):
+            next_hint += f' (further offsets: {", ".join(str(j) for j in jumps)})'
+        nav_lines.append(next_hint)
+    if offset > 0 and target_ref is not None:
+        prev_offset = max(0, offset - max(emitted_end - offset, 1))
+        nav_lines.append(f'Previous: `{read_tool}(ref="{target_ref}", part={part_index}, offset={prev_offset})`')
+    if target_ref is not None:
+        nav_lines.append(f'Window: `{read_tool}(ref="{target_ref}")`')
+    return nav_lines
+
+
+def _format_part_page(
+    located: LocatedHistory,
+    *,
+    part_index: int,
+    offset: int,
+    read_tool: str,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    format_header: Callable[..., str],
+    section_label: str,
+) -> str:
+    """Render one character-offset page of `located.messages[target_index].original.parts[part_index]`."""
+    entry = located.messages[located.target_index]
+    if part_index < 0 or part_index >= len(entry.original.parts) or part_index in entry.dropped_parts:
+        return NOT_FOUND_MESSAGE
+    info = _part_raw_text(entry.original, part_index, tag=tag, shown=shown)
+    if info is None:
+        return NOT_FOUND_MESSAGE
+    _, raw_text = info
+    full_len = len(raw_text)
+    if offset >= full_len:
+        return f'Offset {offset} is past the end of part {part_index} ({full_len} chars).'
+    target_ref = located.mint_ref(located.target_index, 'around')
+    header = format_header(
+        section_label,
+        timestamp=located.target_timestamp,
+        first=located.target_index,
+        count=1,
+        title=located.title,
+    ).rstrip('\n')
+    # Measure the worst-case navigation block (including capped jump offsets) so the page stays within READ_MAX_CHARS.
+    worst_nav = _part_nav_lines(
+        part_index=part_index,
+        offset=offset,
+        emitted_end=min(offset + 1, full_len),
+        full_len=full_len,
+        target_ref=target_ref,
+        read_tool=read_tool,
+    )
+    jump_pad = len(' (further offsets: )') + _MAX_JUMP_HINTS * (len(str(full_len)) + 2)
+    overhead = len(header) + sum(len(line) + 1 for line in worst_nav) + jump_pad + len(str(full_len)) * 2 + 2
+    body_budget = max(1, READ_MAX_CHARS - overhead)
+    rendered, emitted_end = _fit_part_slice(
+        entry.original, part_index, offset, full_len, body_budget, tag=tag, shown=shown
+    )
+    nav_lines = _part_nav_lines(
+        part_index=part_index,
+        offset=offset,
+        emitted_end=emitted_end,
+        full_len=full_len,
+        target_ref=target_ref,
+        read_tool=read_tool,
+    )
+    return '\n'.join([header, *nav_lines, '', rendered])
+
+
+def _render_message_full(
+    message: ModelMessage,
+    *,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+) -> str:
+    return render_relabeled_history_as_data(
+        [message],
+        tag=tag,
+        describe=describe_harness_data,
+        include_system=True,
+        include=shown,
+    )
+
+
+def _part_cut_hint(part_idx: int, emitted_end: int, full_len: int, target_ref: str, read_tool: str) -> str:
+    hint = (
+        f'Part {part_idx} cut at char {emitted_end} of {full_len}: '
+        f'`{read_tool}(ref="{target_ref}", part={part_idx}, offset={emitted_end})`'
+    )
+    if jumps := _jump_offsets(emitted_end, full_len, emitted_end):
+        hint += f' (further offsets: {", ".join(str(j) for j in jumps)})'
+    return hint
+
+
+def _visible_part_lengths(
+    entry: LocatedMessage,
+    *,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+) -> list[tuple[int, int]]:
+    visible: list[tuple[int, int]] = []
+    for idx in range(len(entry.original.parts)):
+        if idx in entry.dropped_parts:
+            continue
+        if (info := _part_raw_text(entry.original, idx, tag=tag, shown=shown)) is not None:
+            visible.append((idx, len(info[1])))
+    return visible
+
+
+def _max_part_cut_hint_len(part_idx: int, full_len: int, target_ref: str | None, read_tool: str) -> int:
+    if target_ref is None:
+        return 0
+    base = len(_part_cut_hint(part_idx, full_len, full_len, target_ref, read_tool))
+    jump_pad = len(' (further offsets: )') + _MAX_JUMP_HINTS * (len(str(full_len)) + 2)
+    return base + jump_pad + 1
+
+
+def _render_target_within_budget(
+    entry: LocatedMessage,
+    *,
+    target_ref: str | None,
+    budget: int,
+    read_tool: str,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+) -> tuple[str, list[str]]:
+    """Render the target message within `budget` (including continuation hints and any omitted-parts marker)."""
+    visible_parts = _visible_part_lengths(entry, tag=tag, shown=shown)
+    if not visible_parts:
+        return '[no text content]', []
+    if sum(length for _, length in visible_parts) <= budget:
+        full = _render_message_full(entry.kept, tag=tag, shown=shown)
+        if len(full) <= budget:
+            return full, []
+    rendered_parts: list[str] = []
+    hints: list[str] = []
+    last_idx = visible_parts[-1][0]
+    omit_reserve = (
+        len(f'\n[parts {last_idx}-{last_idx} omitted: pass `part={last_idx}` to read]') if len(visible_parts) > 1 else 0
+    )
+    remaining = max(0, budget - omit_reserve)
+    for pos_in_list, (part_idx, full_len) in enumerate(visible_parts):
+        parts_left = len(visible_parts) - pos_in_list
+        hint_reserve = _max_part_cut_hint_len(part_idx, full_len, target_ref, read_tool)
+        if rendered_parts and remaining < _MIN_PART_BUDGET + hint_reserve:
+            rendered_parts.append(f'[parts {part_idx}-{last_idx} omitted: pass `part={part_idx}` to read]')
+            break
+        part_budget = max(_MIN_PART_BUDGET, (remaining - hint_reserve) // parts_left)
+        piece, emitted_end = _fit_part_slice(
+            entry.original,
+            part_idx,
+            0,
+            full_len,
+            min(part_budget, max(1, remaining - hint_reserve)),
+            tag=tag,
+            shown=shown,
+        )
+        rendered_parts.append(piece)
+        remaining = max(0, remaining - len(piece) - 1)
+        if emitted_end < full_len and target_ref is not None:
+            hint = _part_cut_hint(part_idx, emitted_end, full_len, target_ref, read_tool)
+            hints.append(hint)
+            remaining = max(0, remaining - len(hint) - 1)
+    return '\n'.join(rendered_parts), hints
+
+
+def _candidate_offsets(direction: ReadDirection) -> tuple[int, ...]:
+    if direction == 'before':
+        return _BEFORE_OFFSETS
+    if direction == 'after':
+        return _AFTER_OFFSETS
+    return _AROUND_OFFSETS
+
+
+def _neighbor_stub(pos: int, size: int, neighbor_ref: str | None, read_tool: str) -> str:
+    if neighbor_ref is not None:
+        return f'[message {pos} omitted ({size} chars): call `{read_tool}(ref="{neighbor_ref}")`]'
+    return f'[message {pos} omitted ({size} chars)]'
+
+
+def _window_navigation(
+    located: LocatedHistory,
+    win_start: int,
+    win_end: int,
+    read_tool: str,
+    mint_ref: Callable[[int, ReadDirection], str | None],
+) -> list[str]:
+    lines: list[str] = []
+    if win_start > 0:
+        earlier_ref = mint_ref(win_start - 1, 'before')
+        if earlier_ref is not None:
+            lines.append(f'Earlier (before message {win_start}): `{read_tool}(ref="{earlier_ref}")`')
+    else:
+        lines.append(f'(start of this {located.boundary_label})')
+    if win_end + 1 < len(located.messages):
+        later_ref = mint_ref(win_end + 1, 'after')
+        if later_ref is not None:
+            lines.append(f'Later (after message {win_end}): `{read_tool}(ref="{later_ref}")`')
+    else:
+        lines.append(f'(end of this {located.boundary_label})')
+    return lines
+
+
+def _assemble_window_page(
+    located: LocatedHistory,
+    *,
+    rendered_by_idx: dict[int, str],
+    part_hints: Sequence[str],
+    read_tool: str,
+    format_header: Callable[..., str],
+    section_label: str,
+    mint_ref: Callable[[int, ReadDirection], str | None],
+) -> str:
+    ordered_indices = sorted(rendered_by_idx)
+    win_start, win_end = ordered_indices[0], ordered_indices[-1]
+    header = format_header(
+        section_label,
+        timestamp=located.target_timestamp,
+        first=win_start,
+        count=win_end - win_start + 1,
+        title=located.title,
+    ).rstrip('\n')
+    nav_lines = [*_window_navigation(located, win_start, win_end, read_tool, mint_ref), *part_hints]
+    body = '\n'.join(rendered_by_idx[idx] for idx in ordered_indices)
+    return '\n'.join([header, *nav_lines, '', body])
+
+
+def _try_add_neighbor(
+    located: LocatedHistory,
+    *,
+    idx: int,
+    rendered_by_idx: dict[int, str],
+    part_hints: Sequence[str],
+    read_tool: str,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    format_header: Callable[..., str],
+    section_label: str,
+    mint_ref: Callable[[int, ReadDirection], str | None],
+) -> bool:
+    """Try to add message `idx` (or its omitted stub) within `READ_MAX_CHARS`; return `False` if neither fits."""
+    entry = located.messages[idx]
+    visible = _visible_part_lengths(entry, tag=tag, shown=shown)
+    if not visible:
+        return True
+    raw_total = sum(length for _, length in visible)
+    candidates: list[str] = []
+    if raw_total <= READ_MAX_CHARS:
+        rendered = _render_message_full(entry.kept, tag=tag, shown=shown)
+        candidates.append(rendered)
+        size = len(rendered)
+    else:
+        size = raw_total
+    candidates.append(_neighbor_stub(idx, size, mint_ref(idx, 'around'), read_tool))
+    for candidate in candidates:
+        rendered_by_idx[idx] = candidate
+        page = _assemble_window_page(
+            located,
+            rendered_by_idx=rendered_by_idx,
+            part_hints=part_hints,
+            read_tool=read_tool,
+            format_header=format_header,
+            section_label=section_label,
+            mint_ref=mint_ref,
+        )
+        if len(page) <= READ_MAX_CHARS:
+            return True
+    del rendered_by_idx[idx]
+    return False
+
+
+def _expand_neighbors(
+    located: LocatedHistory,
+    *,
+    rendered_by_idx: dict[int, str],
+    part_hints: Sequence[str],
+    read_tool: str,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    format_header: Callable[..., str],
+    section_label: str,
+    mint_ref: Callable[[int, ReadDirection], str | None],
+) -> None:
+    """Expand outward from `target_index` while the full rendered page stays within `READ_MAX_CHARS`."""
+    stopped: dict[int, bool] = {-1: False, 1: False}
+    for delta in _candidate_offsets(located.direction):
+        side = -1 if delta < 0 else 1
+        idx = located.target_index + delta
+        if stopped[side] or idx < 0 or idx >= len(located.messages):
+            continue
+        if not _try_add_neighbor(
+            located,
+            idx=idx,
+            rendered_by_idx=rendered_by_idx,
+            part_hints=part_hints,
+            read_tool=read_tool,
+            tag=tag,
+            shown=shown,
+            format_header=format_header,
+            section_label=section_label,
+            mint_ref=mint_ref,
+        ):
+            stopped[side] = True
+
+
+def _format_window_page(
+    located: LocatedHistory,
+    *,
+    read_tool: str,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    format_header: Callable[..., str],
+    section_label: str,
+) -> str:
+    """Render a message window around `located.target_index` within `READ_MAX_CHARS`."""
+    ref_cache: dict[tuple[int, ReadDirection], str | None] = {}
+
+    def _cached_mint(idx: int, direction: ReadDirection) -> str | None:
+        key = (idx, direction)
+        if key not in ref_cache:
+            ref_cache[key] = located.mint_ref(idx, direction)
+        return ref_cache[key]
+
+    target_idx = located.target_index
+    target_entry = located.messages[target_idx]
+    target_ref = _cached_mint(target_idx, 'around')
+    base_header = format_header(
+        section_label,
+        timestamp=located.target_timestamp,
+        first=target_idx,
+        count=1,
+        title=located.title,
+    ).rstrip('\n')
+    base_nav = _window_navigation(located, target_idx, target_idx, read_tool, _cached_mint)
+    base_overhead = len(base_header) + sum(len(line) + 1 for line in base_nav) + 2
+    target_budget = max(1, READ_MAX_CHARS - base_overhead)
+
+    target_text, part_hints = _render_target_within_budget(
+        target_entry,
+        target_ref=target_ref,
+        budget=target_budget,
+        read_tool=read_tool,
+        tag=tag,
+        shown=shown,
+    )
+    rendered_by_idx: dict[int, str] = {target_idx: target_text}
+    _expand_neighbors(
+        located,
+        rendered_by_idx=rendered_by_idx,
+        part_hints=part_hints,
+        read_tool=read_tool,
+        tag=tag,
+        shown=shown,
+        format_header=format_header,
+        section_label=section_label,
+        mint_ref=_cached_mint,
+    )
+    return _assemble_window_page(
+        located,
+        rendered_by_idx=rendered_by_idx,
+        part_hints=part_hints,
+        read_tool=read_tool,
+        format_header=format_header,
+        section_label=section_label,
+        mint_ref=_cached_mint,
+    )
+
+
+def render_read_page(
+    located: LocatedHistory,
+    *,
+    part: int | None,
+    offset: int,
+    read_tool: str,
+    tag: RegisteredTag,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    format_header: Callable[..., str],
+    section_label: str,
+) -> str:
+    """Render either a single-part offset page or a directional message window within `READ_MAX_CHARS`."""
+    bounded_label = _clip_section_label(section_label)
+    if part is not None:
+        return _format_part_page(
+            located,
+            part_index=part,
+            offset=offset,
+            read_tool=read_tool,
+            tag=tag,
+            shown=shown,
+            format_header=format_header,
+            section_label=bounded_label,
+        )
+    return _format_window_page(
+        located,
+        read_tool=read_tool,
+        tag=tag,
+        shown=shown,
+        format_header=format_header,
+        section_label=bounded_label,
+    )

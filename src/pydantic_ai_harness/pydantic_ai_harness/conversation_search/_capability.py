@@ -20,6 +20,7 @@ from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_SEARCH_K
 from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
+    AUTO_READ_TOOL,
     DEFAULT_MAX_SCANNED_MESSAGES,
     ConversationSearchToolset,
     SearchScope,
@@ -50,12 +51,29 @@ _Source = Annotated[
 
 
 class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
-    """Searches through `operation`, `ConversationSearch`'s durable `search` operation."""
+    """Searches and reads through `ConversationSearch`'s durable `search` and `read` operations."""
 
-    operation: Callable[[RunContext[AgentDepsT], str, str | None], Awaitable[str]]
+    operation: Callable[[RunContext[AgentDepsT], str, str | None, str | None], Awaitable[str]]
+    read_operation: Callable[[RunContext[AgentDepsT], str, int | None, int, str], Awaitable[str]]
 
-    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
-        return await self.operation(ctx, query, run_id)
+    async def _search(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        read_tool: str | None = AUTO_READ_TOOL,
+    ) -> str:
+        return await self.operation(ctx, query, run_id, read_tool)
+
+    async def _read(
+        self,
+        ctx: RunContext[AgentDepsT],
+        ref: str,
+        part: int | None,
+        offset: int,
+        read_tool: str = 'read_conversation_history',
+    ) -> str:
+        return await self.read_operation(ctx, ref, part, offset, read_tool)
 
 
 @dataclass
@@ -169,6 +187,13 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     to search further back at the cost of slower searches. Applies to a `HistorySource` only.
     """
 
+    allow_read: bool = True
+    """Expose `read_conversation_history` alongside `search_conversation_history` for supported sources.
+
+    When `False` (or when `source` is a custom `SearchableHistorySource` or overrides `search()`), only
+    `search_conversation_history` is registered and search results omit read `ref` handles.
+    """
+
     id: str | None = 'conversation_search'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -203,22 +228,41 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         return one_per_id(capabilities)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Provide the `search_conversation_history` tool over the source, built once."""
+        """Provide the `search_conversation_history` (and `read_conversation_history`) tools over the source, built once."""
         if self._toolset is None:
             self._toolset = self._build_toolset(_OperationToolset[AgentDepsT])
             self._toolset.operation = self._search
+            self._toolset.read_operation = self._read
         return self._toolset
 
     @durable_operation('search')
-    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+    async def _search(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        read_tool: str | None = AUTO_READ_TOOL,
+    ) -> str:
         toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
         # The toolset is new for every search, so the "already warned" state lives here instead.
         # Call `_search` directly: `search_conversation_history` on the outer `_OperationToolset` already
         # validated `query` and prepends `Searched at:` from the live `ctx.messages` outside the durable unit.
         toolset._scan_limit_warned = self._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
-        result = await toolset._search(ctx, query, run_id)  # pyright: ignore[reportPrivateUsage]
+        result = await toolset._search(ctx, query, run_id, read_tool)  # pyright: ignore[reportPrivateUsage]
         self._scan_limit_warned = toolset._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
         return result
+
+    @durable_operation('read')
+    async def _read(
+        self,
+        ctx: RunContext[AgentDepsT],
+        ref: str,
+        part: int | None,
+        offset: int,
+        read_tool: str = 'read_conversation_history',
+    ) -> str:
+        toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
+        return await toolset._read(ctx, ref, part, offset, read_tool)  # pyright: ignore[reportPrivateUsage]
 
     async def after_tool_execute(
         self,
@@ -249,6 +293,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             scope=self.scope,
             max_scanned_messages=self.max_scanned_messages,
             search_when=self.search_when,
+            allow_read=self.allow_read,
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:

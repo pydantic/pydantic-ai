@@ -116,6 +116,11 @@ def _run_context(conversation_id: str | None = None) -> RunContext[None]:
     )
 
 
+def _strip_refs(rendered: str) -> str:
+    """Strip dynamic ` | ref: ...` tokens from excerpt headers for exact snapshot assertions."""
+    return re.sub(r' \| ref: [A-Za-z0-9_-]+(?=\]|\s*\|)', '', rendered)
+
+
 def _user(content: str) -> ModelRequest:
     return ModelRequest(parts=[UserPromptPart(content=content)])
 
@@ -1461,10 +1466,10 @@ class TestSearchScope:
         assert 'Found 1 match(es)' in rendered
         assert '<recalled_entry role="user" step="0" authority="user" truncated="start">[cut] ' in excerpt
         assert excerpt.endswith('USERTAIL</recalled_entry>')
-        assert len(excerpt) < len(long_user)
+        assert len(excerpt.split('\n', 1)[1]) < len(long_user)
         rendered = await _search(source, 'TEXTTAIL', context_lines=0)
         excerpt = rendered.split(':\n\n', 1)[1]
-        assert excerpt.startswith('[score: 0.7 | matched 2026-11-18 14:32 UTC | run: r1 | message 1]\n')
+        assert excerpt.startswith('[score: 0.7 | matched 2026-11-18 14:32 UTC | run: r1 | message 1 | ref: ')
         assert '<recalled_entry role="assistant" step="1" truncated="start">[cut] ' in excerpt
         assert excerpt.endswith('TEXTTAIL</recalled_entry>')
 
@@ -1501,7 +1506,7 @@ class TestSearchScope:
             ]
         )
         rendered = await _search(_StubSource({'r1': history}), 'DELTATAIL')
-        assert rendered == snapshot("""\
+        assert _strip_refs(rendered) == snapshot("""\
 Found 1 match(es) for 'DELTATAIL' in 1 persisted messages:
 
 [score: 0.3 | run: r1 | message 0]
@@ -1588,7 +1593,7 @@ Found 1 match(es) for 'DELTATAIL' in 1 persisted messages:
         await _seed_run(store, 'r1', [_user('the needle target'), thinking, _user('after')])
 
         rendered = await _search(SnapshotHistorySource(store), 'needle', context_lines=5)
-        assert '[score: 0.7 | run: r1 | messages 0-2]\n' in rendered
+        assert '[score: 0.7 | run: r1 | messages 0-2 | ref: ' in rendered
         assert rendered.count('<recalled_entry ') == 2
         assert 'private reasoning' not in rendered
         # Neither the thinking text nor the placeholder wording is searchable.
@@ -1599,7 +1604,7 @@ Found 1 match(es) for 'DELTATAIL' in 1 persisted messages:
         # The index collapses a summary a source passed through to a label, which the excerpt leaves out.
         summary = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}older kiwi context')])
         rendered = await _search(_StubSource({'r1': [summary]}), 'compaction', context_lines=0)
-        assert rendered.endswith('| run: r1 | message 0]\n[no text content]')
+        assert _strip_refs(rendered).endswith('| run: r1 | message 0]\n[no text content]')
         assert 'kiwi' not in rendered
 
     async def test_overlap_skip_backfills_lower_ranked_matches(self) -> None:
@@ -1936,8 +1941,9 @@ class TestSearchBounds:
         )
         assert 'oldest' not in rendered
         # The cut run keeps its record's numbering.
-        assert 'run: r1 | message 1]\n<recalled_entry role="user" step="0" authority="user">needle second<' in rendered
-        assert 'run: r2 | message 2]\n<recalled_entry role="user" step="0" authority="user">needle newest<' in rendered
+        stripped = _strip_refs(rendered)
+        assert 'run: r1 | message 1]\n<recalled_entry role="user" step="0" authority="user">needle second<' in stripped
+        assert 'run: r2 | message 2]\n<recalled_entry role="user" step="0" authority="user">needle newest<' in stripped
 
     async def test_a_capped_search_without_matches_says_what_it_skipped(self) -> None:
         store = InMemoryStepStore()
@@ -2241,7 +2247,7 @@ class TestCorpusAcrossRuns:
 
         rendered = await _search(source, 'ORCHID', context_lines=0)
 
-        assert rendered == snapshot("""\
+        assert _strip_refs(rendered) == snapshot("""\
 Found 2 match(es) for 'ORCHID' in 4 persisted messages:
 
 [score: 0.6 | run: r1 | message 0]
@@ -2314,7 +2320,9 @@ Found 2 match(es) for 'ORCHID' in 4 persisted messages:
         rendered = await _search(source, 'LOTUS', context_lines=0)
 
         assert rendered.count('[score:') == 2
-        assert 'run: r2 | message 3]\n<recalled_entry role="assistant" step="1">the LOTUS build passed<' in rendered
+        assert 'run: r2 | message 3]\n<recalled_entry role="assistant" step="1">the LOTUS build passed<' in _strip_refs(
+            rendered
+        )
 
     async def test_fresh_runs_asking_the_same_question_stay_distinct(self) -> None:
         """Without `message_history`, a repeated prompt is new history, not an inherited copy.
@@ -2364,7 +2372,7 @@ Found 2 match(es) for 'ORCHID' in 4 persisted messages:
 
         rendered = await _search(source, 'FINISHED', context_lines=0)
 
-        assert rendered == snapshot("""\
+        assert _strip_refs(rendered) == snapshot("""\
 Found 1 match(es) for 'FINISHED' in 6 persisted messages:
 
 [score: 0.9 | run: r2 | message 2]
@@ -2485,7 +2493,7 @@ class TestExcerptRendering:
                 ]
             }
         )
-        assert await _search(source, 'READY') == snapshot("""\
+        assert _strip_refs(await _search(source, 'READY')) == snapshot("""\
 Found 1 match(es) for 'READY' in 1 persisted messages:
 
 [score: 0.3 | run: r1 | message 0]
@@ -2504,7 +2512,7 @@ Found 1 match(es) for 'READY' in 1 persisted messages:
             }
         )
         rendered = await _search(source, 'needle')
-        excerpt = rendered.split(':\n\n', 1)[1]
+        excerpt = _strip_refs(rendered).split(':\n\n', 1)[1]
         assert excerpt == (
             '[score: 0.3 | run: r1 | message 0]\n'
             f'<recalled_entry role="retry" step="0" tool="t" call_id="c1" truncated="end">needle {"A" * 493} [cut]'
@@ -2523,7 +2531,7 @@ Found 1 match(es) for 'READY' in 1 persisted messages:
         ]
         part = legacy_retry_prompt_part(errors, tool_name='weather', tool_call_id='c1')
         rendered = await _search(_StubSource({'r1': [ModelRequest(parts=[part])]}), 'required')
-        assert rendered == snapshot("""\
+        assert _strip_refs(rendered) == snapshot("""\
 Found 1 match(es) for 'required' in 1 persisted messages:
 
 [score: 0.3 | run: r1 | message 0]
@@ -2553,7 +2561,7 @@ Fix the errors and try again.</recalled_entry>\
         ]
         part = ToolReturnPart(tool_name='weather', content=errors, tool_call_id='c1', outcome='retried')
         rendered = await _search(_StubSource({'r1': [ModelRequest(parts=[part])]}), 'required')
-        assert rendered == snapshot("""\
+        assert _strip_refs(rendered) == snapshot("""\
 Found 1 match(es) for 'required' in 1 persisted messages:
 
 [score: 0.3 | run: r1 | message 0]
@@ -2737,11 +2745,11 @@ Found 1 match(es) for 'required' in 1 persisted messages:
         )
         rendered = await toolset.search_conversation_history(ctx_tz, 'AMBER')
         assert rendered.startswith('Searched at: 2026-12-31 13:40 UTC\n\nFound 1 match(es)')
-        assert '[score: 0.9 | matched 2026-11-18 14:32 UTC | run: r1 | messages 0-2]\n' in rendered
+        assert '[score: 0.9 | matched 2026-11-18 14:32 UTC | run: r1 | messages 0-2 | ref: ' in rendered
 
         # Naive timestamp on a matched message (message 2 inside messages 1-2) is treated as UTC.
         naive_rendered = await toolset.search_conversation_history(ctx_tz, 'BERYL')
-        assert '[score: 0.9 | matched 2026-11-19 14:35 UTC | run: r1 | messages 1-2]\n' in naive_rendered
+        assert '[score: 0.9 | matched 2026-11-19 14:35 UTC | run: r1 | messages 1-2 | ref: ' in naive_rendered
 
         # If `ctx.messages` is guarded (as on `DurableRunContext` inside a durable tool unit), omit `Searched at:`.
         class _GuardedCtx(RunContext[None]):

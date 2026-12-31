@@ -41,6 +41,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
+from pydantic_ai_harness.conversation_search._read import (
+    LocatedHistory,
+    LocatedMessage,
+    RunRef,
+    SearchHit,
+    encode_run_ref,
+    message_fingerprint,
+)
 from pydantic_ai_harness.conversation_search._source import HistoryMatch, RunScope
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.step_persistence import RunRecord
@@ -536,6 +544,20 @@ class LogfireHistorySource:
         context_lines: int,
     ) -> list[HistoryMatch]:
         """Return up to `limit` BM25-ranked matches for `query` from the conversations holding the most of its words."""
+        hits = await self._search_hits(
+            query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+        )
+        return [hit.match for hit in hits]
+
+    async def _search_hits(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> list[SearchHit]:
         terms = list(dict.fromkeys(tokenize(query)))
         # Spans without a conversation id record it as '', which must never select those runs.
         if conversation_id is not None and (not conversation_id or not _quotable(conversation_id)):
@@ -567,6 +589,25 @@ class LogfireHistorySource:
         rows = await self._query(sql, self._max_runs)
         # Rebuilding and ranking whole histories is CPU work, so it runs off the event loop.
         return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
+
+    async def _locate(self, ref: RunRef, *, conversation_id: str | None) -> LocatedHistory | None:
+        """Authorize and locate `ref` in Logfire for `read_conversation_history`."""
+        if not _valid_run_id(ref.r):
+            return None
+        if conversation_id is not None and (not conversation_id or not _quotable(conversation_id)):
+            return None
+        sql = (
+            f'SELECT {_CONVERSATION_ID} AS conversation_id, '
+            "attributes->'pydantic_ai.all_messages' AS messages, "
+            "attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp "
+            f'FROM records WHERE {self._where(conversation_id, ref.r)} '
+            'ORDER BY start_timestamp DESC'
+        )
+        rows = await self._query(sql, 1)
+        if not rows:
+            return None
+        # Rebuilding the whole history and fingerprinting is CPU work, so it runs off the event loop.
+        return await anyio.to_thread.run_sync(_locate_row, rows[0], ref)
 
     async def list_runs(self) -> list[RunRecord]:
         """Return the newest `MAX_LISTED_RUNS` runs in scope, oldest first, identified by the agent's run id.
@@ -637,7 +678,28 @@ def _parse_new_index(value: object) -> int | None:
         return None
 
 
-def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
+def _locate_row(row: dict[str, object], ref: RunRef) -> LocatedHistory | None:
+    messages = otel_to_messages(_json(row.get('messages')))
+    if ref.i >= len(messages) or message_fingerprint(messages[ref.i]) != ref.h:
+        return None
+    started_at = _parse_timestamp(row.get('start_timestamp'))
+    new_index = _parse_new_index(row.get('new_index'))
+    target_timestamp = started_at if new_index is not None and ref.i >= new_index else None
+    located_messages = [LocatedMessage(original=msg, kept=msg) for msg in messages]
+    return LocatedHistory(
+        messages=located_messages,
+        target_index=ref.i,
+        direction=ref.d,
+        conversation_id=_str_or_none(row.get('conversation_id')),
+        run_id=ref.r,
+        target_timestamp=target_timestamp,
+        title=None,
+        boundary_label='run',
+        mint_ref=lambda idx, direction: encode_run_ref(ref.r, idx, messages[idx], direction),
+    )
+
+
+def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, context_lines: int) -> list[SearchHit]:
     runs = [
         _Run(
             str(row['run_id']),
@@ -651,7 +713,7 @@ def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, cont
     return _rank(runs, terms, limit, context_lines)
 
 
-def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
+def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int) -> list[SearchHit]:
     """Rank the messages of `runs` against `terms` and return windows around the best, without repeating a message.
 
     Messages are ranked on the text a match shows, as in the other sources: thinking is not searched, so a run the
@@ -673,10 +735,10 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
         avgdl,
         Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B),
     )
-    matches: list[HistoryMatch] = []
+    hits: list[SearchHit] = []
     shown: dict[int, set[int]] = {}
     for index, _ in ranked:
-        if len(matches) == limit:
+        if len(hits) == limit:
             break
         run_index, position, _ = candidates[index]
         run_shown = shown.setdefault(run_index, set())
@@ -685,16 +747,20 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
         run = runs[run_index]
         start, end = _window(position, len(run.messages), context_lines, run_shown)
         run_shown.update(range(start, end))
-        matches.append(
-            HistoryMatch(
-                messages=run.messages[start:end],
-                conversation_id=run.conversation_id,
-                run_id=run.run_id,
-                first_index=start,
-                timestamp=run.started_at if run.new_index is not None and position >= run.new_index else None,
+        hits.append(
+            SearchHit(
+                match=HistoryMatch(
+                    messages=run.messages[start:end],
+                    conversation_id=run.conversation_id,
+                    run_id=run.run_id,
+                    first_index=start,
+                    timestamp=run.started_at if run.new_index is not None and position >= run.new_index else None,
+                ),
+                ref=encode_run_ref(run.run_id, position, run.messages[position]),
+                match_offset=position - start,
             )
         )
-    return matches
+    return hits
 
 
 def _window(position: int, size: int, context_lines: int, shown: set[int]) -> tuple[int, int]:
