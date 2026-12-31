@@ -33,6 +33,7 @@ def rewrite_files(paths: Sequence[Path]) -> int:
 
     A file that doesn't compile, or warns as it does, is left to pytest, so that the run reports it as usual.
     """
+    # Imported here, so that the controller never depends on it.
     from _pytest.assertion import rewrite
 
     written = 0
@@ -60,7 +61,7 @@ def rewrite_files(paths: Sequence[Path]) -> int:
 
 
 def _files_to_collect(config: pytest.Config) -> list[Path]:
-    """The files pytest will rewrite as it collects, minus what it ignores, other shards' modules included."""
+    """The files pytest will rewrite as it collects: not those it ignores, such as other shards' modules."""
     patterns: list[str] = config.getini('python_files')
     pending = [Path(os.path.abspath(config.invocation_params.dir / arg.split('::')[0])) for arg in config.args]
     named = set(pending)
@@ -109,7 +110,7 @@ def pytest_xdist_setupnodes(config: pytest.Config, specs: Sequence[object]) -> N
         with ThreadPoolExecutor(processes) as executor:
             written = sum(executor.map(_rewrite_in_process, [files[i::processes] for i in range(processes)]))
         message = f'assert prewarm: rewrote {written} of {len(files)} files in {perf_counter() - start:.1f}s'
-    except Exception as e:
+    except Exception as e:  # Whatever fails, pytest can still rewrite for itself.
         # A GitHub `warning` workflow command annotates the run, so that a fallback does not go unnoticed.
         message = f'::warning::assert prewarm failed, so pytest rewrites as usual: {type(e).__name__}: {e}'
         message = message.replace('\n', ' | ')
