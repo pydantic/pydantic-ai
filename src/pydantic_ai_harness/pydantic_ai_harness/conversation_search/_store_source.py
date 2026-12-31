@@ -31,6 +31,16 @@ from pydantic_ai_harness._conversation_search_index import (
     search_backend,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params
+from pydantic_ai_harness.conversation_search._read import (
+    BoundReadBackend,
+    LocatedHistory,
+    LocatedMessage,
+    ReadableBackend,
+    RunRef,
+    SearchHit,
+    StoreRef,
+    encode_store_ref,
+)
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     HistoryMatches,
@@ -63,6 +73,7 @@ class _PreparedConversation:
     """One loaded conversation's searchable entries after compaction and rewritten-state filtering."""
 
     entry_ids: tuple[str, ...]
+    original_messages: tuple[ModelMessage, ...]
     messages: tuple[ModelMessage, ...]
     orig_positions: tuple[int, ...]
     positions: dict[str, int]
@@ -71,8 +82,8 @@ class _PreparedConversation:
 
 def _unclaimed_messages(
     entries: list[ConversationEntry], seen: set[str], run_id: str | None
-) -> tuple[list[ModelMessage], int]:
-    """The searchable messages of one history that no earlier history holds, and the position of the first.
+) -> tuple[list[ModelMessage], list[ModelMessage], list[str], int]:
+    """The searchable messages of one history that no earlier history holds, their pre-state copies, entry ids, and first index.
 
     Adds the history's entry ids to `seen`. Histories share only their beginnings, so without `run_id` what is
     left is one unbroken tail, numbered from the first. With `run_id`, only that run's messages are returned.
@@ -83,13 +94,17 @@ def _unclaimed_messages(
     # One message for each, so positions in the history still hold.
     kept = drop_rewritten_state([message for _, message in searchable], history=[entry.message for entry in entries])
     messages: list[ModelMessage] = []
+    originals: list[ModelMessage] = []
+    entry_ids: list[str] = []
     first_index = 0
-    for position, ((entry, _), message) in enumerate(zip(searchable, kept, strict=True)):
+    for position, ((entry, orig), message) in enumerate(zip(searchable, kept, strict=True)):
         if entry.id not in seen and run_id in (None, message.run_id):
             first_index = first_index if messages else position
             messages.append(message)
+            originals.append(orig)
+            entry_ids.append(entry.id)
     seen.update(entry.id for entry in entries)
-    return messages, first_index
+    return messages, originals, entry_ids, first_index
 
 
 def _prepare_conversation(
@@ -98,17 +113,20 @@ def _prepare_conversation(
     searchable = [(entry, message) for entry in entries for message in without_compaction_artifacts([entry.message])]
     kept = drop_rewritten_state([message for _, message in searchable], history=[entry.message for entry in entries])
     entry_ids: list[str] = []
+    original_messages: list[ModelMessage] = []
     messages: list[ModelMessage] = []
     orig_positions: list[int] = []
     positions: dict[str, int] = {}
-    for position, ((entry, _), message) in enumerate(zip(searchable, kept, strict=True)):
+    for position, ((entry, orig), message) in enumerate(zip(searchable, kept, strict=True)):
         if run_id in (None, message.run_id):
             positions[entry.id] = len(messages)
             entry_ids.append(entry.id)
+            original_messages.append(orig)
             messages.append(message)
             orig_positions.append(position)
     return _PreparedConversation(
         entry_ids=tuple(entry_ids),
+        original_messages=tuple(original_messages),
         messages=tuple(messages),
         orig_positions=tuple(orig_positions),
         positions=positions,
@@ -153,7 +171,7 @@ def _match_from_owner(
     shown_entries: set[str],
     context_lines: int,
     min_start: int = 0,
-) -> HistoryMatch | None:
+) -> SearchHit | None:
     pos = prepared.positions.get(entry_id)
     if pos is None:
         return None
@@ -168,13 +186,19 @@ def _match_from_owner(
         for i in range(start, stop)
         if i == pos or _message_matches_terms(prepared.messages[i], terms)
     )
-    return HistoryMatch(
+    match = HistoryMatch(
         messages=prepared.messages[start:stop],
         conversation_id=conversation_id,
         run_id=prepared.messages[pos].run_id,
         first_index=prepared.orig_positions[start],
         timestamp=prepared.messages[pos].timestamp,
         title=prepared.title,
+    )
+    return SearchHit(
+        match=match,
+        ref=encode_store_ref(conversation_id, entry_id),
+        match_offset=pos - start,
+        original_match_message=prepared.original_messages[pos],
     )
 
 
@@ -244,6 +268,22 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         context_lines: int,
     ) -> HistoryMatches:
         """Return up to `limit` BM25-ranked matches for `query` from the in-scope history."""
+        hits, searched_messages, total_messages = await self._search_hits(
+            query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+        )
+        return HistoryMatches(
+            (hit.match for hit in hits), searched_messages=searched_messages, total_messages=total_messages
+        )
+
+    async def _search_hits(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> tuple[list[SearchHit], int, int | None]:
         scope = self._conversation_scope
         if callable(scope):
             raise UserError(
@@ -261,9 +301,57 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 limit=limit,
                 context_lines=context_lines,
             )
-        loaded, titles, stopped_early = await self._load(scope, conversation_id, run_id)
+        loaded, originals, entry_ids, titles, stopped_early = await self._load(scope, conversation_id, run_id)
         # Rendering and ranking are CPU work, so they run off the event loop.
-        return await anyio.to_thread.run_sync(self._rank, query, loaded, titles, stopped_early, limit, context_lines)
+        return await anyio.to_thread.run_sync(
+            self._rank, query, loaded, originals, entry_ids, titles, stopped_early, limit, context_lines
+        )
+
+    def _read_backend(self) -> ReadableBackend | None:
+        if type(self) is not ConversationStoreHistorySource:
+            return None
+        return BoundReadBackend(self._search_hits, self._locate_ref)
+
+    async def _locate_ref(self, ref: StoreRef | RunRef, conversation_id: str | None) -> LocatedHistory | None:
+        if not isinstance(ref, StoreRef):
+            return None
+        return await self._locate(ref, conversation_id=conversation_id)
+
+    async def _locate(self, ref: StoreRef, *, conversation_id: str | None) -> LocatedHistory | None:
+        """Authorize and locate `ref` inside the store for `read_conversation_history`."""
+        scope = self._conversation_scope
+        if callable(scope):
+            raise UserError(
+                '`ConversationStoreHistorySource` with a callable `conversation_scope` must be bound with '
+                '`await source.for_run(ctx)` before calling `read_conversation_history()`.'
+            )
+        if conversation_id is not None and ref.c != conversation_id:
+            return None
+        entries = await self._store.load_entries(ref.c, scope=scope)
+        if entries is None:
+            return None
+        record = await self._store.read_record(ref.c)
+        if record is None or (scope is not None and record.scope != scope):
+            return None
+        prepared = await anyio.to_thread.run_sync(_prepare_conversation, entries, None, record.title)
+        pos = prepared.positions.get(ref.e)
+        if pos is None:
+            return None
+        located_messages = [
+            LocatedMessage(original=orig, kept=kept)
+            for orig, kept in zip(prepared.original_messages, prepared.messages, strict=True)
+        ]
+        return LocatedHistory(
+            messages=located_messages,
+            target_index=pos,
+            direction=ref.d,
+            conversation_id=ref.c,
+            run_id=prepared.messages[pos].run_id,
+            target_timestamp=prepared.messages[pos].timestamp,
+            title=record.title,
+            boundary_label='conversation',
+            mint_ref=lambda idx, direction: encode_store_ref(ref.c, prepared.entry_ids[idx], direction),
+        )
 
     async def _search_indexed(
         self,
@@ -275,7 +363,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         run_id: str | None,
         limit: int,
         context_lines: int,
-    ) -> HistoryMatches:
+    ) -> tuple[list[SearchHit], int, int | None]:
         q_terms = query_tokens(query)
         result = await backend.query(q_terms, scope=scope, conversation_id=conversation_id, run_id=run_id)
         if result.total_live is None or result.indexed_live < result.total_live:
@@ -293,15 +381,15 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 UserWarning,
                 stacklevel=2,
             )
-            loaded, titles, stopped_early = await self._load(scope, conversation_id, run_id)
+            loaded, originals, entry_ids, titles, stopped_early = await self._load(scope, conversation_id, run_id)
             return await anyio.to_thread.run_sync(
-                self._rank, query, loaded, titles, stopped_early, limit, context_lines
+                self._rank, query, loaded, originals, entry_ids, titles, stopped_early, limit, context_lines
             )
         if limit == 0 or not result.candidates:
-            return HistoryMatches((), searched_messages=result.indexed_live, total_messages=result.total_live)
+            return [], result.indexed_live, result.total_live
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
         ranked_ids = await anyio.to_thread.run_sync(rank_indexed_candidates, q_terms, result, params)
-        matches = await self._materialize_matches(
+        hits = await self._materialize_matches(
             backend,
             ranked_ids,
             frozenset(q_terms),
@@ -311,7 +399,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             limit=limit,
             context_lines=context_lines,
         )
-        return HistoryMatches(matches, searched_messages=result.indexed_live, total_messages=result.total_live)
+        return hits, result.indexed_live, result.total_live
 
     async def _materialize_matches(
         self,
@@ -324,8 +412,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         run_id: str | None,
         limit: int,
         context_lines: int,
-    ) -> list[HistoryMatch]:
-        matches: list[HistoryMatch] = []
+    ) -> list[SearchHit]:
+        matches: list[SearchHit] = []
         shown_entries: set[str] = set()
         loaded_cache: dict[str, _PreparedConversation | None] = {}
         max_stage2 = max(_MAX_STAGE2_CONVERSATIONS, limit)
@@ -362,7 +450,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         batch: Sequence[str],
         owners: dict[str, str],
         *,
-        matches: list[HistoryMatch],
+        matches: list[SearchHit],
         terms: frozenset[str],
         scope: str | None,
         conversation_id: str | None,
@@ -485,23 +573,25 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _load_conversation(
         self, scope: str | None, conversation_id: str, run_id: str | None
-    ) -> tuple[_Loaded, dict[str, str | None], bool]:
+    ) -> tuple[_Loaded, dict[str, list[ModelMessage]], dict[str, list[str]], dict[str, str | None], bool]:
         entries = await self._store.load_entries(conversation_id, scope=scope)
         if entries is None:
-            return [], {}, False
+            return [], {}, {}, {}, False
         record = await self._store.read_record(conversation_id)
         if record is None or (scope is not None and record.scope != scope):
-            return [], {}, False
-        messages, first_index = _unclaimed_messages(entries, set(), run_id)
+            return [], {}, {}, {}, False
+        messages, originals, entry_ids, first_index = _unclaimed_messages(entries, set(), run_id)
         return (
             ([(conversation_id, messages, first_index)] if messages else []),
+            {conversation_id: originals},
+            {conversation_id: entry_ids},
             {conversation_id: record.title},
             False,
         )
 
     async def _load(
         self, scope: str | None, conversation_id: str | None, run_id: str | None
-    ) -> tuple[_Loaded, dict[str, str | None], bool]:
+    ) -> tuple[_Loaded, dict[str, list[ModelMessage]], dict[str, list[str]], dict[str, str | None], bool]:
         if conversation_id is not None:
             return await self._load_conversation(scope, conversation_id, run_id)
 
@@ -510,6 +600,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         records = sorted(records, key=lambda record: (record.updated_at, record.conversation_id), reverse=True)
 
         loaded: _Loaded = []
+        originals_by_conv: dict[str, list[ModelMessage]] = {}
+        entry_ids_by_conv: dict[str, list[str]] = {}
         titles: dict[str, str | None] = {}
         # A fork shares its entries with the conversation it came from. The most recently saved one keeps them.
         seen: set[str] = set()
@@ -523,38 +615,57 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 break
             # `None` for another owner's conversation, as for one the store doesn't have.
             entries = await self._store.load_entries(record.conversation_id, scope=scope) or []
-            messages, first_index = _unclaimed_messages(entries, seen, run_id)
+            messages, originals, entry_ids, first_index = _unclaimed_messages(entries, seen, run_id)
             if messages:
                 loaded.append((record.conversation_id, messages, first_index))
+                originals_by_conv[record.conversation_id] = originals
+                entry_ids_by_conv[record.conversation_id] = entry_ids
                 titles[record.conversation_id] = record.title
                 loaded_count += len(messages)
         loaded.reverse()
-        return loaded, titles, stopped_early
+        return loaded, originals_by_conv, entry_ids_by_conv, titles, stopped_early
 
     def _rank(
         self,
         query: str,
         loaded: _Loaded,
+        originals_by_conv: Mapping[str, list[ModelMessage]],
+        entry_ids_by_conv: Mapping[str, list[str]],
         titles: Mapping[str, str | None],
         stopped_early: bool,
         limit: int,
         context_lines: int,
-    ) -> HistoryMatches:
+    ) -> tuple[list[SearchHit], int, int | None]:
         sections, total_messages = newest_sections(loaded, self._max_scanned_messages)
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
         _, windows = rank_windows(query, sections, params, limit=limit, context_lines=context_lines)
-        return HistoryMatches(
-            (
-                HistoryMatch(
-                    messages=section.messages[window.start : window.stop],
-                    conversation_id=section.label,
-                    run_id=section.messages[match].run_id,
-                    first_index=section.first_index + window.start,
-                    timestamp=section.messages[match].timestamp,
-                    title=titles.get(section.label),
+        hits: list[SearchHit] = []
+        for section, window, match, _ in windows:
+            conv_id = section.label
+            conv_ids = entry_ids_by_conv[conv_id]
+            conv_origs = originals_by_conv[conv_id]
+            # `newest_sections` may have trimmed older messages from the front of the oldest section.
+            trim_offset = len(conv_ids) - len(section.messages)
+            entry_id = conv_ids[trim_offset + match]
+            orig_msg = conv_origs[trim_offset + match]
+            kept_msg = section.messages[match]
+            hits.append(
+                SearchHit(
+                    match=HistoryMatch(
+                        messages=section.messages[window.start : window.stop],
+                        conversation_id=conv_id,
+                        run_id=kept_msg.run_id,
+                        first_index=section.first_index + window.start,
+                        timestamp=kept_msg.timestamp,
+                        title=titles.get(conv_id),
+                    ),
+                    ref=encode_store_ref(conv_id, entry_id),
+                    match_offset=match - window.start,
+                    original_match_message=orig_msg,
                 )
-                for section, window, match, _ in windows
-            ),
-            searched_messages=sum(len(section.messages) for section in sections),
-            total_messages=None if stopped_early else total_messages,
+            )
+        return (
+            hits,
+            sum(len(section.messages) for section in sections),
+            None if stopped_early else total_messages,
         )

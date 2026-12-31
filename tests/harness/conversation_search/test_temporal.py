@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from uuid import uuid4
 
@@ -60,22 +61,50 @@ def _agent(name: str, companion: AbstractCapability[None]) -> Agent[None, str]:
     )
 
 
-def _echo_search_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _echo_search_only_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     last = messages[-1]
     if isinstance(last, ModelRequest) and isinstance(last.parts[-1], ToolReturnPart):
         return ModelResponse(parts=[TextPart(last.parts[-1].model_response_str())])
     return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'zebra'})])
 
 
+def _echo_search_and_read_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    last = messages[-1]
+    if isinstance(last, ModelRequest) and isinstance(last.parts[-1], ToolReturnPart):
+        ret = last.parts[-1]
+        content = ret.model_response_str()
+        if ret.tool_name == 'search_conversation_history':
+            ref_match = re.search(r'ref: ([A-Za-z0-9_-]+)', content)
+            assert ref_match is not None
+            return ModelResponse(parts=[ToolCallPart('read_conversation_history', {'ref': ref_match.group(1)})])
+        prev_req = messages[-3]
+        assert isinstance(prev_req, ModelRequest) and isinstance(prev_req.parts[-1], ToolReturnPart)
+        return ModelResponse(parts=[TextPart(f'{prev_req.parts[-1].model_response_str()}\n===\n{content}')])
+    return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'zebra'})])
+
+
 _scoped_store = InMemoryConversationStore()
 scoped_store_agent = Agent(
-    FunctionModel(_echo_search_model),
+    FunctionModel(_echo_search_only_model),
     name='scoped_store_search',
     deps_type=str,
     capabilities=[
         ConversationSearch(
             ConversationStoreHistorySource[str](_scoped_store, conversation_scope=lambda ctx: ctx.deps),
             scope='all',
+        ),
+        TemporalDurability(),
+    ],
+)
+scoped_read_agent = Agent(
+    FunctionModel(_echo_search_and_read_model),
+    name='scoped_store_read',
+    deps_type=str,
+    capabilities=[
+        ConversationSearch(
+            ConversationStoreHistorySource[str](_scoped_store, conversation_scope=lambda ctx: ctx.deps),
+            scope='all',
+            allow_read=True,
         ),
         TemporalDurability(),
     ],
@@ -113,6 +142,15 @@ class ScopedStoreSearchWorkflow(PydanticAIWorkflow):
         return (await scoped_store_agent.run('find zebra', deps=tenant)).output
 
 
+@workflow.defn
+class ScopedStoreReadWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [scoped_read_agent]
+
+    @workflow.run
+    async def run(self, tenant: str) -> str:
+        return (await scoped_read_agent.run('find zebra', deps=tenant)).output
+
+
 async def test_search_under_temporal() -> None:
     await _scoped_store.save(
         Conversation(
@@ -128,7 +166,7 @@ async def test_search_under_temporal() -> None:
         ),
         scope='bob',
     )
-    workflows = [BudgetedSearchWorkflow, DeferredSearchWorkflow, ScopedStoreSearchWorkflow]
+    workflows = [BudgetedSearchWorkflow, DeferredSearchWorkflow, ScopedStoreSearchWorkflow, ScopedStoreReadWorkflow]
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
     )
@@ -145,7 +183,7 @@ async def test_search_under_temporal() -> None:
                 )
                 for workflow_type in (BudgetedSearchWorkflow, DeferredSearchWorkflow)
             ]
-            ada_out = await client.execute_workflow(
+            ada_default = await client.execute_workflow(
                 ScopedStoreSearchWorkflow.__name__,
                 'ada',
                 result_type=str,
@@ -153,8 +191,16 @@ async def test_search_under_temporal() -> None:
                 task_queue='search',
                 execution_timeout=timedelta(seconds=60),
             )
+            ada_out = await client.execute_workflow(
+                ScopedStoreReadWorkflow.__name__,
+                'ada',
+                result_type=str,
+                id=uuid4().hex,
+                task_queue='search',
+                execution_timeout=timedelta(seconds=60),
+            )
             bob_out = await client.execute_workflow(
-                ScopedStoreSearchWorkflow.__name__,
+                ScopedStoreReadWorkflow.__name__,
                 'bob',
                 result_type=str,
                 id=uuid4().hex,
@@ -162,7 +208,13 @@ async def test_search_under_temporal() -> None:
                 execution_timeout=timedelta(seconds=60),
             )
     assert outputs == ['ok', 'ok']
-    assert ada_out.startswith('Searched at: ')
-    assert bob_out.startswith('Searched at: ')
-    assert 'ada-chat' in ada_out and 'bob-chat' not in ada_out
-    assert 'bob-chat' in bob_out and 'ada-chat' not in bob_out
+    assert ada_default.startswith('Searched at: ')
+    assert 'ada-chat' in ada_default and 'bob-chat' not in ada_default and 'ref: ' not in ada_default
+    ada_search, ada_read = ada_out.split('\n===\n', 1)
+    bob_search, bob_read = bob_out.split('\n===\n', 1)
+    assert ada_search.startswith('Searched at: ')
+    assert bob_search.startswith('Searched at: ')
+    assert 'ada-chat' in ada_search and 'bob-chat' not in ada_search
+    assert 'bob-chat' in bob_search and 'ada-chat' not in bob_search
+    assert 'zebra for ada' in ada_read and 'bob-chat' not in ada_read
+    assert 'zebra for bob' in bob_read and 'ada-chat' not in bob_read

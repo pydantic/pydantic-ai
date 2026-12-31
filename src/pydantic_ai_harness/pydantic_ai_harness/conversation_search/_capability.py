@@ -24,6 +24,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     ConversationSearchToolset,
     SearchScope,
     SearchWhen,
+    check_allow_read,
     check_scope,
     check_search_when,
     with_searched_at,
@@ -50,12 +51,22 @@ _Source = Annotated[
 
 
 class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
-    """Searches through `operation`, `ConversationSearch`'s durable `search` operation."""
+    """Searches and reads through `ConversationSearch`'s durable `search` and `read` operations."""
 
     operation: Callable[[RunContext[AgentDepsT], str, str | None], Awaitable[str]]
+    read_operation: Callable[[RunContext[AgentDepsT], str, int | None, int], Awaitable[str]]
 
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         return await self.operation(ctx, query, run_id)
+
+    async def _read(
+        self,
+        ctx: RunContext[AgentDepsT],
+        ref: str,
+        part: int | None,
+        offset: int,
+    ) -> str:
+        return await self.read_operation(ctx, ref, part, offset)
 
 
 @dataclass
@@ -169,6 +180,14 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     to search further back at the cost of slower searches. Applies to a `HistorySource` only.
     """
 
+    allow_read: bool = False
+    """Expose `read_conversation_history` alongside `search_conversation_history` for supported sources.
+
+    Defaults to `False` to preserve the single-tool surface for existing agents. Set `allow_read=True` to
+    include `ref` handles in search results and register `read_conversation_history`. Passing `allow_read=True`
+    with a custom `SearchableHistorySource` or a subclass of a built-in searchable source raises `UserError`.
+    """
+
     id: str | None = 'conversation_search'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -192,6 +211,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         check_scope(self.scope)
         check_search_when(self.search_when)
+        check_allow_read(self.source, allow_read=self.allow_read)
         if self.domain is not None and self.search_when != 'always':
             raise UserError("`domain` is only used with `search_when='always'`.")
         if self.domain is not None and not self.domain.strip():
@@ -203,10 +223,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         return one_per_id(capabilities)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Provide the `search_conversation_history` tool over the source, built once."""
+        """Provide the `search_conversation_history` (and `read_conversation_history`) tools over the source, built once."""
         if self._toolset is None:
             self._toolset = self._build_toolset(_OperationToolset[AgentDepsT])
             self._toolset.operation = self._search
+            self._toolset.read_operation = self._read
         return self._toolset
 
     @durable_operation('search')
@@ -219,6 +240,17 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         result = await toolset._search(ctx, query, run_id)  # pyright: ignore[reportPrivateUsage]
         self._scan_limit_warned = toolset._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
         return result
+
+    @durable_operation('read')
+    async def _read(
+        self,
+        ctx: RunContext[AgentDepsT],
+        ref: str,
+        part: int | None,
+        offset: int,
+    ) -> str:
+        toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
+        return await toolset._read(ctx, ref, part, offset)  # pyright: ignore[reportPrivateUsage]
 
     async def after_tool_execute(
         self,
@@ -249,6 +281,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             scope=self.scope,
             max_scanned_messages=self.max_scanned_messages,
             search_when=self.search_when,
+            allow_read=self.allow_read,
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
