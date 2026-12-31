@@ -52,7 +52,7 @@ from pydantic_ai_harness.conversation_search import (
     RunScope,
     SnapshotHistorySource,
 )
-from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
+from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord
 from tests.harness._recording_durability import RecordingDurability
 
 _REF_RE = re.compile(r'ref: ([A-Za-z0-9_-]+)')
@@ -814,6 +814,67 @@ class TestDynamicScopeAuthorizationAndNarrowing:
         browsed = await ts_wrapper_both.browse_conversation_history(_none_ctx('c1'))
         assert browsed.startswith('Scope: all in-scope conversations.\n\nSource notice: channel archive.\n\n')
         assert 'CHANNEL_GAMMA' in browsed and 'SECRET_ALPHA' not in browsed
+
+        # Override with a plain, non-`RunScopedHistorySource` source uses the override and preserves `HistoryAccess.notice`.
+        default_step_store = InMemoryStepStore()
+        override_step_store = InMemoryStepStore()
+        ts_step = datetime(2026, 11, 14, 15, 0, tzinfo=UTC)
+        await default_step_store.register_run(
+            RunRecord(run_id='r-default', conversation_id='c-default', started_at=ts_step)
+        )
+        await default_step_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='r-default',
+                step_index=0,
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('DEFAULT_PLAIN_ONLY', timestamp=ts_step)], timestamp=ts_step)
+                ],
+            )
+        )
+        await override_step_store.register_run(
+            RunRecord(run_id='r-override', conversation_id='c-override', started_at=ts_step)
+        )
+        await override_step_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='r-override',
+                step_index=0,
+                messages=[
+                    ModelRequest(
+                        parts=[UserPromptPart('OVERRIDE_PLAIN_ONLY question', timestamp=ts_step)], timestamp=ts_step
+                    ),
+                    ModelResponse(parts=[TextPart('OVERRIDE_PLAIN_REPLY')], timestamp=ts_step),
+                ],
+            )
+        )
+
+        @asynccontextmanager
+        async def _plain_override_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
+            yield HistoryAccess(
+                scope='all',
+                source=SnapshotHistorySource(override_step_store),
+                notice='Hook notice: plain override store.',
+            )
+
+        ts_plain_override = ConversationSearchToolset[None](
+            SnapshotHistorySource(default_step_store),
+            tool_id='plain-override',
+            max_matches=5,
+            context_lines=0,
+            scope=_plain_override_hook,
+            allow_read=True,
+            allow_browse=True,
+        )
+        plain_search = await ts_plain_override.search_conversation_history(_none_ctx('c1'), 'OVERRIDE_PLAIN_ONLY')
+        assert plain_search.startswith('Scope: all in-scope conversations.\n\nHook notice: plain override store.\n\n')
+        assert 'OVERRIDE_PLAIN_ONLY' in plain_search and 'DEFAULT_PLAIN_ONLY' not in plain_search
+        plain_ref = _REF_RE.search(plain_search)
+        assert plain_ref is not None
+        plain_read = await ts_plain_override.read_conversation_history(_none_ctx('c1'), plain_ref.group(1))
+        assert plain_read.startswith('Scope: all in-scope conversations.\n\nHook notice: plain override store.\n\n')
+        assert 'OVERRIDE_PLAIN_REPLY' in plain_read
+        plain_browse = await ts_plain_override.browse_conversation_history(_none_ctx('c1'))
+        assert plain_browse.startswith('Scope: all in-scope conversations.\n\nHook notice: plain override store.\n\n')
+        assert 'OVERRIDE_PLAIN_ONLY' in plain_browse and 'DEFAULT_PLAIN_ONLY' not in plain_browse
 
 
 class TestDynamicScopeLockingTimeoutsAndDurability:
