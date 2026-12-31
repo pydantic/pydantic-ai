@@ -270,7 +270,9 @@ To search a whole history without loading it, pass a `SearchableHistorySource`: 
 `timestamp` and `title`, rendered in UTC and sanitized in the excerpt header) from your own index, best first.
 Search tool calls and returns are tagged with `CONVERSATION_SEARCH_KIND` and excluded from indexing and excerpts so
 past searches do not echo back (history saved without `tool_kind` stays searchable as before). When the active run's
-latest request carries a timestamp, the tool result opens with `Searched at: YYYY-MM-DD HH:MM UTC`. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
+latest request carries a timestamp, the tool result opens with `Searched at: YYYY-MM-DD HH:MM UTC`.
+
+For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
 (FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
 `media_store`, or SQLite without FTS5. Its `search` also takes `conversation_ids=[...]` in place of
 `conversation_id`, to search several conversations without losing history a fork shares with one left out (passing

@@ -61,7 +61,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -2844,3 +2844,20 @@ Found 1 match(es) for 'required' in 1 persisted messages:
         assert c3_header.startswith('[conversation: c3 | title: "')
         # Whitespace/format-only title is omitted.
         assert '[conversation: c2]\n' in rendered
+
+    async def test_after_tool_execute_prepends_searched_at_when_activity_omitted_it(self) -> None:
+        """When a durable activity omitted `Searched at:` because `ctx.messages` was guarded, the hook prepends it."""
+        cap = ConversationSearch(_StubSource({}), scope='all')
+        req = ModelRequest(parts=[UserPromptPart('hi')], timestamp=datetime(2026, 12, 31, 16, 45, tzinfo=UTC))
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[req])
+        call = ToolCallPart('search_conversation_history', {'query': 'x'})
+        search_def = ToolDefinition(name='search_conversation_history', kind=CONVERSATION_SEARCH_KIND.id)
+        other_def = ToolDefinition(name='other_tool')
+
+        # Activity returned a plain result without `Searched at:`: hook prepends it in workflow context.
+        out = await cap.after_tool_execute(ctx, call=call, tool_def=search_def, args={'query': 'x'}, result='Found 1')
+        assert out == 'Searched at: 2026-12-31 16:45 UTC\n\nFound 1'
+
+        # Already stamped (normal inline call) or unrelated tool: passed through untouched.
+        assert await cap.after_tool_execute(ctx, call=call, tool_def=search_def, args={'query': 'x'}, result=out) == out
+        assert await cap.after_tool_execute(ctx, call=call, tool_def=other_def, args={}, result='raw') == 'raw'

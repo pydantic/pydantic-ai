@@ -309,7 +309,7 @@ class _Run:
     messages: list[ModelMessage]
     started_at: datetime | None
     new_index: int | None
-    """Index in `messages` where this run's own messages start, or `None` when the span's attribute was unparseable."""
+    """Index in `messages` where this run's own messages start, or `None` when the span's attribute was unparsable."""
 
 
 class LogfireHistorySource:
@@ -624,6 +624,11 @@ def _parse_timestamp(value: object) -> datetime | None:
 
 
 def _parse_new_index(value: object) -> int | None:
+    """Parse `pydantic_ai.new_message_index`.
+
+    `Instrumentation` omits the attribute when `0`, so missing/empty parses as `0`. Malformed values return `None` so
+    `_rank` omits the match timestamp rather than stamping inherited messages, while `run_history` falls back to `0`.
+    """
     if value is None or value == '':
         return 0
     try:

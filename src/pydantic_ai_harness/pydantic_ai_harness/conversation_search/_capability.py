@@ -10,11 +10,13 @@ from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
 
 from pydantic_ai.agent.abstract import AgentInstructions
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, durable_operation
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_SEARCH_KIND
 from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
@@ -22,6 +24,8 @@ from pydantic_ai_harness.conversation_search._toolset import (
     ConversationSearchToolset,
     SearchScope,
     SearchWhen,
+    _format_utc,  # pyright: ignore[reportPrivateUsage]
+    _latest_request_timestamp,  # pyright: ignore[reportPrivateUsage]
     check_scope,
     check_search_when,
 )
@@ -215,6 +219,25 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         toolset._scan_limit_warned = self._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
         result = await toolset._search(ctx, query, run_id)  # pyright: ignore[reportPrivateUsage]
         self._scan_limit_warned = toolset._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
+        return result
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        """Prepend `Searched at:` in workflow context when the tool ran inside an activity without `ctx.messages`."""
+        if (
+            tool_def.kind == CONVERSATION_SEARCH_KIND.id
+            and isinstance(result, str)
+            and not result.startswith('Searched at: ')
+            and (searched_at := _latest_request_timestamp(ctx)) is not None
+        ):
+            return f'Searched at: {_format_utc(searched_at)}\n\n{result}'
         return result
 
     def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:
