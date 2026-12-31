@@ -1882,7 +1882,7 @@ async def test_context_overflow_is_compacted_and_retried_on_the_same_model():
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('recount_fails', [False, True])
 async def test_context_overflow_raised_by_the_token_count_is_compacted(recount_fails: bool, stream: bool):
-    """Offline because the count has to overflow, and the recount of the compacted request has to fail."""
+    """Offline because the count has to be scripted to overflow, and the recount to fail or succeed."""
     calls: list[str] = []
 
     class OverflowingCountModel(FunctionModel):
