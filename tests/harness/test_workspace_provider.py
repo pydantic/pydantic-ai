@@ -126,6 +126,45 @@ async def test_native_repeated_cancel_cannot_abandon_stop(anyio_backend: str) ->
     await exercise(None, 2, asyncio.CancelledError)
 
 
+async def test_stop_ends_while_its_caller_is_cancelled_every_turn(anyio_backend: str) -> None:
+    """A cancelled AnyIO scope cancels a task that waits for the command's task again on every event-loop turn.
+
+    Not a VCR test: it is about when cancellations arrive, with no model or provider request to record.
+    """
+    if anyio_backend != 'asyncio':  # pragma: no cover
+        pytest.skip('Native task.cancel() is asyncio-specific')
+
+    stopped: list[str] = []
+
+    async def stop() -> None:
+        stopped.append('stop')
+
+    started = asyncio.Event()
+
+    async def command() -> None:
+        async with command_deadline(None, stop=stop):
+            started.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(command())
+    await started.wait()
+    cancels = 0
+
+    def cancel_again() -> None:
+        nonlocal cancels
+        # As a scope does it, but not forever: a stop that never ends then fails here instead of hanging.
+        if not task.done() and cancels < 100:
+            cancels += 1
+            task.cancel()
+            asyncio.get_running_loop().call_soon(cancel_again)
+
+    cancel_again()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancels < 100
+    assert stopped == ['stop']
+
+
 @pytest.mark.parametrize('anyio_backend', ['asyncio', 'trio'])
 async def test_stop_cleanup_finishes_before_stop_shielded_returns(anyio_backend: str) -> None:
     events: list[str] = []
