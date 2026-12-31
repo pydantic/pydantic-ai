@@ -233,8 +233,7 @@ class _RequestParams:
     """Serializable arguments for the model-request Temporal activity."""
 
     messages: list[_messages.ModelMessage]
-    # `model_settings` can't be a `ModelSettings` because Temporal would end up dropping fields only defined on its subclasses.
-    model_settings: dict[str, Any] | None
+    model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
@@ -289,7 +288,7 @@ class _CancelParams:
 @with_config(ConfigDict(arbitrary_types_allowed=True))
 class _CompactMessagesParams:
     messages: list[ModelMessage]
-    model_settings: dict[str, Any] | None
+    model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
@@ -397,7 +396,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
         return (
             _RequestParams(
                 messages=params.messages,
-                model_settings=cast(dict[str, Any] | None, params.model_settings),
+                model_settings=params.model_settings,
                 model_request_parameters=params.model_request_parameters,
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(params.model_request_parameters),
                 telemetry_mcp_url_toolset_ids=params.model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
@@ -422,7 +421,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
         return ModelRequestParams(
             request.model_id,
             messages=request.messages,
-            model_settings=cast(ModelSettings | None, request.model_settings),
+            model_settings=request.model_settings,
             model_request_parameters=request.model_request_parameters,
             run_context=ctx,
             attempt=request.attempt,
@@ -443,7 +442,7 @@ class _CompactMessagesTransport(
         return (
             _CompactMessagesParams(
                 messages=params.request_context.messages,
-                model_settings=cast(dict[str, Any] | None, params.request_context.model_settings),
+                model_settings=params.request_context.model_settings,
                 model_request_parameters=params.request_context.model_request_parameters,
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(params.request_context.model_request_parameters),
                 telemetry_mcp_url_toolset_ids=params.request_context.model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
@@ -469,7 +468,7 @@ class _CompactMessagesTransport(
         request_context = ModelRequestContext(
             model=cast(Model[Any], None),
             messages=params.messages,
-            model_settings=cast(ModelSettings | None, params.model_settings),
+            model_settings=params.model_settings,
             model_request_parameters=params.model_request_parameters,
         )
         request_context.model_id = params.model_id

@@ -146,7 +146,7 @@ class ModelRequestContextProjection:
 
     messages: list[ModelMessage]
     _: KW_ONLY
-    model_settings: dict[str, Any] | None
+    model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
     model_id: str | None
     streaming: bool
@@ -158,7 +158,7 @@ class ModelRequestContextProjection:
     def from_context(cls, context: ModelRequestContext) -> Self:
         return cls(
             messages=context.messages,
-            model_settings=cast(dict[str, Any] | None, context.model_settings),
+            model_settings=context.model_settings,
             model_request_parameters=context.model_request_parameters,
             model_id=context.model_id,
             streaming=context.streaming,
@@ -170,7 +170,7 @@ class ModelRequestContextProjection:
         context = ModelRequestContext(
             model=model,
             messages=self.messages,
-            model_settings=cast(ModelSettings | None, self.model_settings),
+            model_settings=self.model_settings,
             model_request_parameters=self.model_request_parameters,
         )
         context.model_id = self.model_id
@@ -182,7 +182,7 @@ class ModelRequestContextProjection:
         if model is not None:
             context.model = model
         context.messages = self.messages
-        context.model_settings = cast(ModelSettings | None, self.model_settings)
+        context.model_settings = self.model_settings
         context.model_request_parameters = self.model_request_parameters
         context.model_id = self.model_id
         context.streaming = self.streaming

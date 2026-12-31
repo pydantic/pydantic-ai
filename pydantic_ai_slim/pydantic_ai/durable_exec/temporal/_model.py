@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ConfigDict, PydanticSchemaGenerationError, TypeAdapter, with_config
 from temporalio import activity, workflow
@@ -90,8 +90,7 @@ async def _sent_model_settings(
     params: _RequestParams, run_context: RunContext[Any], model: Model
 ) -> ModelSettings | None:
     """The activity's recorded settings, plus what capabilities add with `resolve_model_settings` where it's sent."""
-    recorded = cast(ModelSettings | None, params.model_settings)
-    return merge_request_settings(recorded, await resolve_request_settings(run_context, model))
+    return merge_request_settings(params.model_settings, await resolve_request_settings(run_context, model))
 
 
 class TemporalModel(WrapperModel):
@@ -278,7 +277,7 @@ class TemporalModel(WrapperModel):
                 args=[
                     _RequestParams(
                         messages=self._durable_unit_messages(messages, model_settings),
-                        model_settings=cast(dict[str, Any] | None, model_settings),
+                        model_settings=model_settings,
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
                         telemetry_mcp_url_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
@@ -327,7 +326,7 @@ class TemporalModel(WrapperModel):
                 args=[
                     _RequestParams(
                         messages=self._durable_unit_messages(messages, model_settings),
-                        model_settings=cast(dict[str, Any] | None, model_settings),
+                        model_settings=model_settings,
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
                         telemetry_mcp_url_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
@@ -626,9 +625,7 @@ class TemporalModel(WrapperModel):
         # `framing_announcement` isn't serialized with the parameters, so it's restored from the request's settings.
         prepared = model_for_request.prepare_messages(
             params.messages,
-            _with_framing_announcement(
-                params.model_request_parameters, cast(ModelSettings | None, params.model_settings)
-            ),
+            _with_framing_announcement(params.model_request_parameters, params.model_settings),
         )
         if prepared is params.messages:
             return prepared

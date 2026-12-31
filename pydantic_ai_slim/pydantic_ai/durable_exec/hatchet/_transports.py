@@ -297,8 +297,7 @@ class _GetToolsTransport(_JSONTransport[ToolsetGetToolsParams, _RunContextWire])
 @with_config(ConfigDict(arbitrary_types_allowed=True))
 class _RequestWire:
     messages: list[_messages.ModelMessage]
-    # Not a `ModelSettings`, which would drop fields only its subclasses define.
-    model_settings: dict[str, Any] | None
+    model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
@@ -323,7 +322,7 @@ class _ModelRequestTransport(_JSONTransport[ModelRequestParams, _RequestWire]):
         return (
             _RequestWire(
                 messages=params.messages,
-                model_settings=cast(dict[str, Any] | None, params.model_settings),
+                model_settings=params.model_settings,
                 model_request_parameters=parameters,
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
                 telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
@@ -339,7 +338,7 @@ class _ModelRequestTransport(_JSONTransport[ModelRequestParams, _RequestWire]):
         return ModelRequestParams(
             wire.model_id,
             messages=wire.messages,
-            model_settings=cast(ModelSettings | None, wire.model_settings),
+            model_settings=wire.model_settings,
             model_request_parameters=wire.model_request_parameters,
             run_context=self._deserialize(wire.serialized_run_context, ctx_deps),
         )
@@ -349,7 +348,7 @@ class _ModelRequestTransport(_JSONTransport[ModelRequestParams, _RequestWire]):
 @with_config(ConfigDict(arbitrary_types_allowed=True))
 class _CompactMessagesWire:
     messages: list[ModelMessage]
-    model_settings: dict[str, Any] | None
+    model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
@@ -370,7 +369,7 @@ class _CompactMessagesTransport(_JSONTransport[ModelCompactMessagesParams, _Comp
         return (
             _CompactMessagesWire(
                 messages=request.messages,
-                model_settings=cast(dict[str, Any] | None, request.model_settings),
+                model_settings=request.model_settings,
                 model_request_parameters=parameters,
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
                 telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
@@ -388,7 +387,7 @@ class _CompactMessagesTransport(_JSONTransport[ModelCompactMessagesParams, _Comp
         request_context = ModelRequestContext(
             model=cast(Model[Any], None),
             messages=wire.messages,
-            model_settings=cast(ModelSettings | None, wire.model_settings),
+            model_settings=wire.model_settings,
             model_request_parameters=wire.model_request_parameters,
         )
         request_context.model_id = wire.model_id

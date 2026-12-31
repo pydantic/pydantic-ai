@@ -95,7 +95,7 @@ class AgentSpec(BaseModel):
     instructions: TemplateStr[Any] | str | list[TemplateStr[Any] | str] | None = None
     deps_schema: dict[str, Any] | None = None
     output_schema: dict[str, Any] | None = None
-    model_settings: dict[str, Any] | None = None
+    model_settings: ModelSettings | None = None
     retries: int | AgentRetries | None = None
     end_strategy: EndStrategy = 'graceful'
     tool_timeout: float | None = None

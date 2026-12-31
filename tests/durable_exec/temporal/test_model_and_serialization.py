@@ -132,6 +132,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
+from pydantic_ai.settings import FramingAnnouncement, ToolOrOutput
 from pydantic_ai.tools import SpanReference, ToolDefinition
 
 from ..._inline_snapshot import snapshot
@@ -3887,7 +3888,7 @@ async def test_temporal_model_runtime_provider_reprepares_messages(
     ],
 )
 def test_temporal_model_reprepare_applies_the_framing_announcement_setting(
-    setting: str | None, standing_prompt: list[str]
+    setting: FramingAnnouncement | None, standing_prompt: list[str]
 ) -> None:
     """The activity's re-prepare restores `framing_announcement` from the request's settings.
 
@@ -5142,3 +5143,48 @@ async def test_response_duration_is_measured_in_the_activity_and_replayed(client
     assert recorded_sent is not None
     assert recorded_duration is not None and recorded_duration >= timedelta(seconds=0.05)
     assert replayed == (recorded_sent, recorded_duration)
+
+
+async def test_request_params_deserializes_tool_or_output_and_preserves_provider_settings() -> None:
+    observed_settings: list[ModelSettings | None] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        observed_settings.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    model = FunctionModel(capture)
+    agent = Agent(model, name='tool_choice_temporal')
+    temporal_model = TemporalModel(
+        model,
+        activity_name_prefix='tool_choice_temporal',
+        activity_config=BASE_ACTIVITY_CONFIG,
+        deps_type=type(None),
+        agent=agent,
+    )
+    ctx = RunContext[None](deps=None, model=model, usage=RunUsage())
+    params = _RequestParams(
+        messages=[ModelRequest.user_text_prompt('hello')],
+        model_settings=cast(
+            ModelSettings,
+            {'tool_choice': ToolOrOutput(function_tools=['search']), 'openai_reasoning_effort': 'high'},
+        ),
+        model_request_parameters=ModelRequestParameters(),
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+
+    converter = PydanticPayloadConverter()
+    payload = converter.to_payload(params)
+    assert payload is not None
+    decoded = converter.from_payload(payload, _RequestParams)
+
+    assert decoded.model_settings is not None
+    assert isinstance(decoded.model_settings.get('tool_choice'), ToolOrOutput)
+    assert decoded.model_settings.get('tool_choice') == ToolOrOutput(function_tools=['search'])
+    assert decoded.model_settings.get('openai_reasoning_effort') == 'high'
+
+    await ActivityEnvironment().run(temporal_model.request_activity, decoded, None)
+    assert len(observed_settings) == 1
+    assert observed_settings[0] is not None
+    assert isinstance(observed_settings[0].get('tool_choice'), ToolOrOutput)
+    assert observed_settings[0].get('tool_choice') == ToolOrOutput(function_tools=['search'])
+    assert observed_settings[0].get('openai_reasoning_effort') == 'high'

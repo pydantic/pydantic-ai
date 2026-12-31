@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
+from pydantic import ConfigDict, with_config
 from typing_extensions import TypedDict
 
 from ._http import httpx_module
@@ -43,6 +44,7 @@ the provider's default retention.
 """
 
 
+@with_config(ConfigDict(extra='forbid'))
 class CacheConfig(TypedDict, total=False):
     """Detailed prompt-cache configuration, for the [`cache`][pydantic_ai.settings.ModelSettings.cache] setting.
 
@@ -76,6 +78,7 @@ ToolChoiceScalar = Literal['none', 'required', 'auto']
 
 
 @dataclass
+@with_config(ConfigDict(extra='forbid'))
 class ToolOrOutput:
     """Restricts function tools while keeping output tools and direct text/image output available.
 
@@ -136,6 +139,7 @@ this unified field when set.
 """
 
 
+@with_config(ConfigDict(extra='allow', arbitrary_types_allowed=True))
 class ModelSettings(TypedDict, total=False):
     """Settings to configure an LLM.
 

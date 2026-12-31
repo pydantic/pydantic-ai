@@ -15,7 +15,7 @@ from pydantic import BaseModel, GetCoreSchemaHandler, GetPydanticSchema, JsonVal
 from pydantic_core import CoreSchema, SchemaError
 from typing_extensions import TypeAliasType, TypedDict
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelResponse, TextPart
 from pydantic_ai._spec import NamedSpec, build_registry, build_schema_types, load_from_registry
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
@@ -25,6 +25,8 @@ from pydantic_ai.capabilities import (
     SetToolMetadata,
     Thinking,
 )
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 
 from .conftest import try_import
@@ -1434,3 +1436,41 @@ class TestBuildSchemaTypes:
             get_schema_target=lambda c: my_factory,
         )
         assert len(types) >= 1
+
+
+class TestAgentSpecModelSettings:
+    async def test_from_spec_deserializes_tool_or_output_and_preserves_provider_settings(self):
+        seen: dict[str, Any] = {}
+
+        def capture(messages: Any, info: AgentInfo) -> ModelResponse:
+            seen['model_settings'] = info.model_settings
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent.from_spec(
+            {'model_settings': {'tool_choice': {'function_tools': ['search']}, 'openai_reasoning_effort': 'high'}},
+            model=FunctionModel(capture),
+        )
+        await agent.run('hi')
+
+        assert seen['model_settings'] is not None
+        assert isinstance(seen['model_settings']['tool_choice'], ToolOrOutput)
+        assert seen['model_settings']['tool_choice'] == ToolOrOutput(function_tools=['search'])
+        assert seen['model_settings']['openai_reasoning_effort'] == 'high'
+
+    async def test_run_spec_deserializes_tool_or_output(self):
+        seen: dict[str, Any] = {}
+
+        def capture(messages: Any, info: AgentInfo) -> ModelResponse:
+            seen['model_settings'] = info.model_settings
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(FunctionModel(capture))
+        await agent.run('hi', spec={'model_settings': {'tool_choice': {'function_tools': ['search']}}})
+
+        assert seen['model_settings'] is not None
+        assert isinstance(seen['model_settings']['tool_choice'], ToolOrOutput)
+        assert seen['model_settings']['tool_choice'] == ToolOrOutput(function_tools=['search'])
+
+    def test_spec_rejects_invalid_tool_choice_dict(self):
+        with pytest.raises(ValidationError):
+            AgentSpec.model_validate({'model_settings': {'tool_choice': {'invalid_key': ['search']}}})

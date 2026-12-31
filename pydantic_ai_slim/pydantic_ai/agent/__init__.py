@@ -1687,7 +1687,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             name=name or validated_spec.name,
             description=description or validated_spec.description,
             model_settings=merge_model_settings(
-                cast(ModelSettings, validated_spec.model_settings) if validated_spec.model_settings else None,
+                validated_spec.model_settings or None,
                 model_settings,
             ),
             retries=_merge_retries_with_spec(retries, validated_spec),
@@ -3105,9 +3105,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             if validated_spec.instructions
             else [],
             model=validated_spec.model,
-            model_settings=cast(ModelSettings, validated_spec.model_settings)
-            if validated_spec.model_settings
-            else None,
+            model_settings=validated_spec.model_settings or None,
             metadata=validated_spec.metadata,
             name=validated_spec.name,
             output_retries=retry_overrides.get('output'),
