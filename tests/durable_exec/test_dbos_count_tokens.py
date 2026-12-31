@@ -184,7 +184,8 @@ async def test_dbos_count_tokens_journal_without_a_wait_replays(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch, failures: int
 ) -> None:
     """Not a VCR test: what is under test is a fork replaying the DBOS journal of an agent that never waited a count."""
-    # The tuple is patched in both directions so one process holds an agent that waits counts and one that doesn't.
+    # The private tuple is patched, in both directions, as the only way for one process to hold an agent that
+    # waits counts and one that records the journal of an agent that doesn't.
     config = StepConfig(retries_allowed=True, max_attempts=3, interval_seconds=0.001)
     model = _RateLimitedCountModel(failures)
     name = f'dbos_count_replay_{failures}'

@@ -191,7 +191,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 the handler still runs at stream position, without blocking the emitter.
             name: Unique agent name used in the DBOS step names. Defaults to the agent's
                 `name` when the capability is bound.
-            model_step_config: DBOS step config for model request steps.
+            model_step_config: DBOS step config for model request and token count steps.
             event_stream_handler_step_config: DBOS step config for event stream handler steps.
             mcp_step_config: DBOS step config for MCP server steps.
             parallel_execution_mode: Tool-call execution mode applied for the duration
