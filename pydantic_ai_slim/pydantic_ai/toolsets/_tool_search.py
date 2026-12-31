@@ -38,12 +38,12 @@ from __future__ import annotations
 import inspect
 import re
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cache
 from heapq import nsmallest
-from typing import Annotated, Any, assert_never
+from typing import Annotated, Any
 
 from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -54,8 +54,6 @@ from .._tool_search import _NO_MATCHES_MESSAGE, TOOL_SEARCH_KIND  # pyright: ign
 from ..exceptions import ModelRetry, UserError
 from ..messages import (
     ModelMessage,
-    ModelRequest,
-    ModelResponse,
     NativeToolSearchReturnPart,
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
@@ -246,11 +244,10 @@ def removed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
     """
     removed: set[str] = set()
     for message in post_compaction_window(messages):
-        trusted = not _names_client_tools(message)
         for part in message.parts:
             if isinstance(part, ToolAvailabilityDeltaPart):
                 removed.update(part.tools_removed)
-                if trusted:
+                if not _names_client_tools(message):
                     removed.difference_update(part.tools_added)
     return removed
 
@@ -285,43 +282,36 @@ def _discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[s
     A capability's unload ends the reveals of its loads, so its tools count as discovered again only once a later
     load reveals them.
     """
-    discovered: dict[str, None] = {}
+    parts = [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, _DISCOVERY_KINDS)
+        # A search from before typed search results is a plain return of the search tool.
+        or (isinstance(part, ToolReturnPart) and part.tool_name == _SEARCH_TOOLS_NAME)
+    ]
+    if not parts:
+        return ()
     ended = unloaded_reveals(messages)
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            discovered.update(dict.fromkeys(_request_discoveries(msg, ended)))
-        elif isinstance(msg, ModelResponse):
-            discovered.update(dict.fromkeys(_response_discoveries(msg)))
-        else:
-            assert_never(msg)
-    return tuple(discovered)
+    return tuple(dict.fromkeys(name for part in parts if id(part) not in ended for name in _discoveries(part)))
 
 
-def _request_discoveries(request: ModelRequest, ended: set[int]) -> Iterator[str]:
-    """The tool names a request's parts record as discovered, in order, leaving out the reveals in `ended`."""
-    for part in request.parts:
-        if isinstance(part, ToolAvailabilityDeltaPart):
-            if id(part) not in ended:
-                yield from part.tools_added
-        elif isinstance(part, ToolSearchReturnPart):
-            yield from (match['name'] for match in part.discovered_tools)
-        elif isinstance(part, ToolReturnPart) and part.tool_name == _SEARCH_TOOLS_NAME:
-            # Legacy histories carry discoveries on `metadata['discovered_tools']`
-            # rather than typed content. Narrowing tool_name + metadata shape avoids
-            # surfacing a user-defined `search_tools` whose metadata has no legacy
-            # shape.
-            try:
-                validated = _LEGACY_METADATA_TA.validate_python(part.metadata)
-            except ValidationError:
-                continue
-            yield from validated['discovered_tools']
+_DISCOVERY_KINDS = (ToolAvailabilityDeltaPart, ToolSearchReturnPart, NativeToolSearchReturnPart)
+"""The parts that record tools as discovered, besides the untyped search returns of old histories."""
 
 
-def _response_discoveries(response: ModelResponse) -> Iterator[str]:
-    """The tool names a response's native tool search returned, in order."""
-    for part in response.parts:
-        if isinstance(part, NativeToolSearchReturnPart):
-            yield from (match['name'] for match in part.discovered_tools)
+def _discoveries(part: ToolAvailabilityDeltaPart | ToolReturnPart | NativeToolSearchReturnPart) -> list[str]:
+    """The tool names `part` records as discovered, in order."""
+    if isinstance(part, ToolAvailabilityDeltaPart):
+        return part.tools_added
+    if isinstance(part, (ToolSearchReturnPart, NativeToolSearchReturnPart)):
+        return [match['name'] for match in part.discovered_tools]
+    # Legacy histories carry discoveries on `metadata['discovered_tools']` rather than typed content. Narrowing
+    # tool_name + metadata shape avoids surfacing a user-defined `search_tools` whose metadata has no legacy shape.
+    try:
+        return _LEGACY_METADATA_TA.validate_python(part.metadata)['discovered_tools']
+    except ValidationError:
+        return []
 
 
 @dataclass(kw_only=True)

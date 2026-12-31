@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard
 
@@ -10,6 +10,7 @@ from pydantic.alias_generators import to_snake
 
 from pydantic_ai._deferred_capabilities import (
     DEFERRED_CAPABILITY_CATALOG_ID,
+    LOAD_KINDS,
     LoadCapabilityReturnPart,
     LoadExchanges,
     catalog_lists,
@@ -39,7 +40,7 @@ from pydantic_ai.messages import (
     ToolsetInstructionSource,
     _delta_source_for_authority,  # pyright: ignore[reportPrivateUsage]
     _lowered_capability_id,  # pyright: ignore[reportPrivateUsage]
-    _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
+    _window_parts,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.template import TemplateStr
 
@@ -505,6 +506,10 @@ def loaded_instruction_id(capability_id: str) -> InstructionId:
     return InstructionId(CapabilityInstructionSource(capability_id))
 
 
+_LOADED_INSTRUCTION_KINDS = (*LOAD_KINDS, InstructionBaselinePart, InstructionDeltaPart)
+"""The parts `LoadedInstructionValues` reacts to."""
+
+
 @dataclass
 class LoadedInstructionValues:
     """Each loaded capability's instructions as the model last received them, in the order they were loaded.
@@ -550,7 +555,7 @@ class LoadedInstructionValues:
     def of(cls, messages: Sequence[ModelMessage]) -> LoadedInstructionValues:
         """The values at the end of `messages`."""
         loaded = cls()
-        for index, part in loaded_window_parts(messages):
+        for index, part in _window_parts(messages, _LOADED_INSTRUCTION_KINDS):
             if loaded.tracks(part):
                 loaded.apply(part)
             else:
@@ -636,22 +641,6 @@ class LoadedInstructionValues:
         self._changed.discard(capability_id)
         self._unstated.pop(capability_id, None)
         return replaced is not None and replaced.text is not None and replaced.authority == 'operator'
-
-
-def loaded_window_parts(
-    messages: Sequence[ModelMessage],
-) -> Iterator[tuple[int, ModelRequestPart | ModelResponsePart]]:
-    """The parts of `messages` in the post-compaction window, each with the index of the message it's in.
-
-    Loaded capabilities are folded over these alone: `post_compaction_window`'s boundary, with the positions of
-    the messages being walked.
-    """
-    start_message, start_part = _post_compaction_window_start(messages)
-    for index, message in enumerate(messages):
-        if index < start_message:
-            continue
-        for part in message.parts[start_part if index == start_message else 0 :]:
-            yield index, part
 
 
 def _changed_capability_id(change: InstructionDeltaPart) -> str:
@@ -788,7 +777,7 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     trusted = set(before.stated_in_history)
     after = LoadedInstructionValues()
     holders: dict[str, int] = {}
-    for index, part in loaded_window_parts(compacted):
+    for index, part in _window_parts(compacted, _LOADED_INSTRUCTION_KINDS):
         if after.tracks(part):
             after.apply(part)
         else:
@@ -879,7 +868,7 @@ class LoweredInstructions:
     def of(cls, messages: Sequence[ModelMessage]) -> LoweredInstructions:
         """The values at the end of `messages`."""
         lowered = cls()
-        for _, part in loaded_window_parts(messages):
+        for _, part in _window_parts(messages, InstructionDeltaPart):
             if is_lowered_statement(part):
                 lowered.apply(part)
         return lowered
@@ -907,8 +896,8 @@ def restated_lowered_instructions(
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
     kept = {
         part.id
-        for _, part in loaded_window_parts(compacted)
-        if is_lowered_statement(part) or (isinstance(part, InstructionDeltaPart) and part.content is None)
+        for _, part in _window_parts(compacted, InstructionDeltaPart)
+        if is_lowered_statement(part) or part.content is None
     }
     return [
         InstructionDeltaPart(
@@ -1141,7 +1130,7 @@ def _recorded_instruction_values(
     loaded = LoadedInstructionValues()
     in_window = False
     # A baseline opens after the latest compaction, which ends the window before it.
-    for _, part in loaded_window_parts(messages):
+    for _, part in _window_parts(messages, _LOADED_INSTRUCTION_KINDS):
         if part is baseline:
             in_window = True
             loaded.observe(part)

@@ -36,7 +36,6 @@ from pydantic import BaseModel, TypeAdapter
 from . import _state
 from ._capability_parts import demote_operator_lookalike_state, effective_authority, render_capability_part
 from ._framing import resembles_frame
-from ._instructions import loaded_window_parts
 from ._utils import now_utc
 from ._uuid import uuid7
 from .exceptions import UserError
@@ -59,6 +58,7 @@ from .messages import (
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
+    _window_parts,  # pyright: ignore[reportPrivateUsage]
 )
 
 ChangeFormat = Literal['diff', 'json-patch', 'custom']
@@ -238,7 +238,7 @@ class StateFold:
         """The statements in `messages`: those in the post-compaction window the model sees, or all of them."""
         fold = cls()
         if window:
-            parts = (part for _, part in loaded_window_parts(messages))
+            parts = (part for _, part in _window_parts(messages, StatePart))
         else:
             parts = (part for message in messages if isinstance(message, ModelRequest) for part in message.parts)
         for part in parts:
@@ -893,7 +893,7 @@ def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     if not has_state_parts(messages):
         return messages
     start = _post_compaction_window_start(messages)
-    last, ended = _latest(part for _, part in loaded_window_parts(messages) if isinstance(part, StatePart))
+    last, ended = _latest(part for _, part in _window_parts(messages, StatePart))
     fold = StateFold()
     projected: list[ModelMessage] = []
     for index, message in enumerate(messages):

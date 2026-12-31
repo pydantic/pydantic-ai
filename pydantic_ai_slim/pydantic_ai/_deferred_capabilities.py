@@ -218,8 +218,13 @@ def _parse_loaded_capabilities(messages: Sequence[ModelMessage]) -> set[str]:
     exchanges = LoadExchanges()
     for message in messages:
         for part in message.parts:
-            exchanges.loads(part)
+            if isinstance(part, LOAD_KINDS):
+                exchanges.loads(part)
     return exchanges.loaded
+
+
+LOAD_KINDS = (LoadCapabilityCallPart, LoadCapabilityReturnPart, CapabilityLoadDeltaPart)
+"""The parts `LoadExchanges` reacts to."""
 
 
 @dataclass

@@ -43,6 +43,7 @@ READERS: dict[str, str] = {
     'pydantic_ai/realtime/_session.py:_user_prompt_text': 'the text of one prompt, sent to the session as the user',
     'pydantic_ai/realtime/openai_live.py:_prompt_text': 'the text of one prompt, seeded into the session as the user',
     'pydantic_ai/result.py:_output_text': "the model's own output text, validated as output",
+    'pydantic_ai/toolsets/_tool_search.py:_discoveries': 'tool names only, no history text',
     'pydantic_ai/ui/ag_ui/_event_stream.py:_tool_return_content': 'serialized for the UI event stream',
     'pydantic_ai_harness/_message_text.py:user_prompt_text': 'text of one part, a building block',
     'pydantic_ai_harness/conversation_search/_toolset.py:_format_request_part': 'search index text, never sent to a model',
