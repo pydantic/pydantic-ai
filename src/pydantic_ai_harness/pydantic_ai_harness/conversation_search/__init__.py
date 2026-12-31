@@ -8,6 +8,7 @@ from pydantic_ai_harness._conversation_search_kinds import (
 from pydantic_ai_harness.conversation_search._capability import ConversationSearch
 from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._logfire import LogfireHistorySource
+from pydantic_ai_harness.conversation_search._scope import HistoryAccess, HistoryAccessScope, ScopeHook
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     HistoryMatches,
@@ -33,12 +34,15 @@ __all__ = [
     'ConversationSearch',
     'ConversationSearchToolset',
     'ConversationStoreHistorySource',
+    'HistoryAccess',
+    'HistoryAccessScope',
     'HistoryMatch',
     'HistoryMatches',
     'HistorySource',
     'LogfireHistorySource',
     'RunScope',
     'RunScopedHistorySource',
+    'ScopeHook',
     'SearchScope',
     'SearchWhen',
     'SearchableHistorySource',

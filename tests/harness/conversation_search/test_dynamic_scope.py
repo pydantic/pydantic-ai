@@ -1,0 +1,1284 @@
+"""Tests for dynamic per-call `scope` hooks (`HistoryAccess` and `ScopeHook`) on `ConversationSearch`.
+
+Not VCR tests: these tests pin exact dynamic-scope instructions, tool descriptions, effective-scope headers,
+`HistoryAccess` validation, async-context-manager enforcement, lock ordering against concurrent membership changes,
+separate enter/query/exit timeout rollback semantics, ref/cursor re-authorization on scope narrowing, per-call source
+overrides, durable replay, and `AgentSpec` schema parity directly against synthetic stores and scripted
+`FunctionModel` runs, none of which require a recorded provider exchange.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from types import TracebackType
+
+import anyio
+import anyio.lowlevel
+import pytest
+from inline_snapshot import snapshot
+
+import pydantic_ai_harness.conversation_search._toolset as conversation_search_toolset
+from pydantic_ai import Agent, AgentSpec, RunContext
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import (
+    CONVERSATION_BROWSE_KIND,
+    CONVERSATION_READ_KIND,
+    CONVERSATION_SEARCH_KIND,
+    ConversationSearchToolset,
+    ConversationStoreHistorySource,
+    HistoryAccess,
+    HistoryMatch,
+    RunScope,
+    SnapshotHistorySource,
+)
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
+from tests.harness._recording_durability import RecordingDurability
+
+_REF_RE = re.compile(r'ref: ([A-Za-z0-9_-]+)')
+_CURSOR_RE = re.compile(r'cursor="([A-Za-z0-9_-]+)"')
+_NOT_FOUND = 'Entry not found or not accessible. Search again if the conversation was compacted or updated.'
+
+
+@dataclass
+class _AccessDeps:
+    mode: str
+    tenant: str = 'ada'
+
+
+def _ctx(
+    conversation_id: str | None = None,
+    *,
+    deps: _AccessDeps | None = None,
+    messages: list[ModelMessage] | None = None,
+) -> RunContext[_AccessDeps]:
+    return RunContext[_AccessDeps](
+        deps=deps or _AccessDeps(mode='all'),
+        model=TestModel(),
+        usage=RunUsage(),
+        prompt=None,
+        messages=messages or [],
+        run_step=0,
+        conversation_id=conversation_id,
+    )
+
+
+def _none_ctx(conversation_id: str | None = None) -> RunContext[None]:
+    return RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        prompt=None,
+        messages=[],
+        run_step=0,
+        conversation_id=conversation_id,
+    )
+
+
+async def _seed_conversations(store: InMemoryConversationStore) -> None:
+    ts1 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+    ts2 = datetime(2026, 11, 11, 10, 0, tzinfo=UTC)
+    ts3 = datetime(2026, 11, 12, 11, 0, tzinfo=UTC)
+    await store.save(
+        Conversation(
+            conversation_id='private-ada',
+            messages=[
+                ModelRequest(parts=[UserPromptPart('SECRET_ALPHA deployment plan', timestamp=ts1)], timestamp=ts1),
+                ModelResponse(parts=[TextPart('We chose Render for SECRET_ALPHA.')], timestamp=ts1),
+            ],
+        ),
+        scope='ada',
+    )
+    await store.save(
+        Conversation(
+            conversation_id='shared-thread',
+            messages=[
+                ModelRequest(parts=[UserPromptPart('SHARED_BETA kickoff question', timestamp=ts2)], timestamp=ts2),
+                ModelResponse(parts=[TextPart('SHARED_BETA notes ready.')], timestamp=ts2),
+            ],
+        ),
+        scope='ada',
+    )
+    await store.save(
+        Conversation(
+            conversation_id='slack-c123',
+            messages=[
+                ModelRequest(parts=[UserPromptPart('CHANNEL_GAMMA release checklist', timestamp=ts3)], timestamp=ts3),
+                ModelResponse(parts=[TextPart('CHANNEL_GAMMA approved.')], timestamp=ts3),
+            ],
+        ),
+        scope='slack:C123',
+    )
+
+
+class _ForbiddenSource:
+    """Plain `HistorySource` that fails the test if any read method is called."""
+
+    async def list_runs(self) -> list[RunRecord]:
+        raise AssertionError('source.list_runs must not be called when access is none')  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        raise AssertionError('source.run_history must not be called when access is none')  # pragma: no cover
+
+
+class _ForbiddenSearchableSource:
+    """`SearchableHistorySource` that fails the test if searched."""
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> Sequence[HistoryMatch]:
+        raise AssertionError('source.search must not be called when access is none')  # pragma: no cover
+
+
+class _YieldingPlainSource:
+    """Plain `HistorySource` that yields to the event loop once so 0-second deadlines trigger deterministically."""
+
+    async def list_runs(self) -> list[RunRecord]:
+        await anyio.lowlevel.checkpoint()
+        return []  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        await anyio.lowlevel.checkpoint()  # pragma: no cover
+        return []  # pragma: no cover
+
+
+class _YieldingSearchableSource:
+    """`SearchableHistorySource` that yields to the event loop once."""
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> Sequence[HistoryMatch]:
+        await anyio.lowlevel.checkpoint()
+        return []  # pragma: no cover
+
+
+class _AsyncCallableHook:
+    async def __call__(self, ctx: RunContext[None]) -> HistoryAccess:
+        return HistoryAccess(scope='all')  # pragma: no cover
+
+
+class _SyncForRunSource:
+    def __init__(self, inner: SnapshotHistorySource) -> None:
+        self._inner = inner
+
+    async def list_runs(self) -> list[RunRecord]:
+        return await self._inner.list_runs()  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        return await self._inner.run_history(run_id=run_id)  # pragma: no cover
+
+    def for_run(self, ctx: RunContext[None]) -> RunScope:
+        return RunScope(self._inner)  # pragma: no cover
+
+
+class _WrongKindForRunSource:
+    def __init__(self, bad: _ForbiddenSearchableSource) -> None:
+        self._bad = bad
+
+    async def list_runs(self) -> list[RunRecord]:
+        return []  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        return []  # pragma: no cover
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        return RunScope(self._bad)
+
+
+class _NoticedRunScopedSource:
+    """Wraps a `ConversationStoreHistorySource` and records whether `for_run` executed inside the hook's lock."""
+
+    def __init__(
+        self,
+        inner: ConversationStoreHistorySource[None],
+        *,
+        notice: str,
+        lock_state: list[bool],
+        observed_in_lock: list[bool],
+    ) -> None:
+        self._inner = inner
+        self._notice = notice
+        self._lock_state = lock_state
+        self._observed_in_lock = observed_in_lock
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> Sequence[HistoryMatch]:
+        return await self._inner.search(  # pragma: no cover
+            query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+        )
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        self._observed_in_lock.append(self._lock_state[0])
+        return RunScope(self._inner, notice=self._notice)
+
+
+class _SuppressingCM:
+    """Async context manager that suppresses exceptions raised inside its body."""
+
+    def __init__(self, access: HistoryAccess) -> None:
+        self._access = access
+
+    async def __aenter__(self) -> HistoryAccess:
+        return self._access
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
+        return exc is not None
+
+
+class _RaisingExitCM:
+    """Async context manager whose `__aexit__` raises a caller error after the query returns."""
+
+    def __init__(self, access: HistoryAccess, error: Exception) -> None:
+        self._access = access
+        self._error = error
+
+    async def __aenter__(self) -> HistoryAccess:
+        return self._access
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
+        raise self._error
+
+
+class TestDynamicScopeValidationAndSchemas:
+    def test_history_access_validation(self) -> None:
+        store = InMemoryConversationStore()
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+        with pytest.raises(ValueError, match="scope must be 'all', 'conversation', or 'none'"):
+            HistoryAccess(scope='invalid')  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='cannot carry a `source`'):
+            HistoryAccess(scope='none', source=source)
+
+    def test_construction_rejects_async_def_and_static_none(self) -> None:
+        store = InMemoryConversationStore()
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+
+        async def _async_hook(ctx: RunContext[None]) -> HistoryAccess:
+            return HistoryAccess(scope='all')  # pragma: no cover
+
+        async def _undecorated_async_gen(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='all')  # pragma: no cover
+
+        with pytest.raises(UserError, match='not an `async def` function'):
+            ConversationSearch(source, scope=_async_hook)  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='not an `async def` function'):
+            ConversationSearch(source, scope=_undecorated_async_gen)  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='not an `async def` function'):
+            ConversationSearch(source, scope=_AsyncCallableHook())  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="`scope` must be 'all' or 'conversation'"):
+            ConversationSearch(source, scope='none')  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="`scope` must be 'all' or 'conversation'"):
+            ConversationSearch(source, scope=123)  # type: ignore[arg-type]
+
+    async def test_runtime_hook_return_and_yield_validation(self) -> None:
+        store = InMemoryConversationStore()
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+
+        ts_plain = ConversationSearchToolset[None](
+            source,
+            tool_id='plain',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: HistoryAccess(scope='all'),  # type: ignore[arg-type, return-value]
+        )
+        with pytest.raises(UserError, match='must return an async context manager'):
+            await ts_plain.search_conversation_history(_none_ctx(), 'alpha')
+
+        async def _coro() -> HistoryAccess:
+            return HistoryAccess(scope='all')  # pragma: no cover
+
+        ts_coro = ConversationSearchToolset[None](
+            source,
+            tool_id='coro',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: _coro(),  # type: ignore[arg-type, return-value]
+        )
+        with pytest.raises(UserError, match='must return an async context manager'):
+            await ts_coro.search_conversation_history(_none_ctx(), 'alpha')
+
+        @asynccontextmanager
+        async def _bad_yield(_ctx: RunContext[None]) -> AsyncIterator[object]:
+            yield 'all'
+
+        ts_bad_yield = ConversationSearchToolset[None](
+            source,
+            tool_id='bad-yield',
+            max_matches=5,
+            context_lines=0,
+            scope=_bad_yield,  # type: ignore[arg-type]
+        )
+        with pytest.raises(UserError, match='must yield a `HistoryAccess`, got str'):
+            await ts_bad_yield.search_conversation_history(_none_ctx(), 'alpha')
+
+    def test_instructions_descriptions_and_agent_spec_schema(self) -> None:
+        store = InMemoryConversationStore()
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+        entered: list[str] = []
+
+        @asynccontextmanager
+        async def _hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            entered.append('entered')  # pragma: no cover
+            yield HistoryAccess(scope='all')  # pragma: no cover
+
+        cap_when = ConversationSearch(source, scope=_hook, allow_read=True, allow_browse=True)
+        cap_always = ConversationSearch(
+            source, scope=_hook, search_when='always', domain='support', allow_read=True, allow_browse=True
+        )
+        assert cap_when.get_instructions() == snapshot(
+            'The `search_conversation_history` tool searches earlier turns and past runs available to this run, '
+            'including what compaction dropped from your context. Search them when the task depends on earlier work. '
+            "Even when a task looks fully specified, check first if it names someone or something there's history "
+            'with. Coverage depends on the current run and may change between calls; each result states what was '
+            'searched.'
+        )
+        assert cap_always.get_instructions() == snapshot(
+            'Before acting, use `search_conversation_history` to search earlier turns and past support runs '
+            'available to this run, including what compaction dropped from your context, for what earlier work '
+            'taught you. Coverage depends on the current run and may change between calls; each result states what '
+            'was searched.'
+        )
+        # Building instructions and tool definitions never invokes the hook.
+        toolset = cap_when.get_toolset()
+        assert isinstance(toolset, ConversationSearchToolset)
+        search_desc = toolset.tools['search_conversation_history'].description
+        read_desc = toolset.tools['read_conversation_history'].description
+        browse_desc = toolset.tools['browse_conversation_history'].description
+        assert (
+            search_desc is not None
+            and 'Coverage (this conversation, all in-scope conversations, or none) is decided per call' in search_desc
+        )
+        assert (
+            read_desc is not None
+            and 'Access is checked per call and may be limited to this conversation or unavailable.' in read_desc
+        )
+        assert (
+            browse_desc is not None
+            and 'Coverage (this conversation, all in-scope conversations, or none) is decided per call' in browse_desc
+        )
+        assert entered == []
+
+        # Static instructions stay unchanged.
+        static_cap = ConversationSearch(source, scope='conversation')
+        assert static_cap.get_instructions() == snapshot(
+            'The `search_conversation_history` tool searches earlier turns and past runs of this conversation, '
+            'including what compaction dropped from your context. Search them when the task depends on earlier work. '
+            "Even when a task looks fully specified, check first if it names someone or something there's history "
+            'with.'
+        )
+
+        # AgentSpec schema generation still succeeds cleanly with the dynamic scope union.
+        schema = AgentSpec.model_json_schema_with_capabilities([ConversationSearch])
+        assert '$defs' in schema
+
+
+class TestDynamicScopeAuthorizationAndNarrowing:
+    async def test_model_request_without_tool_call_never_enters_hook(self) -> None:
+        store = InMemoryConversationStore()
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+        entered: list[str] = []
+
+        @asynccontextmanager
+        async def _hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            entered.append('entered')  # pragma: no cover
+            yield HistoryAccess(scope='all')  # pragma: no cover
+
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='plain answer'),
+            capabilities=[ConversationSearch(source, scope=_hook, allow_read=True, allow_browse=True)],
+        )
+        result = await agent.run('hello')
+        assert result.output == 'plain answer'
+        assert entered == []
+
+    async def test_none_scope_denies_all_three_tools_without_touching_source_and_excludes_echoes(self) -> None:
+        @asynccontextmanager
+        async def _deny_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='none')
+
+        ts = ConversationSearchToolset[None](
+            _ForbiddenSource(),
+            tool_id='deny-plain',
+            max_matches=5,
+            context_lines=0,
+            scope=_deny_hook,
+            allow_read=True,
+            allow_browse=True,
+        )
+        valid_ref = 'eyJ2IjoxLCJrIjoiY3MiLCJjIjoiYzEiLCJlIjoiZTEiLCJkIjoiYXJvdW5kIn0'
+        assert await ts.search_conversation_history(_none_ctx('c1'), 'anything') == snapshot(
+            'Conversation history is not available here.'
+        )
+        assert await ts.read_conversation_history(_none_ctx('c1'), valid_ref) == snapshot(
+            'Conversation history is not available here.'
+        )
+        assert await ts.browse_conversation_history(_none_ctx('c1')) == snapshot(
+            'Conversation history is not available here.'
+        )
+
+        # Explicit notice on `HistoryAccess(scope='none', notice=...)` is preserved.
+        @asynccontextmanager
+        async def _noticed_deny(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='none', notice='Private recall is disabled in guest threads.')
+
+        ts_noticed = ConversationSearchToolset[None](
+            _ForbiddenSource(),
+            tool_id='deny-noticed',
+            max_matches=5,
+            context_lines=0,
+            scope=_noticed_deny,
+            allow_read=True,
+            allow_browse=True,
+        )
+        assert await ts_noticed.search_conversation_history(_none_ctx('c1'), 'anything') == snapshot(
+            'Private recall is disabled in guest threads.\n\nConversation history is not available here.'
+        )
+
+        # Denied tool calls inside an Agent run carry the search/read/browse tool kinds, return uniform text, and never echo.
+        store = InMemoryConversationStore()
+        step = [0]
+
+        def _call_all_three(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step[0] += 1
+            if step[0] == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('search_conversation_history', {'query': 'DENIED_ECHO_TOKEN'}),
+                        ToolCallPart('read_conversation_history', {'ref': valid_ref}),
+                        ToolCallPart('browse_conversation_history', {}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(_call_all_three),
+            capabilities=[
+                ConversationSearch(
+                    ConversationStoreHistorySource[None](store, conversation_scope='ada'),
+                    scope=_deny_hook,
+                    allow_read=True,
+                    allow_browse=True,
+                )
+            ],
+        )
+        res = await agent.run('try recalling')
+        tool_returns = [part for msg in res.all_messages() for part in msg.parts if isinstance(part, ToolReturnPart)]
+        assert len(tool_returns) == 3
+        for ret in tool_returns:
+            assert ret.model_response_str().endswith('Conversation history is not available here.')
+        kinds = {
+            part.tool_kind
+            for msg in res.all_messages()
+            for part in msg.parts
+            if isinstance(part, ToolCallPart | ToolReturnPart)
+        }
+        assert kinds == {
+            CONVERSATION_SEARCH_KIND.id,
+            CONVERSATION_READ_KIND.id,
+            CONVERSATION_BROWSE_KIND.id,
+        }
+        await store.save(Conversation(conversation_id='denied-chat', messages=res.all_messages()), scope='ada')
+        check_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](store, conversation_scope='ada'),
+            tool_id='check-echo',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_browse=True,
+        )
+        assert (await check_ts.search_conversation_history(_none_ctx('denied-chat'), 'DENIED_ECHO_TOKEN')).startswith(
+            "No matches for 'DENIED_ECHO_TOKEN'"
+        )
+
+    async def test_mid_run_narrowing_refuses_earlier_refs_and_cursors_and_fails_closed_without_conv_id(self) -> None:
+        store = InMemoryConversationStore()
+        await _seed_conversations(store)
+        source = ConversationStoreHistorySource[_AccessDeps](store, conversation_scope='ada')
+
+        @asynccontextmanager
+        async def _hook(ctx: RunContext[_AccessDeps]) -> AsyncIterator[HistoryAccess]:
+            if ctx.deps.mode == 'none':
+                yield HistoryAccess(scope='none')
+            elif ctx.deps.mode == 'conversation':
+                yield HistoryAccess(scope='conversation')
+            else:
+                yield HistoryAccess(scope='all')
+
+        ts = ConversationSearchToolset[_AccessDeps](
+            source,
+            tool_id='narrow',
+            max_matches=5,
+            context_lines=0,
+            scope=_hook,
+            allow_read=True,
+            allow_browse=True,
+        )
+
+        # Under 'all', search finds `private-ada` and mints a ref; browse shows both conversations.
+        all_ctx = _ctx('shared-thread', deps=_AccessDeps(mode='all'))
+        search_all = await ts.search_conversation_history(all_ctx, 'SECRET_ALPHA')
+        assert search_all.startswith('Scope: all in-scope conversations.\n\n')
+        assert 'SECRET_ALPHA' in search_all
+        ref_match = _REF_RE.search(search_all)
+        assert ref_match is not None
+        private_ref = ref_match.group(1)
+
+        read_all = await ts.read_conversation_history(all_ctx, private_ref)
+        assert read_all.startswith('Scope: all in-scope conversations.\n\n')
+        assert 'We chose Render for SECRET_ALPHA.' in read_all
+
+        # Seed enough turns to mint a browse cursor under 'all', then replay that cursor under 'conversation'.
+        for idx in range(25):
+            ts_turn = datetime(2026, 11, 1, idx % 24, idx, tzinfo=UTC)
+            await store.save(
+                Conversation(
+                    conversation_id=f'bulk-{idx}',
+                    messages=[
+                        ModelRequest(parts=[UserPromptPart(f'BULK_ITEM_{idx}', timestamp=ts_turn)], timestamp=ts_turn),
+                        ModelResponse(parts=[TextPart(f'BULK_REPLY_{idx}')], timestamp=ts_turn),
+                    ],
+                ),
+                scope='ada',
+            )
+        browse_all = await ts.browse_conversation_history(all_ctx)
+        assert browse_all.startswith('Scope: all in-scope conversations.\n\n')
+        cursor_match = _CURSOR_RE.search(browse_all)
+        assert cursor_match is not None
+        all_cursor = cursor_match.group(1)
+
+        # Now membership changes mid-run: thread becomes shared -> hook yields 'conversation'.
+        conv_ctx = _ctx('shared-thread', deps=_AccessDeps(mode='conversation'))
+        narrow_search = await ts.search_conversation_history(conv_ctx, 'SECRET_ALPHA')
+        assert narrow_search.startswith('Scope: this conversation only.\n\n')
+        assert 'We chose Render' not in narrow_search
+
+        narrow_read = await ts.read_conversation_history(conv_ctx, private_ref)
+        assert narrow_read == f'Scope: this conversation only.\n\n{_NOT_FOUND}'
+
+        narrow_browse = await ts.browse_conversation_history(conv_ctx, cursor=all_cursor)
+        assert narrow_browse.startswith('Scope: this conversation only.\n\n')
+        assert 'BULK_ITEM_' not in narrow_browse and 'SECRET_ALPHA' not in narrow_browse
+
+        # Narrowing further to 'none' denies even the same conversation and earlier refs.
+        none_ctx = _ctx('shared-thread', deps=_AccessDeps(mode='none'))
+        assert (
+            await ts.read_conversation_history(none_ctx, private_ref) == 'Conversation history is not available here.'
+        )
+
+        # `'conversation'` with no `conversation_id` fails closed across all 3 tools (never falls back to `'all'`).
+        no_id_ctx = _ctx(None, deps=_AccessDeps(mode='conversation'))
+        assert (await ts.search_conversation_history(no_id_ctx, 'SECRET_ALPHA')).startswith(
+            'Scope: this conversation only.\n\nConversation-scoped search needs a conversation id'
+        )
+        assert (await ts.read_conversation_history(no_id_ctx, private_ref)).startswith(
+            'Scope: this conversation only.\n\nConversation-scoped read needs a conversation id'
+        )
+        assert (await ts.browse_conversation_history(no_id_ctx)).startswith(
+            'Scope: this conversation only.\n\nConversation-scoped browse needs a conversation id'
+        )
+
+        # Read with a long message under dynamic scope stays within 8,000 characters.
+        long_ts = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
+        await store.save(
+            Conversation(
+                conversation_id='long-dynamic',
+                messages=[
+                    ModelRequest(
+                        parts=[UserPromptPart('LONG_DYN ' + 'z' * 12_000, timestamp=long_ts)], timestamp=long_ts
+                    )
+                ],
+            ),
+            scope='ada',
+        )
+
+        # Read (window + part) and browse with an oversized notice (>1,000 chars) clip the notice and stay <= 8,000 chars.
+        @asynccontextmanager
+        async def _huge_notice_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='all', notice='N' * 9_000)
+
+        huge_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](store, conversation_scope='ada'),
+            tool_id='huge-notice',
+            max_matches=5,
+            context_lines=0,
+            scope=_huge_notice_hook,
+            allow_read=True,
+            allow_browse=True,
+        )
+        long_search = await huge_ts.search_conversation_history(_none_ctx('shared-thread'), 'LONG_DYN')
+        long_ref = _REF_RE.search(long_search)
+        assert long_ref is not None
+        assert '...' in long_search
+        long_read = await huge_ts.read_conversation_history(_none_ctx('shared-thread'), long_ref.group(1))
+        long_part = await huge_ts.read_conversation_history(_none_ctx('shared-thread'), long_ref.group(1), part=0)
+        long_browse = await huge_ts.browse_conversation_history(_none_ctx('shared-thread'))
+        assert long_read.startswith('Scope: all in-scope conversations.\n\n')
+        assert len(long_read) <= 8_000
+        assert len(long_part) <= 8_000
+        assert len(long_browse) <= 8_000
+
+        # Ref minted under one override source ('ada') is rejected when a later call swaps override source to 'slack:C123'.
+        @asynccontextmanager
+        async def _slack_only_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(
+                scope='all',
+                source=ConversationStoreHistorySource[None](store, conversation_scope='slack:C123'),
+            )
+
+        slack_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](store, conversation_scope='ada'),
+            tool_id='slack-only',
+            max_matches=5,
+            context_lines=0,
+            scope=_slack_only_hook,
+            allow_read=True,
+        )
+        assert await slack_ts.read_conversation_history(_none_ctx('shared-thread'), private_ref) == (
+            f'Scope: all in-scope conversations.\n\n{_NOT_FOUND}'
+        )
+
+    async def test_source_override_for_run_under_lock_notice_order_and_validation(self) -> None:
+        store = InMemoryConversationStore()
+        await _seed_conversations(store)
+        default_source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+        lock_state = [False]
+        observed_in_lock: list[bool] = []
+        channel_inner = ConversationStoreHistorySource[None](store, conversation_scope='slack:C123')
+        noticed_source = _NoticedRunScopedSource(
+            channel_inner,
+            notice='Source notice: channel archive.',
+            lock_state=lock_state,
+            observed_in_lock=observed_in_lock,
+        )
+
+        @asynccontextmanager
+        async def _channel_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            lock_state[0] = True
+            try:
+                yield HistoryAccess(
+                    scope='all',
+                    source=noticed_source,
+                    notice='Hook notice: Slack #releases.',
+                )
+            finally:
+                lock_state[0] = False
+
+        ts = ConversationSearchToolset[None](
+            default_source,
+            tool_id='override',
+            max_matches=5,
+            context_lines=0,
+            scope=_channel_hook,
+            allow_read=False,
+            allow_browse=False,
+        )
+        out = await ts.search_conversation_history(_none_ctx('c1'), 'CHANNEL_GAMMA')
+        assert observed_in_lock == [True]
+        assert lock_state == [False]
+        assert out.startswith(
+            'Scope: all in-scope conversations.\n\nHook notice: Slack #releases.\n\nSource notice: channel archive.\n\n'
+        )
+        assert 'CHANNEL_GAMMA' in out and 'SECRET_ALPHA' not in out
+
+        # Validation: mismatched source kind (plain HistorySource yielded for SearchableHistorySource toolset).
+        @asynccontextmanager
+        async def _wrong_kind_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='all', source=SnapshotHistorySource(InMemoryStepStore()))
+
+        ts_wrong = ConversationSearchToolset[None](
+            default_source, tool_id='wrong-kind', max_matches=5, context_lines=0, scope=_wrong_kind_hook
+        )
+        with pytest.raises(UserError, match='must support `SearchableHistorySource`'):
+            await ts_wrong.search_conversation_history(_none_ctx(), 'alpha')
+
+        # Validation: override with non-async `for_run` on plain HistorySource toolset.
+        step_source = SnapshotHistorySource(InMemoryStepStore())
+
+        @asynccontextmanager
+        async def _sync_for_run_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='all', source=_SyncForRunSource(step_source))
+
+        ts_sync_for_run = ConversationSearchToolset[None](
+            step_source, tool_id='sync-for-run', max_matches=5, context_lines=0, scope=_sync_for_run_hook
+        )
+        with pytest.raises(UserError, match='must be an `async def` returning a `RunScope`'):
+            await ts_sync_for_run.search_conversation_history(_none_ctx(), 'alpha')
+
+        # Validation: override whose `for_run` returns a mismatched kind.
+        @asynccontextmanager
+        async def _wrong_for_run_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='all', source=_WrongKindForRunSource(_ForbiddenSearchableSource()))
+
+        ts_wrong_for_run = ConversationSearchToolset[None](
+            step_source, tool_id='wrong-for-run', max_matches=5, context_lines=0, scope=_wrong_for_run_hook
+        )
+        with pytest.raises(UserError, match='must be a plain `HistorySource`'):
+            await ts_wrong_for_run.search_conversation_history(_none_ctx(), 'alpha')
+
+        # Validation: override that does not support `allow_read` or `allow_browse` raises `UserError`.
+        @asynccontextmanager
+        async def _unreadable_override(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='all', source=_ForbiddenSearchableSource())
+
+        ts_read = ConversationSearchToolset[None](
+            default_source,
+            tool_id='override-read',
+            max_matches=5,
+            context_lines=0,
+            scope=_unreadable_override,
+            allow_read=True,
+        )
+        with pytest.raises(UserError, match='`allow_read=True` is not supported'):
+            await ts_read.search_conversation_history(_none_ctx(), 'alpha')
+
+        ts_browse = ConversationSearchToolset[None](
+            default_source,
+            tool_id='override-browse',
+            max_matches=5,
+            context_lines=0,
+            scope=_unreadable_override,
+            allow_browse=True,
+        )
+        with pytest.raises(UserError, match='`allow_browse=True` is not supported'):
+            await ts_browse.search_conversation_history(_none_ctx(), 'alpha')
+
+        # Override with a `RunScopedHistorySource` wrapper whose inner source supports read & browse works cleanly.
+        @asynccontextmanager
+        async def _wrapper_override(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            yield HistoryAccess(scope='all', source=noticed_source)
+
+        ts_wrapper_both = ConversationSearchToolset[None](
+            default_source,
+            tool_id='override-wrapper-both',
+            max_matches=5,
+            context_lines=0,
+            scope=_wrapper_override,
+            allow_read=True,
+            allow_browse=True,
+        )
+        browsed = await ts_wrapper_both.browse_conversation_history(_none_ctx('c1'))
+        assert browsed.startswith('Scope: all in-scope conversations.\n\nSource notice: channel archive.\n\n')
+        assert 'CHANNEL_GAMMA' in browsed and 'SECRET_ALPHA' not in browsed
+
+
+class TestDynamicScopeLockingTimeoutsAndDurability:
+    async def test_membership_change_waits_for_query_and_hook_exit(self) -> None:
+        """A concurrent membership change acquiring the exclusive lock cannot overtake an in-flight search."""
+        store = InMemoryConversationStore()
+        await _seed_conversations(store)
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+        lock = anyio.Lock()
+        query_started = anyio.Event()
+        allow_query_finish = anyio.Event()
+        events: list[str] = []
+
+        class _GatedSearchSource:
+            async def search(
+                self,
+                query: str,
+                *,
+                conversation_id: str | None,
+                run_id: str | None,
+                limit: int,
+                context_lines: int,
+            ) -> Sequence[HistoryMatch]:
+                events.append('query_start')
+                query_started.set()
+                await allow_query_finish.wait()
+                res = await source.search(
+                    query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+                )
+                events.append('query_end')
+                return res
+
+        @asynccontextmanager
+        async def _locked_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            async with lock:
+                events.append('lock_acquired')
+                try:
+                    yield HistoryAccess(scope='all')
+                finally:
+                    events.append('lock_releasing')
+
+        ts = ConversationSearchToolset[None](
+            _GatedSearchSource(),
+            tool_id='locked',
+            max_matches=5,
+            context_lines=0,
+            scope=_locked_hook,
+        )
+
+        async def _run_search() -> None:
+            out = await ts.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
+            assert 'SECRET_ALPHA' in out
+
+        async def _membership_change() -> None:
+            await query_started.wait()
+            events.append('membership_waiting')
+            allow_query_finish.set()
+            async with lock:
+                events.append('membership_changed')
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_search)
+            tg.start_soon(_membership_change)
+
+        assert events == [
+            'lock_acquired',
+            'query_start',
+            'membership_waiting',
+            'query_end',
+            'lock_releasing',
+            'membership_changed',
+        ]
+
+    async def test_query_timeout_completes_rollback_in_aexit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        rolled_back: list[str] = []
+
+        @asynccontextmanager
+        async def _rollback_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            try:
+                yield HistoryAccess(scope='all')
+            except BaseException:
+                # Awaiting inside rollback must succeed (not be cancelled by the expired query deadline).
+                await anyio.lowlevel.checkpoint()
+                rolled_back.append('rolled_back')
+                raise
+
+        ts_plain = ConversationSearchToolset[None](
+            _YieldingPlainSource(),
+            tool_id='to-plain',
+            max_matches=5,
+            context_lines=0,
+            scope=_rollback_hook,
+            allow_read=True,
+            allow_browse=True,
+        )
+        valid_run_ref = 'eyJ2IjoxLCJrIjoicnVuIiwiciI6InIxIiwiaSI6MCwiaCI6IjAwMDAwMDAwMDAwMDAwMDAiLCJkIjoiYXJvdW5kIn0'
+        search_out = await ts_plain.search_conversation_history(_none_ctx('c1'), 'needle')
+        read_out = await ts_plain.read_conversation_history(_none_ctx('c1'), valid_run_ref)
+        browse_out = await ts_plain.browse_conversation_history(_none_ctx('c1'))
+        assert 'The search stopped after 0 seconds without finishing' in search_out
+        assert read_out == 'The history read stopped after 0 seconds without finishing.'
+        assert browse_out == 'The history browse stopped after 0 seconds without finishing.'
+        assert rolled_back == ['rolled_back', 'rolled_back', 'rolled_back']
+
+        # Also cover searchable timeout message path.
+        ts_searchable = ConversationSearchToolset[None](
+            _YieldingSearchableSource(),
+            tool_id='to-search',
+            max_matches=5,
+            context_lines=0,
+            scope=_rollback_hook,
+        )
+        searchable_out = await ts_searchable.search_conversation_history(_none_ctx('c1'), 'needle')
+        assert 'The history search did not answer in time.' in searchable_out
+        assert len(rolled_back) == 4
+
+    async def test_enter_and_exit_timeouts_and_exit_errors_discard_results(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = InMemoryConversationStore()
+        await _seed_conversations(store)
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+
+        # Enter timeout returns access-timeout message without running the query.
+        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_ENTER_DEADLINE_SECONDS', 0)
+
+        @asynccontextmanager
+        async def _slow_enter(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            await anyio.lowlevel.checkpoint()
+            yield HistoryAccess(scope='all')  # pragma: no cover
+
+        ts_enter = ConversationSearchToolset[None](
+            source, tool_id='slow-enter', max_matches=5, context_lines=0, scope=_slow_enter
+        )
+        enter_out = await ts_enter.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
+        assert enter_out == 'Conversation history access could not be confirmed in time.'
+
+        # Enter boundary race: shielded `__aenter__` overruns enter deadline and still completes -> `__aexit__` runs!
+        boundary_exited: list[str] = []
+
+        class _ShieldedOverrunEnterCM:
+            async def __aenter__(self) -> HistoryAccess:
+                with anyio.CancelScope(shield=True):
+                    await anyio.lowlevel.checkpoint()
+                return HistoryAccess(scope='all')
+
+            async def __aexit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc: BaseException | None,
+                tb: TracebackType | None,
+            ) -> bool:
+                boundary_exited.append('cleaned_up')
+                return False
+
+        ts_boundary_enter = ConversationSearchToolset[None](
+            source,
+            tool_id='boundary-enter',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: _ShieldedOverrunEnterCM(),
+        )
+        assert await ts_boundary_enter.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA') == (
+            'Conversation history access could not be confirmed in time.'
+        )
+        assert boundary_exited == ['cleaned_up']
+        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_ENTER_DEADLINE_SECONDS', 30.0)
+
+        # Exit timeout discards the query result (even when `__aexit__` shields or catches cancellation) and returns access-timeout.
+        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 0)
+
+        class _ShieldedSlowExitCM:
+            async def __aenter__(self) -> HistoryAccess:
+                return HistoryAccess(scope='all')
+
+            async def __aexit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc: BaseException | None,
+                tb: TracebackType | None,
+            ) -> bool:
+                with anyio.CancelScope(shield=True):
+                    await anyio.lowlevel.checkpoint()
+                return False
+
+        ts_exit = ConversationSearchToolset[None](
+            source, tool_id='slow-exit', max_matches=5, context_lines=0, scope=lambda _ctx: _ShieldedSlowExitCM()
+        )
+        exit_out = await ts_exit.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
+        assert exit_out == 'Conversation history access could not be confirmed in time.'
+        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 10.0)
+
+        # External parent cancellation mid-query still completes shielded `__aexit__` rollback before propagating.
+        parent_cancelled_cleanup: list[str] = []
+        entered_query = anyio.Event()
+
+        class _BlockingSearchSource:
+            async def search(
+                self,
+                query: str,
+                *,
+                conversation_id: str | None,
+                run_id: str | None,
+                limit: int,
+                context_lines: int,
+            ) -> Sequence[HistoryMatch]:
+                entered_query.set()
+                await anyio.sleep_forever()
+                return []  # pragma: no cover
+
+        @asynccontextmanager
+        async def _parent_cancel_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            try:
+                yield HistoryAccess(scope='all')
+            finally:
+                # Shielded exit allows rollback awaits to finish even though the parent scope was cancelled.
+                await anyio.lowlevel.checkpoint()
+                parent_cancelled_cleanup.append('rolled_back_on_parent_cancel')
+
+        ts_parent_cancel = ConversationSearchToolset[None](
+            _BlockingSearchSource(), tool_id='parent-cancel', max_matches=5, context_lines=0, scope=_parent_cancel_hook
+        )
+        with anyio.CancelScope() as parent_scope:
+
+            async def _cancel_parent() -> None:
+                await entered_query.wait()
+                parent_scope.cancel()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(ts_parent_cancel.search_conversation_history, _none_ctx('c1'), 'needle')
+                tg.start_soon(_cancel_parent)
+        assert parent_scope.cancelled_caught
+        assert parent_cancelled_cleanup == ['rolled_back_on_parent_cancel']
+
+        # Failed `__aexit__` discards the query result and propagates the error.
+        ts_raise_exit = ConversationSearchToolset[None](
+            source,
+            tool_id='raise-exit',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: _RaisingExitCM(HistoryAccess(scope='all'), RuntimeError('membership version changed')),
+        )
+        with pytest.raises(RuntimeError, match='membership version changed'):
+            await ts_raise_exit.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
+
+        # Hook error in `__aenter__` propagates cleanly (never falls back to static scope).
+        @asynccontextmanager
+        async def _failing_enter(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            raise RuntimeError('db pool unavailable')
+            yield HistoryAccess(scope='all')  # pragma: no cover
+
+        ts_fail_enter = ConversationSearchToolset[None](
+            source, tool_id='fail-enter', max_matches=5, context_lines=0, scope=_failing_enter
+        )
+        with pytest.raises(RuntimeError, match='db pool unavailable'):
+            await ts_fail_enter.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
+
+    async def test_hook_suppressing_timeout_or_error_behavior(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Suppressing a query timeout safely returns the normal timeout message (no data was produced).
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        ts_suppress_timeout = ConversationSearchToolset[None](
+            _YieldingPlainSource(),
+            tool_id='sup-to',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: _SuppressingCM(HistoryAccess(scope='all')),
+        )
+        sup_out = await ts_suppress_timeout.search_conversation_history(_none_ctx('c1'), 'needle')
+        assert 'The search stopped after 0 seconds without finishing' in sup_out
+
+        # Query timeout whose `__aexit__` raises a different rollback error propagates that rollback error.
+        @asynccontextmanager
+        async def _failing_rollback_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            try:
+                yield HistoryAccess(scope='all')
+            except BaseException as exc:
+                raise RuntimeError('rollback error') from exc
+
+        ts_fail_rollback = ConversationSearchToolset[None](
+            _YieldingPlainSource(), tool_id='fail-rb', max_matches=5, context_lines=0, scope=_failing_rollback_hook
+        )
+        with pytest.raises(RuntimeError, match='rollback error'):
+            await ts_fail_rollback.search_conversation_history(_none_ctx('c1'), 'needle')
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 60.0)
+
+        # Suppressing a normal query exception raises `UserError` instead of silently returning nothing.
+        class _BrokenSource:
+            async def list_runs(self) -> list[RunRecord]:
+                raise RuntimeError('boom')
+
+            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+                return []  # pragma: no cover
+
+        ts_suppress_err = ConversationSearchToolset[None](
+            _BrokenSource(),
+            tool_id='sup-err',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: _SuppressingCM(HistoryAccess(scope='all')),
+        )
+        with pytest.raises(UserError, match='suppressed an exception without returning a result'):
+            await ts_suppress_err.search_conversation_history(_none_ctx('c1'), 'needle')
+
+    async def test_dynamic_scope_runs_inside_durable_operation_and_skips_hook_on_replay(self) -> None:
+        store = InMemoryConversationStore()
+        ts0 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        await store.save(
+            Conversation(
+                conversation_id='c1',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('DURABLE_NEEDLE question', timestamp=ts0)], timestamp=ts0),
+                    ModelResponse(parts=[TextPart('DURABLE_NEEDLE answer')], timestamp=ts0),
+                ],
+            ),
+            scope='ada',
+        )
+        hook_calls: list[str] = []
+
+        @asynccontextmanager
+        async def _hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            hook_calls.append('entered')
+            yield HistoryAccess(scope='all')
+
+        def _search_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            last = messages[-1]
+            if isinstance(last, ModelRequest) and isinstance(last.parts[-1], ToolReturnPart):
+                return ModelResponse(parts=[TextPart(last.parts[-1].model_response_str())])
+            return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'DURABLE_NEEDLE'})])
+
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(_search_model),
+            name='dyn_agent',
+            capabilities=[
+                ConversationSearch(source, scope=_hook),
+                durability,
+            ],
+        )
+        first = await agent.run('find durable needle')
+        assert 'Scope: all in-scope conversations.' in first.output
+        assert 'DURABLE_NEEDLE answer' in first.output
+        assert hook_calls == ['entered']
+        assert 'dyn_agent__capability__conversation_search.search' in [name for name, _ in durability.calls]
+
+        # On replay, the journaled value returns directly without entering the hook.
+        replay_durability = RecordingDurability(
+            journal={
+                'dyn_agent__capability__conversation_search.search': {
+                    'value': 'Scope: all in-scope conversations.\n\nReplayed result.',
+                    'usage_delta': {},
+                }
+            }
+        )
+        replay_agent = Agent(
+            FunctionModel(_search_model),
+            name='dyn_agent',
+            capabilities=[
+                ConversationSearch(source, scope=_hook),
+                replay_durability,
+            ],
+        )
+        replayed = await replay_agent.run('find durable needle')
+        assert 'Replayed result.' in replayed.output
+        assert hook_calls == ['entered']
+
+    async def test_hook_holding_anyio_task_group_or_cancel_scope_across_yield_and_static_notice_unclipped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = InMemoryConversationStore()
+        await _seed_conversations(store)
+        source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
+        cleanup_log: list[str] = []
+
+        # 1. Hook holding an AnyIO task group across `yield` works on success, query timeout, and parent cancellation.
+        @asynccontextmanager
+        async def _task_group_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            try:
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(anyio.sleep_forever)
+                    try:
+                        yield HistoryAccess(scope='all')
+                    finally:
+                        tg.cancel_scope.cancel()
+            finally:
+                await anyio.lowlevel.checkpoint()
+                cleanup_log.append('tg_cleaned')
+
+        ts_tg = ConversationSearchToolset[None](
+            source, tool_id='tg-hook', max_matches=5, context_lines=0, scope=_task_group_hook
+        )
+        assert 'SECRET_ALPHA' in await ts_tg.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
+        assert cleanup_log == ['tg_cleaned']
+
+        # Query timeout with a task group held across `yield` still completes cleanup cleanly.
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        ts_tg_timeout = ConversationSearchToolset[None](
+            _YieldingPlainSource(), tool_id='tg-to', max_matches=5, context_lines=0, scope=_task_group_hook
+        )
+        assert 'The search stopped after 0 seconds' in await ts_tg_timeout.search_conversation_history(
+            _none_ctx('c1'), 'needle'
+        )
+        assert cleanup_log == ['tg_cleaned', 'tg_cleaned']
+
+        # Query timeout whose `__aexit__` raises a different rollback error propagates that rollback error.
+        @asynccontextmanager
+        async def _failing_rollback_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            try:
+                yield HistoryAccess(scope='all')
+            except BaseException as exc:
+                raise RuntimeError('rollback error') from exc
+
+        ts_fail_rollback = ConversationSearchToolset[None](
+            _YieldingPlainSource(), tool_id='fail-rb', max_matches=5, context_lines=0, scope=_failing_rollback_hook
+        )
+        with pytest.raises(RuntimeError, match='rollback error'):
+            await ts_fail_rollback.search_conversation_history(_none_ctx('c1'), 'needle')
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 60.0)
+
+        # 2. Hook holding `anyio.move_on_after(0)` across `yield` (absorbing its own cancellation) returns access timeout.
+        @asynccontextmanager
+        async def _self_cancelling_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+            with anyio.move_on_after(0):
+                yield HistoryAccess(scope='all')
+
+        ts_self_cancel = ConversationSearchToolset[None](
+            _YieldingPlainSource(), tool_id='self-cancel', max_matches=5, context_lines=0, scope=_self_cancelling_hook
+        )
+        assert await ts_self_cancel.search_conversation_history(_none_ctx('c1'), 'needle') == (
+            'Conversation history access could not be confirmed in time.'
+        )
+
+        # 3. Query error followed by an `__aexit__` overrun still raises the original query exception (never hides it).
+        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 0)
+
+        class _ErrSource:
+            async def list_runs(self) -> list[RunRecord]:
+                raise RuntimeError('original db failure')
+
+            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+                return []  # pragma: no cover
+
+        class _OverrunningExitCM:
+            async def __aenter__(self) -> HistoryAccess:
+                return HistoryAccess(scope='all')
+
+            async def __aexit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc: BaseException | None,
+                tb: TracebackType | None,
+            ) -> bool:
+                await anyio.lowlevel.checkpoint()
+                return False  # pragma: no cover
+
+        ts_err_overrun = ConversationSearchToolset[None](
+            _ErrSource(),
+            tool_id='err-overrun',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: _OverrunningExitCM(),
+        )
+        with pytest.raises(RuntimeError, match='original db failure'):
+            await ts_err_overrun.search_conversation_history(_none_ctx('c1'), 'needle')
+        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 10.0)
+
+        # 4. Static scope keeps `RunScope.notice` > 1,000 characters unclipped (no regression for non-hook users).
+        long_static_notice = 'STATIC_NOTICE_' + ('x' * 1_500) + '_END'
+        static_noticed = _NoticedRunScopedSource(
+            source, notice=long_static_notice, lock_state=[False], observed_in_lock=[]
+        )
+        ts_static = ConversationSearchToolset[None](
+            static_noticed, tool_id='static-notice', max_matches=5, context_lines=0, scope='all'
+        )
+        static_out = await ts_static.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
+        assert long_static_notice in static_out

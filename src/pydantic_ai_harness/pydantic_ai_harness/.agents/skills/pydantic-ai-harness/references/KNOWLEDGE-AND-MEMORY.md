@@ -241,9 +241,9 @@ agent = Agent(
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'`, `'all'`, or a dynamic `@asynccontextmanager` hook `(ctx) -> AbstractAsyncContextManager[HistoryAccess]` yielding `'all'`, `'conversation'`, or `'none'` with optional per-call `source` and `notice`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
-`tool_id='conversation-search'`, `max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last three keyword-only).
+`tool_id='conversation-search'`, `max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last three keyword-only). Passing an `async def` hook raises `UserError`; under a dynamic hook each tool call enters the hook inside its durable operation with separate enter/query/exit budgets, discards results if `__aexit__` fails or times out, announces the effective scope in results, and returns uniform plain text on `'none'` without touching the source.
 
 `search_when` picks the instruction: `'when_needed'` searches when the task depends on earlier work; `'always'` searches
 before acting and costs more, and only it takes `domain=` (what the past runs are about). For models your evals show

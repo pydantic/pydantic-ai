@@ -19,6 +19,7 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_BROWSE_KIND, CONVERSATION_SEARCH_KIND
 from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
+from pydantic_ai_harness.conversation_search._scope import ScopeHook
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_MAX_SCANNED_MESSAGES,
@@ -57,6 +58,11 @@ _Source = Annotated[
 
 _TimezoneSchema = GetPydanticSchema(
     lambda _, __: core_schema.union_schema([core_schema.is_instance_schema(tzinfo), core_schema.callable_schema()])
+)
+
+_ScopeSchema = GetPydanticSchema(
+    lambda _, handler: core_schema.union_schema([handler.generate_schema(SearchScope), core_schema.callable_schema()]),
+    lambda _, handler: handler(core_schema.literal_schema(['conversation', 'all'])),
 )
 
 
@@ -164,15 +170,20 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     index. `max_scanned_messages`, `bm25_k1` and `bm25_b` apply only to a `HistorySource`;
     setting one to a non-default value with a searchable source raises a `UserError`."""
 
-    scope: SearchScope = 'conversation'
-    """How much of the store one search may reach.
+    scope: Annotated[SearchScope | ScopeHook[AgentDepsT], _ScopeSchema] = 'conversation'
+    """How much of the store one search, read, or browse call may reach.
 
     `conversation` restricts the corpus to runs whose `conversation_id` matches the
     calling run's. A run with no `conversation_id` searches nothing and the tool says
     so, rather than falling back to every other unlabelled run. `all` searches
     everything the source holds and must only be used when the store is already isolated
-    to one principal. A `SearchableHistorySource` applies the restriction itself. Any other
-    value raises `ValueError`.
+    to one principal. A `SearchableHistorySource` applies the restriction itself.
+
+    Pass a dynamic hook (`(ctx) -> AbstractAsyncContextManager[HistoryAccess]`, e.g.
+    decorated with `@asynccontextmanager`) to decide access per tool call inside the
+    durable operation and hold a database transaction or shared lock across the query.
+    Passing an `async def` function raises `UserError`; any other unknown string raises
+    `ValueError`.
     """
 
     tool_id: str = 'conversation-search'
@@ -373,7 +384,9 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         if not self.add_instructions:
             return None
         runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
-        if self.scope == 'all':
+        if callable(self.scope):
+            sources = f'earlier turns and {runs} available to this run'
+        elif self.scope == 'all':
             sources = f'earlier turns, {runs} and saved conversations in the same store'
         else:
             sources = f'earlier turns and {runs} of this conversation'
@@ -388,6 +401,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             text = f'Before acting, use `search_conversation_history` to search {corpus}, for what earlier work taught you.'
         else:
             assert_never(self.search_when)
+        if callable(self.scope):
+            text = f'{text} Coverage depends on the current run and may change between calls; each result states what was searched.'
         source = self.source
         if self.scope == 'all' and isinstance(source, SqliteIndexedHistorySource) and source._keeps_whole_history:  # pyright: ignore[reportPrivateUsage]
             text = f'{text} {_WHOLE_HISTORY_NOTE}'
