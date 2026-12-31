@@ -1907,7 +1907,18 @@ async def test_context_overflow_raised_by_the_token_count_is_compacted(recount_f
         calls.append('request')
         yield 'fits now'
 
-    agent = Agent(OverflowingCountModel(respond, stream_function=respond_stream), capabilities=[Summarize()])
+    errors: list[str] = []
+
+    class RecordErrors(AbstractCapability[Any]):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            errors.append(str(error))
+            raise error
+
+    agent = Agent(
+        OverflowingCountModel(respond, stream_function=respond_stream), capabilities=[Summarize(), RecordErrors()]
+    )
     limits = UsageLimits(count_tokens_before_request=True)
 
     async def run() -> str:
@@ -1920,9 +1931,11 @@ async def test_context_overflow_raised_by_the_token_count_is_compacted(recount_f
         with pytest.raises(ModelHTTPError, match='529'):
             await run()
         assert calls == ['count', 'count']
+        assert errors == ['status_code: 529, model_name: m, body: None']
     else:
         assert await run() == 'fits now'
         assert calls == ['count', 'count', 'request']
+        assert errors == []
 
 
 async def test_retry_request_from_the_resent_overflow_attempt_makes_another_attempt():
