@@ -130,6 +130,8 @@ Most provider SDKs retry failed requests themselves before raising, so each atte
 
 A streamed request is retried when it fails before any of its output reaches you: the agent waits for the stream's first event before handing the stream over, so a connection error, an error status, or an error the provider reports right after accepting the request can still be retried. Once output has been streamed, a failure is raised to you rather than retried. Response handlers aren't consulted for a streamed response, which is accepted as is with a `UserWarning`. A streamed refusal isn't retried either, without a warning, as it isn't fallen back from. See [Streaming](model-fallback.md#streaming) for when a request is streamed.
 
+With [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request], a failed token count is retried like a failed request, and each retry counts again.
+
 ## In agent specs {#agent-specs}
 
 `RetryOnModelErrors` can be declared in an [agent spec](../agent-spec.md). Its `retry_on` takes the names of [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] and its subclasses in [`pydantic_ai.exceptions`][pydantic_ai.exceptions], `ContentFilterError` and `OutputTokenLimitExceeded`; exception and response handlers can only be passed in Python:

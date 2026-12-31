@@ -4278,6 +4278,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The identifier of the model the latest attempt was sent to, which the response it produces records as `model_id`."""
     _inferred_output_params: models.ModelRequestParameters | None = field(default=None, init=False, repr=False)
     """The latest attempt's request parameters before the model inferred their output mode, if it did."""
+    _count_error: exceptions.ModelAPIError | None = field(default=None, init=False, repr=False)
+    """The error the token count before the latest attempt failed with, which fails the attempt instead of sending it."""
     _resolved_loaded_parts: dict[str, list[_messages.InstructionPart]] = field(
         repr=False, init=False, default_factory=dict[str, list[_messages.InstructionPart]]
     )
@@ -5358,8 +5360,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         on_progress: Callable[[_messages.ModelResponse], None],
         compaction: _AttemptCompaction,
     ) -> _messages.ModelResponse:
-        """Send the attempt to its model, or fail it with the error compacting it failed with."""
+        """Send the attempt to its model, or fail it with the error compacting or counting it failed with."""
         compaction.raise_error()
+        self._raise_count_error()
         async with _serving_scope(request_context):
             outcome = await model_request(
                 request_context.model,
@@ -6421,6 +6424,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._serving_model_id = prepared.model_id or prepared.model.model_id
         self._serving_attempt = request_context.attempt
         compaction = _AttemptCompaction(recording=self._step_recording)
+        self._count_error = None
         await self._compact_attempt(ctx, run_context, request_context, prepared, compaction)
         if ctx.deps.compaction_only and compaction.error is None:
             # Nothing is sent, so the compaction is kept now. One that failed is the attempt's error, which the error
@@ -6450,6 +6454,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         `prepared` is the model they picked, before those wrappers.
         """
         root_capability = ctx.deps.root_capability
+        self._count_error = None
 
         # After `prepare_model_request`, so capability model wrappers apply to the model serving this attempt, including
         # one a hook moved the request to, like `ModelFallback`'s next candidate.
@@ -6535,7 +6540,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         run_context: RunContext[DepsT],
         request_context: ModelRequestContext,
     ) -> None:
-        """With `count_tokens_before_request`, count the request's input tokens and check the limits against them."""
+        """With `count_tokens_before_request`, count the request's input tokens and check the limits against them.
+
+        A `ModelAPIError` from the count fails the attempt, as one from the request does, so it's kept for
+        `_raise_count_error` rather than raised here, where the error hooks don't see it.
+        """
         if not ctx.deps.usage_limits.count_tokens_before_request:
             return
         model = request_context.model
@@ -6552,7 +6561,18 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         model_settings = await sent_request_settings(model, request_context.model_settings, run_context)
         # The request this counts warns about ignored settings when it's sent.
         with set_current_run_context(run_context), suppress_unsupported_setting_warnings():
-            counted_usage = await model.count_tokens(messages, model_settings, request_context.model_request_parameters)
+            try:
+                counted_usage = await model.count_tokens(
+                    messages, model_settings, request_context.model_request_parameters
+                )
+            except exceptions.ModelAPIError as error:
+                from .durable_exec._base import FAILED_TOKEN_COUNT_PATCH
+                from .durable_exec._patches import replay_patched
+
+                if not await replay_patched(run_context, FAILED_TOKEN_COUNT_PATCH):
+                    raise
+                self._count_error = error
+                return
         _copy_counted_metadata_to_history(outgoing_request, outgoing_namespace_before, ctx.state.message_history)
         # Price this request's input tokens so the accumulated cost reflects them. Output tokens don't
         # exist yet, so this is a lower bound: it only catches a request whose input alone exceeds the limit.
@@ -6569,6 +6589,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # The step-start check in `_prepare_request` ran before this request's tokens were counted.
         assert self._request_reservation is not None
         self._request_reservation.check(ctx.deps.usage_limits, usage)
+
+    def _raise_count_error(self) -> None:
+        """Fail the attempt with the error the token count before it failed with, if it did."""
+        # Not kept: its traceback holds this node, so keeping it would close a cycle.
+        error, self._count_error = self._count_error, None
+        if error is not None:
+            try:
+                raise error
+            finally:
+                del error
 
     async def _compact_attempt(
         self,
@@ -6789,6 +6819,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             opened: _ContinuationStreamedResponse | None = None
             try:
                 compaction.raise_error()
+                self._raise_count_error()
                 # `model_request_stream` stitches the (possibly suspended → complete) segments
                 # into one continuous stream, so the whole chain is presented as a single
                 # `AgentStream` and the model-request hooks wrap it once.

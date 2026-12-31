@@ -462,6 +462,15 @@ That's mid-run, so on an engine that takes a patch only when first asked in a ta
 a task that suspended or was retried before that keeps committing the text.
 """
 
+FAILED_TOKEN_COUNT_PATCH = 'pydantic_ai:failed_token_count_is_failed_attempt'
+"""Patch ID marking durable histories in which a failed token count is a failed attempt the error hooks act on.
+
+A history recorded before raised the `ModelAPIError` out of the run, so an attempt the hooks now ask for, and its
+units, aren't in it. Asked through `replay_patched`, only when a count fails. That's mid-run, so on an engine that
+takes a patch only when first asked in a task's first attempt, such as pgtask, a task that suspended or was retried
+before that keeps raising the error.
+"""
+
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
 """Namespace for the UUID5 a durable run derives its default `conversation_id` from."""
 

@@ -586,7 +586,7 @@ Behavior differences:
 
 And a few things only the capability can do:
 
-- [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] runs for each model, so hooks see the model that will serve the request, its profile and context window, and prepare the request for it. The model's own message preparation and token counting are redone for each model too, so [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] works.
+- [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] runs for each model, so hooks see the model that will serve the request, its profile and context window, and prepare the request for it. The model's own message preparation and token counting are redone for each model too, so [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] works. A count that fails with a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] moves on to the next model like a failed request does, including when the count endpoint rejects something the request itself would have accepted.
 - A [native tool factory](../native-tools.md#dynamic-configuration) sees the model each attempt is at as `ctx.model`, where under a `FallbackModel` it sees the `FallbackModel` itself.
 - The chain starts from the model selected for the step, so it composes with `agent.run(model=...)` and [`SelectModel`](select-model.md).
 - Under [durable execution](#durable-execution), each attempt is a durable model operation of its own.

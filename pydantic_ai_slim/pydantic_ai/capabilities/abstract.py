@@ -2275,6 +2275,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     ) -> ModelResponse:
         """Called when an attempt's core model call fails with an exception.
 
+        With [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request], also called
+        when the token count before the call fails with a
+        [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], with nothing sent. The hook can't tell the two apart.
+        A hook that calls the model itself after an error therefore sends a request nobody counted. Raising
+        `RetryModelRequest` doesn't: each attempt counts again.
+
         This is the error counterpart to
         [`after_model_request`][pydantic_ai.capabilities.AbstractCapability.after_model_request].
         Recovery runs inside the wrapped handler, so wrap hooks observe the recovered response,
