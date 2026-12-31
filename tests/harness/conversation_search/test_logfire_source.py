@@ -427,7 +427,10 @@ class TestLogfireHistorySource:
         assert list_sql.startswith("SELECT attributes->>'gen_ai.agent.call.id' AS run_id,")
         assert f"(attributes->>'gen_ai.agent.call.id' = '{OTHER_RUN}')" in history_sql
         search_sql, search_limit = client.calls[0]
-        assert search_sql.startswith("SELECT run_id, conversation_id, messages FROM (SELECT attributes->>'gen_ai.agent")
+        assert search_sql.startswith(
+            'SELECT run_id, conversation_id, messages, start_timestamp, new_index FROM ('
+            "SELECT attributes->>'gen_ai.agent"
+        )
         assert search_limit == 7
         assert "attributes->>'gen_ai.conversation.id' = 'c1'" in search_sql
         assert "(attributes->>'gen_ai.agent.call.id' = '0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4ea9')" in search_sql
@@ -908,4 +911,41 @@ class TestFromLogfireConfiguration:
         source = LogfireHistorySource(client, service_name='svc', agents='all')
         matches = await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0)
         assert [m.run_id for m in matches] == [RUN]
+        assert matches[0].timestamp == datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
         assert client.environments and all(environment is None for environment in client.environments)
+
+    async def test_timestamps_apply_only_to_new_messages_and_handle_invalid_values(self) -> None:
+        dropped_state = {'role': 'user', 'parts': [{'state_statement': True, 'type': 'text', 'content': 'ignored'}]}
+        client = FakeClient(
+            [
+                {
+                    **_run(RUN, 'c1', [dropped_state, _user('inherited alpha'), _user('fresh beta')]),
+                    'start_timestamp': '2026-12-11T10:30:00Z',
+                    'new_index': 2,
+                },
+                {
+                    **_run(OTHER_RUN, 'c2', [_user('badstamp gamma')]),
+                    'start_timestamp': 'not-a-timestamp',
+                },
+                {
+                    **_run('0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4eab', 'c3', [_user('nostamp delta')]),
+                    'start_timestamp': '',
+                },
+                {
+                    **_run('0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4eac', 'c4', [_user('badindex epsilon')]),
+                    'start_timestamp': '2026-12-11T10:30:00Z',
+                    'new_index': 'not-an-int',
+                },
+            ]
+        )
+        source = LogfireHistorySource(client, service_name='svc', agents='all')
+        inherited = await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert len(inherited) == 1 and inherited[0].timestamp is None
+        fresh = await source.search('beta', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert len(fresh) == 1 and fresh[0].timestamp == datetime(2026, 12, 11, 10, 30, tzinfo=UTC)
+        bad = await source.search('gamma', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert len(bad) == 1 and bad[0].timestamp is None
+        empty = await source.search('delta', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert len(empty) == 1 and empty[0].timestamp is None
+        bad_index = await source.search('epsilon', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert len(bad_index) == 1 and bad_index[0].timestamp is None

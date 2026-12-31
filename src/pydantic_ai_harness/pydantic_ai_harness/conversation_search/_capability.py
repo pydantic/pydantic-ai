@@ -210,8 +210,10 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
         # The toolset is new for every search, so the "already warned" state lives here instead.
+        # Call `_search` directly: `search_conversation_history` on the outer `_OperationToolset` already
+        # validated `query` and prepends `Searched at:` from the live `ctx.messages` outside the durable unit.
         toolset._scan_limit_warned = self._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
-        result = await toolset.search_conversation_history(ctx, query, run_id)
+        result = await toolset._search(ctx, query, run_id)  # pyright: ignore[reportPrivateUsage]
         self._scan_limit_warned = toolset._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
         return result
 

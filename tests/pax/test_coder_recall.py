@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import sqlite3
 import threading
 from collections.abc import Sequence
@@ -648,7 +649,7 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
 
     # Harness deduplicates turn 1 even though both `run-partial-1` and `session:conv-partial-snaps` carry it.
     dedup_out, _ = await _run_search(host=with_steps_host, query='early')
-    assert dedup_out.startswith("Found 1 match(es) for 'early'")
+    assert re.match(r"^Searched at: \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\n\nFound 1 match\(es\) for 'early'", dedup_out)
     assert 'run: run-partial-1' in dedup_out
     assert 'run: session:conv-partial-snaps' not in dedup_out
 

@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.conversation_search import (
+    CONVERSATION_SEARCH_KIND,
     ConversationSearch,
     ConversationStoreHistorySource,
     HistoryMatches,
@@ -283,15 +284,20 @@ async def _tool_answer(source: ConversationStoreHistorySource, query: str) -> st
     return answer
 
 
-async def test_the_tool_says_when_older_messages_were_not_searched() -> None:
+async def test_the_tool_says_when_older_messages_were_not_searched(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai._agent_graph.now_utc', lambda: datetime(2026, 12, 31, 14, 40, tzinfo=UTC))
     store = InMemoryConversationStore()
     await _save(store, 'chat', [*_turn('the zebra', 'ok'), *_turn('the giraffe', 'ok')])
     source = ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=2)
 
-    assert await _tool_answer(source, 'zebra') == snapshot(
-        "No matches for 'zebra' in the newest 2 of 4 persisted messages; older messages were not searched."
-    )
+    assert await _tool_answer(source, 'zebra') == snapshot("""\
+Searched at: 2026-12-31 14:40 UTC
+
+No matches for 'zebra' in the newest 2 of 4 persisted messages; older messages were not searched.\
+""")
     assert await _tool_answer(source, 'giraffe') == snapshot("""\
+Searched at: 2026-12-31 14:40 UTC
+
 Found 1 match(es) for 'giraffe' in the newest 2 of 4 persisted messages; older messages were not searched:
 
 [conversation: chat | messages 2-3]
@@ -426,7 +432,8 @@ async def test_static_empty_string_scope_remains_supported() -> None:
     assert [match.conversation_id for match in await _find(source, 'zebra')] == ['blank-owner']
 
 
-async def test_early_stop_skips_older_conversations_and_seen_forks() -> None:
+async def test_early_stop_skips_older_conversations_and_seen_forks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai._agent_graph.now_utc', lambda: datetime(2026, 12, 31, 14, 40, tzinfo=UTC))
     loaded_ids: list[str] = []
 
     class _TrackingStore(InMemoryConversationStore):
@@ -450,9 +457,11 @@ async def test_early_stop_skips_older_conversations_and_seen_forks() -> None:
 
     agent = Agent(_search_model('zebra'), capabilities=[ConversationSearch(source, scope='all')])
     result = await agent.run('find')
-    assert _tool_return(result.all_messages()) == snapshot(
-        "No matches for 'zebra' in the newest 2 persisted messages the search reached; older messages were not searched."
-    )
+    assert _tool_return(result.all_messages()) == snapshot("""\
+Searched at: 2026-12-31 14:40 UTC
+
+No matches for 'zebra' in the newest 2 persisted messages the search reached; older messages were not searched.\
+""")
 
     # Empty conversations (`head_id is None`) and already-seen forks (`head_id in seen`) are skipped without
     # calling `load_entries` or falsely marking the search as truncated.
@@ -1066,5 +1075,134 @@ async def test_indexed_state_resolution_bounded_by_query_terms() -> None:
         assert [m.conversation_id for m in await _find(pg_source, 'state_needle_osprey', limit=5)] == ['big-state']
         assert len([sql for sql in pool.statements if '/* pai:state_metadata */' in sql]) == 1
         assert len([sql for sql in pool.statements if '/* pai:state_owners */' in sql]) == 1
+    finally:
+        pool.close()
+
+
+async def test_matches_carry_timestamp_and_title_and_exclude_search_echoes(store: ConversationStore) -> None:
+    t0 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+    t1 = datetime(2026, 11, 18, 14, 32, tzinfo=UTC)
+    t2 = datetime(2026, 11, 20, 16, 45, tzinfo=UTC)
+    t3 = datetime(2026, 11, 21, 10, 0, tzinfo=UTC)
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('opening context')], timestamp=t0),
+        ModelRequest(parts=[UserPromptPart('billing QUARTZ decision')], timestamp=t1),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name='search_conversation_history',
+                    args={'query': 'ECHO_ONLY_NEEDLE'},
+                    tool_call_id='s1',
+                    tool_kind=CONVERSATION_SEARCH_KIND.id,
+                )
+            ],
+            timestamp=t2,
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='search_conversation_history',
+                    content='ECHO_ONLY_NEEDLE result',
+                    tool_call_id='s1',
+                    tool_kind=CONVERSATION_SEARCH_KIND.id,
+                )
+            ],
+            timestamp=t3,
+        ),
+    ]
+    await _save(store, 'billing', messages, scope='ada')
+    await store.update('billing', title='Billing Migration', scope='ada')
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+
+    assert await _find(source, 'ECHO_ONLY_NEEDLE') == []
+    for conv_filter in (None, 'billing'):
+        # Match is at message 1 (t1) inside a 3-message window (messages 0-2), proving t1 is used rather than t0.
+        matches = await _find(source, 'QUARTZ', conversation_id=conv_filter, context_lines=1)
+        assert len(matches) == 1
+        assert matches[0].first_index == 0
+        assert len(matches[0].messages) == 3
+        assert matches[0].timestamp == t1
+        assert matches[0].title == 'Billing Migration'
+
+
+@pytest.mark.parametrize('race', ['moved', 'deleted'])
+@pytest.mark.parametrize('indexed', [False, True])
+async def test_conversation_deleted_or_moved_between_entries_and_record_read_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str, indexed: bool
+) -> None:
+    """If a conversation is deleted or moved between `load_entries` and `read_record`, no match or title leaks."""
+    store = SqliteConversationStore(database=tmp_path / f'race_{race}_{indexed}.db', search_index=indexed)
+    await _save(store, 'moving', _turn('top secret OPAL', 'ok'), scope='ada')
+    await store.update('moving', title='Private Title', scope='ada')
+    real_read_record = store.read_record
+    seen = False
+
+    async def raced_read_record(cid: str):
+        nonlocal seen
+        rec = await real_read_record(cid)
+        if not seen:
+            seen = True
+            return rec
+        if race == 'deleted' or rec is None:
+            return None
+        return dataclasses.replace(rec, scope='bob')
+
+    monkeypatch.setattr(store, 'read_record', raced_read_record)
+    source = ConversationStoreHistorySource(store, conversation_scope='ada')
+    assert await _find(source, 'OPAL', conversation_id='moving') == []
+
+
+async def test_search_index_version_invalidates_pre_echo_index_rows(tmp_path: Path) -> None:
+    """Pre-echo index rows (old version holding echoed search tokens) trigger scan fallback and clear on reindex."""
+    echo_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('real JASPER note')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name='search_conversation_history',
+                    args={'query': 'STALE_ECHO'},
+                    tool_call_id='s1',
+                    tool_kind=CONVERSATION_SEARCH_KIND.id,
+                )
+            ]
+        ),
+    ]
+
+    # SQLite backend
+    db = tmp_path / 'stale_echo.db'
+    sqlite_store = SqliteConversationStore(database=db, search_index=True)
+    await _save(sqlite_store, 'c1', echo_messages, scope='ada')
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "UPDATE conversation_entry_search SET version = '1-7f883793978024d9', tokens = 'stale_echo', doc_len = 1 "
+            "WHERE tokens = ''"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    sqlite_source = ConversationStoreHistorySource(sqlite_store, conversation_scope='ada')
+    with pytest.warns(UserWarning, match='incomplete or stale'):
+        assert await _find(sqlite_source, 'STALE_ECHO') == []
+    await sqlite_store.reindex_search()
+    assert await _find(sqlite_source, 'STALE_ECHO') == []
+    assert [m.conversation_id for m in await _find(sqlite_source, 'JASPER')] == ['c1']
+
+    # PostgreSQL backend (via SqlitePool)
+    pool = SqlitePool()
+    try:
+        pg_store = PostgresConversationStore(pool, table='stale', search_index=True)
+        await _save(pg_store, 'c1', echo_messages, scope='ada')
+        async with pool.acquire() as pg_conn:
+            await pg_conn.execute(
+                "UPDATE stale_conv_entry_search SET version = '1-7f883793978024d9', tokens = 'stale_echo', doc_len = 1 "
+                "WHERE tokens = ''"
+            )
+        pg_source = ConversationStoreHistorySource(pg_store, conversation_scope='ada')
+        with pytest.warns(UserWarning, match='incomplete or stale'):
+            assert await _find(pg_source, 'STALE_ECHO') == []
+        await pg_store.reindex_search()
+        assert await _find(pg_source, 'STALE_ECHO') == []
+        assert [m.conversation_id for m in await _find(pg_source, 'JASPER')] == ['c1']
     finally:
         pool.close()

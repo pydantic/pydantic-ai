@@ -1620,6 +1620,8 @@ class _Window:
     run: RunRecord
     registration: str
     start: int
+    match_offset: int
+    """The index of the matched message inside the window."""
     keys: list[tuple[str, str]]
     """The `_row_keys` of each message in the window."""
     replaced: frozenset[str]
@@ -1714,6 +1716,7 @@ def _windows(
                 run=by_run[run_id],
                 registration=registrations[run_id],
                 start=start,
+                match_offset=position - start,
                 keys=corpus.keys[run_id][start:end],
                 replaced=corpus.replaced[run_id],
             )
@@ -1875,6 +1878,7 @@ class SqliteIndexedHistorySource:
                     conversation_id=window.run.conversation_id,
                     run_id=window.run.run_id,
                     first_index=window.start,
+                    timestamp=messages[window.match_offset].timestamp,
                 )
             )
         return matches

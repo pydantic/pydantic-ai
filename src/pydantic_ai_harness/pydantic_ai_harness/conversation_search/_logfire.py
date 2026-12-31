@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import anyio.to_thread
 from opentelemetry.trace import NoOpTracer
+from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import UserError
@@ -64,6 +65,7 @@ _RUN_ID = "attributes->>'gen_ai.agent.call.id'"
 """The agent's run id (`ctx.run_id`), which the run span records: the id `list_runs` returns and `run_history` takes."""
 _CONVERSATION_ID = "nullif(attributes->>'gen_ai.conversation.id', '')"
 """The run's conversation id. Instrumentation records a run without one as `''`, which this reads as none."""
+_DATETIME_ADAPTER = TypeAdapter(datetime)
 
 
 class _AsyncQueryClient(Protocol):
@@ -305,6 +307,8 @@ class _Run:
     run_id: str
     conversation_id: str | None
     messages: list[ModelMessage]
+    started_at: datetime | None = None
+    new_index: int | None = 0
 
 
 class LogfireHistorySource:
@@ -551,9 +555,10 @@ class LogfireHistorySource:
         # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
         # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
         sql = (
-            'SELECT run_id, conversation_id, messages FROM ('
+            'SELECT run_id, conversation_id, messages, start_timestamp, new_index FROM ('
             f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
-            f"attributes->'pydantic_ai.all_messages' AS messages, start_timestamp, {hits} AS hits, "
+            f"attributes->'pydantic_ai.all_messages' AS messages, "
+            f"attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp, {hits} AS hits, "
             f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
             f'FROM records WHERE {self._where(conversation_id, run_id)} AND ({hits} > 0)'
             ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
@@ -608,9 +613,33 @@ class LogfireHistorySource:
         return otel_to_messages(_json(rows[0].get('messages')), start=new_index)
 
 
+def _parse_timestamp(value: object) -> datetime | None:
+    if value is None or value == '':
+        return None
+    try:
+        return _DATETIME_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _parse_new_index(value: object) -> int | None:
+    if value is None or value == '':
+        return 0
+    try:
+        return int(str(value))
+    except ValueError:
+        return None
+
+
 def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
     runs = [
-        _Run(str(row['run_id']), _str_or_none(row.get('conversation_id')), otel_to_messages(_json(row.get('messages'))))
+        _Run(
+            str(row['run_id']),
+            _str_or_none(row.get('conversation_id')),
+            otel_to_messages(_json(row.get('messages'))),
+            started_at=_parse_timestamp(row.get('start_timestamp')),
+            new_index=_parse_new_index(row.get('new_index')),
+        )
         for row in rows
     ]
     return _rank(runs, terms, limit, context_lines)
@@ -656,6 +685,7 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
                 conversation_id=run.conversation_id,
                 run_id=run.run_id,
                 first_index=start,
+                timestamp=run.started_at if run.new_index is not None and position >= run.new_index else None,
             )
         )
     return matches
