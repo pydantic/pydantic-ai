@@ -55,11 +55,37 @@ def detail_columns(details: ConversationDetails) -> dict[str, str | None]:
     return columns
 
 
+def serialize_entry_messages(entries: Sequence[ConversationEntry]) -> list[object]:
+    """Serialize `entries`' messages to JSON-ready objects (applying Pydantic exclusions) before media externalization."""
+    return _OBJECT_LIST_ADAPTER.validate_python(
+        ModelMessagesTypeAdapter.dump_python([entry.message for entry in entries], mode='json')
+    )
+
+
+def redact_entries_for_indexing(
+    entries: Sequence[ConversationEntry], serialized: Sequence[object]
+) -> list[ConversationEntry]:
+    """Rebuild `entries` from their serialized JSON payload so `Field(exclude=True)` fields are never indexed."""
+    messages = ModelMessagesTypeAdapter.validate_python(serialized)
+    return [
+        ConversationEntry(id=entry.id, parent_id=entry.parent_id, message=message)
+        for entry, message in zip(entries, messages, strict=True)
+    ]
+
+
 async def keyed_entry_messages(
-    entries: Sequence[ConversationEntry], *, media_store: MediaStore | None, threshold_bytes: int
+    entries: Sequence[ConversationEntry],
+    *,
+    media_store: MediaStore | None,
+    threshold_bytes: int,
+    serialized: list[object] | None = None,
 ) -> list[tuple[str, str]]:
     """Each entry's message SHA-256 and JSON, with large parts externalized to `media_store`."""
-    payload: object = ModelMessagesTypeAdapter.dump_python([entry.message for entry in entries], mode='json')
+    payload: object = (
+        ModelMessagesTypeAdapter.dump_python([entry.message for entry in entries], mode='json')
+        if serialized is None
+        else serialized
+    )
     if media_store is not None:
         payload = await externalize_media(payload, media_store=media_store, threshold_bytes=threshold_bytes)
     return keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(payload))

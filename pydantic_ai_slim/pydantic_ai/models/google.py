@@ -77,7 +77,6 @@ from ..native_tools import (
     WebFetchTool,
     WebSearchTool,
 )
-from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
     _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
@@ -1470,7 +1469,7 @@ class GoogleModel(Model[Client]):
                 )
             output_object = model_request_parameters.output_object
             assert output_object is not None
-            return 'application/json', self._map_response_schema(output_object)
+            return 'application/json', _google_common.map_response_schema(output_object)
         if model_request_parameters.output_mode == 'prompted' and not effective_tools:
             if not self.profile.get('supports_json_object_output', False):
                 raise UserError('JSON output is not supported by this model.')
@@ -1883,15 +1882,6 @@ class GoogleModel(Model[Client]):
                 else:
                     assert_never(item)
         return content
-
-    def _map_response_schema(self, o: OutputObjectDefinition) -> dict[str, Any]:
-        response_schema = o.json_schema.copy()
-        if o.name:
-            response_schema['title'] = o.name
-        if o.description:
-            response_schema['description'] = o.description
-
-        return response_schema
 
 
 @dataclass

@@ -249,3 +249,57 @@ async def test_render_with_direction():
     # Test right-to-left direction
     mermaid_rl = graph.render(direction='RL')
     assert 'direction RL' in mermaid_rl
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n', '\r'], ids=['lf', 'crlf', 'cr'])
+async def test_render_step_label_with_newline(newline: str):
+    """Test that a newline in a step label becomes a Mermaid line break instead of splitting the statement"""
+    g = GraphBuilder(state_type=SimpleState, output_type=int)
+
+    @g.step(label=f'Fetch data{newline}from API')
+    async def fetch(ctx: StepContext[SimpleState, None, None]) -> int:
+        return 1  # pragma: no cover
+
+    g.add(
+        g.edge_from(g.start_node).to(fetch),
+        g.edge_from(fetch).to(g.end_node),
+    )
+
+    assert g.build().render() == (
+        'stateDiagram-v2\n  fetch: Fetch data<br/>from API\n\n  [*] --> fetch\n  fetch --> [*]'
+    )
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n', '\r'], ids=['lf', 'crlf', 'cr'])
+async def test_render_edge_label_with_newline(newline: str):
+    """Test that a newline in an edge label becomes a Mermaid line break instead of splitting the statement"""
+    g = GraphBuilder(state_type=SimpleState, output_type=int)
+
+    @g.step
+    async def step_a(ctx: StepContext[SimpleState, None, None]) -> int:
+        return 10  # pragma: no cover
+
+    g.add(
+        g.edge_from(g.start_node).label(f'line1{newline}line2').to(step_a),
+        g.edge_from(step_a).to(g.end_node),
+    )
+
+    assert g.build().render() == ('stateDiagram-v2\n  step_a\n\n  [*] --> step_a: line1<br/>line2\n  step_a --> [*]')
+
+
+async def test_render_newline_free_labels_unchanged():
+    """Test that labels without newlines render exactly as they did before"""
+    g = GraphBuilder(state_type=SimpleState, output_type=int)
+
+    @g.step(label='Process Data')
+    async def process(ctx: StepContext[SimpleState, None, None]) -> int:
+        return 42  # pragma: no cover
+
+    g.add(
+        g.edge_from(g.start_node).label('start edge').to(process),
+        g.edge_from(process).to(g.end_node),
+    )
+
+    assert g.build().render() == (
+        'stateDiagram-v2\n  process: Process Data\n\n  [*] --> process: start edge\n  process --> [*]'
+    )
