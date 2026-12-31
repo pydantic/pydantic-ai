@@ -19,7 +19,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import UsageLimits
 
 from ...conftest import try_import
-from .._failing_count_model import FailingCountModel, count_errors
+from .._failing_count_model import COUNT_ERROR_IDS, FailingCountModel, count_errors
 
 with try_import() as imports_successful:
     from durabletask import task
@@ -149,7 +149,7 @@ class TestModelErrorsAcrossActivities:
                 completed(durable_worker, run)
 
 
-@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=3))
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=3), ids=COUNT_ERROR_IDS)
 def test_token_count_error_crosses_as_itself(
     durable_worker: InMemoryWorker, error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
 ) -> None:

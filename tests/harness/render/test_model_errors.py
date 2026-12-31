@@ -19,7 +19,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import RenderWorkflows
 
-from .._failing_count_model import FailingCountModel, count_errors
+from .._failing_count_model import COUNT_ERROR_IDS, FailingCountModel, count_errors
 from .conftest import RecordingTaskContext, TaskBoundary
 
 P = ParamSpec('P')
@@ -159,7 +159,7 @@ async def test_model_error_this_worker_cant_rebuild_is_a_protocol_error(record: 
         await _run_in_task(agent, runtime, TaskBoundary(tamper_result=tamper))
 
 
-@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=3))
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=3), ids=COUNT_ERROR_IDS)
 async def test_token_count_error_crosses_as_itself(
     error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
 ) -> None:

@@ -35,7 +35,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 
-from .._failing_count_model import FailingCountModel, count_errors
+from .._failing_count_model import COUNT_ERROR_IDS, FailingCountModel, count_errors
 from .conftest import FakeDurableContext
 
 
@@ -227,7 +227,7 @@ class TestModelErrorsAcrossSteps:
         assert seen == [ModelHTTPError]
 
 
-@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=6))
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=6), ids=COUNT_ERROR_IDS)
 def test_token_count_error_crosses_as_itself(
     error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
 ) -> None:

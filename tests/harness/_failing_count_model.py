@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-import pytest
-
 from pydantic_ai.exceptions import ModelFeatureUnsupportedError, ModelHTTPError, ModelRequestRejectedError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import ModelRequestParameters
@@ -40,14 +36,17 @@ class FailingCountModel(FunctionModel):
         raise self.error
 
 
-def count_errors(*, server_error_attempts: int) -> list[Any]:
+COUNT_ERROR_IDS = ('refusal', '400', '500')
+
+
+def count_errors(*, server_error_attempts: int) -> list[tuple[ModelHTTPError | None, type[Exception], int]]:
     """Cases of `(error, raised_as, attempts)` for a token count that fails.
 
     A refusal and a rejected request are sent once. A server error is sent `server_error_attempts` times.
     """
     rejected = ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
     return [
-        pytest.param(None, ModelFeatureUnsupportedError, 1, id='refusal'),
-        pytest.param(rejected, type(rejected), 1, id='400'),
-        pytest.param(ModelHTTPError(500, 'primary'), ModelHTTPError, server_error_attempts, id='500'),
+        (None, ModelFeatureUnsupportedError, 1),
+        (rejected, type(rejected), 1),
+        (ModelHTTPError(500, 'primary'), ModelHTTPError, server_error_attempts),
     ]
