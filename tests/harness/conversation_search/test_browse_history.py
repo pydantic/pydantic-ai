@@ -1983,7 +1983,20 @@ Window: all history, newest first
         )
         capped_snap = await snap_ts.browse_conversation_history(_ctx('c-snap-cap'))
         assert 'SNAP_R2_NEW' in capped_snap and 'SNAP_R1_PROMPT' not in capped_snap
-        assert 'without a full search index' in capped_snap
+        assert 'without a full search index' not in capped_snap
+        assert '200-conversation limit' not in capped_snap
+        # Following the cursor paginates cleanly through the evicted turns and reaches `r1`.
+        seen_pages = [capped_snap]
+        cursor = _extract_cursor(capped_snap)
+        while True:
+            nxt = await snap_ts.browse_conversation_history(_ctx('c-snap-cap'), cursor=cursor)
+            seen_pages.append(nxt)
+            match = _CURSOR_RE.search(nxt)
+            if match is None:
+                break
+            cursor = match.group(1)
+        combined = '\n'.join(seen_pages)
+        assert 'SNAP_R2_OLD' in combined and 'SNAP_R1_PROMPT' in combined and 'SNAP_R1_REPLY' in combined
 
         # Spanning-turn existence probe: turn starts Nov 17 and ends Nov 19 -> searching Nov 18 suggests browsing!
         span_store = InMemoryStepStore()

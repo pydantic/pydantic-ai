@@ -172,6 +172,7 @@ Per-call browse thresholds vary by source (message thresholds are soft limits ch
 - **Unindexed `ConversationStoreHistorySource`:** scans at most the 200 most recently updated conversations, with soft per-call thresholds of 4,000 decoded messages and 2,000 retained messages. Enable `search_index=True` on `SqliteConversationStore` or `PostgresConversationStore` to apply `since` / `until` bounds in SQL before the candidate cap (though `created_at` does not have a separate index).
 - **Plain `HistorySource`:** selects at most 200 runs and retains at most 2,000 messages per call (loading each selected run's full history with no decode cap).
 - **[`SqliteIndexedHistorySource`][pydantic_ai_harness.conversation_search.SqliteIndexedHistorySource]:** selects at most 200 runs and applies a soft 2,000-decoded-message threshold per call; paging back with `cursor` brings older runs into reach.
+- **[`LogfireHistorySource`][pydantic_ai_harness.conversation_search.LogfireHistorySource]:** lists one entry per run, dated and windowed by the run span's start time, within the configured `lookback` window.
 
 `allow_browse=True` is supported on plain `HistorySource` implementations and the exact built-in searchable sources (`ConversationStoreHistorySource`, `SqliteIndexedHistorySource`, `LogfireHistorySource`); passing `allow_browse=True` with subclasses or custom `SearchableHistorySource` implementations raises `UserError`.
 

@@ -737,39 +737,54 @@ def _retain_bounded_tail(
     return total_retained, trimmed
 
 
-def _upper_browse_bound(window: TimeWindow, before: TurnKey | None) -> tuple[datetime | None, bool]:
-    """Return `(upper_dt, inclusive)` combining `window.until` (exclusive) and `before.started_at_us` (inclusive)."""
+def _upper_browse_bound(window: TimeWindow, before: TurnKey | None, *, run_id: str) -> tuple[datetime | None, bool]:
+    """Return `(upper_dt, inclusive)` combining `window.until` (exclusive) and `before.started_at_us`."""
     before_dt = (
         us_to_datetime(before.started_at_us) if before is not None and before.started_at_us is not None else None
     )
     if window.until is not None and (before_dt is None or window.until <= before_dt):
         return window.until, False
-    return before_dt, True
+    return before_dt, (before is None or run_id <= before.tie_id)
 
 
-def _tail_window_cut(tail: Sequence[ModelMessage], window: TimeWindow, before: TurnKey | None) -> int:
+def _is_user_turn_start(msg: ModelMessage) -> bool:
+    return (
+        isinstance(msg, ModelRequest)
+        and any(isinstance(p, UserPromptPart) for p in msg.parts)
+        and not any(isinstance(p, ToolReturnPart) for p in msg.parts)
+    )
+
+
+def _tail_window_cut(
+    tail: Sequence[ModelMessage],
+    window: TimeWindow,
+    before: TurnKey | None,
+    *,
+    run_id: str,
+    offset: int,
+) -> int:
     """Return the prefix length of `tail` to keep for `window`/`before`, preserving turn boundaries."""
     if not _run_may_overlap_window(tail, window):
         return 0
-    upper_dt, inclusive = _upper_browse_bound(window, before)
+    limit_len = (
+        min(len(tail), max(0, before.start_index - offset))
+        if before is not None and run_id == before.tie_id
+        else len(tail)
+    )
+    if limit_len == 0:
+        return 0
+    upper_dt, inclusive = _upper_browse_bound(window, before, run_id=run_id)
     if upper_dt is None:
-        return len(tail)
+        return limit_len
     last_in_bound = -1
-    for idx, msg in enumerate(tail):
-        ts = message_timestamp(msg)
+    for idx in range(limit_len):
+        ts = message_timestamp(tail[idx])
         if ts is None or (ts <= upper_dt if inclusive else ts < upper_dt):
             last_in_bound = idx
     if last_in_bound < 0:
         return 0
     cut = last_in_bound + 1
-    while cut < len(tail):
-        msg = tail[cut]
-        if (
-            isinstance(msg, ModelRequest)
-            and any(isinstance(p, UserPromptPart) for p in msg.parts)
-            and not any(isinstance(p, ToolReturnPart) for p in msg.parts)
-        ):
-            break
+    while cut < limit_len and not _is_user_turn_start(tail[cut]):
         cut += 1
     return cut
 
@@ -802,7 +817,7 @@ async def _browse_history_source(
         keys = [[*part_hashes(msg), *delta_keys(msg)] for msg in messages]
         offset = inherited_count(keys, seen_per_conv.setdefault(run.conversation_id, set()))
         unclaimed = messages[offset:]
-        cut = _tail_window_cut(unclaimed, window, before)
+        cut = _tail_window_cut(unclaimed, window, before, run_id=run.run_id, offset=offset)
         if cut == 0:
             continue
         tail = unclaimed[:cut]
@@ -829,9 +844,10 @@ async def _browse_history_source(
             limit,
             _shown,
             mint_refs,
-            partial_runs or trimmed,
+            partial_runs,
             offsets=offsets,
-            unindexed_partial=partial_runs or trimmed,
+            unindexed_partial=partial_runs,
+            has_evicted=trimmed,
         )
     )
 

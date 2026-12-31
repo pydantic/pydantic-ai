@@ -376,6 +376,9 @@ def resolve_time_window(since: str | None, until: str | None, *, tz: tzinfo = UT
     return TimeWindow(since=since_dt, until=until_dt)
 
 
+_WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
+
+
 def format_timestamp(dt: datetime, *, tz: tzinfo = UTC, with_weekday: bool = False) -> str:
     """Format an aware timestamp in `tz` (`YYYY-MM-DD HH:MM UTC` or `YYYY-MM-DD HH:MM +HH:MM`)."""
     local = dt.astimezone(tz)
@@ -389,7 +392,7 @@ def format_timestamp(dt: datetime, *, tz: tzinfo = UTC, with_weekday: bool = Fal
         h, m = divmod(abs(total_min), 60)
         tz_label = f'{sign}{h:02d}:{m:02d}'
     stamp = f'{local.strftime("%Y-%m-%d %H:%M")} {tz_label}'
-    return f'{stamp} ({local.strftime("%A")})' if with_weekday else stamp
+    return f'{stamp} ({_WEEKDAYS[local.weekday()]})' if with_weekday else stamp
 
 
 def format_window_label(window: TimeWindow, *, tz: tzinfo = UTC) -> str:
@@ -945,6 +948,7 @@ def build_run_browse_result(
     offsets: Mapping[str, int],
     *,
     unindexed_partial: bool,
+    has_evicted: bool = False,
 ) -> BrowseResult:
     """Group pre-sliced run histories into chronological turns overlapping `window`."""
     all_turns: list[HistoryTurn] = []
@@ -974,7 +978,7 @@ def build_run_browse_result(
     filtered.sort(key=turn_sort_key, reverse=True)
     return BrowseResult(
         turns=filtered[:limit],
-        has_more=len(filtered) > limit,
+        has_more=len(filtered) > limit or (has_evicted and bool(filtered)),
         skipped_undated=skipped_undated,
         partial=partial_scan,
         unindexed_partial=unindexed_partial,
