@@ -263,6 +263,11 @@ task takes that change mid-run, once such an output streams in, and pgtask takes
 the task's first attempt asks. So a task that suspended or was retried before then, including one
 already in flight when you upgrade, keeps committing the text and ending the run there.
 
+The same limit applies to a failed token count
+([`count_tokens_before_request`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits)):
+a task that suspended or was retried before its first failed count raises the error, rather than give it
+to the `on_model_request_error` hooks and `ModelFallback`.
+
 ## Running tools at the same time
 
 By default the agent runs tool calls one at a time, inside a task or not. To run the tool calls from

@@ -1403,8 +1403,9 @@ async def test_a_token_count_the_profile_refuses_moves_on_to_the_next_model(coun
         ],
     )
 
-    result = await agent.run('x', usage_limits=UsageLimits(count_tokens_before_request=True))
+    result = await agent.run('x', usage_limits=UsageLimits(count_tokens_before_request=count))
     assert result.output == _City(name='Paris')
+    assert [attempt.kind for attempt in result.response.failed_attempts or []] == ['fallback']
 
 
 async def test_a_failed_token_count_is_retried():
