@@ -24,10 +24,9 @@ from pydantic_ai_harness.conversation_search._toolset import (
     ConversationSearchToolset,
     SearchScope,
     SearchWhen,
-    _format_utc,  # pyright: ignore[reportPrivateUsage]
-    _latest_request_timestamp,  # pyright: ignore[reportPrivateUsage]
     check_scope,
     check_search_when,
+    with_searched_at,
 )
 
 _WHOLE_HISTORY_NOTE = (
@@ -230,14 +229,13 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        """Prepend `Searched at:` in workflow context when the tool ran inside an activity without `ctx.messages`."""
-        if (
-            tool_def.tool_kind == CONVERSATION_SEARCH_KIND.id
-            and isinstance(result, str)
-            and not result.startswith('Searched at: ')
-            and (searched_at := _latest_request_timestamp(ctx)) is not None
-        ):
-            return f'Searched at: {_format_utc(searched_at)}\n\n{result}'
+        """Stamp `Searched at:` in workflow context when the tool ran inside an activity without `ctx.messages`.
+
+        `ConversationSearchToolset.search_conversation_history` also stamps it so direct toolset callers and
+        hook-bypassing routes (such as Code Mode) still get the header; `with_searched_at` is idempotent.
+        """
+        if tool_def.tool_kind == CONVERSATION_SEARCH_KIND.id and isinstance(result, str):
+            return with_searched_at(ctx, result)
         return result
 
     def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:

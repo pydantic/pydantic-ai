@@ -71,7 +71,7 @@ def _user(content: str) -> ModelRequest:
 
 
 def _reply(content: str) -> ModelResponse:
-    return ModelResponse(parts=[TextPart(content=content)])
+    return ModelResponse(parts=[TextPart(content=content)], timestamp=_started(0))
 
 
 def _secret(value: str) -> StatePart:
@@ -98,7 +98,10 @@ async def _seed_run(
 async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
     """Conversations exercising dedup, merged requests, instruction changes, clipping, an empty run, and state."""
     user = _user('the ZEBRA passphrase is 42, and snake_case names stay whole')
-    call = ModelResponse(parts=[ToolCallPart(tool_name='finish', args={'task': 'zebra'}, tool_call_id='t1')])
+    call = ModelResponse(
+        parts=[ToolCallPart(tool_name='finish', args={'task': 'zebra'}, tool_call_id='t1')],
+        timestamp=_started(0),
+    )
     tool_return = ModelRequest(parts=[ToolReturnPart(tool_name='finish', content='ok', tool_call_id='t1')])
     changed = replace(
         tool_return,
@@ -1729,7 +1732,10 @@ class TestStoredMessages:
         first, again = ({'animal': 'wombat', 'n': 1}, {'n': 1, 'animal': 'wombat'})
         for store in (memory, sqlite):
             for minute, args in enumerate((first, again), start=1):
-                call = ModelResponse(parts=[ToolCallPart(tool_name='look', args=args, tool_call_id='t1')])
+                call = ModelResponse(
+                    parts=[ToolCallPart(tool_name='look', args=args, tool_call_id='t1')],
+                    timestamp=_started(0),
+                )
                 await _seed_run(store, f'r{minute}', [question, call], conversation_id='c1', minute=minute)
 
         expected = _excerpts(await _search(_toolset(memory, context_lines=0), 'wombat'))

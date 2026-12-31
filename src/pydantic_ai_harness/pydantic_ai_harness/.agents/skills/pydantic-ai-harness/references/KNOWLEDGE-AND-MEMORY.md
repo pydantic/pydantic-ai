@@ -267,12 +267,8 @@ history once.
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es (carrying optional
-`timestamp` and `title`, rendered in UTC and sanitized in the excerpt header) from your own index, best first.
-Search tool calls and returns are tagged with `CONVERSATION_SEARCH_KIND` and excluded from indexing and excerpts so
-past searches do not echo back (history saved without `tool_kind` stays searchable as before). When the active run's
-latest request carries a timestamp, the tool result opens with `Searched at: YYYY-MM-DD HH:MM UTC`.
-
-For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
+`timestamp` and `title`, rendered in UTC and sanitized in the excerpt header) from your own index, best first. For a
+`SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
 (FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
 `media_store`, or SQLite without FTS5. Its `search` also takes `conversation_ids=[...]` in place of
 `conversation_id`, to search several conversations without losing history a fork shares with one left out (passing
@@ -283,6 +279,10 @@ a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` w
 scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` and a
 `SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
 memory, since search can find them; `Memory` then holds lasting facts and preferences.
+
+Across all sources, search tool calls and returns are tagged with `CONVERSATION_SEARCH_KIND` and excluded from indexing
+and excerpts so past searches do not echo back (history saved without `tool_kind` stays searchable as before), and when
+the active run's latest request carries a timestamp the tool result opens with `Searched at: YYYY-MM-DD HH:MM UTC`.
 
 To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
 `LogfireHistorySource()` (install `pydantic-ai-harness[logfire]` with `logfire>=5.0.0`; a given `client` is reused

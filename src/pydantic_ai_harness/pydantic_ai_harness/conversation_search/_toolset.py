@@ -412,6 +412,13 @@ def _latest_request_timestamp(ctx: RunContext[AgentDepsT]) -> datetime | None:
     return latest_request.timestamp if latest_request is not None else None
 
 
+def with_searched_at(ctx: RunContext[AgentDepsT], result: str) -> str:
+    """Prepend `Searched at: YYYY-MM-DD HH:MM UTC` from the latest `ModelRequest.timestamp` when present and not yet stamped."""
+    if not result.startswith('Searched at: ') and (searched_at := _latest_request_timestamp(ctx)) is not None:
+        return f'Searched at: {_format_utc(searched_at)}\n\n{result}'
+    return result
+
+
 def _sanitize_title(title: str | None) -> str | None:
     """Sanitize a conversation title for an excerpt header: strip control/format chars, clip, escape `<`, quote."""
     if title is None:
@@ -715,11 +722,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 another tool or a compaction receipt referenced.
         """
         check_query(query)
-        searched_at = _latest_request_timestamp(ctx)
         result = await self._search(ctx, query, run_id)
-        if searched_at is not None:
-            return f'Searched at: {_format_utc(searched_at)}\n\n{result}'
-        return result
+        return with_searched_at(ctx, result)
 
     async def _search_source_tool(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
         """Search persisted conversation history.
