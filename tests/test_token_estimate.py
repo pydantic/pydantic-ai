@@ -243,7 +243,6 @@ async def _history_and_sent(
     return history, sent[-1]
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize(
     'capability',
     [
@@ -263,7 +262,6 @@ async def test_lowered_statement_from_an_earlier_window_is_counted(capability: A
     assert estimate_token_count(history, _count_rule) == sent
 
 
-@pytest.mark.anyio
 async def test_lowered_statement_before_repeated_empty_baselines_is_counted():
     history, _ = await _history_and_sent(_Notes().with_authority('user'), ['a'])
     # A saved history can hold an empty baseline on each request after its append-mode blocks were withdrawn.

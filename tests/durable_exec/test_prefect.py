@@ -4466,6 +4466,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'root_capability',  # live capability tree (static config); run-varying loaded state is projected via loaded_capability_ids/discovered_tool_names
         'pending_messages',  # live run queue, not hashable run state
         '_compaction_requests',  # live run state; a request made inside a task raises, so it's never a task input
+        '_lowered_estimate',  # Prefect has no patch primitive, so it never selects the old count and can't vary a result
         'trace_include_content',  # tracing config, fixed for the agent rather than varying per run
         'instrumentation_version',  # tracing config, fixed for the agent rather than varying per run
         'partial_output',  # only set for output validators, which run in flow code, never inside a task

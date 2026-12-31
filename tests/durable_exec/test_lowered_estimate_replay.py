@@ -51,8 +51,6 @@ from pydantic_ai_harness.compaction import CompactOnRequest
 from ..function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 from .test_durable_unit_side_effects import JournalDurability
 
-pytestmark = pytest.mark.anyio
-
 _RULE = 'LOWERED-RULE'
 
 
@@ -168,7 +166,7 @@ async def test_a_statement_first_made_mid_run_is_asked_about_before_it_is_read(a
             return tool_def if ctx.run_step >= 2 else None
 
         def lookup() -> str:
-            raise NotImplementedError  # pragma: no cover
+            raise NotImplementedError
 
         docs = FunctionToolset[object](id='docs')
         docs.add_function(lookup, description=_RULE, prepare=from_second_step)
@@ -262,3 +260,51 @@ async def test_a_nested_run_takes_its_own_answer():
 
     assert log == ['asked', 0, 0, 0]
     assert inner_log == [1, 1]
+
+
+@dataclass
+class _EarlyReader(AbstractCapability[Any]):
+    """Reads the estimate ahead of the step's instruction recording."""
+
+    log: list[object]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.log.append(('before_model_request', estimate_token_count(request_context.messages, _count_rule)))
+        return request_context
+
+
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
+async def test_a_window_opening_in_this_step_is_not_there_for_before_model_request():
+    """A step records its instructions after `before_model_request`, so the hook reads equal counts, unasked."""
+    log: list[object] = []
+    agent = Agent(
+        FunctionModel(_reply),
+        name='opening',
+        capabilities=[_Engine(False, log), _EarlyReader(log), _Reader(log)],
+    )
+
+    @agent.instructions(name='appended', on_change='append')
+    def appended() -> str:
+        return 'Append-mode text.'
+
+    @agent.instructions
+    def rewritten() -> str:
+        return 'Rewritten.'
+
+    await agent.run('Hi', message_history=_history(_statement(), boundary=False))
+
+    assert log == [('before_model_request', 1), 'asked', 0]
+
+
+async def test_a_resumed_request_is_asked_about_before_before_model_request():
+    log: list[object] = []
+    history = _history(_statement())
+    history.append(ModelRequest(parts=[UserPromptPart('Go on')]))
+    history.append(ModelResponse(parts=[TextPart('partial')], state='suspended'))
+    agent = Agent(FunctionModel(_reply), name='suspended', capabilities=[_Engine(False, log), _EarlyReader(log)])
+
+    await agent.run(message_history=history)
+
+    assert log == ['asked', ('before_model_request', 0)]
