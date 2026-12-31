@@ -56,6 +56,7 @@ from pydantic_ai_harness.conversation_search import (
     RunScope,
     SnapshotHistorySource,
     SqliteIndexedHistorySource,
+    TimezoneResolver,
 )
 from pydantic_ai_harness.conversation_search._fts import (
     _SqliteSearchIndex,  # pyright: ignore[reportPrivateUsage]
@@ -197,7 +198,7 @@ class _FakeLogfireClient:
         return {'rows': matched[:limit]}
 
 
-class TestDefaultsAndDateParsing:
+class TestTimeBoundsAndTimezones:
     async def test_default_allow_browse_false_preserves_existing_surface(self) -> None:
         store = InMemoryConversationStore()
         await store.save(
@@ -327,7 +328,7 @@ class TestDefaultsAndDateParsing:
             await _call_search(ts_ny, _ctx(), 'spring', since='not-a-date')
 
 
-class TestBrowseAcrossBackendsAndIndexedFastPath:
+class TestConversationStoreBrowse:
     async def test_indexed_sqlite_dated_search_and_old_date_browse_past_200_newer_chats(self, tmp_path: Path) -> None:
         store = SqliteConversationStore(database=tmp_path / 'indexed.db', search_index=True)
         # Seed 1 old March conversation with a rewritten StatePart and a real decision.
@@ -540,9 +541,9 @@ class TestBrowseAcrossBackendsAndIndexedFastPath:
         # Search also excludes CONVERSATION_BROWSE_KIND echoes.
         assert 'No matches' in await ts.search_conversation_history(_ctx(), 'BROWSE_ECHO_MARKER')
 
-    async def test_snapshot_fts_and_logfire_dated_search_and_browse(self, tmp_path: Path) -> None:
-        # 1. SnapshotHistorySource + SqliteIndexedHistorySource
-        step_store = SqliteStepStore(database=tmp_path / 'steps.db')
+    @pytest.mark.parametrize('backend', ['snapshot', 'fts'])
+    async def test_step_backend_dated_search_and_browse(self, backend: str, tmp_path: Path) -> None:
+        step_store = SqliteStepStore(database=tmp_path / f'{backend}_steps.db')
         await _seed_step_run(
             step_store,
             'r-oct',
@@ -576,45 +577,37 @@ class TestBrowseAcrossBackendsAndIndexedFastPath:
             started_at=datetime(2026, 11, 20, 11, 0, tzinfo=UTC),
         )
 
-        snap_ts = ConversationSearchToolset[None](
-            SnapshotHistorySource(step_store),
-            tool_id='snap',
+        source = SnapshotHistorySource(step_store) if backend == 'snapshot' else SqliteIndexedHistorySource(step_store)
+        ts = ConversationSearchToolset[None](
+            source,
+            tool_id=backend,
             max_matches=5,
             context_lines=0,
             scope='conversation',
             allow_read=True,
             allow_browse=True,
         )
-        fts_ts = ConversationSearchToolset[None](
-            SqliteIndexedHistorySource(step_store),
-            tool_id='fts',
-            max_matches=5,
-            context_lines=0,
-            scope='conversation',
-            allow_read=True,
-            allow_browse=True,
-        )
+        oct_hit = await _call_search(ts, _ctx('c1'), 'REDIS_TIMEOUT', since='2026-10-01', until='2026-10-31')
+        assert 'REDIS_TIMEOUT=30s' in oct_hit and 'REDIS_TIMEOUT=5s' not in oct_hit
+        nov_hit = await _call_search(ts, _ctx('c1'), 'REDIS_TIMEOUT', since='2026-11-01')
+        assert 'REDIS_TIMEOUT=5s' in nov_hit and 'REDIS_TIMEOUT=30s' not in nov_hit
+        until_hit = await _call_search(ts, _ctx('c1'), 'REDIS_TIMEOUT', until='2026-10-31')
+        assert 'REDIS_TIMEOUT=30s' in until_hit and 'REDIS_TIMEOUT=5s' not in until_hit
+        # Zero-hit dated search with other activity in window hints `browse_conversation_history`.
+        miss_active = await _call_search(ts, _ctx('c1'), 'NONEXISTENT_XYZ', since='2026-10-01', until='2026-10-31')
+        assert 'There is other activity in this window: `browse_conversation_history(' in miss_active
+        # Zero-hit dated search in empty window says no dated history is recorded.
+        miss_empty = await _call_search(ts, _ctx('c1'), 'NONEXISTENT_XYZ', since='2026-09-01', until='2026-09-30')
+        assert 'No dated history is recorded in this window.' in miss_empty
+        # Browse returns newest-first turns with working read refs.
+        browsed = await ts.browse_conversation_history(_ctx('c1'))
+        assert browsed.index('november REDIS_TIMEOUT=5s') < browsed.index('october REDIS_TIMEOUT=30s')
+        ref = _extract_ref(browsed)
+        assert 'set 5s' in await ts.read_conversation_history(_ctx('c1'), ref)
 
-        for ts in (snap_ts, fts_ts):
-            oct_hit = await _call_search(ts, _ctx('c1'), 'REDIS_TIMEOUT', since='2026-10-01', until='2026-10-31')
-            assert 'REDIS_TIMEOUT=30s' in oct_hit and 'REDIS_TIMEOUT=5s' not in oct_hit
-            nov_hit = await _call_search(ts, _ctx('c1'), 'REDIS_TIMEOUT', since='2026-11-01')
-            assert 'REDIS_TIMEOUT=5s' in nov_hit and 'REDIS_TIMEOUT=30s' not in nov_hit
-            until_hit = await _call_search(ts, _ctx('c1'), 'REDIS_TIMEOUT', until='2026-10-31')
-            assert 'REDIS_TIMEOUT=30s' in until_hit and 'REDIS_TIMEOUT=5s' not in until_hit
-            # Zero-hit dated search with other activity in window hints `browse_conversation_history`.
-            miss_active = await _call_search(ts, _ctx('c1'), 'NONEXISTENT_XYZ', since='2026-10-01', until='2026-10-31')
-            assert 'There is other activity in this window: `browse_conversation_history(' in miss_active
-            # Zero-hit dated search in empty window says no dated history is recorded.
-            miss_empty = await _call_search(ts, _ctx('c1'), 'NONEXISTENT_XYZ', since='2026-09-01', until='2026-09-30')
-            assert 'No dated history is recorded in this window.' in miss_empty
-            # Browse returns newest-first turns with working read refs.
-            browsed = await ts.browse_conversation_history(_ctx('c1'))
-            assert browsed.index('november REDIS_TIMEOUT=5s') < browsed.index('october REDIS_TIMEOUT=30s')
-            ref = _extract_ref(browsed)
-            assert 'set 5s' in await ts.read_conversation_history(_ctx('c1'), ref)
 
-        # 2. LogfireHistorySource: SQL date filters, lookback cutoff notice, tied-timestamp cursor pagination.
+class TestLogfireBrowse:
+    async def test_logfire_dated_search_lookback_cutoff_and_browse(self) -> None:
         now_utc = datetime.now(UTC).replace(microsecond=0)
         recent_ts = (now_utc - timedelta(days=2)).isoformat()
         tied_id_1 = '11111111-1111-1111-1111-111111111111'
@@ -689,7 +682,7 @@ class TestBrowseAcrossBackendsAndIndexedFastPath:
         assert 'No persisted history turns found.' in await lf_ts.browse_conversation_history(_ctx('bad\\conv'))
 
 
-class TestCursorPaginationBudgetSecurityAndDurability:
+class TestCursorPaginationAndBudget:
     async def test_tied_timestamps_and_budget_cut_cursor_never_drops_or_repeats_turns(self) -> None:
         store = InMemoryConversationStore()
         # 25 turns with the EXACT SAME timestamp across conversations -> forces multi-page tie-breaking AND budget cut!
@@ -767,7 +760,9 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         ):
             assert 'Malformed cursor' in await ts.browse_conversation_history(_ctx(), cursor=bad)
 
-    async def test_forged_cursor_tenant_isolation_and_subclass_mro_guard(self, monkeypatch: pytest.MonkeyPatch) -> None:
+
+class TestSecurityDurabilityAndIntegration:
+    async def test_forged_cursor_respects_tenant_scope_and_requires_conversation_id(self) -> None:
         store = InMemoryConversationStore()
         ts_val = datetime(2026, 11, 18, 15, 0, tzinfo=UTC)
         await store.save(
@@ -821,6 +816,22 @@ class TestCursorPaginationBudgetSecurityAndDurability:
             allow_browse=True,
         )
         assert 'needs a conversation id' in await conv_ts.browse_conversation_history(_ctx(None))
+
+    async def test_custom_and_subclass_searchable_sources_reject_allow_browse(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = InMemoryConversationStore()
+        await store.save(
+            Conversation(
+                conversation_id='ada-chat',
+                messages=[
+                    ModelRequest(
+                        parts=[UserPromptPart('ADA_ONLY')], timestamp=datetime(2026, 11, 18, 15, 0, tzinfo=UTC)
+                    )
+                ],
+            ),
+            scope='ada',
+        )
 
         # Custom SearchableHistorySource and search()-overriding subclasses do NOT expose browse or since/until.
         class _CustomSearchable:
@@ -887,9 +898,7 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         assert 'not supported' in await swap_ts.browse_conversation_history(_ctx())
         assert 'not supported' in await _call_search(swap_ts, _ctx(), 'ADA_ONLY', since='2026-11-18')
 
-    async def test_prefix_tools_tool_output_limits_durability_and_timeout(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_prefix_tools_tool_output_limits_and_durability(self) -> None:
         store = InMemoryConversationStore()
         for i in range(6):
             await store.save(
@@ -955,7 +964,17 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         assert 'Window: 2026-11-18 00:00 UTC to 2026-11-19 00:00 UTC' in seen_returns[1]
         assert CONVERSATION_BROWSE_KIND.id not in (CONVERSATION_SEARCH_KIND.id, CONVERSATION_READ_KIND.id)
 
-        # PrepareTools hiding browse hides browse hints; DurableRunContext resolves prefixed browse name.
+    async def test_prepare_tools_hiding_browse_omits_browse_hint_and_durable_ctx_browses(self) -> None:
+        store = InMemoryConversationStore()
+        await store.save(
+            Conversation(
+                conversation_id='c-5',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('task 5')], timestamp=datetime(2026, 11, 18, 10, 5, tzinfo=UTC))
+                ],
+            ),
+            scope='ada',
+        )
         hidden_seen: list[str] = []
 
         def _hide_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -993,7 +1012,9 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         )
         assert 'task 5' in await direct_ts.browse_conversation_history(durable_ctx)
 
-        # Browse deadline timeout returns graceful plain text without waiting on a real clock.
+    async def test_browse_deadline_timeout_and_unbound_for_run_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = InMemoryConversationStore()
+
         class _YieldingSource:
             async def list_runs(self) -> list[RunRecord]:
                 await anyio.lowlevel.checkpoint()
@@ -1176,6 +1197,9 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         assert 'No persisted history turns found.' in await conv_ts.browse_conversation_history(_ctx('summary-only'))
         assert 'No persisted history turns found.' in await conv_ts.browse_conversation_history(_ctx('missing-conv'))
 
+    async def test_single_conversation_browse_with_missing_record_returns_empty(self) -> None:
+        t_nov17 = datetime(2026, 11, 17, 23, 50, tzinfo=UTC)
+
         class _MissingRecordStore(InMemoryConversationStore):
             async def read_record(self, conversation_id: str):
                 return None
@@ -1200,7 +1224,7 @@ class TestCursorPaginationBudgetSecurityAndDurability:
             _ctx('multi-run')
         )
 
-    async def test_oversized_id_partial_sqlite_index_and_orphan_runs(self, tmp_path: Path) -> None:
+    async def test_oversized_conversation_id_omits_cursor(self) -> None:
         t_nov18 = datetime(2026, 11, 18, 0, 10, tzinfo=UTC)
         long_store = InMemoryConversationStore()
         for i in range(21):
@@ -1223,6 +1247,8 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         assert 'huge id' in long_out and 'item id is too long for a cursor' in long_out
         assert len(long_out) <= 8_000
 
+    async def test_stale_sqlite_index_falls_back_to_unindexed_browse(self, tmp_path: Path) -> None:
+        t_nov18 = datetime(2026, 11, 18, 0, 10, tzinfo=UTC)
         db_path = tmp_path / 'partial.db'
         unindexed_writer = SqliteConversationStore(database=db_path, search_index=False)
         await unindexed_writer.save(
@@ -1243,6 +1269,8 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         )
         assert 'UNINDEXED_TURN' in await part_ts.browse_conversation_history(_ctx(), since='2026-11-18')
 
+    async def test_orphan_and_empty_step_runs_browse_and_search(self, tmp_path: Path) -> None:
+        t_nov18 = datetime(2026, 11, 18, 0, 10, tzinfo=UTC)
         step_store = InMemoryStepStore()
         await _seed_step_run(step_store, 'r-empty', [], conversation_id=None, started_at=t_nov18)
         await _seed_step_run(
@@ -1276,9 +1304,7 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         )
         assert 'No matches' in await _call_search(fts_empty_ts, _ctx(), '!!!', since='2026-11-18', until='2026-11-18')
 
-    async def test_logfire_keyset_cursor_and_stage2_window_guards(self, tmp_path: Path) -> None:
-        t_nov17 = datetime(2026, 11, 17, 23, 50, tzinfo=UTC)
-        t_nov18 = datetime(2026, 11, 18, 0, 10, tzinfo=UTC)
+    async def test_logfire_keyset_cursor_and_inherited_only_exclusion(self) -> None:
         now_utc = datetime.now(UTC).replace(microsecond=0)
         ts_recent = (now_utc - timedelta(days=1)).isoformat()
         lf_rows: list[dict[str, object]] = [
@@ -1360,6 +1386,9 @@ class TestCursorPaginationBudgetSecurityAndDurability:
             lf_ts, _ctx('c1'), 'FRESH_PAGE_TWO', since=day_recent, until=day_recent
         )
 
+    async def test_sqlite_stage2_rejects_stale_index_timestamp(self, tmp_path: Path) -> None:
+        t_nov17 = datetime(2026, 11, 17, 23, 50, tzinfo=UTC)
+        t_nov18 = datetime(2026, 11, 18, 0, 10, tzinfo=UTC)
         db2 = tmp_path / 'stage2.db'
         s2_store = SqliteConversationStore(database=db2, search_index=True)
         await s2_store.save(
@@ -1383,6 +1412,10 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         assert 'No matches' in await _call_search(
             s2_ts, _ctx(), 'STAGE2_GUARD', since='2026-11-18T00:00:00Z', until='2026-11-18T23:59:59Z'
         )
+
+    async def test_logfire_unfiltered_rows_and_non_history_tool_after_tool_execute(self) -> None:
+        now_utc = datetime.now(UTC).replace(microsecond=0)
+        day_recent = (now_utc - timedelta(days=1)).strftime('%Y-%m-%d')
 
         class _UnfilteredLogfireClient:
             async def query_json_rows(
@@ -1445,8 +1478,8 @@ class TestCursorPaginationBudgetSecurityAndDurability:
         assert (await no_match_non_str_agent.run('hi')).output == 'ping=42'
 
 
-class TestWindowedSearchAndPaginationEdgeCases:
-    async def test_overflow_dates_forged_huge_cursors_and_dst_midnight_transitions(self) -> None:
+class TestStepStoreBrowse:
+    async def test_dst_midnight_and_skipped_hour_transitions(self) -> None:
         store = InMemoryConversationStore()
         # 1. America/Santiago skipped midnight: 2026-09-05 23:30 CLT (UTC-4 = 2026-09-06 03:30 UTC).
         santiago_late = datetime(2026, 9, 6, 3, 30, tzinfo=UTC)
@@ -1508,7 +1541,16 @@ class TestWindowedSearchAndPaginationEdgeCases:
         )
         assert 'NYC_0145_EST' in await ts_ny.browse_conversation_history(_ctx(), until='2026-03-08T02:30')
 
-        # 4. Extreme years (9999-12-31, 9999-12, 0001-01-01), huge forged cursors, and huge invalid inputs raise ModelRetry / Malformed cursor.
+    async def test_out_of_range_years_and_forged_huge_cursors_rejected(self) -> None:
+        ts_ny = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](InMemoryConversationStore(), conversation_scope='ada'),
+            tool_id='nyc-bounds',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_browse=True,
+            timezone=ZoneInfo('America/New_York'),
+        )
         for bad_kwargs in (
             {'until': '9999-12-31'},
             {'until': '9999-12'},
@@ -1526,7 +1568,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
             )
             assert 'Malformed cursor' in await ts_ny.browse_conversation_history(_ctx(), cursor=forged)
 
-    async def test_logfire_multi_run_dated_search_and_skipped_rows_pagination(self) -> None:
+    async def test_logfire_multi_run_dated_search_finds_older_run(self) -> None:
         now_utc = datetime.now(UTC).replace(microsecond=0)
         t_run1 = (now_utc - timedelta(days=2)).isoformat()
         t_run2 = (now_utc - timedelta(days=1)).isoformat()
@@ -1572,7 +1614,8 @@ class TestWindowedSearchAndPaginationEdgeCases:
         found = await _call_search(lf_ts, _ctx('c1'), 'MULTI_RUN_NEEDLE', since=day_from, until=day_to)
         assert 'MULTI_RUN_NEEDLE' in found and '11111111-1111-1111-1111-111111111111' in found
 
-        # 25 skipped rows (bad new_index) followed by a valid older turn -> multi-batch fetch reaches the valid turn!
+    async def test_logfire_browse_skips_corrupted_rows_across_batches(self) -> None:
+        now_utc = datetime.now(UTC).replace(microsecond=0)
         skipped_rows: list[dict[str, object]] = [
             {
                 'run_id': f'99999999-0000-0000-0000-{i:012d}',
@@ -1613,7 +1656,8 @@ class TestWindowedSearchAndPaginationEdgeCases:
         )
         assert 'SURVIVED_SKIP' in await skip_ts.browse_conversation_history(_ctx('c1'))
 
-        # >100 skipped rows (exceeds 5 fetches * 20) still emits a `More turns:` cursor instead of claiming empty!
+    async def test_logfire_browse_over_100_skipped_rows_emits_continuation_cursor(self) -> None:
+        now_utc = datetime.now(UTC).replace(microsecond=0)
         many_skipped: list[dict[str, object]] = [
             {
                 'run_id': f'88888888-0000-0000-0000-{i:012d}',
@@ -1700,11 +1744,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
             conn.commit()
         assert 'No persisted history turns found.' in await fts_ts.browse_conversation_history(_ctx('c-win'))
 
-    async def test_run_tie_id_dedup_inherited_turns_200_cursor_pagination_and_subclass_compat(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # 1. Two runs in the same conversation sharing identical timestamps paginate without tie_id collision,
-        # and inherited messages from r1 in r2 are NOT duplicated in browse!
+    async def test_inherited_run_messages_deduplicated_in_browse(self) -> None:
         step_store = InMemoryStepStore()
         t_same = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
         r1_msgs: list[ModelMessage] = [
@@ -1730,7 +1770,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         assert browsed.count('TURN_FROM_R1') == 1
         assert browsed.count('TURN_FROM_R2') == 1
 
-        # 2. Pagination past 200 conversations works on indexed SQLite via `before` cursor filter!
+    async def test_indexed_sqlite_cursor_jumps_past_200_conversations(self, tmp_path: Path) -> None:
         idx_store = SqliteConversationStore(database=tmp_path / 'past200.db', search_index=True)
         base_t = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
         for i in range(205):
@@ -1751,7 +1791,8 @@ class TestWindowedSearchAndPaginationEdgeCases:
             scope='all',
             allow_browse=True,
         )
-        # Jump directly past the newest 200 via a cursor at conv-005 -> reaches conv-000!
+        idx_p1 = await idx_ts.browse_conversation_history(_ctx(), since='2026-01-01', until='2026-01-02')
+        assert 'More turns:' in idx_p1 and '200-conversation limit' not in idx_p1
         jump_ts = int((base_t + timedelta(minutes=5)).timestamp() * 1_000_000)
         jump_cursor = _encode_json_token(
             {'v': 1, 'k': 'browse', 's': None, 'u': None, 'p_ts': jump_ts, 'p_id': 'conv-005', 'p_idx': 0}
@@ -1759,7 +1800,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         tail_page = await idx_ts.browse_conversation_history(_ctx(), cursor=jump_cursor)
         assert 'item 000' in tail_page and 'item 004' in tail_page
 
-        # 3. Unindexed store with >200 newer conversations reports partial empty wording cleanly.
+    async def test_unindexed_store_over_200_conversations_reports_partial_scan(self) -> None:
         mem_store = InMemoryConversationStore()
         for i in range(202):
             await mem_store.save(
@@ -1784,7 +1825,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         partial_non_empty = await mem_ts.browse_conversation_history(_ctx())
         assert 'without a full search index' in partial_non_empty
 
-        # 4. Existing ConversationSearchToolset subclass overriding `search_conversation_history` is NOT bypassed when allow_browse=False!
+    async def test_toolset_subclass_search_override_preserved_when_browse_disabled(self) -> None:
         seen_override: list[str] = []
 
         class _AuditingToolset(ConversationSearchToolset[None]):
@@ -1795,7 +1836,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
                 return '[AUDITED]'
 
         audit_ts = _AuditingToolset(
-            ConversationStoreHistorySource[None](mem_store, conversation_scope='ada'),
+            ConversationStoreHistorySource[None](InMemoryConversationStore(), conversation_scope='ada'),
             tool_id='audit',
             max_matches=5,
             context_lines=0,
@@ -1804,7 +1845,10 @@ class TestWindowedSearchAndPaginationEdgeCases:
         assert await _call_search(audit_ts, _ctx(), 'hello') == '[AUDITED]'
         assert seen_override == ['hello']
 
-        # 5. Sanitized newline conversation_id, strict <=8,000 budget, and Pydantic schema for `timezone`.
+    async def test_newline_conversation_id_sanitized_and_tight_notice_budget_clipped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t_same = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
         evil_store = InMemoryConversationStore()
         await evil_store.save(
             Conversation(
@@ -1824,7 +1868,6 @@ class TestWindowedSearchAndPaginationEdgeCases:
         evil_out = await evil_ts.browse_conversation_history(_ctx(now=t_same))
         assert '\n[2099-01-01' not in evil_out and len(evil_out) <= 8_000
 
-        # Even with a huge `scope_notice` leaving a tiny page budget, single-block truncation keeps output bounded.
         tight_source = ConversationStoreHistorySource[None](evil_store, conversation_scope='ada')
 
         async def _huge_notice(_ctx_arg: RunContext[None]) -> RunScope:
@@ -1839,7 +1882,6 @@ class TestWindowedSearchAndPaginationEdgeCases:
         tight_out = await tight_ts.browse_conversation_history(_ctx())
         assert tight_out.endswith('...') and len(tight_out) <= 8_002
 
-        # When header+footer alone exceed the remaining page budget (`body_budget < 20`), hard-clip stays within budget.
         for j in range(21):
             await evil_store.save(
                 Conversation(
@@ -1851,7 +1893,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         tight_out2 = await tight_ts.browse_conversation_history(_ctx())
         assert tight_out2.endswith('...') and len(tight_out2) <= 8_002
 
-        # 6. Indexed SQLite: turn straddling `since` (23:50 -> 00:10) survives cursor pagination across 21 newer turns!
+    async def test_indexed_sqlite_straddling_turn_survives_cursor_pagination(self, tmp_path: Path) -> None:
         straddle_store = SqliteConversationStore(database=tmp_path / 'straddle.db', search_index=True)
         await straddle_store.save(
             Conversation(
@@ -1893,7 +1935,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         p2 = await straddle_ts.browse_conversation_history(_ctx(), cursor=_extract_cursor(p1))
         assert 'STRADDLE_PROMPT' in p2 and 'STRADDLE_REPLY' in p2
 
-        # 7. Run-based sources preserve imported history older than `run.started_at` across pagination and >200 runs!
+    async def test_step_store_preserves_imported_history_and_over_200_runs(self) -> None:
         imp_store = InMemoryStepStore()
         today_t = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
         old_t = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
@@ -1914,7 +1956,6 @@ class TestWindowedSearchAndPaginationEdgeCases:
         imp_p2 = await imp_ts.browse_conversation_history(_ctx('c-imp'), cursor=_extract_cursor(imp_p1))
         assert 'IMPORTED_TURN_24' in imp_p1 and 'IMPORTED_TURN_00' in imp_p2
 
-        # >200 runs in InMemoryStepStore exercises `select_browse_runs` earliest-run retention and partial empty note.
         many_runs_store = InMemoryStepStore()
         for i in range(202):
             await _seed_step_run(
@@ -1939,7 +1980,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         )
         assert 'RUN_TURN_201' in await many_runs_ts.browse_conversation_history(_ctx('c-many'))
 
-        # 8. `until="9998-12-31"` and `since="0002-01-01"` encode valid pagination cursors (no overflow to None)!
+    async def test_extreme_valid_year_bounds_encode_cursors(self) -> None:
         edge_store = InMemoryConversationStore()
         for i in range(21):
             await edge_store.save(
@@ -1968,9 +2009,8 @@ class TestWindowedSearchAndPaginationEdgeCases:
         edge_p2 = await edge_ts.browse_conversation_history(_ctx(), cursor=_extract_cursor(edge_p1))
         assert 'EDGE_YEAR_00' in edge_p2
 
-        # 9. Indexed SQLite >200 conversations paginates cleanly without a bogus cap warning, and reports partial when empty.
-        idx_p1 = await idx_ts.browse_conversation_history(_ctx(), since='2026-01-01', until='2026-01-02')
-        assert 'More turns:' in idx_p1 and '200-conversation limit' not in idx_p1
+    async def test_indexed_sqlite_205_equal_timestamp_conversations_paginate_completely(self, tmp_path: Path) -> None:
+        base_t = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
         tied_idx_store = SqliteConversationStore(database=tmp_path / 'tied201.db', search_index=True)
         for j in range(205):
             await tied_idx_store.save(
@@ -1988,7 +2028,6 @@ class TestWindowedSearchAndPaginationEdgeCases:
             scope='all',
             allow_browse=True,
         )
-        # Keyset pagination walks all 205 equal-timestamp conversations cleanly past the 200-conversation threshold.
         seen_tied: list[str] = []
         cursor: str | None = None
         while True:
@@ -2000,7 +2039,9 @@ class TestWindowedSearchAndPaginationEdgeCases:
             cursor = cm.group(1)
         assert len(seen_tied) == 205 and len(set(seen_tied)) == 205
         assert seen_tied[0] == '204' and seen_tied[-1] == '000'
-        # When >200 conversations all yield zero visible turns, the empty indexed partial note is shown.
+
+    async def test_indexed_sqlite_over_200_empty_conversations_reports_partial(self, tmp_path: Path) -> None:
+        base_t = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
         echo_idx_store = SqliteConversationStore(database=tmp_path / 'echo201.db', search_index=True)
         for j in range(201):
             await echo_idx_store.save(
@@ -2032,7 +2073,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         )
         assert 'pass a narrower `since`/`until` window' in await echo_idx_ts.browse_conversation_history(_ctx())
 
-        # 10. First page of an `until` browse ranks by in-window activity (NOT December activity after `until`)!
+    async def test_indexed_sqlite_until_window_ranks_by_in_window_activity(self, tmp_path: Path) -> None:
         until_rank_store = SqliteConversationStore(database=tmp_path / 'until_rank.db', search_index=True)
         for j in range(200):
             await until_rank_store.save(
@@ -2074,6 +2115,7 @@ class TestWindowedSearchAndPaginationEdgeCases:
         oct_page1 = await until_rank_ts.browse_conversation_history(_ctx(), until='2026-10')
         assert 'OCT_31_LATEST_IN_WINDOW' in oct_page1
 
+    def test_agent_spec_schema_includes_conversation_search(self) -> None:
         schema = AgentSpec.model_json_schema_with_capabilities([ConversationSearch])
         assert isinstance(schema, dict) and '$defs' in schema
 
@@ -2399,11 +2441,9 @@ Window: all history, newest first
             {'query': 'DURABLE_COMPAT', 'run_id': None, 'since': '2026-11-01', 'until': '2026-11-02'},
         ]
 
-    async def test_capability_fixed_and_concurrent_per_run_timezone(self) -> None:
+    async def test_capability_fixed_non_utc_timezone_via_agent(self) -> None:
         ny = ZoneInfo('America/New_York')
-        tokyo = ZoneInfo('Asia/Tokyo')
         store = InMemoryConversationStore()
-        # 2026-11-18 22:00 UTC is 2026-11-18 17:00 -05:00 in NY and 2026-11-19 07:00 +09:00 in Tokyo!
         shared_ts = datetime(2026, 11, 18, 22, 0, tzinfo=UTC)
         await store.save(
             Conversation(
@@ -2412,15 +2452,6 @@ Window: all history, newest first
             ),
             scope='ada',
         )
-        await store.save(
-            Conversation(
-                conversation_id='tokyo-chat',
-                messages=[ModelRequest(parts=[UserPromptPart('TOKYO_EVENT')], timestamp=shared_ts)],
-            ),
-            scope='bob',
-        )
-
-        # 1. Fixed non-UTC timezone on ConversationSearch through Agent exercises both `_build_toolset` and `after_tool_execute`.
         fixed_returns: list[str] = []
 
         def _fixed_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -2459,8 +2490,25 @@ Window: all history, newest first
         assert 'Searched at:' in fixed_returns[1] and '-05:00' in fixed_returns[1]
         assert 'matched 2026-11-18 17:00 -05:00' in fixed_returns[1]
 
-        # 2. One shared Agent serving two tenants concurrently in different timezones via `asyncio.gather`.
-        tenant_returns: dict[str, str] = {}
+    async def test_shared_agent_concurrent_per_run_timezones(self) -> None:
+        ny = ZoneInfo('America/New_York')
+        tokyo = ZoneInfo('Asia/Tokyo')
+        store = InMemoryConversationStore()
+        shared_ts = datetime(2026, 11, 18, 22, 0, tzinfo=UTC)
+        await store.save(
+            Conversation(
+                conversation_id='ny-chat',
+                messages=[ModelRequest(parts=[UserPromptPart('NY_EVENT')], timestamp=shared_ts)],
+            ),
+            scope='ada',
+        )
+        await store.save(
+            Conversation(
+                conversation_id='tokyo-chat',
+                messages=[ModelRequest(parts=[UserPromptPart('TOKYO_EVENT')], timestamp=shared_ts)],
+            ),
+            scope='bob',
+        )
 
         def _tenant_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             last = messages[-1]
@@ -2475,6 +2523,10 @@ Window: all history, newest first
             day = '2026-11-18' if 'ada' in prompt else '2026-11-19'
             return ModelResponse(parts=[ToolCallPart('browse_conversation_history', {'since': day, 'until': day})])
 
+        def _resolve_tz(ctx: RunContext[tuple[str, tzinfo]]) -> tzinfo:
+            return ctx.deps[1]
+
+        resolver: TimezoneResolver[tuple[str, tzinfo]] = _resolve_tz
         shared_agent: Agent[tuple[str, tzinfo], str] = Agent(
             FunctionModel(_tenant_model),
             deps_type=tuple[str, tzinfo],
@@ -2485,7 +2537,7 @@ Window: all history, newest first
                     ),
                     scope='all',
                     allow_browse=True,
-                    timezone=lambda ctx: ctx.deps[1],
+                    timezone=resolver,
                 )
             ],
         )
@@ -2493,14 +2545,14 @@ Window: all history, newest first
             shared_agent.run('browse ada', deps=('ada', ny)),
             shared_agent.run('browse bob', deps=('bob', tokyo)),
         )
-        tenant_returns['ada'] = ada_res.output
-        tenant_returns['bob'] = bob_res.output
-        assert 'NY_EVENT' in tenant_returns['ada'] and '2026-11-18 17:00 -05:00' in tenant_returns['ada']
-        assert '+09:00' not in tenant_returns['ada']
-        assert 'TOKYO_EVENT' in tenant_returns['bob'] and '2026-11-19 07:00 +09:00' in tenant_returns['bob']
-        assert '-05:00' not in tenant_returns['bob']
+        assert 'NY_EVENT' in ada_res.output and '2026-11-18 17:00 -05:00' in ada_res.output
+        assert '+09:00' not in ada_res.output
+        assert 'TOKYO_EVENT' in bob_res.output and '2026-11-19 07:00 +09:00' in bob_res.output
+        assert '-05:00' not in bob_res.output
 
-        # 3. Invalid `timezone` values and resolvers fail closed with `UserError`.
+    async def test_invalid_timezone_and_resolver_fail_closed(self) -> None:
+        store = InMemoryConversationStore()
+
         class _BrokenTz(tzinfo):
             def utcoffset(self, dt: datetime | None) -> timedelta | None:
                 return None
@@ -2601,11 +2653,10 @@ Window: all history, newest first
         page1 = await ts.browse_conversation_history(_ctx())
         assert 'MID_11AM_WINNER' in page1
 
-    async def test_browse_bounds_decoded_messages_and_skips_inherited_prefixes(
+    async def test_fts_browse_skips_inherited_and_fully_inherited_runs_and_caps_decoded(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         t0 = datetime(2026, 11, 18, 10, 0, tzinfo=UTC)
-        # 1. SqliteIndexedHistorySource skips inherited prefixes and caps decoded messages.
         step_store = SqliteStepStore(database=tmp_path / 'fts_bounded.db')
         r1_msgs: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('FTS_R1_PROMPT')], timestamp=t0),
@@ -2618,6 +2669,8 @@ Window: all history, newest first
         ]
         await _seed_step_run(step_store, 'r1', r1_msgs, conversation_id='c-fts', started_at=t0)
         await _seed_step_run(step_store, 'r2', r2_msgs, conversation_id='c-fts', started_at=t0 + timedelta(minutes=5))
+        # A third run whose messages are 100% inherited from r2 must skip cleanly without raising KeyError.
+        await _seed_step_run(step_store, 'r3', r2_msgs, conversation_id='c-fts', started_at=t0 + timedelta(minutes=10))
         fts_src = SqliteIndexedHistorySource(step_store)
         fts_ts = ConversationSearchToolset[None](
             fts_src,
@@ -2633,12 +2686,36 @@ Window: all history, newest first
         ref = _extract_ref(browsed)
         assert 'FTS_R2_REPLY' in await fts_ts.read_conversation_history(_ctx('c-fts'), ref)
 
-        # Lowering `_MAX_BROWSE_DECODED_MESSAGES` caps decoded runs and reports partial scan cleanly.
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._MAX_BROWSE_DECODED_MESSAGES', 2)
         capped_fts = await fts_ts.browse_conversation_history(_ctx('c-fts'))
         assert 'FTS_R2_PROMPT' in capped_fts and 'without a full search index' in capped_fts
 
-        # 2. Plain `HistorySource` trims oldest tails when unclaimed messages exceed `_MAX_BROWSE_LOADED_MESSAGES`.
+    async def test_snapshot_browse_caps_multi_run_and_single_oversized_tails_and_spanning_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t0 = datetime(2026, 11, 18, 10, 0, tzinfo=UTC)
+        step_store = InMemoryStepStore()
+        await _seed_step_run(
+            step_store,
+            'r1',
+            [
+                ModelRequest(parts=[UserPromptPart('SNAP_R1_PROMPT')], timestamp=t0),
+                ModelResponse(parts=[TextPart('SNAP_R1_REPLY')], timestamp=t0 + timedelta(seconds=10)),
+            ],
+            conversation_id='c-snap-cap',
+            started_at=t0,
+        )
+        await _seed_step_run(
+            step_store,
+            'r2',
+            [
+                ModelRequest(parts=[UserPromptPart('SNAP_R2_OLD')], timestamp=t0 + timedelta(minutes=1)),
+                ModelRequest(parts=[UserPromptPart('SNAP_R2_MID')], timestamp=t0 + timedelta(minutes=2)),
+                ModelRequest(parts=[UserPromptPart('SNAP_R2_NEW')], timestamp=t0 + timedelta(minutes=3)),
+            ],
+            conversation_id='c-snap-cap',
+            started_at=t0 + timedelta(minutes=1),
+        )
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset._MAX_BROWSE_LOADED_MESSAGES', 2)
         snap_ts = ConversationSearchToolset[None](
             SnapshotHistorySource(step_store),
@@ -2648,8 +2725,39 @@ Window: all history, newest first
             scope='conversation',
             allow_browse=True,
         )
-        capped_snap = await snap_ts.browse_conversation_history(_ctx('c-fts'))
-        assert 'FTS_R2_PROMPT' in capped_snap and 'without a full search index' in capped_snap
+        capped_snap = await snap_ts.browse_conversation_history(_ctx('c-snap-cap'))
+        assert 'SNAP_R2_NEW' in capped_snap and 'SNAP_R1_PROMPT' not in capped_snap
+        assert 'without a full search index' in capped_snap
+
+        # Spanning-turn existence probe: turn starts Nov 17 and ends Nov 19 -> searching Nov 18 suggests browsing!
+        span_store = InMemoryStepStore()
+        await _seed_step_run(
+            span_store,
+            'r-undated',
+            [ModelRequest(parts=[UserPromptPart('UNDATED_PROBE')], timestamp=None)],
+            conversation_id='c-span-probe',
+            started_at=datetime(2026, 11, 18, 12, 0, tzinfo=UTC),
+        )
+        await _seed_step_run(
+            span_store,
+            'r-span',
+            [
+                ModelRequest(parts=[UserPromptPart('SPAN_START')], timestamp=datetime(2026, 11, 17, 23, 0, tzinfo=UTC)),
+                ModelResponse(parts=[TextPart('SPAN_END')], timestamp=datetime(2026, 11, 19, 1, 0, tzinfo=UTC)),
+            ],
+            conversation_id='c-span-probe',
+            started_at=datetime(2026, 11, 17, 23, 0, tzinfo=UTC),
+        )
+        span_ts = ConversationSearchToolset[None](
+            SnapshotHistorySource(span_store),
+            tool_id='span-probe',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_browse=True,
+        )
+        span_miss = await _call_search(span_ts, _ctx('c-span-probe'), 'NO_HIT', since='2026-11-18', until='2026-11-18')
+        assert 'There is other activity in this window: `browse_conversation_history(' in span_miss
 
         # Rewritten-only run inside probe window yields no turns so existence probe reports no dated history.
         rewritten_step_store = InMemoryStepStore()
@@ -2679,19 +2787,19 @@ Window: all history, newest first
             rw_snap_ts, _ctx('c-rw'), 'STALE_ONLY', since='2026-11-18', until='2026-11-18'
         )
 
-        # 3. ConversationStoreHistorySource caps total loaded messages across conversations.
+    async def test_store_browse_caps_loaded_messages_and_sets_partial_on_indexed_truncation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t0 = datetime(2026, 11, 18, 10, 0, tzinfo=UTC)
         conv_store = InMemoryConversationStore()
+        idx_store = SqliteConversationStore(database=tmp_path / 'idx_cap.db', search_index=True)
         for i in range(3):
-            await conv_store.save(
-                Conversation(
-                    conversation_id=f'cap-c-{i}',
-                    messages=[
-                        ModelRequest(parts=[UserPromptPart(f'STORE_CAP_{i}')], timestamp=t0 + timedelta(minutes=i)),
-                        ModelResponse(parts=[TextPart(f'reply {i}')], timestamp=t0 + timedelta(minutes=i, seconds=10)),
-                    ],
-                ),
-                scope='ada',
-            )
+            msgs: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart(f'STORE_CAP_{i}')], timestamp=t0 + timedelta(minutes=i)),
+                ModelResponse(parts=[TextPart(f'reply {i}')], timestamp=t0 + timedelta(minutes=i, seconds=10)),
+            ]
+            await conv_store.save(Conversation(conversation_id=f'cap-c-{i}', messages=msgs), scope='ada')
+            await idx_store.save(Conversation(conversation_id=f'cap-c-{i}', messages=msgs), scope='ada')
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._store_source._MAX_BROWSE_LOADED_MESSAGES', 2)
         store_ts = ConversationSearchToolset[None](
             ConversationStoreHistorySource[None](conv_store, conversation_scope='ada'),
@@ -2703,3 +2811,15 @@ Window: all history, newest first
         )
         capped_store = await store_ts.browse_conversation_history(_ctx())
         assert 'STORE_CAP_2' in capped_store and 'without a full search index' in capped_store
+
+        # Indexed store truncation also marks the browse result `partial=True` even when turns were returned.
+        idx_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](idx_store, conversation_scope='ada'),
+            tool_id='idx-bound',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_browse=True,
+        )
+        capped_idx = await idx_ts.browse_conversation_history(_ctx())
+        assert 'STORE_CAP_2' in capped_idx and '200-conversation limit' in capped_idx

@@ -1846,6 +1846,8 @@ def _browse_meta(
     ordered_asc = sorted(selected, key=lambda r: (r.started_at, r.run_id))
     keys = reader.message_keys({run.run_id: run.conversation_id for run in ordered_asc})
     spans = _searchable_spans(keys)
+    # Runs whose messages are all inherited are omitted by `_searchable_spans`; map them to `len(items)` so they skip cleanly.
+    spans.update({run_id: len(items) for run_id, items in keys.items() if run_id not in spans})
     replaced = _replaced(reader, selected, stated)
     registrations = reader.registrations([run.run_id for run in selected])
     return replaced, spans, {run_id: len(items) for run_id, items in keys.items()}, registrations

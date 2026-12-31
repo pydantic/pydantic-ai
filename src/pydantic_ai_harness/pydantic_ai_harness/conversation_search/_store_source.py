@@ -523,7 +523,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 turns=result.turns,
                 has_more=result.has_more or bool(result.turns),
                 skipped_undated=result.skipped_undated,
-                partial=not result.turns,
+                partial=msg_truncated or not result.turns,
                 unindexed_partial=False,
             )
         return result

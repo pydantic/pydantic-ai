@@ -99,6 +99,10 @@ Compaction keeps the live history inside the context window, so an exact detail 
 - Calls and returns of `search_conversation_history`, `read_conversation_history`, and `browse_conversation_history` themselves (tagged with [`CONVERSATION_SEARCH_KIND`][pydantic_ai_harness.conversation_search.CONVERSATION_SEARCH_KIND], [`CONVERSATION_READ_KIND`][pydantic_ai_harness.conversation_search.CONVERSATION_READ_KIND], and [`CONVERSATION_BROWSE_KIND`][pydantic_ai_harness.conversation_search.CONVERSATION_BROWSE_KIND], regardless of tool renaming such as `PrefixTools`) are excluded from search indexing, recalled excerpts, and browsed turns so past searches, reads, and browses do not echo back into future results. History saved before these kinds were introduced has no `tool_kind` stamp and remains searchable as before, and `LogfireHistorySource` does not exclude echoes because OpenTelemetry spans do not record `tool_kind`.
 - Long parts are cut to 500 characters for display (200 for system text and tool-call arguments), with a `truncated` attribute saying which end is missing. When the matched term lies past the cutoff, the excerpt shows the text around it instead of the start. Over a `HistorySource`, the index always holds the full text.
 
+## Time zone
+
+`timezone` (default `UTC`) controls how `Searched at:`, `Browsed at:`, `matched ...` match headers, and read/browse page headers format timestamps across every `ConversationSearch` (even when `allow_browse=False`), as well as how naive ISO-8601 `since`/`until` bounds are interpreted when browsing is enabled. Pass a fixed `datetime.tzinfo` (such as `ZoneInfo('America/New_York')`) or a synchronous [`TimezoneResolver`][pydantic_ai_harness.conversation_search.TimezoneResolver] callable `(ctx) -> tzinfo` to resolve each user's time zone per run on a shared `Agent` (fails closed with `UserError` on non-`tzinfo` or async returns).
+
 ## Reading full messages
 
 Search excerpts clip long parts so several hits fit cheaply in context. Pass `allow_read=True` (default `False` so existing agents keep the single-tool surface) to also expose `read_conversation_history` alongside `search_conversation_history`:
@@ -132,7 +136,7 @@ Each call is bounded to 8,000 characters (exempt from `ToolOutputLimits`), rende
 
 ## Browsing history chronologically
 
-Keyword search needs good search terms, which fails when the model wants to answer a time-based question ("what did we work on yesterday?") or narrow a keyword search to a specific period. Pass `allow_browse=True` (default `False` so existing agents keep their tool surface and schema unchanged) to also expose `browse_conversation_history` and add optional ISO-8601 `since` / `until` bounds to `search_conversation_history`. Pass `timezone` (default `UTC`) as a fixed `tzinfo` or a sync callable `(ctx) -> tzinfo` (fails closed with `UserError` on invalid returns) to interpret naive `since` / `until` inputs and format displayed timestamps across search, read, and browse headers in each user's zone:
+Keyword search needs good search terms, which fails when the model wants to answer a time-based question ("what did we work on yesterday?") or narrow a keyword search to a specific period. Pass `allow_browse=True` (default `False` so existing agents keep their tool surface and schema unchanged) to also expose `browse_conversation_history` and add optional ISO-8601 `since` / `until` bounds to `search_conversation_history`. Combine with [`timezone`](#time-zone) to interpret naive `since` / `until` inputs and format timestamps in each user's zone:
 
 ```python
 from zoneinfo import ZoneInfo

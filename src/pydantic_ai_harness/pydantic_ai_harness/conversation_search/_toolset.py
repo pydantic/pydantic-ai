@@ -15,6 +15,7 @@ import json
 import math
 import unicodedata
 import warnings
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
@@ -80,11 +81,13 @@ from pydantic_ai_harness.conversation_search._browse import (
     format_timestamp,
     format_window_label,
     message_in_window,
+    message_timestamp,
     render_browse_page,
     resolve_browse_request,
     resolve_time_window,
     select_browse_runs,
     timeline_backend_of,
+    turn_overlaps_window,
 )
 from pydantic_ai_harness.conversation_search._read import (
     MALFORMED_REF_MESSAGE,
@@ -656,6 +659,14 @@ def _browse_tool_name(ctx: RunContext[AgentDepsT], *, registered: bool) -> str |
     return None
 
 
+def _run_may_overlap_window(messages: Sequence[ModelMessage], window: TimeWindow) -> bool:
+    """Quick pre-check matching `extract_turns`'s turn-overlap semantics (including turns spanning `window`)."""
+    stamps = [ts for m in messages if (ts := message_timestamp(m)) is not None and any(_shown(p) for p in m.parts)]
+    if not stamps:
+        return window.since is None and window.until is None
+    return turn_overlaps_window(min(stamps), max(stamps), window)
+
+
 async def _probe_history_source_window(
     source: HistorySource,
     runs: Sequence[RunRecord],
@@ -664,10 +675,10 @@ async def _probe_history_source_window(
     window: TimeWindow,
     partial_runs: bool,
 ) -> BrowseResult:
-    """Stop after the first selected run with a visible in-window turn for existence probes (`limit == 1`)."""
+    """Stop after the first selected run with a visible turn overlapping `window` for existence probes (`limit == 1`)."""
     for run in selected:
         messages = await source.run_history(run_id=run.run_id)
-        if not any(message_in_window(m, window) and any(_shown(p) for p in m.parts) for m in messages):
+        if not _run_may_overlap_window(messages, window):
             continue
         kept = (await without_rewritten_state(source, runs, {run.run_id: messages}))[run.run_id]
         result = await anyio.to_thread.run_sync(
@@ -690,19 +701,33 @@ async def _probe_history_source_window(
     return BrowseResult(turns=[], has_more=False, partial=partial_runs, unindexed_partial=partial_runs)
 
 
-def _trim_browse_tails(
-    ordered_asc: Sequence[RunRecord],
+def _retain_bounded_tail(
+    run_id: str,
+    tail: list[ModelMessage],
+    offset: int,
+    *,
+    offsets: dict[str, int],
     raw_tails: dict[str, list[ModelMessage]],
+    retained_order: deque[str],
+    total_retained: int,
     max_messages: int,
-) -> bool:
-    """Drop the oldest retained run tails when total unclaimed messages exceed `max_messages`."""
-    total = sum(len(msgs) for msgs in raw_tails.values())
-    if total <= max_messages:
-        return False
-    retained_ids = iter(run.run_id for run in ordered_asc if run.run_id in raw_tails)
-    while total > max_messages and len(raw_tails) > 1:
-        total -= len(raw_tails.pop(next(retained_ids)))
-    return True
+) -> tuple[int, bool]:
+    """Store `tail` under `max_messages`, capping an oversized tail and evicting oldest tails immediately."""
+    trimmed = False
+    if len(tail) > max_messages:
+        drop = len(tail) - max_messages
+        tail = tail[drop:]
+        offset += drop
+        trimmed = True
+    offsets[run_id] = offset
+    raw_tails[run_id] = tail
+    retained_order.append(run_id)
+    total_retained += len(tail)
+    while total_retained > max_messages and len(retained_order) > 1:
+        evicted_id = retained_order.popleft()
+        total_retained -= len(raw_tails.pop(evicted_id))
+        trimmed = True
+    return total_retained, trimmed
 
 
 async def _browse_history_source(
@@ -714,7 +739,7 @@ async def _browse_history_source(
     limit: int,
     mint_refs: bool,
 ) -> BrowseResult:
-    """Browse chronological turns across a plain `HistorySource`, slicing inherited prefixes while loading."""
+    """Browse chronological turns across a plain `HistorySource`, bounding retained tails as runs load."""
     runs = await source.list_runs()
     if conversation_id is not None:
         runs = [r for r in runs if r.conversation_id == conversation_id]
@@ -725,15 +750,27 @@ async def _browse_history_source(
     seen_per_conv: dict[str | None, set[str]] = {}
     offsets: dict[str, int] = {}
     raw_tails: dict[str, list[ModelMessage]] = {}
+    retained_order: deque[str] = deque()
+    total_retained = 0
+    trimmed = False
     for run in ordered_asc:
         messages = await source.run_history(run_id=run.run_id)
         keys = [[*part_hashes(msg), *delta_keys(msg)] for msg in messages]
         offset = inherited_count(keys, seen_per_conv.setdefault(run.conversation_id, set()))
-        offsets[run.run_id] = offset
         tail = messages[offset:]
-        if tail:
-            raw_tails[run.run_id] = tail
-    trimmed = _trim_browse_tails(ordered_asc, raw_tails, _MAX_BROWSE_LOADED_MESSAGES)
+        if not tail:
+            continue
+        total_retained, did_trim = _retain_bounded_tail(
+            run.run_id,
+            tail,
+            offset,
+            offsets=offsets,
+            raw_tails=raw_tails,
+            retained_order=retained_order,
+            total_retained=total_retained,
+            max_messages=_MAX_BROWSE_LOADED_MESSAGES,
+        )
+        trimmed = trimmed or did_trim
     kept_tails = await without_rewritten_state(source, runs, raw_tails)
     return await anyio.to_thread.run_sync(
         partial(

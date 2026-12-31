@@ -19,7 +19,12 @@ from pydantic_ai_harness.conversation_search._source import (
     SnapshotStore,
 )
 from pydantic_ai_harness.conversation_search._store_source import ConversationStoreHistorySource
-from pydantic_ai_harness.conversation_search._toolset import ConversationSearchToolset, SearchScope, SearchWhen
+from pydantic_ai_harness.conversation_search._toolset import (
+    ConversationSearchToolset,
+    SearchScope,
+    SearchWhen,
+    TimezoneResolver,
+)
 
 __all__ = [
     'CONVERSATION_BROWSE_KIND',
@@ -40,4 +45,5 @@ __all__ = [
     'SnapshotHistorySource',
     'SnapshotStore',
     'SqliteIndexedHistorySource',
+    'TimezoneResolver',
 ]
