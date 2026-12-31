@@ -1,5 +1,5 @@
 ---
-description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics and RAG."
+description: "Find community capability packages for Pydantic AI, covering Agent Skills, SQL analytics, RAG and tool-call policy."
 ---
 
 # Third-Party Capabilities
@@ -25,6 +25,12 @@ Capabilities for querying and analyzing structured data help agents answer quest
 Pydantic AI demonstrates the retrieval pattern in the [RAG example](../examples/rag.md), where a search tool is registered against a vector database. The following community-developed packages provide reusable implementations of this pattern as capabilities, bundling retrieval tools with citation handling and instructions:
 
 * [`haiku.rag`](https://github.com/ggozad/haiku.rag) - Local-first document RAG for Pydantic AI agents, backed by embedded [LanceDB](https://lancedb.com/) with no database server required. `RAGCapability` provides hybrid vector and full-text search, optional reranking, structure-aware context expansion, citations to page numbers and section headings, and model-written Python executed in a [Monty](https://github.com/pydantic/monty) sandbox over a virtual document filesystem, so a question that needs counting, aggregation or traversal across the corpus is answered by code the model writes, with search available from inside it. Each document's [`DoclingDocument`](https://docling-project.github.io/docling/concepts/docling_document/) structure is preserved, which is what the context expansion, the page and section citations and the sandbox's document filesystem resolve against. Retrieved figures are passed to vision-capable models as images, and with a multimodal embedder they share the text vector space, so a text query can retrieve a figure and an image can be the query. `EvidenceCompactionCapability` keeps multi-turn requests smaller by retaining previously cited evidence while replacing uncited earlier search results, and `CitationPolicyCapability` requires answers to explicitly declare whether, and by what, they are grounded. `RAGCapability` supports deferred loading and [agent specs](../agent-spec.md), so it can be loaded via [`from_spec`][pydantic_ai.capabilities.AbstractCapability.from_spec] / [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec]. The package also exposes lower-level [toolsets](../toolsets.md) through `create_search_toolset()` and `create_document_toolset()`.
+
+## Security & Policy {#security-policy}
+
+Capabilities can decide whether a tool call may run, based on what the run has already done:
+
+* [`raivana`](https://github.com/michaelcgood/raivana) by [Michael Good](https://github.com/michaelcgood) - `RaivanaCapability` checks each tool call against a policy before it runs. Once the run has read private data and taken in untrusted input, it refuses calls that would send data out, and the model gets the reason as the tool result. You label which tools do what in a catalog file. For each call it replays the tool calls in the message history through an [OpenID AuthZEN](https://openid.net/specs/authorization-api-1_0.html) decision point, either in process or at an endpoint you run. If the decision point can't be reached, the call is refused by default. Install with `pip install "raivana[pydantic-ai]"`.
 
 To add your package to this page, open a pull request.
 
