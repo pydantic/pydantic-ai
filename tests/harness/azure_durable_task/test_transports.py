@@ -509,6 +509,65 @@ def test_invalid_activity_input_is_terminal(durable_worker: 'InMemoryWorker', st
     assert durable_worker.activity_calls == ['invalid--wire__model.request']
 
 
+@pytest.mark.parametrize(
+    ('stage', 'secret', 'expected_parts'),
+    [
+        ('envelope', 'SECRET_ENVELOPE', ('parameters', 'Field required', 'type=missing')),
+        ('non-dict-envelope', 'SECRET_NON_DICT_ENVELOPE', ('ActivityInput', 'type=dataclass_type')),
+        ('parameters', 'SECRET_PARAMETERS', ('_Request', 'type=dataclass_type')),
+        (
+            'nested-parameters',
+            'SECRET_NESTED_PARAMETERS',
+            ('messages', 'Input should be a valid list', 'type=list_type'),
+        ),
+    ],
+)
+def test_invalid_activity_payload_error_leaves_out_the_input(
+    durable_worker: 'InMemoryWorker', stage: str, secret: str, expected_parts: tuple[str, ...]
+) -> None:
+    """A malformed activity payload fails terminally without quoting its contents."""
+    agent = Agent(
+        TestModel(),
+        deps_type=str,
+        name='invalid-payload',
+        capabilities=[
+            AzureDurableTaskDurability(
+                tool_options=task.RetryPolicy(first_retry_interval=timedelta(seconds=1), max_number_of_attempts=2)
+            )
+        ],
+    )
+    with registered_agent(durable_worker, agent):
+        run = schedule_agent(durable_worker, agent, 'Hi', deps='valid')
+        assert durable_worker.step()
+        instance_id, name, task_id, encoded = durable_worker.activity_queue.popleft()
+        assert encoded is not None
+        decoded: dict[str, JsonValue] = json.loads(encoded)
+        malformed: object
+        if stage == 'envelope':
+            malformed = {'unexpected': secret}
+        elif stage == 'non-dict-envelope':
+            malformed = secret
+        elif stage == 'parameters':
+            decoded['parameters'] = secret
+            malformed = decoded
+        else:
+            params = decoded['parameters']
+            assert isinstance(params, dict)
+            params['messages'] = secret
+            malformed = decoded
+        durable_worker.activity_queue.append((instance_id, name, task_id, json.dumps(malformed)))
+        with pytest.raises(OrchestrationFailedError, match='Durable Task serialization failed') as exc_info:
+            completed(durable_worker, run)
+    message = str(exc_info.value)
+    assert 'input_value' not in message
+    assert secret.lower() not in message.lower()
+    assert name in message
+    for part in expected_parts:
+        assert part in message
+    assert durable_worker.timers == []
+    assert durable_worker.activity_calls == ['invalid--payload__model.request']
+
+
 @pytest.mark.parametrize('kind', ['function', 'mcp'])
 @pytest.mark.parametrize('cancel', [False, True])
 def test_activity_toolset_scope_closes_after_failure_or_cancellation(

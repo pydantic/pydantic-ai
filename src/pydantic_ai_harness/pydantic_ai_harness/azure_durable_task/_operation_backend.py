@@ -33,6 +33,7 @@ from pydantic_ai.durable_exec import (
     is_non_retryable,
     model_error_retry_after,
 )
+from pydantic_ai.durable_exec._engine_support import validate_leaving_out_inputs
 from pydantic_ai.exceptions import UserError
 
 from .._model_errors import (
@@ -327,14 +328,16 @@ class AzureDurableTaskOperationBackend(RegisteredOperationBackend[task.RetryPoli
 
         async def execute(payload: object) -> object:
             try:
-                wire = INPUT.validate_python(payload)
+                wire = validate_leaving_out_inputs(lambda: INPUT.validate_python(payload), title=name)
             except ValidationError as exc:
                 return _failure(SerializationFailure(exc))
             try:
                 async with self._activity_scope(wire.deps_input):
                     with durable_unit_scope():
                         try:
-                            params = json_transport.load(payload, runtime=self)
+                            params = validate_leaving_out_inputs(
+                                lambda: json_transport.load(payload, runtime=self), title=name
+                            )
                         except ValidationError as exc:
                             return _failure(SerializationFailure(exc))
                         return await _run_operation(operation, params, wait_retry_after=wait_retry_after)
