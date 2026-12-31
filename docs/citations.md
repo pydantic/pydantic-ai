@@ -1,3 +1,7 @@
+---
+description: "Read which web page or document backs up each part of a model's answer: Pydantic AI puts citations on TextPart.citations in one shape for every provider."
+---
+
 # Citations
 
 A citation tells you which source backs up part of a model's answer: a web page it searched or fetched, a document

@@ -1,3 +1,7 @@
+---
+description: "Every network request Pydantic AI makes on its own, such as the version check and web chat downloads: when it runs, what it sends and how to turn it off."
+---
+
 # Network Requests
 
 This page lists every request Pydantic AI makes on its own initiative, what each one carries, and how to turn it off. It doesn't cover the requests you configure: to model providers, MCP servers, or the services your tools and capabilities call.

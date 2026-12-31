@@ -1,3 +1,7 @@
+---
+description: "Build custom Pydantic AI workspaces: choose one per user or tenant, wrap one with your own policy, mark who wrote its files, or write a backend."
+---
+
 # Custom Workspaces
 
 Choose a workspace per user or tenant, add your own policy to one, mark who wrote its files, or connect an

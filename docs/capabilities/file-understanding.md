@@ -1,3 +1,7 @@
+---
+description: "Let a Pydantic AI agent take images, documents, audio and video its model can't read: FileUnderstanding has another model describe each file in text."
+---
+
 # File Understanding
 
 The [`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] [capability](overview.md) lets an agent take images, documents, audio and video its model cannot read. Before each attempt at a request, every such file in a user prompt or a tool result is replaced by a text description of it, written by a model that can read it. The file is judged against the model serving that attempt, so with [`ModelFallback`](model-fallback.md) a candidate that reads the file gets it, and only one that can't gets the description. The agent's model sees the description in the file's place, and files it does accept are sent as they are. Without the capability, a file a tool returned that the model cannot read is [replaced by a note](../tools-advanced.md#tool-return-file-provenance) saying so, and one in a user prompt fails the request.

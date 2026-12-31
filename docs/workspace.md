@@ -1,3 +1,7 @@
+---
+description: "Give a Pydantic AI agent a workspace to run commands and read and write files: a local directory, a container or a cloud sandbox, with the same tools."
+---
+
 # Workspaces
 
 A workspace is where your agent runs commands and reads and writes files: a directory on your machine,
