@@ -3197,3 +3197,179 @@ async def test_a_nested_run_s_cancellation_keeps_its_own_conversation_as_the_cau
     assert isinstance(nested, RunCancelled)
     assert nested.conversation is not None and nested.conversation.conversation_id == 'inner'
     assert nested.conversation.messages == nested.all_messages()
+
+
+async def test_move_changes_scope_enforces_exact_source_scope_and_preserves_state() -> None:
+    store = InMemoryConversationStore()
+    conv = Conversation(
+        conversation_id='conv-1',
+        messages=[ModelRequest.user_text_prompt('hello'), ModelResponse(parts=[TextPart('hi')])],
+    )
+    await store.save(conv, scope='alice')
+    await store.update('conv-1', title='Private chat', metadata={'k': 1}, scope='alice')
+    before = await store.read_record('conv-1')
+    assert before is not None
+
+    # Wrong `source_scope` (including `None`, and even when `scope` equals the current scope) raises the
+    # same `UserError` as a missing conversation, never leaking existence or the current scope.
+    for bad_id, bad_source, dest in [
+        ('missing', 'alice', 'bob'),
+        ('conv-1', 'bob', 'carol'),
+        ('conv-1', None, 'bob'),
+        ('conv-1', 'bob', 'alice'),
+    ]:
+        with pytest.raises(UserError, match=f'Conversation {bad_id!r} is not in the store.'):
+            await store.move(bad_id, source_scope=bad_source, scope=dest)
+
+    # No-op when `scope == source_scope` and the record matches: revision stays unchanged.
+    same = await store.move('conv-1', source_scope='alice', scope='alice')
+    assert same.revision == before.revision
+    assert same.scope == 'alice'
+
+    # Actual move updates scope, advances revision, preserves updated_at / title / metadata / history.
+    moved = await store.move('conv-1', source_scope='alice', scope='shared:conv-1')
+    assert moved.scope == 'shared:conv-1'
+    assert moved.revision != before.revision
+    assert moved.updated_at == before.updated_at
+    assert moved.title == 'Private chat'
+    assert moved.metadata == {'k': 1}
+    assert await store.load('conv-1', scope='alice') is None
+    assert [r.conversation_id for r in await store.list_conversations(scope='alice')] == []
+    assert [r.conversation_id for r in await store.list_conversations(scope='shared:conv-1')] == ['conv-1']
+
+    # A stale save holding the pre-move revision conflicts instead of overwriting.
+    conv.messages.append(ModelRequest.user_text_prompt('stale turn'))
+    with pytest.raises(ConversationConflict):
+        await store.save(conv, scope='alice')
+    with pytest.raises(ConversationConflict):
+        await store.save(conv, scope='shared:conv-1')
+
+    # Clearing scope to `None`, then moving an unscoped conversation using `source_scope=None`.
+    cleared = await store.move('conv-1', source_scope='shared:conv-1', scope=None)
+    assert cleared.scope is None
+    claimed = await store.move('conv-1', source_scope=None, scope='bob')
+    assert claimed.scope == 'bob'
+
+
+async def test_move_retries_on_concurrent_save_and_handles_post_write_races(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = InMemoryConversationStore()
+    conv = Conversation(conversation_id='race', messages=[ModelRequest.user_text_prompt('v1')])
+    await store.save(conv, scope='alice')
+
+    # 1. Concurrent save bumps revision while scope stays 'alice': `move` retries and preserves the new turn.
+    real_write = store.write_record
+    saved_once = False
+
+    async def _save_then_write(
+        record: ConversationRecord,
+        *,
+        new_entries: Sequence[ConversationEntry] = (),
+        expected_revision: str | None,
+    ) -> None:
+        nonlocal saved_once
+        if not saved_once and record.scope == 'bob':
+            saved_once = True
+            loaded = await store.load('race', scope='alice')
+            assert loaded is not None
+            loaded.messages.append(ModelResponse(parts=[TextPart('concurrent reply')]))
+            await store.save(loaded, scope='alice')
+        await real_write(record, new_entries=new_entries, expected_revision=expected_revision)
+
+    monkeypatch.setattr(store, 'write_record', _save_then_write)
+    moved = await store.move('race', source_scope='alice', scope='bob')
+    assert saved_once
+    assert moved.scope == 'bob'
+    loaded_after = await store.load('race', scope='bob')
+    assert loaded_after is not None
+    assert conversation_view(loaded_after.messages) == ['user-prompt: v1', 'text: concurrent reply']
+
+    # 2. Concurrent `update(title=...)` before write is reflected in the returned record.
+    monkeypatch.setattr(store, 'write_record', real_write)
+    await store.update('race', title='Before', scope='bob')
+    real_read = store.read_record
+    reads = 0
+
+    async def _update_title_mid_move(conversation_id: str) -> ConversationRecord | None:
+        nonlocal reads
+        reads += 1
+        rec = await real_read(conversation_id)
+        if reads == 1:
+            await store.update('race', title='Updated During Move', scope='bob')
+        return rec
+
+    monkeypatch.setattr(store, 'read_record', _update_title_mid_move)
+    moved2 = await store.move('race', source_scope='bob', scope='carol')
+    assert moved2.scope == 'carol'
+    assert moved2.title == 'Updated During Move'
+
+    # 3. Concurrent move to another scope right after write_record -> reload sees newer revision, returns `moved`.
+    monkeypatch.setattr(store, 'read_record', real_read)
+    reads_after_move = 0
+
+    async def _move_after_write(conversation_id: str) -> ConversationRecord | None:
+        nonlocal reads_after_move
+        reads_after_move += 1
+        if reads_after_move == 2:
+            monkeypatch.setattr(store, 'read_record', real_read)
+            await store.move('race', source_scope='dave', scope='eve')
+        return await real_read(conversation_id)
+
+    monkeypatch.setattr(store, 'read_record', _move_after_write)
+    moved3 = await store.move('race', source_scope='carol', scope='dave')
+    assert moved3.scope == 'dave'
+    assert await store.load('race', scope='eve') is not None
+
+    # 4. Concurrent delete right after write_record -> reload sees None, returns `moved`.
+    reads_after_del = 0
+
+    async def _delete_after_write(conversation_id: str) -> ConversationRecord | None:
+        nonlocal reads_after_del
+        reads_after_del += 1
+        if reads_after_del == 2:
+            monkeypatch.setattr(store, 'read_record', real_read)
+            await store.delete('race')
+        return await real_read(conversation_id)
+
+    monkeypatch.setattr(store, 'read_record', _delete_after_write)
+    moved4 = await store.move('race', source_scope='eve', scope='frank')
+    assert moved4.scope == 'frank'
+
+
+@pytest.mark.parametrize('competing', ['move', 'delete'])
+async def test_move_rechecks_source_scope_after_conflict(
+    competing: Literal['move', 'delete'], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If another caller moves or deletes the conversation before write, retry must re-check `source_scope`."""
+    store = InMemoryConversationStore()
+    await store.save(
+        Conversation(conversation_id='contested', messages=[ModelRequest.user_text_prompt('hi')]), scope='alice'
+    )
+    real_write = store.write_record
+    raced = False
+
+    async def _compete_before_write(
+        record: ConversationRecord,
+        *,
+        new_entries: Sequence[ConversationEntry] = (),
+        expected_revision: str | None,
+    ) -> None:
+        nonlocal raced
+        if not raced and record.scope == 'bob':
+            raced = True
+            monkeypatch.setattr(store, 'write_record', real_write)
+            if competing == 'move':
+                await store.move('contested', source_scope='alice', scope='carol')
+            else:
+                await store.delete('contested', scope='alice')
+        await real_write(record, new_entries=new_entries, expected_revision=expected_revision)
+
+    monkeypatch.setattr(store, 'write_record', _compete_before_write)
+    with pytest.raises(UserError, match=r"Conversation 'contested' is not in the store\."):
+        await store.move('contested', source_scope='alice', scope='bob')
+
+    assert raced
+    if competing == 'move':
+        assert await store.load('contested', scope='carol') is not None
+        assert await store.load('contested', scope='bob') is None
+    else:
+        assert await store.read_record('contested') is None

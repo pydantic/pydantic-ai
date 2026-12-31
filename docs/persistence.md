@@ -142,6 +142,33 @@ async def main():
     #> 1
 ```
 
+To move an existing conversation to another scope (such as moving a thread into a shared channel or another agent's bucket), call [`move`][pydantic_ai.conversation_store.ConversationStore.move] with both its current `source_scope=` and its new `scope=`. Moving checks `source_scope=` strictly (`source_scope=None` matches only unscoped conversations) and advances the conversation's revision so a stale save under the old scope conflicts instead of overwriting it. Move conversations between runs (so an in-progress run's final `save` doesn't conflict), and always derive both scopes from your application's authenticated session or authorization policy rather than untrusted request input:
+
+```python {title="conversation_store_move.py"}
+from pydantic_ai import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelRequest
+
+
+async def main():
+    store = InMemoryConversationStore()
+    messages = [ModelRequest.user_text_prompt('Hello!')]
+    conversation = Conversation(conversation_id='support-42', messages=messages)
+    await store.save(conversation, scope='alice')
+
+    moved = await store.move(
+        'support-42', source_scope='alice', scope='shared:support-42'
+    )
+    print(moved.scope)
+    #> shared:support-42
+    try:
+        await store.move('support-42', source_scope='alice', scope='bob')
+    except UserError as e:
+        print(e)
+        #> Conversation 'support-42' is not in the store.
+```
+
 A conversation's record also has a [`title`][pydantic_ai.conversation_store.ConversationRecord.title], for a list of conversations to show, and [`metadata`][pydantic_ai.conversation_store.ConversationRecord.metadata] for anything else the app keeps about it. Set them with [`update`][pydantic_ai.conversation_store.ConversationStore.update]. An update doesn't change the conversation's revision, so it never makes the next save conflict, and a save never undoes it. `metadata` is replaced whole, and of two updates at once the last one written wins, so keep a value that several writers change at once in a field of its own.
 
 An agent that titles a conversation after its first turn passes `expected_title=None`, so the title is written only while the conversation has none, and a title the user set is never replaced:

@@ -725,6 +725,53 @@ class ConversationStore(ABC):
                 continue  # Saved, replaced or retitled since it was read: check it again.
         raise UserError(f'Conversation {conversation_id!r} is not in the store.')
 
+    async def move(
+        self,
+        conversation_id: str,
+        *,
+        scope: str | None,
+        source_scope: str | None,
+    ) -> ConversationRecord:
+        """Move a conversation from `source_scope` to `scope`.
+
+        Only a conversation whose stored [`scope`][pydantic_ai.conversation_store.ConversationRecord.scope]
+        equals `source_scope` is moved. A missing conversation and one in another scope raise the same
+        `UserError`, so a guessed `conversation_id` doesn't reveal whether it exists or what scope it belongs
+        to. Pass `source_scope=None` only to move an unscoped conversation (`scope is None`).
+
+        Moving advances the conversation's [`revision`][pydantic_ai.conversation.Conversation.revision] so a
+        concurrent `save` loaded under the old scope conflicts instead of writing back into it, while leaving
+        `updated_at`, `title`, `metadata`, and the stored history unchanged. If `scope` already equals
+        `source_scope`, the stored record is returned unchanged without advancing its revision. Move
+        conversations between runs rather than mid-run so an in-progress run's final `save` doesn't conflict.
+
+        Both `source_scope` and `scope` must come from your application's authenticated session or authorization
+        policy, never from untrusted request input.
+
+        Args:
+            conversation_id: The conversation to move.
+            scope: The new scope to assign (`None` clears the scope).
+            source_scope: The exact scope the conversation must currently have (`None` matches only unscoped
+                conversations).
+
+        Returns:
+            The record as stored after the move.
+
+        Raises:
+            UserError: If the store doesn't have the conversation or its stored scope isn't `source_scope`.
+        """
+        while (record := await self.read_record(conversation_id)) is not None and record.scope == source_scope:
+            if scope == source_scope:
+                return record
+            moved = dataclasses.replace(record, scope=scope, revision=str(uuid7()))
+            try:
+                await self.write_record(moved, expected_revision=record.revision)
+            except ConversationConflict:
+                continue  # Saved, moved or deleted since it was read: check `source_scope` again.
+            reloaded = await self.read_record(conversation_id)
+            return reloaded if reloaded is not None and reloaded.revision == moved.revision else moved
+        raise UserError(f'Conversation {conversation_id!r} is not in the store.')
+
     async def delete(self, conversation_id: str, *, scope: str | None = None) -> None:
         """Delete a conversation, so it no longer loads or lists.
 
@@ -798,7 +845,10 @@ class ConversationStore(ABC):
         `new_entries` are in order, each after the one it points at. A backend that can should
         store them and the record together, so a conflict leaves neither behind. A backend that
         implements [`write_details`][pydantic_ai.conversation_store.ConversationStore.write_details]
-        keeps the replaced record's `title` and `metadata`.
+        keeps the replaced record's `title` and `metadata`. A backend that indexes `record.scope`
+        must update that index whenever `write_record` changes `scope`, so
+        [`move`][pydantic_ai.conversation_store.ConversationStore.move] takes effect immediately in
+        [`read_records`][pydantic_ai.conversation_store.ConversationStore.read_records] and search indexes.
 
         Raises:
             ConversationConflict: If the stored record's revision isn't `expected_revision`, a record

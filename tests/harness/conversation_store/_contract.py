@@ -36,6 +36,7 @@ from pydantic_ai.conversation_store import (
     ConversationRecord,
     ConversationStore,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -603,3 +604,39 @@ class ConversationStoreContract:
         assert sorted(outcomes.values()) == ['conflict', 'saved']
         (winner,) = [writer for writer, outcome in outcomes.items() if outcome == 'saved']
         assert await store.load('same') == candidates[winner]
+
+    async def test_moving_a_conversation_updates_scope_and_preserves_history_and_details(
+        self, backend: Backend
+    ) -> None:
+        store = backend.store
+        conversation = Conversation(messages=[_prompt('one'), ModelResponse(parts=[TextPart('two')])])
+        await store.save(conversation, scope='alice')
+        await store.update(conversation.conversation_id, title='Alpha', metadata={'tag': 'v1'}, scope='alice')
+        before = await store.read_record(conversation.conversation_id)
+        assert before is not None
+
+        with pytest.raises(UserError, match='not in the store'):
+            await store.move(conversation.conversation_id, source_scope='bob', scope='carol')
+        with pytest.raises(UserError, match='not in the store'):
+            await store.move(conversation.conversation_id, source_scope=None, scope='carol')
+
+        moved = await store.move(conversation.conversation_id, source_scope='alice', scope='bob')
+        assert moved.scope == 'bob'
+        assert moved.revision != before.revision
+        assert moved.updated_at == before.updated_at
+        assert moved.title == 'Alpha'
+        assert moved.metadata == {'tag': 'v1'}
+
+        assert await store.load(conversation.conversation_id, scope='alice') is None
+        assert [r.conversation_id for r in await store.list_conversations(scope='alice')] == []
+        loaded = await store.load(conversation.conversation_id, scope='bob')
+        assert loaded is not None
+        assert loaded.revision == moved.revision
+        assert loaded.messages == conversation.messages
+        assert [r.conversation_id for r in await store.list_conversations(scope='bob')] == [
+            conversation.conversation_id
+        ]
+
+        conversation.messages.append(_prompt('stale'))
+        with pytest.raises(ConversationConflict):
+            await store.save(conversation, scope='bob')
