@@ -19,8 +19,15 @@ from pydantic_ai._telemetry import open_core_span
 from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
 from pydantic_ai.workspaces._authority_paths import with_path_authority
+from pydantic_ai_harness.resource_ledger import (
+    ResourceEntry,
+    ResourceLedger,
+    ResourceLedgerError,
+    ResourceOwner,
+)
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -374,3 +381,70 @@ def check_timeout(timeout: float | None) -> None:
     """Raise `ValueError` unless a command `timeout` is a positive finite number or `None`, as core's backends do."""
     if timeout is not None and (not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError(f'timeout must be a positive finite number or None, got {timeout!r}.')
+
+
+def resource_scope(
+    ctx: RunContext[AgentDepsT],
+    ledger: ResourceLedger | Callable[[RunContext[AgentDepsT]], ResourceLedger | None] | None,
+    resource_owner: Callable[[RunContext[AgentDepsT]], ResourceOwner] | None,
+) -> tuple[ResourceLedger | None, ResourceOwner | None]:
+    """Resolve a workspace capability's `ledger` and `resource_owner` for `ctx` without performing I/O.
+
+    Defaults the owner to `ResourceOwner('conversation', ctx.conversation_id)`. Note that `get_workspace`
+    may be called more than once per run (for example when rebuilding a backend on its ref), so factories
+    passed to `ledger` and `resource_owner` should be cheap and side-effect-free.
+    """
+    if ledger is None:
+        return None, None
+    if isinstance(ledger, ResourceLedger):
+        resolved_ledger: ResourceLedger | None = ledger
+    elif callable(ledger):
+        resolved_ledger = ledger(ctx)
+        if resolved_ledger is not None and not isinstance(resolved_ledger, ResourceLedger):
+            raise TypeError(
+                f'`ledger` factory must return a ResourceLedger or None, got {type(resolved_ledger).__name__}.'
+            )
+    else:
+        raise TypeError(f'`ledger` must be a ResourceLedger, a callable, or None, got {type(ledger).__name__}.')
+    if resolved_ledger is None:
+        return None, None
+    if resource_owner is not None:
+        owner = resource_owner(ctx)
+        if not isinstance(owner, ResourceOwner):
+            raise TypeError(f'`resource_owner` factory must return a ResourceOwner, got {type(owner).__name__}.')
+        return resolved_ledger, owner
+    if ctx.conversation_id is not None:
+        return resolved_ledger, ResourceOwner('conversation', ctx.conversation_id)
+    raise UserError(
+        'A `ResourceLedger` requires `ctx.conversation_id` or an explicit `resource_owner` so conversation '
+        'cleanup can find the recorded entries.'
+    )
+
+
+_UNVERIFIED = object()
+_MAX_DESTROY_CLAIM_RETRIES = 8
+
+
+async def claim_for_destroy(
+    ledger: ResourceLedger,
+    lookup: Callable[[], Awaitable[ResourceEntry | None]],
+    verify: Callable[[ResourceEntry], Awaitable[None]],
+) -> tuple[ResourceEntry, str] | None:
+    """Verify target account/daemon and claim the matching ledger entry, retrying on concurrent revision bumps.
+
+    Returns `(entry, claimed_revision)`, or `None` if no matching entry exists (caller falls through to
+    direct provider removal). Raises `ResourceLedgerError` if retries are exhausted so `destroy()` never
+    silently reports success while the resource keeps running.
+    """
+    verified_data: object = _UNVERIFIED
+    for _ in range(_MAX_DESTROY_CLAIM_RETRIES):
+        entry = await lookup()
+        if entry is None:
+            return None
+        if verified_data is _UNVERIFIED or entry.data != verified_data:
+            await verify(entry)
+            verified_data = entry.data
+        claimed_rev = await ledger.claim_for_release(entry.key, expected_revision=entry.revision)
+        if claimed_rev is not None:
+            return entry, claimed_rev
+    raise ResourceLedgerError('Could not claim resource ledger entry for destroy after concurrent updates.')

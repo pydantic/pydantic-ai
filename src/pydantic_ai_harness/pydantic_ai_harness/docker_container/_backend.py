@@ -27,14 +27,19 @@ and skipping it when it's unset there, as both CLIs document. The live run above
 from __future__ import annotations as _annotations
 
 import hashlib
+import json
+import logging
 import os
 import posixpath
 import re
 import secrets
 import shutil
+import uuid
 from collections.abc import Mapping, Sequence
 from importlib.resources import files
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 import anyio
 import anyio.to_thread
@@ -63,8 +68,19 @@ from pydantic_ai_harness._workspace_provider import (
 from pydantic_ai_harness.computer_use import Display, SupportsDisplay
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.computer_use._x11 import DISPLAY, start_display_script, x11_display
+from pydantic_ai_harness.resource_ledger import (
+    ReleaseOutcome,
+    ResourceEntry,
+    ResourceEntryClosedError,
+    ResourceKeyConflictError,
+    ResourceLedger,
+    ResourceLedgerError,
+    ResourceOwner,
+)
 
 __all__ = ('DESKTOP_DOCKERFILE', 'DockerContainerBackend', 'remove_container')
+
+logger = logging.getLogger(__name__)
 
 PROVIDER = 'docker'
 
@@ -244,15 +260,153 @@ def resolve_executable(executable: str) -> str:
     return os.path.abspath(path) if path else executable
 
 
-async def remove_container(name: str, *, executable: str = 'docker') -> None:
-    """Remove a container this capability created, with its anonymous volumes; a missing one is fine."""
+def _local_machine_id() -> str:
+    for path in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
+        try:
+            machine_id = Path(path).read_text(encoding='utf-8').strip()
+        except OSError:
+            continue
+        if machine_id:
+            return machine_id
+    return f'{uuid.getnode():012x}'
+
+
+def _podman_host_anchor(error: type[WorkspaceError]) -> str:
+    """Stable anchor distinguishing local machines or remote Podman endpoints that share default hostname/storage.
+
+    Local Unix sockets (`unix://...`) and loopback endpoints use the local machine ID so a worker
+    using `DOCKER_HOST=unix:///run/podman/podman.sock` matches a native `podman` sweeper on the same
+    host while two machines sharing the same socket path still get distinct identities. Remote URLs
+    strip userinfo so credentials are never recorded in ledger entry data or error messages.
+    """
+    if remote := os.environ.get('CONTAINER_HOST') or os.environ.get('DOCKER_HOST'):
+        parsed = urlparse(remote)
+        if parsed.scheme != 'unix' and parsed.hostname not in (None, 'localhost', '127.0.0.1', '::1'):
+            try:
+                raw_port = parsed.port
+            except ValueError as exc:
+                raise error('CONTAINER_HOST / DOCKER_HOST contains an invalid port number') from exc
+            port = f':{raw_port}' if raw_port is not None else ''
+            return f'{parsed.scheme}://{parsed.hostname}{port}{parsed.path}'
+    return _local_machine_id()
+
+
+def _version_is_podman(version: dict[str, Any] | None) -> bool:
+    """Detect Podman behind the Docker CLI from `docker version --format '{{json .}}'`."""
+    if not isinstance(version, dict):
+        return False
+    server = version.get('Server')
+    if not isinstance(server, dict):
+        return False
+    platform = server.get('Platform')  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+    if isinstance(platform, dict) and 'podman' in str(platform.get('Name', '')).lower():  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+        return True
+    components = server.get('Components')  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+    if isinstance(components, list):
+        for comp in components:  # pyright: ignore[reportUnknownVariableType]
+            if isinstance(comp, dict):
+                comp_name = comp.get('Name')  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+                if isinstance(comp_name, str) and 'podman' in comp_name.lower():
+                    return True
+    return False
+
+
+def _parse_daemon_identity(
+    info: dict[str, Any], *, version: dict[str, Any] | None = None, error: type[WorkspaceError] = WorkspaceError
+) -> str | None:
+    """Derive a stable daemon/store identity from `info` and `version` JSON across Docker and Podman.
+
+    - Native Podman CLI (`podman info`) exposes `host.hostname` and `store.graphRoot` (and has no `ID`).
+    - Docker CLI talking to a Podman compatibility socket returns a random `ID` on every `info` request;
+      we detect it via `docker version` (`Server.Components` / `Server.Platform.Name`) and use
+      `(_podman_host_anchor(), Name, DockerRootDir)` instead of the ephemeral `ID`.
+    - Real Docker daemons expose a stable top-level `ID`.
+    """
+    store = info.get('store')
+    host = info.get('host')
+    if isinstance(store, dict) and isinstance(host, dict):
+        hostname = host.get('hostname')  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        graph_root = store.get('graphRoot')  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        if isinstance(hostname, str) and hostname and isinstance(graph_root, str) and graph_root:
+            return f'podman:{_podman_host_anchor(error)}:{hostname}:{graph_root}'
+
+    if _version_is_podman(version):
+        name = info.get('Name')
+        root = info.get('DockerRootDir')
+        if isinstance(name, str) and name and isinstance(root, str) and root:
+            return f'podman:{_podman_host_anchor(error)}:{name}:{root}'
+        # Never fall through to Podman's ephemeral per-request `ID` when Name/DockerRootDir are missing.
+        return None
+
+    docker_id = info.get('ID')
+    if isinstance(docker_id, str) and docker_id:
+        return f'docker:{docker_id}'
+    return None
+
+
+async def _daemon_id(runner: LocalWorkspaceBackend, executable: str, error: type[WorkspaceError]) -> str:
+    """Identify the Docker or Podman daemon that `executable` talks to, so cross-host releases fail loudly."""
+    result = await runner.run([executable, 'info', '--format', '{{json .}}'])
+    if result.exit_code != 0:
+        reason = result.stderr.strip() or result.stdout.strip() or f'exit code {result.exit_code}'
+        raise error(f'could not identify container daemon via {executable}: {reason}')
+    try:
+        parsed: Any = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise error(f'could not parse `{executable} info --format {{{{json .}}}}` output: {exc}') from exc
+    if not isinstance(parsed, dict):
+        raise error(f'could not determine a stable daemon identity from `{executable} info`')
+
+    # For Docker-shaped info (top-level `ID`), also check `version` so a Docker CLI connected to a
+    # Podman compatibility socket is never mistaken for a real Docker daemon (Podman sends a fresh
+    # random UUID in `info.ID` on every call).
+    version_parsed: dict[str, Any] | None = None
+    if 'ID' in parsed and not (isinstance(parsed.get('store'), dict) and isinstance(parsed.get('host'), dict)):  # pyright: ignore[reportUnknownMemberType]
+        ver_result = await runner.run([executable, 'version', '--format', '{{json .}}'])
+        if ver_result.exit_code != 0:
+            reason = ver_result.stderr.strip() or ver_result.stdout.strip() or f'exit code {ver_result.exit_code}'
+            raise error(f'could not identify container daemon via `{executable} version`: {reason}')
+        try:
+            ver_json: Any = json.loads(ver_result.stdout)
+        except json.JSONDecodeError as exc:
+            raise error(f'could not parse `{executable} version --format {{{{json .}}}}` output: {exc}') from exc
+        if not isinstance(ver_json, dict):
+            raise error(f'could not parse `{executable} version` JSON output as an object')
+        version_parsed = ver_json  # pyright: ignore[reportUnknownVariableType]
+
+    if (daemon_id := _parse_daemon_identity(parsed, version=version_parsed, error=error)) is None:  # pyright: ignore[reportUnknownArgumentType]
+        raise error(f'could not determine a stable daemon identity from `{executable} info`')
+    return daemon_id
+
+
+async def verify_daemon_id(expected_daemon_id: str, *, executable: str = 'docker', container_name: str = '') -> None:
+    """Verify `executable` is connected to `expected_daemon_id`, raising `WorkspaceError` on mismatch."""
+    resolved = await anyio.to_thread.run_sync(resolve_executable, executable)
+    current_daemon = await _daemon_id(_runner(), resolved, WorkspaceError)
+    if current_daemon != expected_daemon_id:
+        subject = f'container {container_name}' if container_name else 'tracked container'
+        raise WorkspaceError(
+            f'{subject} belongs to Docker daemon {expected_daemon_id!r}, '
+            f'but {resolved} is connected to {current_daemon!r}'
+        )
+
+
+async def remove_container(
+    name: str, *, executable: str = 'docker', expected_daemon_id: str | None = None
+) -> ReleaseOutcome:
+    """Remove a container this capability created, with its anonymous volumes; a missing one returns `'not_found'`."""
     executable = await anyio.to_thread.run_sync(resolve_executable, executable)
     runner = _runner()
+    if expected_daemon_id is not None:
+        await verify_daemon_id(expected_daemon_id, executable=executable, container_name=name)
     if await _owned_state(runner, executable, name, WorkspaceError) == 'missing':
-        return
+        return 'not_found'
     result = await runner.run([executable, 'rm', '--force', '--volumes', '--', name])
-    if result.exit_code != 0 and not _is_missing(result):
+    if result.exit_code != 0:
+        if _is_missing(result):
+            return 'not_found'
         raise WorkspaceError(f'could not remove container {name}: {result.stderr.strip()}')
+    return 'released'
 
 
 DESKTOP_DOCKERFILE = files('pydantic_ai_harness.docker_container').joinpath('desktop.Dockerfile').read_text()
@@ -278,6 +432,31 @@ async def _ensure_desktop_image(runner: LocalWorkspaceBackend, executable: str) 
     result = await runner.run(['/bin/sh', '-c', build_script, 'sh', DESKTOP_DOCKERFILE, executable, _DESKTOP_IMAGE_TAG])
     if result.exit_code != 0:
         raise WorkspaceUnavailableError(f'could not build the desktop image: {result.stderr.strip()[-2000:]}')
+
+
+def _validate_docker_backend_args(
+    *,
+    image: str | None,
+    ref: WorkspaceRef | None,
+    working_dir: str | None,
+    docker_args: Sequence[str],
+    ledger: ResourceLedger | None,
+    owner: ResourceOwner | None,
+) -> None:
+    if (image is None) == (ref is None):
+        raise ValueError('pass exactly one of `image`, to create a container, or `ref`, to attach to one')
+    if owner is not None and ledger is None:
+        raise ValueError('`owner` requires `ledger` to be set')
+    if ledger is not None and ref is None and owner is None:
+        raise ValueError('pass `owner` with `ledger` when creating a container')
+    if ref is not None:
+        check_provider(ref, PROVIDER)
+    if image is not None and (not image or image.startswith('-')):
+        raise ValueError(f'image must be an image reference, got {image!r}')
+    if working_dir is not None and not posixpath.isabs(working_dir):
+        raise ValueError(f'working_dir must be an absolute path in the container, got {working_dir!r}')
+    if isinstance(docker_args, str):
+        raise TypeError('docker_args must be a sequence of arguments, not a string')
 
 
 class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay):
@@ -313,6 +492,11 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         executable: The container CLI to run, such as `'podman'`.
         desktop: Whether the container has a display for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]:
             `True` for 1280x800, or its `(width, height)`.
+        ledger: Optional [`ResourceLedger`][pydantic_ai_harness.resource_ledger.ResourceLedger] to record
+            created containers before running `docker run` and attach them once started. Requires `owner`
+            when creating a container (`ref is None`); when resuming by `ref`, `owner` may be omitted.
+        owner: [`ResourceOwner`][pydantic_ai_harness.resource_ledger.ResourceOwner] under which created
+            containers are recorded in `ledger`. Requires `ledger`.
     """
 
     def __init__(
@@ -326,19 +510,19 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         docker_args: Sequence[str] = (),
         executable: str = 'docker',
         desktop: bool | tuple[int, int] = False,
+        ledger: ResourceLedger | None = None,
+        owner: ResourceOwner | None = None,
     ):
         if desktop and image is None and ref is None:
             image = _DESKTOP_IMAGE_TAG  # built just before its container is first created
-        if (image is None) == (ref is None):
-            raise ValueError('pass exactly one of `image`, to create a container, or `ref`, to attach to one')
-        if ref is not None:
-            check_provider(ref, PROVIDER)
-        if image is not None and (not image or image.startswith('-')):
-            raise ValueError(f'image must be an image reference, got {image!r}')
-        if working_dir is not None and not posixpath.isabs(working_dir):
-            raise ValueError(f'working_dir must be an absolute path in the container, got {working_dir!r}')
-        if isinstance(docker_args, str):
-            raise TypeError('docker_args must be a sequence of arguments, not a string')
+        _validate_docker_backend_args(
+            image=image,
+            ref=ref,
+            working_dir=working_dir,
+            docker_args=docker_args,
+            ledger=ledger,
+            owner=owner,
+        )
         self._image = image
         self._ref = ref
         self._display = x11_display(
@@ -356,6 +540,12 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         self._lock = anyio.Lock()
         self._resolved_working_dir: str | None = None
         self._creating = False
+        self._ledger = ledger
+        self._owner = owner
+        self._ledger_pending_attach: tuple[str, str] | None = None
+        self._ledger_cleanup_pending: bool = False
+        self._ledger_closed: bool = False
+        self._daemon_id_cache: str | None = None
 
     @property
     def ref(self) -> WorkspaceRef | None:
@@ -365,15 +555,119 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
     async def working_dir(self) -> str:
         return await self._acquire()
 
+    async def _check_resumed_not_releasing(self) -> ResourceEntry | None:
+        """Look up `self._ref.id` in `self._ledger` regardless of owner before starting a resumed container."""
+        if self._ledger is None or self._ref is None:
+            return None
+        try:
+            entry = await self._ledger.get(self._ref.id)
+        except Exception as error:
+            raise ResourceLedgerError(f'Could not read resource ledger entry {self._ref.id!r}: {error}') from error
+        if entry is not None and entry.provider == PROVIDER and entry.releasing:
+            self._ledger_closed = True
+            raise WorkspaceUnavailableError(
+                f'Docker workspace {self._ref.id} has been claimed for release and is no longer available.'
+            )
+        return entry
+
+    async def _reconcile_resumed_ledger(self, entry: ResourceEntry | None) -> None:
+        """Complete an unattached ledger entry for a container resumed by `ref`, keeping its original owner."""
+        if self._ledger is None or entry is None or entry.provider != PROVIDER or entry.attached:
+            return
+        if self._daemon_id_cache is None:
+            self._daemon_id_cache = await _daemon_id(self._runner, self._executable, WorkspaceUnavailableError)
+        try:
+            await self._ledger.attach(
+                entry.key, {'name': entry.key, 'daemon_id': self._daemon_id_cache}, resource_id=entry.key
+            )
+        except ResourceEntryClosedError as error:
+            self._ledger_closed = True
+            raise WorkspaceUnavailableError(f'Docker workspace {entry.key} ledger entry was closed.') from error
+        except Exception as error:
+            raise ResourceLedgerError(
+                f'Could not attach resumed Docker container {entry.key!r} to ledger: {error}'
+            ) from error
+
+    async def _retry_pending_cleanup(self) -> None:
+        """Retry removing a container whose ledger entry was closed early; refuse all work until cleaned up."""
+        ref = self._ref
+        assert ref is not None
+        try:
+            await remove_container(ref.id, executable=self._executable)
+        except Exception as exc:
+            raise WorkspaceUnavailableError(
+                f'Docker workspace {ref.id} was closed before attachment completed and removal still '
+                f'failed ({exc}); `backend.ref` still holds its ID.'
+            ) from exc
+        self._ref = None
+        self._ledger_cleanup_pending = False
+        raise WorkspaceUnavailableError(
+            f'Docker workspace {ref.id} was closed before attachment completed and has now been removed.'
+        )
+
+    async def _complete_ledger_attach(self) -> None:
+        """Attach a newly created container to `self._ledger`; remove and latch closed if claimed/closed early."""
+        if self._ledger is None or self._ledger_pending_attach is None:
+            return
+        key, daemon_id = self._ledger_pending_attach
+        try:
+            await self._ledger.attach(key, {'name': key, 'daemon_id': daemon_id}, resource_id=key)
+        except ResourceEntryClosedError as error:
+            # Latch BOTH `_ledger_closed` and `_ledger_cleanup_pending` BEFORE awaiting removal so even a
+            # native `Task.cancel()` (which pierces AnyIO shields) leaves cleanup pending on retry.
+            self._ledger_pending_attach = None
+            self._creating = False
+            self._ledger_closed = True
+            self._ledger_cleanup_pending = True
+            remove_error: Exception | None = None
+            with anyio.CancelScope(shield=True):
+                try:
+                    await remove_container(key, executable=self._executable)
+                except Exception as exc:
+                    remove_error = exc
+                    logger.warning(
+                        'Could not remove Docker container %s whose ledger entry was closed before attach',
+                        key,
+                        exc_info=True,
+                    )
+            if remove_error is None:
+                self._ref = None
+                self._ledger_cleanup_pending = False
+                raise WorkspaceUnavailableError(
+                    f'Docker workspace {key} ledger entry was closed before creation attached; '
+                    'the container was removed.'
+                ) from error
+            raise WorkspaceUnavailableError(
+                f'Docker workspace {key} ledger entry was closed before creation attached, '
+                f'and automatic removal failed ({remove_error}); `backend.ref` still holds its ID.'
+            ) from error
+        except Exception as error:
+            raise ResourceLedgerError(f'Could not attach Docker container {key!r} to ledger: {error}') from error
+        self._ledger_pending_attach = None
+
+    async def _ensure_container_ready(self) -> None:
+        """Create or start the container and reconcile or attach its ledger entry."""
+        if self._ref is None:
+            await self._create()
+        else:
+            resumed_entry = await self._check_resumed_not_releasing() if self._ledger_pending_attach is None else None
+            await self._start()
+            if self._ledger_pending_attach is None:
+                await self._reconcile_resumed_ledger(resumed_entry)
+        await self._complete_ledger_attach()
+
     async def _acquire(self) -> str:
         """Create or start the container once, however many first operations race, and return the working directory."""
         async with self._lock:
+            if self._ledger_cleanup_pending:
+                await self._retry_pending_cleanup()
+            if self._ledger_closed:
+                raise WorkspaceUnavailableError(
+                    'Docker workspace ledger entry was closed; this workspace is unavailable.'
+                )
             if self._resolved_working_dir is None:
                 with lifecycle_span(self, PROVIDER, attach=self._ref is not None):
-                    if self._ref is None:
-                        await self._create()
-                    else:
-                        await self._start()
+                    await self._ensure_container_ready()
                     # Created here rather than by `docker run --workdir`, which Podman refuses for a missing directory.
                     if self._working_dir is None:
                         result = await self._exec(['sh', '-c', 'pwd -P'], env={}, timeout=None, workdir=None)
@@ -400,10 +694,35 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         assert self._image is not None
         if self._image == _DESKTOP_IMAGE_TAG:
             await _ensure_desktop_image(self._runner, self._executable)
+        name = f'pydantic-ai-{secrets.token_hex(6)}' if self._ref is None else self._ref.id
+        if self._ledger is not None:
+            assert self._owner is not None
+            if self._daemon_id_cache is None:
+                self._daemon_id_cache = await _daemon_id(self._runner, self._executable, WorkspaceUnavailableError)
+            daemon_id = self._daemon_id_cache
+            # Always open before `docker run` (including retries after a cancelled create where `_ref`
+            # is already set, in case a sweeper closed the prior entry in the meantime).
+            try:
+                await self._ledger.open(
+                    name,
+                    provider=PROVIDER,
+                    owner=self._owner,
+                    data={'name': name, 'daemon_id': daemon_id},
+                )
+            except ResourceKeyConflictError:
+                raise
+            except ResourceEntryClosedError as error:
+                self._ledger_closed = True
+                raise WorkspaceUnavailableError(
+                    f'Docker workspace ledger entry {name!r} was claimed for release; creation cancelled.'
+                ) from error
+            except Exception as error:
+                raise ResourceLedgerError(f'Could not open resource ledger entry {name!r}: {error}') from error
+            self._ledger_pending_attach = (name, daemon_id)
         if self._ref is None:
-            # Set before `docker run`: the daemon may create the container even if the client is cancelled,
-            # and whoever holds the ref can then remove it.
-            self._ref = WorkspaceRef(provider=PROVIDER, id=f'pydantic-ai-{secrets.token_hex(6)}')
+            # Set before `docker run` (after `open` succeeds): the daemon may create the container even if
+            # the client is cancelled, and whoever holds the ref can then remove it.
+            self._ref = WorkspaceRef(provider=PROVIDER, id=name)
         argv = [
             self._executable,
             'run',
@@ -438,7 +757,11 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
             # that would find nothing: the next use then creates a fresh one.
             inspected = await self._runner.run([self._executable, 'inspect', '--type', 'container', '--', self._name])
             if inspected.exit_code != 0:
+                # Clear local `_ref` so the next call creates a fresh container, but leave any open
+                # ledger entry for `sweep_abandoned_resources` after its grace period in case a client
+                # disconnect left the daemon still creating the container.
                 self._ref = None
+                self._ledger_pending_attach = None
             raise WorkspaceUnavailableError(error)
 
     async def _start(self) -> None:

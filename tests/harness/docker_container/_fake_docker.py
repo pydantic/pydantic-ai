@@ -28,6 +28,26 @@ env > "$bin/docker-env"
 command=$1
 shift
 case $command in
+info)
+    # `info --format '{{json .}}'`: report JSON matching Docker, native Podman, or Podman compat mode.
+    if [ -e "$bin/daemon-down" ]; then
+        echo 'Cannot connect to the Docker daemon.' >&2
+        exit 1
+    fi
+    if [ -e "$bin/info-json" ]; then
+        cat "$bin/info-json"
+    else
+        daemon_id=$(cat "$bin/daemon-id" 2> /dev/null || echo 'fake-daemon-1')
+        printf '{"ID":"%s","Name":"fake-host","DockerRootDir":"/var/lib/docker","ServerVersion":"29.2.0"}\n' "$daemon_id"
+    fi
+    ;;
+version)
+    if [ -e "$bin/version-json" ]; then
+        cat "$bin/version-json"
+    else
+        printf '{"Server":{"Platform":{"Name":"Docker Engine - Community"},"Components":[{"Name":"Engine","Version":"29.2.0"}]}}\n'
+    fi
+    ;;
 run)
     while [ "$1" != -- ]; do
         case $1 in

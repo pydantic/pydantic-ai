@@ -196,6 +196,29 @@ If your program stops before it stores the ref, for example after a crash or Ctr
 
 Then terminate it: `await ModalSandbox().destroy(WorkspaceRef(provider='modal', id='<id>'))`.
 
+### Crash-safe cleanup with `ResourceLedger`
+
+To avoid losing track of a sandbox if your process crashes between sending the create request and saving the ref, pass a durable [`ResourceLedger`][pydantic_ai_harness.resource_ledger.ResourceLedger] subclass to `ModalSandbox(ledger=...)` (with an optional `resource_owner=` factory; defaults to `ResourceOwner('conversation', ctx.conversation_id)`):
+
+```python {test="skip"}
+from pydantic_ai_harness.resource_ledger import (
+    ResourceOwner,
+    release_owner_resources,
+    sweep_abandoned_resources,
+)
+
+sandbox = ModalSandbox(ledger=ledger)
+agent = Agent('{{ anthropic:large }}', capabilities=[sandbox, Coder()])
+
+# On conversation deletion (releases all entries for that owner):
+report = await release_owner_resources(ledger, [sandbox], owner=ResourceOwner('conversation', conversation_id))
+
+# On a periodic timer (only releases abandoned unattached entries older than 1 hour):
+sweep = await sweep_abandoned_resources(ledger, [sandbox])
+```
+
+`ModalSandbox` records `(app_name, app_id, name, environment)` before calling Modal and attaches `sandbox_id` (as `resource_id`) once created. `app_id` uniquely identifies the Modal workspace, environment, and app across token rotations and dedicated sweeper tokens (if an app is deleted and recreated with a new `app_id`, retire obsolete entries manually with `await ledger.close(entry.key)`). Because Modal's SDK applies a process's `MODAL_ENVIRONMENT` even with a custom `client=`, pass `environment_name=` explicitly whenever combining `client=` with a configured `MODAL_ENVIRONMENT` (otherwise creation fails closed instead of provisioning in the server's environment). [`sweep_abandoned_resources`][pydantic_ai_harness.resource_ledger.sweep_abandoned_resources] never touches live attached sandboxes unless `is_adopted=` is provided alongside an explicit `min_unadopted_age=`, never releases unattached entries younger than `min_unattached_age` (default 1 hour, well above Modal's 600-second create timeout), supports per-entry callable `holders` resolvers for multi-tenant accounts, and atomically claims entries via `claim_for_release` before releasing so a concurrent `attach` can never be killed. Calling `destroy(ref)` on a `ModalSandbox` with a static `ledger` (or passing `ledger=`) verifies the account/app via `verify_modal_app`, claims the entry (retrying on concurrent updates), terminates via `release()`, and closes the matching attached ledger entry (unattached entries without a `resource_id` are cleaned up by `release_owner_resources` or `sweep_abandoned_resources`; callable `self.ledger` requires an explicit `ledger=` argument).
+
 ## Use different credentials for each user
 
 `ModalSandbox(client=modal.Client.from_credentials(token_id, token_secret))` sets one client for the capability. When each user has their own Modal account, supply the workspace from a capability of your own that takes the client from the run's `deps`:
@@ -236,7 +259,8 @@ agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersModal(
 | Option | What it does |
 | --- | --- |
 | `image` | Image for a new sandbox: a registry tag or a `modal.Image`. Default: Debian slim with Python 3.12, `git` and `ripgrep`. A custom image starts commands in its own working directory. |
-| `app_name` | Modal app a new sandbox belongs to. Default: `'pydantic-ai-harness'`. |
+| `app_name` | Modal app a new sandbox belongs to (also prioritizes matching entries when resuming with a `ResourceLedger`). Default: `'pydantic-ai-harness'`. |
+| `environment_name` | Modal environment name for creating and looking up the app. Required when passing a custom `client=` alongside a `ResourceLedger` in a process that sets `MODAL_ENVIRONMENT`. Default: `None`. |
 | `create_app_if_missing` | Create that app if it doesn't exist. Default: `True`. |
 | `sandbox_timeout` | Seconds a new sandbox lives before Modal stops it, from 10 to 86,400. Default: `86_400`. |
 | `idle_timeout` | Seconds without activity before Modal stops a new sandbox. Default: `None`, no idle limit. |
