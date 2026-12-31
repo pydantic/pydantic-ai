@@ -24,7 +24,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.durable_exec import is_non_retryable
+from pydantic_ai.durable_exec import ModelCountTokensId, is_non_retryable
 from pydantic_ai.durable_exec._model_error_codec import decode_model_error, encode_model_error
 from pydantic_ai.durable_exec._utils import (
     mark_resolved_output_mode,
@@ -43,12 +43,19 @@ from pydantic_ai.messages import ModelResponse
 from ._retry_after import MODEL_OPERATION_IDS
 
 __all__ = (
+    'MODEL_CALL_OPERATION_IDS',
     'ModelErrorCrossing',
     'fails_every_attempt',
     'model_error_in',
     'model_error_record',
     'rebuild_model_error',
 )
+
+MODEL_CALL_OPERATION_IDS = (*MODEL_OPERATION_IDS, ModelCountTokensId)
+"""The operations that call a model's provider, whose model error crosses as itself and whose `retry_after` is waited.
+
+Absurd and pgtask wait on `MODEL_OPERATION_IDS` only: a wait is a step in their journals, which a count doesn't record.
+"""
 
 _PREFIX = 'pydantic_ai_model_error:'
 """Marks the encoded model error in an engine's error message."""
@@ -139,7 +146,7 @@ class ModelErrorCrossing(Exception):
     @classmethod
     def from_unit(cls, operation_id: object, error: Exception) -> ModelErrorCrossing | None:
         """The crossing for the model error a model unit failed with, or `None` for any other unit or error."""
-        if not isinstance(error, ModelAPIError) or not isinstance(operation_id, MODEL_OPERATION_IDS):
+        if not isinstance(error, ModelAPIError) or not isinstance(operation_id, MODEL_CALL_OPERATION_IDS):
             return None
         return cls.of(error)
 

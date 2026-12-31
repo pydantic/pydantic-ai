@@ -36,13 +36,14 @@ from pydantic_ai.durable_exec import (
 from pydantic_ai.exceptions import UserError
 
 from .._model_errors import (
+    MODEL_CALL_OPERATION_IDS,
     ModelErrorCrossing,
     fails_every_attempt,
     model_error_in,
     rebuild_model_error,
 )
 from .._non_retryable import failure_record, rebuild_failure
-from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS
+from .._retry_after import MINIMUM_RETRY_AFTER_CAP
 from ._bridge import current_loop
 from ._transports import INPUT, JsonTransport
 
@@ -184,7 +185,7 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
         except task.TaskFailedError as failed:
             # A model activity raised a `ModelErrorCrossing`, whose message the failure keeps.
             if (
-                isinstance(self.operation.operation_id, MODEL_OPERATION_IDS)
+                isinstance(self.operation.operation_id, MODEL_CALL_OPERATION_IDS)
                 and (model_error := model_error_in(failed)) is not None
             ):
                 raise model_error from failed
@@ -320,7 +321,7 @@ class AzureDurableTaskOperationBackend(RegisteredOperationBackend[task.RetryPoli
         # Bound model operations are always called with the policy they're registered with. Without one that allows
         # another attempt, a model activity fails natively, as it would without waiting `retry_after`.
         wait_retry_after = (
-            isinstance(operation.operation_id, MODEL_OPERATION_IDS)
+            isinstance(operation.operation_id, MODEL_CALL_OPERATION_IDS)
             and config is not None
             and config.max_number_of_attempts > 1
         )

@@ -382,7 +382,7 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   enabled alongside the step retry policy multiplies the attempts, and a retry inside the step
   waits out the provider's `Retry-After` while the invocation runs. Disable one side, for example
   with `model_settings={'max_retries': 0}` on the agent.
-- **A model step's retry waits the provider's `Retry-After`.** When a model request fails with a
+- **A model step's retry waits the provider's `Retry-After`.** When a model request or token count fails with a
   model error that has a `retry_after` (read from a `Retry-After` or `retry-after-ms` header, for
   example) and the step's retry strategy retries it, the execution suspends for that long, rounded
   up to whole seconds (at least one), instead of the strategy's delay. No compute is billed while it waits. The

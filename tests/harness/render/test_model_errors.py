@@ -181,14 +181,11 @@ class _FailingCountModel(FunctionModel):
         raise self.error
 
 
+_REJECTED = ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
+
 _COUNT_ERRORS = [
     pytest.param(None, ModelFeatureUnsupportedError, 1, id='refusal'),
-    pytest.param(
-        ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary'),
-        ModelRequestRejectedError,
-        1,
-        id='400',
-    ),
+    pytest.param(_REJECTED, type(_REJECTED), 1, id='400'),
     pytest.param(ModelHTTPError(500, 'primary'), ModelHTTPError, 3, id='500'),
 ]
 

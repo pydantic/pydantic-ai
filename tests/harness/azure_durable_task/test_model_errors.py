@@ -171,14 +171,11 @@ class _FailingCountModel(FunctionModel):
         raise self.error
 
 
+_REJECTED = ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
+
 _COUNT_ERRORS = [
     pytest.param(None, ModelFeatureUnsupportedError, 1, id='refusal'),
-    pytest.param(
-        ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary'),
-        ModelRequestRejectedError,
-        1,
-        id='400',
-    ),
+    pytest.param(_REJECTED, type(_REJECTED), 1, id='400'),
     pytest.param(ModelHTTPError(500, 'primary'), ModelHTTPError, 3, id='500'),
 ]
 
@@ -211,3 +208,33 @@ def test_token_count_error_crosses_as_itself(
         caught = completed(durable_worker, run)
 
     assert (caught, model.counts) == (raised_as.__name__, attempts)
+
+
+def test_token_count_retry_after_waits_on_a_durable_timer(durable_worker: InMemoryWorker) -> None:
+    model = _FailingCountModel(ModelHTTPError(429, 'primary', headers={'Retry-After': '5'}))
+    policy = task.RetryPolicy(first_retry_interval=timedelta(seconds=30), max_number_of_attempts=2)
+    agent = Agent(model, name='a', output_type=_Out, capabilities=[AzureDurableTaskDurability(model_options=policy)])
+
+    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, int]:
+        async def body() -> int:
+            try:
+                await agent.run('Hi', usage_limits=UsageLimits(count_tokens_before_request=True))
+            except ModelHTTPError as error:
+                return error.status_code
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        return (yield from run_durable(context, body))
+
+    waits: list[float] = []
+    with registered_agent(durable_worker, agent):
+        durable_worker.add_orchestrator(orchestrator)
+        run = durable_worker.schedule(orchestrator)
+        durable_worker.run_until_idle()
+        while durable_worker.timers:
+            [(_, _, timer)] = durable_worker.timers
+            waits.append(round((timer.fireAt.ToDatetime() - durable_worker.now).total_seconds(), 3))
+            durable_worker.fire_timers()
+            durable_worker.run_until_idle()
+        status = completed(durable_worker, run)
+
+    assert (status, waits, model.counts) == (429, [5.0], 2)

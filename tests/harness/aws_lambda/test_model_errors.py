@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, AsyncIterator
 
 import pytest
+from aws_durable_execution_sdk_python.config import Duration
 from aws_durable_execution_sdk_python.exceptions import DurableExecutionsError
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from pydantic import BaseModel
@@ -248,14 +249,11 @@ class _FailingCountModel(FunctionModel):
         raise self.error
 
 
+_REJECTED = ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
+
 _COUNT_ERRORS = [
     pytest.param(None, ModelFeatureUnsupportedError, 1, id='refusal'),
-    pytest.param(
-        ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary'),
-        ModelRequestRejectedError,
-        1,
-        id='400',
-    ),
+    pytest.param(_REJECTED, type(_REJECTED), 1, id='400'),
     pytest.param(ModelHTTPError(500, 'primary'), ModelHTTPError, 6, id='500'),
 ]
 
@@ -272,3 +270,18 @@ def test_token_count_error_crosses_as_itself(
         run_durable(lambda: agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True)), context=ctx)
 
     assert (type(raised.value), model.counts) == (raised_as, attempts)
+
+
+def test_token_count_retry_waits_the_model_errors_retry_after() -> None:
+    model = _FailingCountModel(ModelHTTPError(429, 'primary', headers={'Retry-After': '30'}))
+    agent = Agent(model, name='a', output_type=_Out, capabilities=[AWSLambdaDurability()])
+    ctx = FakeDurableContext()
+
+    with pytest.raises(Exception):
+        run_durable(lambda: agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True)), context=ctx)
+
+    [operation] = ctx.failed
+    assert operation.name == 'a__model.count_tokens'
+    assert operation.config is not None and operation.config.retry_strategy is not None
+    assert isinstance(operation.error, Exception)
+    assert operation.config.retry_strategy(operation.error, 1) == RetryDecision.retry(Duration(seconds=30))
