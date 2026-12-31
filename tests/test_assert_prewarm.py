@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
+from types import CodeType
 from typing import NoReturn
 
 import pytest
@@ -26,10 +28,14 @@ def test_pytest_loads_a_prepared_file_without_rewriting_it(pytester: pytest.Pyte
     assert assert_prewarm.rewrite_files([path]) == 1
     assert assert_prewarm.rewrite_files([path]) == 0
 
-    def refuse(*args: object) -> NoReturn:
-        raise AssertionError('pytest rewrote a prepared file')  # pragma: no cover
+    rewrite_test = rewrite._rewrite_test  # pyright: ignore[reportPrivateUsage]
 
-    monkeypatch.setattr(rewrite, '_rewrite_test', refuse)
+    def refuse_prepared(fn: Path, config: pytest.Config) -> tuple[bytes, CodeType]:
+        # The inner run also imports plugin modules that pytest rewrites, such as Hypothesis's.
+        assert fn != path, 'pytest rewrote a prepared file'
+        return rewrite_test(fn, config)
+
+    monkeypatch.setattr(rewrite, '_rewrite_test', refuse_prepared)
     result = pytester.runpytest_inprocess('-p', 'no:pretty')
 
     result.assert_outcomes(failed=1)
@@ -59,24 +65,21 @@ def test_a_pyc_pytest_would_not_accept_is_an_error(pytester: pytest.Pytester, mo
 def test_the_controller_prepares_what_will_be_collected(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('CI', 'true')
     monkeypatch.setattr(sys, 'dont_write_bytecode', False)
-    pytester.makepyfile(test_one=FAILING_TEST, test_two=FAILING_TEST, test_other_shard=FAILING_TEST, helper='')
-    # The way `tests/conftest.py` leaves other shards' modules uncollected.
+    pytester.makepyfile(test_one=FAILING_TEST, test_two=FAILING_TEST, helper='')
+    pytester.makepyfile(**{'sub/test_three': FAILING_TEST, 'sub/test_other_shard': FAILING_TEST})
+    # The way `tests/conftest.py` leaves other shards' modules uncollected, in directories below it too.
     pytester.makeconftest(
         """
         def pytest_ignore_collect(collection_path):
             return collection_path.name == 'test_other_shard.py' or None
         """
     )
-    # A `conftest.py` that ignores every module has a say only in its own directory.
-    pytester.makepyfile(**{'ignoring/conftest': 'def pytest_ignore_collect(collection_path):\n    return True\n'})
 
-    result = pytester.runpytest_inprocess(
-        '-p', 'no:pretty', '-p', 'xdist', '-n', '2', '.', 'ignoring', plugins=[assert_prewarm]
-    )
+    result = pytester.runpytest_inprocess('-p', 'no:pretty', '-p', 'xdist', '-n', '2', plugins=[assert_prewarm])
 
-    result.assert_outcomes(failed=2)
+    result.assert_outcomes(failed=3)
     # The `conftest.py` was already rewritten as the controller loaded it.
-    result.stdout.fnmatch_lines(['assert prewarm: rewrote 2 of 3 files in *s'])
+    result.stdout.fnmatch_lines(['assert prewarm: rewrote 3 of 4 files in *s'])
 
 
 @pytest.mark.subprocess(reason='the prewarm rewrites in separate interpreters')
