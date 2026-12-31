@@ -1008,3 +1008,396 @@ async def test_dbos_workflow_recorded_before_the_token_patch_replays_without_the
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     assert await handle.get_result() == output
     assert named_provider.log == ['create:env-1']
+
+
+# --- Lazy workspace creation (`ensure_workspace_on_start=False`) --------------------------------
+
+
+async def _lazy_weather(city: str) -> str:
+    return f'sunny:{city}'
+
+
+async def _lazy_write_a(ctx: RunContext[None]) -> str:
+    await ctx.workspace.write_text('a.txt', 'alpha')
+    return await ctx.workspace.read_text('a.txt')
+
+
+async def _lazy_write_b(ctx: RunContext[None]) -> str:
+    await ctx.workspace.write_text('b.txt', 'beta')
+    return await ctx.workspace.read_text('b.txt')
+
+
+async def _lazy_write_c(ctx: RunContext[None]) -> str:
+    await ctx.workspace.write_text('c.txt', 'gamma')
+    return await ctx.workspace.read_text('c.txt')
+
+
+async def _lazy_read_all(ctx: RunContext[None]) -> str:
+    a = await ctx.workspace.read_text('a.txt')
+    b = await ctx.workspace.read_text('b.txt')
+    c = await ctx.workspace.read_text('c.txt')
+    return f'{a}+{b}+{c}'
+
+
+lazy_idle_agent = Agent(
+    TestModel(custom_output_text='no tools'),
+    name='dbos_lazy_idle',
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=False)],
+)
+
+
+@DBOS.workflow()
+async def lazy_idle_workflow() -> tuple[str, str | None]:
+    result = await lazy_idle_agent.run('just answer')
+    return result.output, (result.workspace.ref.id if result.workspace.ref is not None else None)
+
+
+def _lazy_non_ws_parallel_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    tool_returns = [part for msg in messages for part in msg.parts if isinstance(part, ToolReturnPart)]
+    if not tool_returns:
+        return ModelResponse(
+            [
+                ToolCallPart('_lazy_weather', {'city': 'NYC'}, tool_call_id='w-1'),
+                ToolCallPart('_lazy_weather', {'city': 'LA'}, tool_call_id='w-2'),
+            ]
+        )
+    return ModelResponse([TextPart(','.join(str(part.content) for part in tool_returns))])
+
+
+lazy_non_ws_parallel_agent = Agent(
+    FunctionModel(_lazy_non_ws_parallel_model),
+    name='dbos_lazy_non_ws_parallel',
+    tools=[_lazy_weather],
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=False)],
+)
+
+
+@DBOS.workflow()
+async def lazy_non_ws_parallel_workflow() -> tuple[str, str | None]:
+    result = await lazy_non_ws_parallel_agent.run('weather')
+    return result.output, (result.workspace.ref.id if result.workspace.ref is not None else None)
+
+
+class _ParallelPreRequestUnit(AbstractCapability[Any]):
+    """Mimics a parallel input guardrail dispatching a concurrent unit before the first model request."""
+
+    def durable_traits(self) -> Any:
+        from pydantic_ai.capabilities import DurableTraits
+
+        return DurableTraits(runs_concurrent_work=True)
+
+    async def before_model_request(self, ctx: RunContext[Any], request_context: Any) -> Any:
+        durability = DBOSDurability.from_run_context(ctx)
+        assert durability is not None and durability.in_durable_context
+        runner = await durability.dispatch_concurrent_unit(ctx, durability.next_concurrent_unit_key(ctx, 'guard'))
+        assert runner is not None
+
+        async def check() -> str:
+            return 'ok'
+
+        assert await runner(check) == 'ok'
+        return request_context
+
+
+lazy_pre_request_unit_agent = Agent(
+    TestModel(custom_output_text='screened'),
+    name='dbos_lazy_pre_request_unit',
+    capabilities=[provider.capability(), _ParallelPreRequestUnit(), DBOSDurability(ensure_workspace_on_start=False)],
+)
+
+
+@DBOS.workflow()
+async def lazy_pre_request_unit_workflow() -> tuple[str, str | None]:
+    result = await lazy_pre_request_unit_agent.run('hello')
+    return result.output, (result.workspace.ref.id if result.workspace.ref is not None else None)
+
+
+def _lazy_parallel_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    tool_returns = [part for msg in messages for part in msg.parts if isinstance(part, ToolReturnPart)]
+    if not tool_returns:
+        # Turn 1 (workspace unensured): two workspace tools run sequentially in parent; first ensures once.
+        return ModelResponse(
+            [
+                ToolCallPart('_lazy_write_a', {}, tool_call_id='call-a'),
+                ToolCallPart('_lazy_write_b', {}, tool_call_id='call-b'),
+            ]
+        )
+    if len(tool_returns) == 2:
+        # Turn 2 (workspace now ensured): two tools dispatch as parallel concurrent units.
+        return ModelResponse(
+            [
+                ToolCallPart('_lazy_write_c', {}, tool_call_id='call-c'),
+                ToolCallPart('_lazy_weather', {'city': 'SF'}, tool_call_id='call-sf'),
+            ]
+        )
+    if len(tool_returns) == 4:
+        # Turn 3: follow-up workspace read in parent workflow (fork target).
+        return ModelResponse([ToolCallPart('_lazy_read_all', {}, tool_call_id='call-read')])
+    return ModelResponse([TextPart(str(tool_returns[-1].content))])
+
+
+lazy_parallel_agent = Agent(
+    FunctionModel(_lazy_parallel_model),
+    name='dbos_lazy_parallel',
+    tools=[_lazy_write_a, _lazy_write_b, _lazy_write_c, _lazy_weather, _lazy_read_all],
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=False)],
+)
+
+
+@DBOS.workflow()
+async def lazy_parallel_workflow() -> str:
+    result = await lazy_parallel_agent.run('parallel then read')
+    return result.output
+
+
+_toggle_eager = True
+_toggle_eager_agent = Agent(
+    TestModel(custom_output_text='toggled'),
+    name='dbos_lazy_toggle',
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=True)],
+)
+_toggle_lazy_agent = Agent(
+    TestModel(custom_output_text='toggled'),
+    name='dbos_lazy_toggle',
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=False)],
+)
+
+
+@DBOS.workflow()
+async def lazy_toggle_workflow() -> str:
+    agent = _toggle_eager_agent if _toggle_eager else _toggle_lazy_agent
+    return (await agent.run('go')).output
+
+
+async def test_dbos_lazy_workspace_skips_ensure_when_unused(dbos: DBOS) -> None:
+    """With `ensure_workspace_on_start=False`, a run that never touches the workspace creates nothing."""
+    provider.reset()
+    durability = DBOSDurability.from_agent(lazy_idle_agent)
+    assert durability is not None
+    assert durability.ensure_workspace_on_start is False
+
+    workflow_id = f'lazy-idle-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id):
+        output, ref_id = await lazy_idle_workflow()
+    assert output == 'no tools'
+    assert ref_id is None
+    assert provider.log == []
+    assert provider.environments == {}
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == ['DBOS.patch-pydantic_ai:concurrent_units', 'dbos_lazy_idle__model.request']
+
+
+async def test_dbos_lazy_workspace_parallel_non_workspace_tools_and_pre_request_unit_create_nothing(
+    dbos: DBOS,
+) -> None:
+    """Parallel tools that never touch the workspace and pre-request concurrent units create no workspace."""
+    provider.reset()
+    wf_tools = f'lazy-non-ws-{uuid.uuid4()}'
+    with SetWorkflowID(wf_tools):
+        output, ref_id = await lazy_non_ws_parallel_workflow()
+    assert output == 'sunny:NYC,sunny:LA'
+    assert ref_id is None
+    assert provider.log == []
+    assert provider.environments == {}
+
+    wf_guard = f'lazy-guard-{uuid.uuid4()}'
+    with SetWorkflowID(wf_guard):
+        guard_output, guard_ref = await lazy_pre_request_unit_workflow()
+    assert guard_output == 'screened'
+    assert guard_ref is None
+    assert provider.log == []
+    assert provider.environments == {}
+
+
+async def test_dbos_lazy_workspace_sequential_until_ensured_then_parallel_units_replay_on_fork(dbos: DBOS) -> None:
+    """Turn 1 runs sequentially until workspace is ensured; Turn 2 dispatches parallel units; forking right after
+    the parallel units (before Turn 3's `_lazy_read_all`) replays the single parent-ensured environment."""
+    provider.reset()
+    workflow_id = f'lazy-parallel-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id):
+        output = await lazy_parallel_workflow()
+    assert output == 'alpha+beta+gamma'
+    assert list(provider.environments) == ['env-1']
+    assert provider.log == ['create:env-1']
+
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    step_names = [step['function_name'] for step in steps]
+    # `ensure` runs in the parent workflow during Turn 1, before Turn 2's concurrent units.
+    ensure_idx = step_names.index('dbos_lazy_parallel__capability__workspace.call')
+    unit_indices = [i for i, name in enumerate(step_names) if name == 'dbos_lazy_parallel__concurrent_unit']
+    assert len(unit_indices) == 2
+    assert ensure_idx < unit_indices[0]
+
+    # Fork right after the second concurrent unit (before Turn 3's model request and `_lazy_read_all`):
+    # recovery replays the parent's `ensure` and Turn 2's units, then executes `_lazy_read_all` against `env-1`.
+    fork_step = steps[unit_indices[-1] + 1]['function_id']
+    handle = await DBOS.fork_workflow_async(workflow_id, fork_step)
+    assert await handle.get_result() == 'alpha+beta+gamma'
+    assert list(provider.environments) == ['env-1']
+
+
+async def test_dbos_lazy_workspace_toggle_fails_loudly_on_replay_mismatch(dbos: DBOS) -> None:
+    """Replaying a workflow recorded with `ensure_workspace_on_start=True` under `False` fails with step mismatch."""
+    global _toggle_eager
+    from dbos._error import DBOSUnexpectedStepError
+
+    provider.reset()
+    _toggle_eager = True
+    workflow_id = f'lazy-toggle-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id):
+        assert await lazy_toggle_workflow() == 'toggled'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+
+    _toggle_eager = False
+    try:
+        handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+        with pytest.raises(DBOSUnexpectedStepError):
+            await handle.get_result()
+    finally:
+        _toggle_eager = True
+
+
+def test_dbos_lazy_workspace_refuses_child_workflow_tools_without_registering_workflows() -> None:
+    """`ensure_workspace_on_start=False` rejects DBOS child-workflow tools before registering any DBOS workflow."""
+    from dbos._dbos import _get_or_create_dbos_registry  # pyright: ignore[reportPrivateUsage]
+
+    registry = _get_or_create_dbos_registry()
+    before = set(registry.workflow_info_map)
+
+    with pytest.raises(UserError, match='ensure_workspace_on_start=False'):
+        Agent(
+            TestModel(),
+            name='dbos_lazy_child_meta',
+            tools=[Tool(left, metadata={'dbos': child_workflow})],
+            capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=False)],
+        )
+
+    with pytest.raises(UserError, match='ensure_workspace_on_start=False'):
+        Agent(
+            TestModel(),
+            name='dbos_lazy_child_set_meta',
+            tools=[right],
+            capabilities=[
+                provider.capability(),
+                SetToolMetadata(tools=['right'], dbos=child_workflow),
+                DBOSDurability(ensure_workspace_on_start=False),
+            ],
+        )
+
+    assert set(registry.workflow_info_map) == before
+
+    # Without a workspace capability, child-workflow tools are allowed even when the flag is off.
+    no_ws_agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        name='dbos_lazy_no_ws_child',
+        tools=[Tool(left, metadata={'dbos': child_workflow})],
+        capabilities=[DBOSDurability[None](ensure_workspace_on_start=False)],
+    )
+    durability = DBOSDurability.from_agent(no_ws_agent)
+    assert durability is not None
+    assert durability.ensure_workspace_on_start is False
+
+
+# Nested agents (both eager and lazy) running inside a parent's concurrent unit must ensure their own workspace.
+_nested_eager_delegate = Agent(
+    TestModel(custom_output_text='nested-eager'),
+    name='dbos_nested_eager_delegate',
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=True)],
+)
+
+
+async def _nested_lazy_tool(ctx: RunContext[None]) -> str:
+    await ctx.workspace.write_text('nested.txt', 'ok')
+    return await ctx.workspace.read_text('nested.txt')
+
+
+_nested_lazy_delegate = Agent(
+    TestModel(call_tools=['_nested_lazy_tool']),
+    name='dbos_nested_lazy_delegate',
+    tools=[_nested_lazy_tool],
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=False)],
+)
+
+
+async def _run_nested_eager(ctx: RunContext[None]) -> str:
+    res = await _nested_eager_delegate.run('inner eager')
+    assert res.workspace.ref is not None
+    return f'{res.output}:{res.workspace.ref.id}'
+
+
+async def _run_nested_lazy(ctx: RunContext[None]) -> str:
+    res = await _nested_lazy_delegate.run('inner lazy')
+    assert res.workspace.ref is not None
+    return f'{res.output}:{res.workspace.ref.id}'
+
+
+_outer_with_nested_delegates = Agent(
+    TestModel(call_tools=['_run_nested_eager', '_run_nested_lazy']),
+    name='dbos_outer_with_nested_delegates',
+    tools=[_run_nested_eager, _run_nested_lazy],
+    capabilities=[provider.capability(), DBOSDurability(ensure_workspace_on_start=True)],
+)
+
+
+@DBOS.workflow()
+async def _outer_nested_delegates_workflow() -> list[str]:
+    result = await _outer_with_nested_delegates.run('run both delegates')
+    return [str(p.content) for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+
+
+async def test_dbos_nested_agents_in_concurrent_units_can_ensure_own_workspaces(dbos: DBOS) -> None:
+    """Both eager and lazy nested agents running inside a parent's concurrent unit can ensure their own workspaces."""
+    provider.reset()
+    workflow_id = f'nested-delegates-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id):
+        outputs = await _outer_nested_delegates_workflow()
+    assert len(outputs) == 2
+    assert any(o.startswith('nested-eager:env-') for o in outputs)
+    assert any('"_nested_lazy_tool":"ok"' in o and ':env-' in o for o in outputs)
+    # Parent + eager delegate + lazy delegate each created their own workspace.
+    assert len(provider.environments) == 3
+
+
+class _TouchingPreRequestUnit(AbstractCapability[Any]):
+    """A pre-request concurrent unit that wrongly attempts to touch the parent's unensured lazy workspace."""
+
+    def durable_traits(self) -> Any:
+        from pydantic_ai.capabilities import DurableTraits
+
+        return DurableTraits(runs_concurrent_work=True)
+
+    async def before_model_request(self, ctx: RunContext[Any], request_context: Any) -> Any:
+        durability = DBOSDurability.from_run_context(ctx)
+        assert durability is not None and durability.in_durable_context
+        runner = await durability.dispatch_concurrent_unit(ctx, durability.next_concurrent_unit_key(ctx, 'bad'))
+        assert runner is not None
+
+        async def touch() -> str:
+            return await ctx.workspace.working_dir()
+
+        await runner(touch)
+
+
+_lazy_touching_unit_agent = Agent(
+    TestModel(custom_output_text='unreachable'),
+    name='dbos_lazy_touching_unit',
+    capabilities=[provider.capability(), _TouchingPreRequestUnit(), DBOSDurability(ensure_workspace_on_start=False)],
+)
+
+
+@DBOS.workflow()
+async def _lazy_touching_unit_workflow() -> str:
+    return (await _lazy_touching_unit_agent.run('hello')).output
+
+
+async def test_dbos_lazy_workspace_parent_touched_in_concurrent_unit_raises_user_error(dbos: DBOS) -> None:
+    """A concurrent unit trying to lazily ensure its *parent* run's unensured workspace raises `UserError`."""
+    from pydantic_ai.durable_exec._base import BaseDurabilityCapability
+
+    assert BaseDurabilityCapability._execution_container_id(DBOSDurability()) is None  # pyright: ignore[reportPrivateUsage]
+    provider.reset()
+    workflow_id = f'lazy-touch-unit-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(UserError, match='parent run workspace'):
+        await _lazy_touching_unit_workflow()
+    assert provider.environments == {}

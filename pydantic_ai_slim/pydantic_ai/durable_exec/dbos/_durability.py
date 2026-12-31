@@ -165,6 +165,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         mcp_step_config: StepConfig | None = None,
         parallel_execution_mode: DBOSParallelExecutionMode = 'parallel_ordered_events',
         register_legacy_workflows: bool = False,
+        ensure_workspace_on_start: bool = True,
     ):
         """Create a DBOSDurability capability.
 
@@ -201,8 +202,21 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 its own.
             register_legacy_workflows: Register the workflow names used by the deprecated
                 `DBOSAgent` so in-flight wrapper-era workflows can recover during migration.
+            ensure_workspace_on_start: Whether to ensure the run's workspace before the first model
+                request. Set to `False` to defer workspace creation until the first workspace operation;
+                until the workspace is ensured (including for the entire run if the workspace is never
+                touched), tool calls execute sequentially in the run's workflow so unrelated tools never
+                create one, and a concurrent unit (such as a parallel input guardrail) cannot lazily
+                ensure the parent run's workspace. Changing this reorders recorded steps, so in-flight
+                workflows must finish first (or bump DBOS `application_version`). Cannot be combined
+                with DBOS child-workflow tools on an agent with a workspace.
         """
-        super().__init__(models=models, event_stream_handler=event_stream_handler, name=name)
+        super().__init__(
+            models=models,
+            event_stream_handler=event_stream_handler,
+            name=name,
+            ensure_workspace_on_start=ensure_workspace_on_start,
+        )
         self._model_step_config = model_step_config or {}
         self._event_stream_handler_step_config = event_stream_handler_step_config or {}
         self._mcp_step_config = mcp_step_config or {}
@@ -234,7 +248,31 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     def _effective_event_stream_handler(self) -> EventStreamHandler[AgentDepsT] | None:
         return self._legacy_run_event_stream_handler.get() or self._event_stream_handler
 
+    def _validate_lazy_workspace(self, agent: AbstractAgent[AgentDepsT, Any]) -> None:
+        if self._ensure_workspace_on_start or not agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+            return
+        has_child_workflow_toolset = False
+
+        def check_child_workflow_toolset(toolset: AbstractToolset[AgentDepsT]) -> None:
+            nonlocal has_child_workflow_toolset
+            if isinstance(toolset, FunctionToolset) and toolset_selects_child_workflow(toolset, 'dbos'):
+                has_child_workflow_toolset = True
+
+        for toolset in agent.toolsets:
+            toolset.apply(check_child_workflow_toolset)
+        if self._child_workflow_metadata_capability or has_child_workflow_toolset:
+            raise UserError(
+                '`ensure_workspace_on_start=False` cannot be combined with DBOS child-workflow tools on an agent '
+                'with a workspace: child workflows reattach from their own workflow and require the workspace to '
+                'be ensured before they start.'
+            )
+
     def _bind_to_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> None:
+        # Validate before registering any DBOS steps or workflows so a rejected agent leaves nothing behind.
+        self._child_workflow_metadata_capability = False
+        agent.root_capability.apply(self._detect_child_workflow_metadata)
+        self._validate_lazy_workspace(agent)
+
         # `for_agent` shallow-copies the user's instance, so without fresh `ContextVar`s here,
         # one capability instance attached to several agents would leak one agent's per-run
         # legacy state into another's runs.
@@ -273,8 +311,6 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
         # --- MCP toolset wrapping ---
         self._register_toolsets(agent)
-        self._child_workflow_metadata_capability = False
-        agent.root_capability.apply(self._detect_child_workflow_metadata)
         self._child_workflow_toolsets = {}
         for toolset in agent.toolsets:
             toolset.apply(self._register_child_workflow)
@@ -673,6 +709,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         return (
             self._concurrent_unit_workflow is not None and not self._in_legacy_workflow.get() and await units_patched()
         )
+
+    def _execution_container_id(self) -> str | None:
+        return DBOS.workflow_id if self.in_durable_context else None
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Reserve the unit's step and run it in a workflow of its own, whose ID is derived from the run's and `key`.

@@ -620,6 +620,19 @@ durability = DBOSDurability(
 
 When the provider rejects the Native Output schema the model inferred as [too complex](../models/anthropic.md#schema-complexity-limits), workflow code attempts the request again in Tool Output, in a new step. The switch lasts for the agent run: a new run in the same or another workflow infers Native Output again and waits for the rejection once more. To skip that wait, wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput].
 
+## Lazy Workspace Creation
+
+By default, [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] ensures a run's workspace before the first model request so that every tool call and child workflow attaches to a single environment. Pass `ensure_workspace_on_start=False` when most runs never touch the workspace and you want to defer creation until the first workspace operation:
+
+```python {test="skip"}
+agent = Agent(
+    ...,
+    capabilities=[workspace_capability, DBOSDurability(ensure_workspace_on_start=False)],
+)
+```
+
+While the workspace has not yet been ensured (including for the entire run if the workspace is never touched), tool calls execute sequentially in the parent workflow so that unrelated parallel tools never trigger workspace creation; once the first workspace operation ensures the environment, subsequent turns dispatch parallel tool calls in concurrent units as usual. Concurrent units (such as a parallel input guardrail) cannot lazily ensure the parent run's workspace if it has not been ensured yet, and will raise `UserError` if they attempt to use it before the parent ensures it. Because changing `ensure_workspace_on_start` reorders recorded steps, drain in-flight workflows (or bump DBOS `application_version`) when toggling it. `ensure_workspace_on_start=False` cannot be combined with DBOS `child_workflow` tools on an agent with a workspace.
+
 ## Telemetry
 
 `DBOSDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans come from core, and DBOS records the workflow and step history. The integration is the one in [`pydantic_ai.durable_exec.dbos`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/), re-exported here.
