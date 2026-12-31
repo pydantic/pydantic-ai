@@ -1474,9 +1474,10 @@ class TestRetryAfter:
                 await agent.run('hi', usage_limits=UsageLimits(count_tokens_before_request=True))
             assert 'ModelRateLimitError' in repr(failure.value)
 
-        task_id = await run_in_task(pgtask_db, body, attempts=1)
+        # A second attempt leaves the first one an attempt to wait in, so a count that did wait would save the wait.
+        task_id = await run_in_task(pgtask_db, body, attempts=2)
 
-        assert (model.counts, await checkpoints(pgtask_db, task_id)) == (1, {})
+        assert (model.counts, await checkpoints(pgtask_db, task_id)) == (2, {})
 
     async def test_model_error_fails_the_attempt_without_a_wait_when_no_attempts_are_left(
         self, pgtask_db: PGTaskDatabase
