@@ -28,7 +28,8 @@ with try_import() as imports_successful:
     from hatchet_sdk.config import ClientTLSConfig
     from hatchet_sdk.connection import new_conn
 
-    from .hatchet_worker import reporting_undecodable_replies, uncompressed_replies
+    from . import hatchet_worker
+    from .hatchet_worker import embedded_hatchet_worker, reporting_undecodable_replies, uncompressed_replies
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed')
 
@@ -126,6 +127,25 @@ def test_requests_are_uncompressed_under_the_workaround() -> None:
     Not a VCR test: it speaks gRPC to a local server, to read the request headers that HTTP recordings can't see.
     """
     with _engine() as engine, uncompressed_replies():
+        _call_engine(engine.address)
+
+    assert engine.request_encodings == [None, None]
+
+
+def test_the_embedded_worker_fixture_sends_uncompressed_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The fixture the Hatchet test modules start their engine with applies the workaround while it's open.
+
+    Not a VCR test: it speaks gRPC to a local server, to read the request headers that HTTP recordings can't see.
+    """
+
+    def start_nothing(*_: object) -> Generator[None]:
+        yield
+
+    # Stands in for starting the engine and the worker, which the workaround wraps.
+    monkeypatch.setattr(hatchet_worker, '_embedded_hatchet_worker', start_nothing)
+    with _engine() as engine, embedded_hatchet_worker(tmp_path_factory, lambda _: (None, [])):
         _call_engine(engine.address)
 
     assert engine.request_encodings == [None, None]
