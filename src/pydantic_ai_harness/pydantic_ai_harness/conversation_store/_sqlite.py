@@ -897,17 +897,12 @@ def _sqlite_browse_having_and_order(
         having_parts.append('MIN(s.created_at) < ?')
         args.append(until)
     if before is not None:
-        if before_conversation_id is not None:
-            cond = '(s.created_at < ? OR (s.created_at = ? AND c.conversation_id <= ?))'
-            having_parts.append(f'MAX(CASE WHEN {cond} OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
-            args.extend((before, before, before_conversation_id))
-            order_sql = f'MAX(CASE WHEN {cond} THEN s.created_at END) DESC NULLS LAST'
-            args.extend((before, before, before_conversation_id))
-        else:
-            having_parts.append('MAX(CASE WHEN s.created_at <= ? OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
-            args.append(before)
-            order_sql = 'MAX(CASE WHEN s.created_at <= ? THEN s.created_at END) DESC NULLS LAST'
-            args.append(before)
+        assert before_conversation_id is not None
+        cond = '(s.created_at < ? OR (s.created_at = ? AND c.conversation_id <= ?))'
+        having_parts.append(f'MAX(CASE WHEN {cond} OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
+        args.extend((before, before, before_conversation_id))
+        order_sql = f'MAX(CASE WHEN {cond} THEN s.created_at END) DESC NULLS LAST'
+        args.extend((before, before, before_conversation_id))
     elif until is not None:
         order_sql = 'MAX(CASE WHEN s.created_at < ? THEN s.created_at END) DESC NULLS LAST'
         args.append(until)

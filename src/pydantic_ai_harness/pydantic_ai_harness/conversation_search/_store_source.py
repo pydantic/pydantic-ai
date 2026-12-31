@@ -483,41 +483,32 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         if backend is None or not _uses_base_store_reads(self._store):
             return None
         initial_limit = 4 if (limit == 1 and before is None) else min(MAX_BROWSE_CONVERSATIONS, max(limit * 2, 40))
-        first = await self._run_indexed_browse_batch(
-            backend,
-            scope,
-            window=window,
-            before=before,
-            limit=limit,
-            batch_limit=initial_limit,
-            shown=shown,
-            mint_refs=mint_refs,
-        )
-        if first is None:
-            return None
-        result, loaded_convs, more_convs, msg_truncated = first
-        if _should_expand_indexed_browse(
-            loaded_convs,
-            result,
-            window,
-            limit=limit,
-            more_convs=more_convs,
-            msg_truncated=msg_truncated,
-            initial_limit=initial_limit,
-        ):
-            expanded = await self._run_indexed_browse_batch(
+        batch_limit = initial_limit
+        while True:
+            batch = await self._run_indexed_browse_batch(
                 backend,
                 scope,
                 window=window,
                 before=before,
                 limit=limit,
-                batch_limit=MAX_BROWSE_CONVERSATIONS,
+                batch_limit=batch_limit,
                 shown=shown,
                 mint_refs=mint_refs,
             )
-            if expanded is None:
+            if batch is None:
                 return None
-            result, _, more_convs, msg_truncated = expanded
+            result, loaded_convs, more_convs, msg_truncated = batch
+            if not _should_expand_indexed_browse(
+                loaded_convs,
+                result,
+                window,
+                limit=limit,
+                more_convs=more_convs,
+                msg_truncated=msg_truncated,
+                initial_limit=batch_limit,
+            ):
+                break
+            batch_limit = MAX_BROWSE_CONVERSATIONS
         if more_convs or msg_truncated:
             return BrowseResult(
                 turns=result.turns,

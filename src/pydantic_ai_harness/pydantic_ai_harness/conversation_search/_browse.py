@@ -898,8 +898,8 @@ def select_browse_runs(
     """Select up to `MAX_BROWSE_CONVERSATIONS` runs for browsing without dropping imported history on small corpora.
 
     When `len(runs) <= MAX_BROWSE_CONVERSATIONS`, keeps every run so imported `message_history` older than a run's
-    `started_at` is never dropped. Above that cap, always retains each conversation's earliest run alongside runs
-    starting on or before the active upper bound.
+    `started_at` is never dropped. Above that cap, prefers runs starting on or before the active upper bound and
+    fills any remaining slots (best effort) with each conversation's earliest run before slicing at the cap.
     """
     ordered = sorted(runs, key=lambda r: (r.started_at, r.run_id), reverse=True)
     if len(ordered) <= MAX_BROWSE_CONVERSATIONS:

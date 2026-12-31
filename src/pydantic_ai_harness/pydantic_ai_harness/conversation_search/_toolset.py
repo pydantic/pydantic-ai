@@ -88,6 +88,7 @@ from pydantic_ai_harness.conversation_search._browse import (
     select_browse_runs,
     timeline_backend_of,
     turn_overlaps_window,
+    us_to_datetime,
 )
 from pydantic_ai_harness.conversation_search._read import (
     MALFORMED_REF_MESSAGE,
@@ -730,6 +731,43 @@ def _retain_bounded_tail(
     return total_retained, trimmed
 
 
+def _upper_browse_bound(window: TimeWindow, before: TurnKey | None) -> tuple[datetime | None, bool]:
+    """Return `(upper_dt, inclusive)` combining `window.until` (exclusive) and `before.started_at_us` (inclusive)."""
+    before_dt = (
+        us_to_datetime(before.started_at_us) if before is not None and before.started_at_us is not None else None
+    )
+    if window.until is not None and (before_dt is None or window.until <= before_dt):
+        return window.until, False
+    return before_dt, True
+
+
+def _tail_window_cut(tail: Sequence[ModelMessage], window: TimeWindow, before: TurnKey | None) -> int:
+    """Return the prefix length of `tail` to keep for `window`/`before`, preserving turn boundaries."""
+    if not _run_may_overlap_window(tail, window):
+        return 0
+    upper_dt, inclusive = _upper_browse_bound(window, before)
+    if upper_dt is None:
+        return len(tail)
+    last_in_bound = -1
+    for idx, msg in enumerate(tail):
+        ts = message_timestamp(msg)
+        if ts is None or (ts <= upper_dt if inclusive else ts < upper_dt):
+            last_in_bound = idx
+    if last_in_bound < 0:
+        return 0
+    cut = last_in_bound + 1
+    while cut < len(tail):
+        msg = tail[cut]
+        if (
+            isinstance(msg, ModelRequest)
+            and any(isinstance(p, UserPromptPart) for p in msg.parts)
+            and not any(isinstance(p, ToolReturnPart) for p in msg.parts)
+        ):
+            break
+        cut += 1
+    return cut
+
+
 async def _browse_history_source(
     source: HistorySource,
     *,
@@ -757,9 +795,11 @@ async def _browse_history_source(
         messages = await source.run_history(run_id=run.run_id)
         keys = [[*part_hashes(msg), *delta_keys(msg)] for msg in messages]
         offset = inherited_count(keys, seen_per_conv.setdefault(run.conversation_id, set()))
-        tail = messages[offset:]
-        if not tail:
+        unclaimed = messages[offset:]
+        cut = _tail_window_cut(unclaimed, window, before)
+        if cut == 0:
             continue
+        tail = unclaimed[:cut]
         total_retained, did_trim = _retain_bounded_tail(
             run.run_id,
             tail,

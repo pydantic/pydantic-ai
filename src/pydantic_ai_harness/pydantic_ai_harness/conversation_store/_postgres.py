@@ -1211,14 +1211,12 @@ def _append_pg_browse_having_and_order(
         u_pos = len(args)
         having_parts.append(f'MIN(s.created_at) < ${u_pos}')
     if (before_dt := _to_pg_ts(before)) is not None:
+        assert before_conversation_id is not None
         args.append(before_dt)
         b_pos = len(args)
-        if before_conversation_id is not None:
-            args.append(before_conversation_id)
-            bc_pos = len(args)
-            cond = f'(s.created_at < ${b_pos} OR (s.created_at = ${b_pos} AND c.conversation_id <= ${bc_pos}))'
-        else:
-            cond = f's.created_at <= ${b_pos}'
+        args.append(before_conversation_id)
+        bc_pos = len(args)
+        cond = f'(s.created_at < ${b_pos} OR (s.created_at = ${b_pos} AND c.conversation_id <= ${bc_pos}))'
         having_parts.append(f'MAX(CASE WHEN {cond} OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
         order_sql = f'MAX(CASE WHEN {cond} THEN s.created_at END) DESC NULLS LAST'
     elif u_pos is not None:

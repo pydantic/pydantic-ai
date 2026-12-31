@@ -30,6 +30,7 @@ from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -61,13 +62,14 @@ from pydantic_ai_harness.conversation_search import (
 from pydantic_ai_harness.conversation_search._fts import (
     _SqliteSearchIndex,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai_harness.conversation_store import SqliteConversationStore
+from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
 from pydantic_ai_harness.conversation_store._postgres import (
     _append_pg_browse_having_and_order,  # pyright: ignore[reportPrivateUsage]
     _append_pg_entry_filters,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
 from pydantic_ai_harness.tool_output_limits import Band, Truncate
+from tests.harness._postgres_sqlite import SqlitePool
 from tests.harness._recording_durability import SerializedContextDurability
 
 _CURSOR_RE = re.compile(r'cursor="([A-Za-z0-9_-]+)"')
@@ -1200,11 +1202,21 @@ class TestSecurityDurabilityAndIntegration:
     async def test_single_conversation_browse_with_missing_record_returns_empty(self) -> None:
         t_nov17 = datetime(2026, 11, 17, 23, 50, tzinfo=UTC)
 
-        class _MissingRecordStore(InMemoryConversationStore):
-            async def read_record(self, conversation_id: str):
-                return None
+        class _RacedMissingRecordStore(InMemoryConversationStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.armed = False
+                self._reads = 0
 
-        missing_rec_store = _MissingRecordStore()
+            async def read_record(self, conversation_id: str):
+                rec = await super().read_record(conversation_id)
+                if not self.armed:
+                    return rec
+                self._reads += 1
+                # First call is inside `load_entries`; second call is `_load_one_browse_conversation`'s re-check.
+                return None if self._reads == 2 else rec
+
+        missing_rec_store = _RacedMissingRecordStore()
         await missing_rec_store.save(
             Conversation(
                 conversation_id='multi-run',
@@ -1212,6 +1224,7 @@ class TestSecurityDurabilityAndIntegration:
             ),
             scope='ada',
         )
+        missing_rec_store.armed = True
         missing_rec_ts = ConversationSearchToolset[None](
             ConversationStoreHistorySource[None](missing_rec_store, conversation_scope='ada'),
             tool_id='missing-rec',
@@ -2619,8 +2632,9 @@ Window: all history, newest first
         t10 = datetime(2026, 11, 18, 10, 0, tzinfo=UTC)
         t11 = datetime(2026, 11, 18, 11, 0, tzinfo=UTC)
         t12 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
-        # 40 conversations whose single turns start at 10:00 and finish at 12:00 fill the initial 40-conv SQL batch.
-        for i in range(40):
+        # 38 conversations whose single turns start at 10:00 and finish at 12:00 + 2 undated conversations
+        # plus 1 mid-window conversation = 41 total; batch 1 (40 convs) includes an undated conv AND expands.
+        for i in range(38):
             await store.save(
                 Conversation(
                     conversation_id=f'long-{i:02d}',
@@ -2628,6 +2642,14 @@ Window: all history, newest first
                         ModelRequest(parts=[UserPromptPart(f'LONG_START_{i:02d}')], timestamp=t10),
                         ModelResponse(parts=[TextPart(f'LONG_END_{i:02d}')], timestamp=t12),
                     ],
+                ),
+                scope='ada',
+            )
+        for j in range(2):
+            await store.save(
+                Conversation(
+                    conversation_id=f'undated-straddle-{j}',
+                    messages=[ModelRequest(parts=[UserPromptPart(f'UNDATED_STRADDLE_{j}')], timestamp=None)],
                 ),
                 scope='ada',
             )
@@ -2823,3 +2845,269 @@ Window: all history, newest first
         )
         capped_idx = await idx_ts.browse_conversation_history(_ctx())
         assert 'STORE_CAP_2' in capped_idx and '200-conversation limit' in capped_idx
+
+    async def test_postgres_indexed_browse_and_dated_search_via_sqlite_pool(self) -> None:
+        pool = SqlitePool()
+        unindexed_pg = PostgresConversationStore(pool, table='app', search_index=False)
+        t_oct = datetime(2026, 10, 15, 10, 0, tzinfo=UTC)
+        t_nov = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        await unindexed_pg.save(
+            Conversation(
+                conversation_id='pg-oct',
+                messages=[ModelRequest(parts=[UserPromptPart('PG_OCT_TURN')], timestamp=t_oct)],
+            ),
+            scope='ada',
+        )
+        pg_store = PostgresConversationStore(pool, table='app', search_index=True)
+        ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](pg_store, conversation_scope='ada'),
+            tool_id='pg-browse',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_browse=True,
+        )
+        # Before reindex, indexed browse sees stale counts (`c0 != c1`) and falls back cleanly.
+        assert 'PG_OCT_TURN' in await ts.browse_conversation_history(_ctx())
+        await pg_store.reindex_search()
+        await pg_store.save(
+            Conversation(
+                conversation_id='pg-nov',
+                messages=[ModelRequest(parts=[UserPromptPart('PG_NOV_TURN')], timestamp=t_nov)],
+            ),
+            scope='ada',
+        )
+        # Unbounded, until-only, and cursor-paginated indexed Postgres browse + dated search all succeed.
+        all_pg = await ts.browse_conversation_history(_ctx())
+        assert all_pg.index('PG_NOV_TURN') < all_pg.index('PG_OCT_TURN')
+        oct_pg = await ts.browse_conversation_history(_ctx(), until='2026-10-31')
+        assert 'PG_OCT_TURN' in oct_pg and 'PG_NOV_TURN' not in oct_pg
+        nov_cursor = _encode_json_token(
+            {
+                'v': 1,
+                'k': 'browse',
+                's': None,
+                'u': None,
+                'p_ts': int(t_nov.timestamp() * 1_000_000),
+                'p_id': 'pg-nov',
+                'p_idx': 0,
+            }
+        )
+        paged_pg = await ts.browse_conversation_history(_ctx(), cursor=nov_cursor)
+        assert 'PG_OCT_TURN' in paged_pg and 'PG_NOV_TURN' not in paged_pg
+        found_pg = await _call_search(ts, _ctx(), 'PG_OCT_TURN', since='2026-10-01', until='2026-10-31')
+        assert 'PG_OCT_TURN' in found_pg
+
+    async def test_logfire_windowed_search_handles_empty_followup_and_invalid_cursor(self) -> None:
+        now_utc = datetime.now(UTC).replace(microsecond=0)
+        t_day = (now_utc - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+        day_str = t_day.strftime('%Y-%m-%d')
+
+        class _EdgeLogfireClient:
+            def __init__(self, batches: list[list[dict[str, object]]]) -> None:
+                self._batches = batches
+                self.calls = 0
+
+            async def query_json_rows(
+                self,
+                sql: str,
+                *,
+                min_timestamp: datetime | None = None,
+                max_timestamp: datetime | None = None,
+                limit: int | None = None,
+                environment: str | list[str] | None = None,
+            ) -> dict[str, object]:
+                idx = self.calls
+                self.calls += 1
+                return {'rows': self._batches[idx] if idx < len(self._batches) else []}
+
+        unquotable_row: dict[str, object] = {
+            'run_id': 'bad\\run',
+            'conversation_id': 'c1',
+            'start_timestamp': t_day.isoformat(),
+            'new_index': 1,
+            'hits': 1,
+            'messages': json.dumps(
+                [
+                    {'role': 'user', 'parts': [{'type': 'text', 'content': 'EDGE_LF'}]},
+                    {'role': 'user', 'parts': [{'type': 'text', 'content': 'unrelated'}]},
+                ]
+            ),
+        }
+        empty_followup_ts = ConversationSearchToolset[None](
+            LogfireHistorySource(
+                _EdgeLogfireClient([[unquotable_row], []]),
+                service_name='svc',
+                environment='prod',
+                agents='all',
+                max_runs=1,
+            ),
+            tool_id='lf-empty-next',
+            max_matches=1,
+            context_lines=0,
+            scope='conversation',
+            allow_browse=True,
+        )
+        assert 'No matches' in await _call_search(
+            empty_followup_ts, _ctx('c1'), 'EDGE_LF', since=day_str, until=day_str
+        )
+
+        bad_hits_row: dict[str, object] = {**unquotable_row, 'hits': 'not-an-int'}
+        bad_cursor_ts = ConversationSearchToolset[None](
+            LogfireHistorySource(
+                _EdgeLogfireClient([[bad_hits_row]]), service_name='svc', environment='prod', agents='all', max_runs=1
+            ),
+            tool_id='lf-bad-cursor',
+            max_matches=1,
+            context_lines=0,
+            scope='conversation',
+            allow_browse=True,
+        )
+        assert 'No matches' in await _call_search(bad_cursor_ts, _ctx('c1'), 'EDGE_LF', since=day_str, until=day_str)
+
+        # Exhausting all 5 windowed Logfire batches returns the collected results cleanly.
+        exhaust_ts = ConversationSearchToolset[None](
+            LogfireHistorySource(
+                _EdgeLogfireClient([[unquotable_row]] * 5),
+                service_name='svc',
+                environment='prod',
+                agents='all',
+                max_runs=1,
+            ),
+            tool_id='lf-exhaust',
+            max_matches=1,
+            context_lines=0,
+            scope='conversation',
+            allow_browse=True,
+        )
+        assert 'No matches' in await _call_search(exhaust_ts, _ctx('c1'), 'EDGE_LF', since=day_str, until=day_str)
+
+    async def test_single_conversation_browse_with_compaction_only_entries_returns_empty(self) -> None:
+        t_day = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        compaction_store = InMemoryConversationStore()
+        await compaction_store.save(
+            Conversation(
+                conversation_id='only-compaction',
+                messages=[
+                    ModelRequest(parts=[CompactionPart(content='omitted', kind='truncation')], timestamp=t_day),
+                ],
+            ),
+            scope='ada',
+        )
+        comp_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](compaction_store, conversation_scope='ada'),
+            tool_id='comp-only',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_browse=True,
+        )
+        assert 'No persisted history turns found.' in await comp_ts.browse_conversation_history(_ctx('only-compaction'))
+
+    async def test_indexed_sqlite_browse_handles_undated_alongside_dated_conversations(self, tmp_path: Path) -> None:
+        t_day = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        mixed_idx_store = SqliteConversationStore(database=tmp_path / 'mixed_undated.db', search_index=True)
+        await mixed_idx_store.save(
+            Conversation(
+                conversation_id='undated-one',
+                messages=[ModelRequest(parts=[UserPromptPart('UNDATED_MIXED')], timestamp=None)],
+            ),
+            scope='ada',
+        )
+        await mixed_idx_store.save(
+            Conversation(
+                conversation_id='dated-one',
+                messages=[ModelRequest(parts=[UserPromptPart('DATED_MIXED')], timestamp=t_day)],
+            ),
+            scope='ada',
+        )
+        mixed_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](mixed_idx_store, conversation_scope='ada'),
+            tool_id='mixed-idx',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_browse=True,
+        )
+        assert 'DATED_MIXED' in await mixed_ts.browse_conversation_history(_ctx())
+
+    async def test_windowed_search_skips_matching_context_message_outside_window(self) -> None:
+        ctx_store = InMemoryStepStore()
+        await _seed_step_run(
+            ctx_store,
+            'r-ctx',
+            [
+                ModelRequest(
+                    parts=[UserPromptPart('CTX_NEEDLE outside')], timestamp=datetime(2026, 11, 17, 10, 0, tzinfo=UTC)
+                ),
+                ModelRequest(
+                    parts=[UserPromptPart('CTX_NEEDLE inside')], timestamp=datetime(2026, 11, 18, 10, 0, tzinfo=UTC)
+                ),
+            ],
+            conversation_id='c-ctx',
+            started_at=datetime(2026, 11, 17, 10, 0, tzinfo=UTC),
+        )
+        ctx_ts = ConversationSearchToolset[None](
+            SnapshotHistorySource(ctx_store),
+            tool_id='ctx-win',
+            max_matches=5,
+            context_lines=1,
+            scope='conversation',
+            allow_browse=True,
+        )
+        ctx_hit = await _call_search(ctx_ts, _ctx('c-ctx'), 'CTX_NEEDLE', since='2026-11-18', until='2026-11-18')
+        assert 'Found 1 match(es)' in ctx_hit and 'CTX_NEEDLE inside' in ctx_hit
+
+    async def test_history_source_browse_trims_post_until_turns_before_memory_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tail_store = InMemoryStepStore()
+        t_oct = datetime(2026, 10, 15, 10, 0, tzinfo=UTC)
+        t_dec = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+        await _seed_step_run(
+            tail_store,
+            'r-long',
+            [
+                ModelRequest(parts=[UserPromptPart('OCT_PRESERVED_PROMPT')], timestamp=t_oct),
+                # Reply falls after `until`, so `_tail_window_cut` extends across it to keep the straddling turn intact.
+                ModelResponse(parts=[TextPart('OCT_PRESERVED_REPLY')], timestamp=t_dec - timedelta(days=1)),
+                ModelRequest(parts=[UserPromptPart('DEC_NOISE_1')], timestamp=t_dec),
+                ModelRequest(parts=[UserPromptPart('DEC_NOISE_2')], timestamp=t_dec + timedelta(minutes=1)),
+                ModelRequest(parts=[UserPromptPart('DEC_NOISE_3')], timestamp=t_dec + timedelta(minutes=2)),
+            ],
+            conversation_id='c-until-cap',
+            started_at=t_oct,
+        )
+        await _seed_step_run(
+            tail_store,
+            'r-after-only',
+            [ModelRequest(parts=[UserPromptPart('DEC_ONLY_RUN')], timestamp=t_dec + timedelta(hours=1))],
+            conversation_id='c-until-cap',
+            started_at=t_dec + timedelta(hours=1),
+        )
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset._MAX_BROWSE_LOADED_MESSAGES', 2)
+        until_cap_ts = ConversationSearchToolset[None](
+            SnapshotHistorySource(tail_store),
+            tool_id='until-cap',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_browse=True,
+        )
+        oct_browsed = await until_cap_ts.browse_conversation_history(_ctx('c-until-cap'), until='2026-10-31')
+        assert 'OCT_PRESERVED_PROMPT' in oct_browsed and 'OCT_PRESERVED_REPLY' in oct_browsed
+        assert 'DEC_NOISE' not in oct_browsed and 'without a full search index' not in oct_browsed
+        early_cursor = _encode_json_token(
+            {
+                'v': 1,
+                'k': 'browse',
+                's': None,
+                'u': None,
+                'p_ts': int(datetime(2026, 9, 1, tzinfo=UTC).timestamp() * 1_000_000),
+                'p_id': 'r-0',
+                'p_idx': 0,
+            }
+        )
+        assert 'No persisted history turns found.' in await until_cap_ts.browse_conversation_history(
+            _ctx('c-until-cap'), cursor=early_cursor
+        )
