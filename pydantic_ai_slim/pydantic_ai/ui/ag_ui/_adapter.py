@@ -623,7 +623,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         longer pending, and a frontend tool's call (answered by a tool message, not an interrupt) stays
         excluded. Server-held histories keep the agent's own rejection of a partial answer.
         """
-        if self.conversation_store is None and self.manage_message_history == 'client' and self._resume_entries:
+        if self._client_holds_history and self._resume_entries:
             resolved: set[str] = (
                 {*deferred_tool_results.approvals, *deferred_tool_results.calls} if deferred_tool_results else set()
             )
