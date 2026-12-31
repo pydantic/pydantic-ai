@@ -735,9 +735,8 @@ class ConversationStore(ABC):
         """Move a conversation from `source_scope` to `scope`.
 
         Only a conversation whose stored [`scope`][pydantic_ai.conversation_store.ConversationRecord.scope]
-        equals `source_scope` is moved. A missing conversation and one in another scope raise the same
-        `UserError`, so a guessed `conversation_id` doesn't reveal whether it exists or what scope it belongs
-        to. Unlike [`fork`][pydantic_ai.conversation_store.ConversationStore.fork], `source_scope=None`
+        equals `source_scope` is moved. A missing conversation and one with another scope raise the same
+        `UserError`. Unlike [`fork`][pydantic_ai.conversation_store.ConversationStore.fork], `source_scope=None`
         matches only unscoped conversations rather than any scope, and `scope=None` clears the scope.
 
         Moving advances the conversation's [`revision`][pydantic_ai.conversation.Conversation.revision] so a
@@ -758,7 +757,8 @@ class ConversationStore(ABC):
                 conversations, unlike `fork`).
 
         Returns:
-            The record as stored after the move.
+            The record this call wrote, with stored `title` and `metadata` reloaded when its revision still
+            matches (or the unchanged record when `scope == source_scope`).
 
         Raises:
             UserError: If the store doesn't have the conversation or its stored scope isn't `source_scope`.
