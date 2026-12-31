@@ -1317,6 +1317,61 @@ async def test_tokens_are_counted_for_each_candidate():
     assert counted == ['first', 'second']
 
 
+class _CountingModel(FunctionModel):
+    def __init__(self, name: str, *, count_fails: bool = False, request_fails: bool = False):
+        super().__init__(
+            failure if request_fails else success,
+            stream_function=failure_stream if request_fails else success_stream,
+            model_name=name,
+        )
+        self.count_fails = count_fails
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        if self.count_fails:
+            raise ModelHTTPError(529, self.model_name)
+        return RequestUsage(input_tokens=1)
+
+
+async def _run_counted(models: list[Model], stream: bool) -> str:
+    agent = Agent(models[0], capabilities=[ModelFallback(*models[1:])])
+    limits = UsageLimits(count_tokens_before_request=True)
+    if stream:
+        async with agent.run_stream('x', usage_limits=limits) as result:
+            return await result.get_output()
+    return (await agent.run('x', usage_limits=limits)).output
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('case', ['request_fails', 'count_fails', 'backup_count_fails'])
+async def test_a_failed_token_count_moves_on_to_the_next_model(
+    case: Literal['request_fails', 'count_fails', 'backup_count_fails'], stream: bool
+):
+    """Offline because which model's count or request fails has to be scripted."""
+    models: list[Model] = [
+        _CountingModel('a', count_fails=case == 'count_fails', request_fails=case != 'count_fails'),
+    ]
+    if case == 'backup_count_fails':
+        models.append(_CountingModel('b', count_fails=True))
+    models.append(_CountingModel('healthy'))
+
+    assert await _run_counted(models, stream) == 'hello'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_failed_token_count_is_reported_with_the_errors_before_it(stream: bool):
+    """Offline because which model's count or request fails has to be scripted."""
+    models: list[Model] = [_CountingModel('a', request_fails=True), _CountingModel('b', count_fails=True)]
+
+    with pytest.raises(FallbackExceptionGroup) as exc_info:
+        await _run_counted(models, stream)
+    assert [str(e) for e in exc_info.value.exceptions] == ['boom', 'status_code: 529, model_name: b']
+
+
 async def test_a_model_retry_after_a_rejected_attempt_keeps_only_the_retried_response():
     retried: list[bool] = []
     second_responses = iter(['retry me', 'hello'])
