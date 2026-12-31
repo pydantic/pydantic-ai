@@ -1031,8 +1031,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Called after the agent's own configuration is available and before capability
         contributions are extracted. Constructor capabilities are bound once during agent
-        construction; static run capabilities are bound once per run. Override this to inspect
-        the agent and return an agent-bound copy. The default returns `self`.
+        construction, and again on any agent derived via
+        [`Agent.with_capabilities`][pydantic_ai.agent.Agent.with_capabilities]; static run
+        capabilities are bound once per run. Override this to inspect the agent and return an
+        agent-bound copy. The default returns `self`.
 
         A [`CapabilityFunc`][pydantic_ai.capabilities.CapabilityFunc] result is also bound before
         its own [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] hook. A specialized

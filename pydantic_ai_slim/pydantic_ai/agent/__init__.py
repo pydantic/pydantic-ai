@@ -1098,6 +1098,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
     _entered_count: int = dataclasses.field(repr=False)
     _exit_stack: AsyncExitStack | None = dataclasses.field(repr=False)
+    _initial_model: models.Model | models.KnownModelName | str | None = dataclasses.field(repr=False)
+    _defer_model_check: bool = dataclasses.field(repr=False)
+    _max_concurrency: _concurrency.AnyConcurrencyLimit = dataclasses.field(repr=False)
+    _initial_capabilities: tuple[AbstractCapability[AgentDepsT], ...] = dataclasses.field(repr=False)
 
     @functools.cached_property
     def _enter_lock(self) -> anyio.Lock:
@@ -1262,9 +1266,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._description = description
         self.end_strategy = end_strategy
 
-        capabilities = wrap_capability_funcs(capabilities)
-
-        _inject_auto_capabilities(capabilities)
+        raw_capabilities = wrap_capability_funcs(capabilities)
 
         # Listeners registered with `@agent.on_event` live here rather than in the root capability,
         # so they survive an overridden root capability the way `@agent.tool` tools survive
@@ -1276,26 +1278,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `_base_run_capability`, so it survives an overridden root capability as `@agent.instructions` do.
         self._state: dict[str, ContextState[AgentDepsT]] = {}
 
-        self._root_capability = CombinedCapability(capabilities)
-        _validate_capability_ids(self._root_capability.capabilities)
-        # Two capabilities the agent itself was given meet under their shared id here, before
-        # anything reads what they contribute: `for_agent`, toolset extraction and native-tool
-        # validation all run below, and each would otherwise see a pair that is really one --
-        # native tools most visibly, since two differently configured `WebSearch` instances carry
-        # the same native tool id and reading them as two makes that a conflict. Duplicates
-        # *across* layers stay with run setup, where the run-level list first exists.
-        combined = _combine_duplicate_capabilities(self._root_capability, [capabilities])
-        # `visit_and_replace` on a container rebuilds a container, and combining keeps one
-        # occurrence of every id, so it can neither change shape nor empty the tree.
-        assert isinstance(combined, CombinedCapability), 'combining the agent capabilities kept a container'
-        self._root_capability = combined
-        _validate_instruction_source_ids([self._root_capability])
-
         # Keep the constructor value untouched while capabilities bind. A capability may interpret
         # model IDs itself, so eagerly inferring a string here could construct the wrong provider
         # (and perform its authentication/configuration side effects) before `for_agent()` can add
         # the appropriate resolver. Durability capabilities tolerate a raw-string model in their
         # `for_agent` and rebuild it worker-side, so they no longer need a concrete `Model` here.
+        self._initial_model = model
+        self._defer_model_check = defer_model_check
         self._model = model
 
         self.model_settings = model_settings
@@ -1360,6 +1349,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Populated by durable-execution subclasses; base agents use the run-level kwarg.
         self._event_stream_handler = None
 
+        self._max_concurrency = max_concurrency
         self._concurrency_limiter = _concurrency.normalize_to_limiter(max_concurrency)
         # Unlike `max_concurrency`, an `int` or `ConcurrencyLimit` is normalized once *per run* (in `iter()`)
         # so every run gets its own tool budget; only an explicitly passed limiter is shared across runs.
@@ -1369,6 +1359,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             _concurrency.normalize_to_limiter(max_tool_concurrency)
         self._max_tool_concurrency = max_tool_concurrency
 
+        self._reset_runtime_state()
+        self._install_capabilities(raw_capabilities, infer_model=not defer_model_check)
+
+    def _reset_runtime_state(self) -> None:
+        """Initialize per-instance runtime, override and enter state (shared with `with_capabilities`)."""
         self._override_name: ContextVar[_utils.Option[str]] = ContextVar('_override_name', default=None)
         self._override_deps: ContextVar[_utils.Option[AgentDepsT]] = ContextVar('_override_deps', default=None)
         self._override_model: ContextVar[_utils.Option[models.Model | models.KnownModelName | str]] = ContextVar(
@@ -1417,6 +1412,64 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `Model` instances a model selector returned once while the agent is entered, by `id`. Held weakly, so one
         # that's never selected again is left to its run and then garbage collected.
         self._selected_models: weakref.WeakValueDictionary[int, models.Model] = weakref.WeakValueDictionary()
+        if '_enter_lock' in vars(self):
+            del self._enter_lock
+
+    def _isolate_registrations(self) -> None:
+        """Copy mutable registration containers so decorators and setters on derived/source agents never leak."""
+        self._instructions = list(self._instructions)
+        self._output_validators = list(self._output_validators)
+        self._system_prompt_functions = list(self._system_prompt_functions)
+        self._system_prompt_dynamic_functions = dict(self._system_prompt_dynamic_functions)
+        self._user_toolsets = list(self._user_toolsets)
+        self._dynamic_toolsets = list(self._dynamic_toolsets)
+        self._constructor_dynamic_toolset_count = len(self._dynamic_toolsets)
+        self._state = dict(self._state)
+
+        self._output_schema = _output.OutputSchema[OutputDataT].build(self._output_type)
+        self._output_toolset = self._output_schema.toolset
+        if self._output_toolset and self._output_toolset.max_retries is None:
+            self._output_toolset.max_retries = self._max_output_retries
+
+        toolset = copy(self._function_toolset)
+        toolset.tools = dict(self._function_toolset.tools)
+        toolset._instructions = list(self._function_toolset._instructions)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(toolset, _AgentFunctionToolset):
+            toolset.output_schema = self._output_schema
+        self._function_toolset = toolset
+
+        hooks: Hooks[AgentDepsT] = Hooks()
+        hooks._registry = {key: list(entries) for key, entries in self._event_hooks._registry.items()}  # pyright: ignore[reportPrivateUsage]
+        self._event_hooks = hooks
+
+        if not isinstance(self._max_concurrency, _concurrency.AbstractConcurrencyLimiter):
+            self._concurrency_limiter = _concurrency.normalize_to_limiter(self._max_concurrency)
+
+    def _install_capabilities(
+        self,
+        raw_capabilities: Sequence[AbstractCapability[AgentDepsT]],
+        *,
+        infer_model: bool,
+    ) -> None:
+        """Inject, combine, validate and bind `raw_capabilities` onto this agent."""
+        self._initial_capabilities = tuple(raw_capabilities)
+        capabilities = list(raw_capabilities)
+        _inject_auto_capabilities(capabilities)
+
+        self._root_capability = CombinedCapability(capabilities)
+        _validate_capability_ids(self._root_capability.capabilities)
+        # Two capabilities the agent itself was given meet under their shared id here, before
+        # anything reads what they contribute: `for_agent`, toolset extraction and native-tool
+        # validation all run below, and each would otherwise see a pair that is really one --
+        # native tools most visibly, since two differently configured `WebSearch` instances carry
+        # the same native tool id and reading them as two makes that a conflict. Duplicates
+        # *across* layers stay with run setup, where the run-level list first exists.
+        combined = _combine_duplicate_capabilities(self._root_capability, [capabilities])
+        # `visit_and_replace` on a container rebuilds a container, and combining keeps one
+        # occurrence of every id, so it can neither change shape nor empty the tree.
+        assert isinstance(combined, CombinedCapability), 'combining the agent capabilities kept a container'
+        self._root_capability = combined
+        _validate_instruction_source_ids([self._root_capability])
 
         # Initialize capability-contributed fields before binding so `for_agent` can safely
         # inspect `agent.toolsets`. Contributions from the bound capability are extracted below.
@@ -1443,8 +1496,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 self._cap_toolsets = [cap_toolset]
             self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=True)
 
-        if model is not None and not defer_model_check and not self._root_capability.has_resolve_model_id:
-            self._model = models.infer_model(model)
+        if infer_model and self._model is not None and not self._root_capability.has_resolve_model_id:
+            self._model = models.infer_model(self._model)
 
         # Validate the bound tree so a replacement returned by `for_agent` is subject to the
         # same eager ID checks as the capability originally passed to the constructor.
@@ -1462,6 +1515,90 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Constructing the combined view validates stable toolset identities at registration time,
         # before a run attempts to mint instruction ids or dispatch tools.
         CombinedToolset(self.toolsets)
+
+    def with_capabilities(
+        self,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] = (),
+        *,
+        outer: Sequence[AgentCapability[AgentDepsT]] = (),
+        model: models.Model | models.KnownModelName | str | None | _utils.Unset = _utils.UNSET,
+    ) -> Self:
+        """Return a new agent with `outer` capabilities prepended and `capabilities` appended.
+
+        The derived agent behaves as if `[*outer, *self_capabilities, *capabilities]` had been passed to
+        the constructor: same-`id` capabilities merge via
+        [`combine`][pydantic_ai.capabilities.AbstractCapability.combine], explicit ordering tiers
+        ([`get_ordering`][pydantic_ai.capabilities.AbstractCapability.get_ordering]) still sort across the
+        full list, and newly added durability capabilities bind to every tool, toolset, instruction and
+        model already configured on the derived agent.
+
+        Pass `model=` to replace the derived agent's default model before capabilities and durability bind
+        to it, without mutating the source agent or requiring an extra derivation pass (which would re-run
+        `for_agent` on exclusive capabilities). Pass `model=None` to clear the derived agent's default
+        model; omit `model` (the default `UNSET`) to keep the source agent's model. Note that `model=` only
+        replaces the agent's default model: `run(model=...)`, `override(model=...)`, and model-selecting
+        capabilities such as `SelectModel` still take precedence, and `ModelFallback` tries the replaced
+        default first before falling back to its own candidates (unless `sticky=True` has pinned the
+        conversation to a candidate). To wrap whichever model serves each attempt
+        (including models chosen by `run(model=...)`, `SelectModel`, or `ModelFallback`, or on agents whose
+        `model` may be `None` or an unresolved string via `ResolveModelId` or `defer_model_check=True`),
+        implement [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model]; for
+        policy that must run once per request, implement
+        [`wrap_model_request`][pydantic_ai.capabilities.AbstractCapability.wrap_model_request]. Wrapping
+        `self.model` directly in a `WrapperModel` is only safe when `self.model` is already a concrete
+        `Model` instance.
+
+        Note on ordering:
+            `outer` places capabilities ahead of this agent's own within the same ordering tier, not as a
+            hard security boundary. A capability on the source agent that declares `position='outermost'`
+            still sorts ahead of default-tier `outer` capabilities. When a capability in `outer` shares an
+            `id` with one on the source agent, same-class capabilities that declare a default `id` merge
+            via `combine` at the **last** occurrence's position (different classes or classes with no
+            default `id` raise `UserError`). In the default merge, later non-`None` scalar values win and
+            collections are unioned, so the source agent's capability can override conflicting scalar fields,
+            widen collections, and move the merged capability to the source agent's position.
+
+        Registrations made with decorators (`@agent.tool`, `@agent.toolset`, `@agent.instructions`,
+        `@agent.system_prompt`, `@agent.output_validator`, `@agent.on_event`, `@agent.state`) and setters
+        are isolated between the source and derived agents. An integer or `ConcurrencyLimit`
+        `max_concurrency` creates an independent limiter for the derived agent; an explicit
+        `ConcurrencyLimiter` instance stays shared. Active [`override()`][pydantic_ai.agent.Agent.override]
+        contexts and entered async-context state are not carried over.
+
+        Note:
+            This re-runs [`for_agent`][pydantic_ai.capabilities.AbstractCapability.for_agent] on the source
+            agent's capabilities for the derived agent. Capabilities whose `for_agent` registers an exclusive
+            agent-scoped resource (such as `Peers` on an `InMemoryPeerNetwork` without a callable address, or
+            a durability capability) should be added in the final derivation.
+
+        Raises:
+            UserError: If this agent already has a durability capability bound (configure the model and
+                other capabilities first, and add durability last).
+        """
+        if (durability := find_durability(self._root_capability)) is not None:
+            raise exceptions.UserError(
+                f'This agent already has `{type(durability).__name__}`, which registered its steps when the agent '
+                'was built. Configure the model and other capabilities first, and add durability last.'
+            )
+        prepended = wrap_capability_funcs(outer)
+        added = wrap_capability_funcs(capabilities)
+        derived = copy(self)
+        derived._isolate_registrations()
+        derived._reset_runtime_state()
+        replacing_model = _utils.is_set(model)
+        resolved_model = derived._model
+        if replacing_model:
+            derived._initial_model = model
+            derived._model = model
+        else:
+            derived._model = derived._initial_model
+        derived._install_capabilities(
+            [*prepended, *self._initial_capabilities, *added],
+            infer_model=not self._defer_model_check if replacing_model else False,
+        )
+        if not replacing_model and not derived._root_capability.has_resolve_model_id:
+            derived._model = resolved_model
+        return derived
 
     @overload
     @classmethod
@@ -1917,6 +2054,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         We allow `str` here since the actual list of allowed models changes frequently.
         Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
         """
+        self._initial_model = value
         self._model = value
 
     @property

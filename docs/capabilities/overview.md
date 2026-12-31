@@ -256,6 +256,42 @@ agent = Agent(
 
 [Instructions](../agent.md#instructions) and [model settings](../agent.md#model-run-settings) are configured directly via the `instructions` and `model_settings` parameters on `Agent` (or [`AgentSpec`][pydantic_ai.agent.AgentSpec]). Capabilities are for behavior that goes beyond simple configuration — tools, lifecycle hooks, and custom extensions. They compose well, especially when you want to reuse the same configuration across multiple agents or load it from a [spec file](../agent-spec.md).
 
+## Deriving agents with `with_capabilities`
+
+When an application or server wraps a pre-built `Agent` with extra capabilities (such as hooks, retries, telemetry, or [durable execution](../durable_execution/overview.md)), use [`Agent.with_capabilities()`][pydantic_ai.agent.Agent.with_capabilities] to derive a new agent without mutating the source:
+
+```python {title="with_capabilities.py" run_agent="derived"}
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Caching, Hooks, Thinking
+from pydantic_ai.models import ModelRequestContext
+
+audit = Hooks()
+
+
+@audit.on.before_model_request
+async def log_step(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+    return request_context
+
+
+base = Agent(
+    'test',
+    name='assistant',
+    instructions='Be concise.',
+    capabilities=[Thinking(effort='low')],
+)
+
+derived = base.with_capabilities(
+    [Caching()],
+    outer=[audit],
+)
+```
+
+`with_capabilities(capabilities=(), *, outer=(), model=UNSET)` behaves as if `[*outer, *base_capabilities, *capabilities]` had been passed to the constructor:
+
+- **`outer=` vs `capabilities=`**: `outer` prepends capabilities ahead of the source agent's own within the same ordering tier, while `capabilities` appends them after. Explicit ordering tiers ([`get_ordering`][pydantic_ai.capabilities.AbstractCapability.get_ordering]) still sort across the full list — a capability on the source agent declaring `position='outermost'` sorts ahead of default-tier `outer` capabilities. When an `outer` capability shares an `id` with one on the source agent, same-class capabilities that declare a default `id` merge via `combine` at the **last** occurrence's position (different classes or classes without a default `id` raise [`UserError`][pydantic_ai.exceptions.UserError]); in the default merge, later non-`None` scalar values win and collections are unioned, so `outer` is list placement rather than an isolation boundary.
+- **`model=`**: replaces the derived agent's default model before capabilities and durability bind to it (pass `model=None` to clear the default model, or omit it to keep the source agent's model). `run(model=...)`, `override(model=...)`, and model-selecting capabilities like `SelectModel` still take precedence over the default model, while `ModelFallback` tries the replaced default first before falling back to its candidates (unless `sticky=True` has pinned the conversation to a candidate). To wrap whichever model serves each attempt, implement [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model]; for once-per-request policy, implement [`wrap_model_request`][pydantic_ai.capabilities.AbstractCapability.wrap_model_request].
+- **Durability**: add durability capabilities last. Calling `with_capabilities()` on an agent that already has a durability capability raises [`UserError`][pydantic_ai.exceptions.UserError].
+
 ## Bundling behavior with `Capability`
 
 You don't need a subclass to define a capability of your own: [`Capability`][pydantic_ai.capabilities.Capability] bundles instructions, function tools, and [toolsets](../toolsets.md) declaratively — think of it as defining a skill:

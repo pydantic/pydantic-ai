@@ -207,6 +207,8 @@ agent = Agent(
 )
 ```
 
+To derive a new agent from an existing one without mutating it (for example, wrapping a shared agent with server capabilities, a replacement default `model=`, or durability), use `agent.with_capabilities(capabilities, outer=..., model=...)`. `outer` places capabilities ahead of the source agent's own within the same ordering tier (explicit `position='outermost'` still sorts first; duplicate `id`s merge at the last occurrence's position for same-class capabilities declaring a default `id`, and otherwise raise `UserError`); always add durability in the final derivation.
+
 ### Add Lifecycle Hooks
 
 Use `Hooks` to intercept model requests, tool calls, and runs with decorators — no subclassing needed.
