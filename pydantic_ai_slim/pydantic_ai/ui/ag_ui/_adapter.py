@@ -635,8 +635,8 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             ]:
                 raise UserError(
                     f'`resume` leaves {len(unanswered)} pending tool call(s) without a result: '
-                    f'{", ".join(repr(tool_call_id) for tool_call_id in unanswered)}. A `resume` has to provide '
-                    'a result for every pending tool call the previous run ended with; partial resumes are not supported.'
+                    f'{", ".join(repr(tool_call_id) for tool_call_id in unanswered)}. Answer every pending approval '
+                    'in `resume` and send a tool message for any other pending call; partial resumes are not supported.'
                 )
         return super().sanitize_messages(messages, deferred_tool_results=deferred_tool_results)
 

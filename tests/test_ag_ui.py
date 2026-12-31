@@ -13247,8 +13247,8 @@ async def test_resume_leaving_a_pending_call_unanswered_fails_the_whole_run() ->
 
     assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
     assert events[-1]['message'] == snapshot(
-        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. A `resume` has to provide a result "
-        'for every pending tool call the previous run ended with; partial resumes are not supported.'
+        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. Answer every pending approval "
+        'in `resume` and send a tool message for any other pending call; partial resumes are not supported.'
     )
     assert executed == [], 'the run must fail before the answered sibling executes its tool'
 
@@ -13310,8 +13310,8 @@ async def test_resume_leaving_a_deferred_call_unanswered_fails_the_whole_run() -
 
     assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
     assert events[-1]['message'] == snapshot(
-        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. A `resume` has to provide a result "
-        'for every pending tool call the previous run ended with; partial resumes are not supported.'
+        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. Answer every pending approval "
+        'in `resume` and send a tool message for any other pending call; partial resumes are not supported.'
     )
     assert executed_delete == [], 'the run must fail before the answered approval executes its tool'
     assert executed_refresh == []
@@ -13356,8 +13356,8 @@ async def test_partial_application_results_beside_a_non_empty_resume_fails_the_w
 
     assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
     assert events[-1]['message'] == snapshot(
-        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. A `resume` has to provide a result "
-        'for every pending tool call the previous run ended with; partial resumes are not supported.'
+        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. Answer every pending approval "
+        'in `resume` and send a tool message for any other pending call; partial resumes are not supported.'
     )
     assert executed_delete == []
     assert executed_refresh == []
