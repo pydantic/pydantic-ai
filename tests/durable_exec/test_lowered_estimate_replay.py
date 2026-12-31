@@ -32,16 +32,19 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     DynamicCapability,
+    ModelFallback,
 )
 from pydantic_ai.durable_exec._base import LOWERED_STATEMENT_ESTIMATE_PATCH
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilitySource,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionId,
+    InstructionPart,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -61,8 +64,8 @@ def _count_rule(text: str) -> int:
 class _Engine(JournalDurability):
     """A journaled engine that answers the estimate's patch with `answer`, logging each time it's asked."""
 
-    def __init__(self, answer: bool, log: list[object]) -> None:
-        super().__init__({})
+    def __init__(self, answer: bool, log: list[object], *, fallback: Model | None = None) -> None:
+        super().__init__({}, models={'fallback': fallback} if fallback else None)
         self.answer = answer
         self.log = log
 
@@ -307,3 +310,74 @@ async def test_a_resumed_request_is_asked_about_before_before_model_request():
     await agent.run(message_history=history)
 
     assert log == ['asked', ('before_model_request', 0)]
+
+
+@dataclass
+class _Watcher(AbstractCapability[Any]):
+    """Logs whether each attempt is sent a window, and reads the estimate before the second step and its tool."""
+
+    log: list[object]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step > 1:
+            self.log.append(('before_model_request', estimate_token_count(request_context.messages, _count_rule)))
+        return request_context
+
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        window = any(isinstance(p, InstructionBaselinePart) for m in request_context.messages for p in m.parts)
+        self.log.append((request_context.model.model_name, window))
+        return request_context
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.log.append(('before_tool_execute', estimate_token_count(ctx.messages, _count_rule)))
+        return args
+
+
+def _unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 5:
+        raise ModelHTTPError(503, 'primary')
+    return _reply(messages, info)
+
+
+async def test_a_window_only_a_fallback_model_opens_is_asked_about_before_it_is_read():
+    """A fallback's instructions are recorded before its attempt, whose own ask covers the rest of the run.
+
+    The step's model states no append-mode instructions, so only the fallback's attempt opens a window.
+    """
+    log: list[object] = []
+    fallback = FunctionModel(_reply, model_name='fallback')
+    agent = Agent(
+        FunctionModel(_unavailable, model_name='primary'),
+        name='fallback_window',
+        capabilities=[_Engine(False, log, fallback=fallback), ModelFallback(fallback), _Watcher(log)],
+    )
+
+    @agent.instructions
+    def appended(ctx: RunContext[object]) -> InstructionPart | None:
+        if ctx.model.model_name != 'fallback':
+            return None
+        return InstructionPart(content='Append-mode text.', name='appended', on_change='append', dynamic=True)
+
+    @agent.tool_plain
+    def step() -> str:
+        return 'stepped'
+
+    await agent.run('Hi', message_history=_history(_statement(), boundary=False))
+
+    assert log == [
+        ('primary', False),
+        'asked',
+        ('fallback', True),
+        ('before_tool_execute', 0),
+        ('before_model_request', 0),
+        ('primary', True),
+        ('before_tool_execute', 0),
+        ('before_model_request', 0),
+        ('primary', True),
+    ]
