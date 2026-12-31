@@ -1288,6 +1288,12 @@ once decomposed. Precomputed so the first call doesn't scan every code point on 
 
 
 @functools.cache
+def _combining_marks() -> frozenset[str]:
+    """The characters in `_COMBINING_MARK_RANGES`."""
+    return frozenset(chr(code_point) for start, end in _COMBINING_MARK_RANGES for code_point in range(start, end + 1))
+
+
+@functools.cache
 def _long_combining_runs() -> re.Pattern[str]:
     """A pattern matching a run of more than `_MAX_COMBINING_RUN` code points in `_COMBINING_MARK_RANGES`."""
     ranges = ''.join(f'{re.escape(chr(start))}-{re.escape(chr(end))}' for start, end in _COMBINING_MARK_RANGES)
@@ -1303,21 +1309,30 @@ def _comparable(text: str) -> str:
     with `register_tag`. Entities are decoded again after that, as folding can leave one behind, such as from a
     full-width `&`.
 
-    Every history item is checked on every request, so text that can't hold a `<` once folded, or is plain ASCII,
-    skips the folding, and every pass that runs is a C-level one. NFKC reorders each run of combining marks, which
-    takes time quadratic in the run's length, so a run longer than `_MAX_COMBINING_RUN` is cut to that length first:
-    no tag needs more marks than that on a letter, and the cut leaves the folding linear in the length of the text.
-    Text NFKC would leave as it is, as most accented and non-Latin text is, skips both the cut and NFKC, as matching
-    a long class of marks at every character costs far more than NFKC's own check.
+    Every history item is checked on every request, so ASCII text is only decoded, text that can't hold a `<` once
+    folded is returned as it is, and every pass that runs is a C-level one. NFKC reorders each run of combining marks,
+    which takes time quadratic in the run's length, so a run longer than `_MAX_COMBINING_RUN` is cut to that length
+    first: no tag needs more marks than that on a letter, and the cut leaves the folding linear in the length of the
+    text. Text NFKC would leave as it is, as most accented and non-Latin text is, skips both the cut and NFKC, and text
+    without a mark skips the cut, as matching a long class of marks at every character costs far more than either check.
     """
+    if text.isascii():
+        return _decode_entities(text)
     if not any(char in text for char in _COULD_FOLD_TO_A_TAG):
         return text
-    text = _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
-    if text.isascii():
-        return text
+    text = _decode_entities(text)
     if not unicodedata.is_normalized('NFKC', text):
-        text = unicodedata.normalize('NFKC', _long_combining_runs().sub(lambda run: run[0][:_MAX_COMBINING_RUN], text))
+        if not _combining_marks().isdisjoint(set(text)):
+            text = _long_combining_runs().sub(lambda run: run[0][:_MAX_COMBINING_RUN], text)
+        text = unicodedata.normalize('NFKC', text)
     text = _FORMAT_CHARACTERS.sub('', text).translate(_CONFUSABLES)
+    return _decode_entities(text)
+
+
+def _decode_entities(text: str) -> str:
+    """`text` with its entity-encoded `<`s and `>`s decoded, once."""
+    if '&' not in text:
+        return text
     return _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
 
 
@@ -1348,7 +1363,10 @@ def lookalike_tags(text: str) -> list[str]:
     counts as much as an opener. A plain `<tool_result>` isn't one.
     """
     tags: list[str] = []
-    for match in _active_lookalike_frame().finditer(_comparable(text)):
+    comparable = _comparable(text)
+    if '<' not in comparable:
+        return tags
+    for match in _active_lookalike_frame().finditer(comparable):
         tag = ''.join((match.group('tag') or match.group('closer')).lower().split()).removesuffix(_DIFF_SUFFIX)
         if tag not in tags:
             tags.append(tag)
