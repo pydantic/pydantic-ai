@@ -37,6 +37,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'mcp-authority',
         'aoe-titles',
         'sandbox-bubblewrap',
+        'sandbox-github',
         'repo-context-global-files',
         'terminal-status-osc',
         'ask-user-unattended',

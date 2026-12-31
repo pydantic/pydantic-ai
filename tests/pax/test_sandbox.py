@@ -78,6 +78,7 @@ from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import (
     SANDBOX_AUTHORITY,
+    SANDBOX_GITHUB,
     SandboxCommandPart,
     SandboxPlugin,
     history_sandbox,
@@ -109,8 +110,10 @@ from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     snapshot,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import SandboxTrustStore
-from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings, features
 from pydantic_ai_pax.config.api_keys import load_keys, save_key
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
@@ -124,6 +127,7 @@ from pydantic_ai_pax.plugins import (
     collect,
     load_plugin,
 )
+from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
@@ -370,13 +374,14 @@ def load(
     *,
     terminal: bool = False,
     settings: Mapping[str, JsonValue] | None = None,
+    plugin_settings: Mapping[str, JsonValue] | None = None,
     database: Path | None = None,
 ) -> LoadedPlugin[None]:
     """The plugin on a host whose Pax `settings` (a test may change them) default to `/permissions full`."""
     host = PluginHost[None](
         name='sandbox',
         console=Console(file=io.StringIO(), force_terminal=terminal),
-        settings={},
+        settings=dict(plugin_settings or {}),
         settings_database=database,
         conversation=conversation or Transcript(),
         directory=lambda: directory,
@@ -637,10 +642,27 @@ class TestCommand:
             await plugin_of(load(checkout)).command(['fake'])
 
     @pytest.mark.parametrize(
-        'args', [['nope'], ['fake', 'extra'], ['bubblewrap', 'maybe'], ['bubblewrap', 'on', 'now']]
+        'args',
+        [
+            ['nope'],
+            ['fake', 'extra'],
+            ['--no-github'],
+            ['fake', '--no-github', '--github'],
+            ['--no-github', 'fake', '--github'],
+            ['github', 'maybe'],
+            ['github', 'on', 'now'],
+            ['bubblewrap', 'maybe'],
+            ['bubblewrap', 'on', 'now'],
+        ],
     )
     async def test_usage(self, checkout: Path, provider: FakeProvider, args: list[str]) -> None:
-        with pytest.raises(ValueError, match=r'^Usage: /workspace \[fake \| bubblewrap \[on \| off\] \| delete\]$'):
+        with pytest.raises(
+            ValueError,
+            match=(
+                r'^Usage: /workspace \[fake \[--no-github \| --github\] \| github \[on \| off\] \| '
+                r'bubblewrap \[on \| off\] \| delete\]$'
+            ),
+        ):
             await plugin_of(load(checkout)).command(args)
 
     async def test_sandbox_is_a_deprecated_alias(self, checkout: Path, provider: FakeProvider) -> None:
@@ -651,7 +673,7 @@ class TestCommand:
         assert await commands.execute_async('/sandbox') == await commands.execute_async('/workspace')
         for name in ('workspace', 'sandbox'):
             completions = commands.get_completions(Document(f'/{name} '), CompleteEvent())
-            assert [completion.text for completion in completions] == ['fake', 'bubblewrap', 'delete']
+            assert [completion.text for completion in completions] == ['fake', 'github', 'bubblewrap', 'delete']
         await commands.execute_async('/sandbox fake')
         assert await commands.execute_async('/workspace') == (
             'This conversation runs in Fake sandbox sbx-1, in /home/user/workspace. /workspace delete deletes it.'
@@ -669,8 +691,11 @@ class TestCommand:
 
     def test_complete(self, checkout: Path, provider: FakeProvider) -> None:
         plugin = plugin_of(load(checkout))
-        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'bubblewrap', 'delete']
-        assert list(plugin.complete(['fake', ''])) == []
+        assert list(plugin.complete([])) == list(plugin.complete(['f'])) == ['fake', 'github', 'bubblewrap', 'delete']
+        assert list(plugin.complete(['fake', ''])) == ['--no-github', '--github']
+        assert list(plugin.complete(['fake', '--no-github', ''])) == []
+        assert list(plugin.complete(['github', ''])) == ['on', 'off']
+        assert list(plugin.complete(['github', 'off', ''])) == []
         assert list(plugin.complete(['bubblewrap', ''])) == ['on', 'off']
         assert list(plugin.complete(['bubblewrap', 'on', ''])) == []
 
@@ -686,6 +711,7 @@ class TestCommand:
             'sprites',
             'kubernetes',
             'agent37',
+            'github',
             'bubblewrap',
             'delete',
         ]
@@ -3423,8 +3449,9 @@ class TestLocal:
             'sandbox.'
         )
         assert list(plugin.complete(['local', ''])) == ['smol', 'boxlite']
-        assert list(plugin.complete(['e2b', ''])) == []
-        assert list(plugin.complete(['local', 'smol', ''])) == []
+        assert list(plugin.complete(['e2b', ''])) == ['--no-github', '--github']
+        assert list(plugin.complete(['local', 'smol', ''])) == ['--no-github', '--github']
+        assert list(plugin.complete(['local', 'smol', '--no-github', ''])) == []
         # `/workspace local` alone asks which engine, saying what each still needs here, and moves nothing.
         monkeypatch.setattr(local_provider, 'find_spec', installed)
         assert await plugin.command(['local']) == LOCAL_CHOICE
@@ -4528,3 +4555,271 @@ async def test_kubernetes_create_reads_keys_off_the_event_loop(
     assert reads == [False, False]
     await provider.close(backend)
     await provider.delete(ref)
+
+
+class TestGitHubOption:
+    """`/workspace PROVIDER --no-github`, `/workspace github on|off`, and `SandboxSettings.github`."""
+
+    @staticmethod
+    def _loader(store: SettingsStore, commands: Commands, directory: Path) -> PluginLoader[None]:
+        declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
+        return PluginLoader[None](
+            store=store,
+            console=Console(file=io.StringIO()),
+            commands=commands,
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+            builtin=(declaration,),
+            workspace=lambda: directory,
+            setting={PERMISSIONS_SETTING: 'full'}.__getitem__,
+        )
+
+    @staticmethod
+    def _loaded_plugin(plugins: PluginLoader[None]) -> SandboxPlugin:
+        loaded = plugins.entries()[0].loaded
+        assert loaded is not None
+        return plugin_of(loaded)
+
+    @pytest.mark.parametrize('args', [['fake', '--no-github'], ['--no-github', 'fake']])
+    @pytest.mark.parametrize('token_in_sandbox', [False, True], ids=['proxy', 'in_sandbox'])
+    async def test_no_github_flag_skips_token_and_origin(
+        self,
+        checkout: Path,
+        provider: FakeProvider,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        args: list[str],
+        token_in_sandbox: bool,
+    ) -> None:
+        provider.token_in_sandbox = token_in_sandbox
+        home = tmp_path / 'sandbox-home'
+        home.mkdir()
+        monkeypatch.setenv('HOME', str(home))
+
+        def fail_if_called(hostname: str) -> str:
+            raise AssertionError(f'gh_token({hostname!r}) must not be called when GitHub access is off')
+
+        monkeypatch.setattr(sandbox, 'gh_token', fail_if_called)
+        monkeypatch.setattr(sandbox, 'gh_user', fail_if_called)
+
+        loaded = load(checkout)
+        plugin = plugin_of(loaded)
+        message = await plugin.command(args)
+        head = git(checkout, 'rev-parse', '--short=7', 'HEAD')
+        assert message == (
+            f'This conversation now runs in Fake sandbox sbx-1. /home/user/workspace holds feature at {head}, '
+            'with your uncommitted changes.\n'
+            'GitHub access is off for this sandbox: no token was sent, and the copy has no origin remote. '
+            'To start one with GitHub access, run /workspace delete, /new, and /workspace fake --github.\n'
+            'Your files here stay as they are. ! commands run in the sandbox too.'
+        )
+        assert 'gh auth login' not in message
+        assert provider.created == [None]
+        assert not (home / '.config/pax/github-token').exists()
+        assert not (home / '.config/gh/hosts.yml').exists()
+
+        copy = provider.folder(WorkspaceRef(provider='fake', id='sbx-1'))
+        assert git(copy, 'rev-parse', 'HEAD') == git(checkout, 'rev-parse', 'HEAD')
+        assert git(copy, 'remote') == ''
+
+        request, response = loaded.host.conversation.messages
+        assert isinstance(request, ModelRequest)
+        [part] = request.parts
+        assert isinstance(part, SandboxCommandPart) and part.content == '/workspace fake --no-github'
+        assert isinstance(response, ModelResponse)
+        assert response.metadata is not None and response.metadata.get(SANDBOX_GITHUB) is False
+
+        assert await plugin.command([]) == (
+            'This conversation runs in Fake sandbox sbx-1, without GitHub access, '
+            'in /home/user/workspace. /workspace delete deletes it.'
+        )
+
+    async def test_no_github_with_two_word_provider(
+        self, checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider.name = 'local smol'
+        provider.title = 'SmolVM'
+        monkeypatch.setattr(sandbox, 'PROVIDERS', {'local smol': provider})
+        plugin = plugin_of(load(checkout))
+        message = await plugin.command(['local', 'smol', '--no-github'])
+        assert 'GitHub access is off for this sandbox' in message
+        assert '/workspace local smol --github' in message
+        assert provider.created == [None]
+
+    @pytest.mark.moves_cache_prefix(reason='turning computer-use on mid-conversation adds the computer tool')
+    async def test_no_github_instructions_and_metadata_survive_turns_and_computer_use(
+        self, checkout: Path, provider: FakeProvider
+    ) -> None:
+        provider.display = FakeDisplay()
+        loaded = load(checkout)
+        session = on_screen(loaded, checkout)
+        plugin = plugin_of(loaded)
+        await plugin.command(['fake', '--no-github'])
+
+        first = await session.prompt('first')
+        [request] = [m for m in first.new_messages() if isinstance(m, ModelRequest)]
+        assert (
+            'GitHub access is off for this sandbox: it has no GitHub token and no origin remote. '
+            'Never run `gh auth login`.'
+        ) in (request.instructions or '')
+        assert first.response.metadata is not None and first.response.metadata.get(SANDBOX_GITHUB) is False
+
+        await computer_use(plugin, ['on'])
+        latest = session.messages[-1]
+        assert isinstance(latest, ModelResponse)
+        assert latest.metadata is not None and latest.metadata.get(SANDBOX_GITHUB) is False
+
+        second = await session.prompt('second')
+        [second_request] = [m for m in second.new_messages() if isinstance(m, ModelRequest)]
+        assert 'GitHub access is off for this sandbox' in (second_request.instructions or '')
+        assert 'desktop' in (second_request.instructions or '')
+
+    async def test_setting_disables_github_and_flag_overrides_it(
+        self, checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        loaded = load(checkout, plugin_settings={'github': False})
+        plugin = plugin_of(loaded)
+        assert plugin.github() is False
+        assert 'New sandboxes start without GitHub access; /workspace github on turns it on.' in await plugin.command(
+            []
+        )
+        assert await plugin.command(['github']) == (
+            'GitHub access in new sandboxes is off: new sandboxes get no token and no origin remote. '
+            '/workspace github on turns it on.'
+        )
+        message = await plugin.command(['fake'])
+        assert 'GitHub access is off for this sandbox' in message
+        assert provider.created == [None]
+        request = loaded.host.conversation.messages[0]
+        assert isinstance(request, ModelRequest)
+        assert isinstance(request.parts[0], SandboxCommandPart) and request.parts[0].content == '/workspace fake'
+
+        # `--github` overrides the off setting for one launch (leading or trailing).
+        loaded_override = load(checkout, plugin_settings={'github': False})
+        override_msg = await plugin_of(loaded_override).command(['--github', 'fake'])
+        assert 'act as @Ada' in override_msg
+        assert provider.created[-1] == GitHubCredential(login='Ada', token='gho_secret')
+        override_req, override_res = loaded_override.host.conversation.messages
+        assert isinstance(override_req, ModelRequest)
+        assert (
+            isinstance(override_req.parts[0], SandboxCommandPart)
+            and override_req.parts[0].content == '/workspace fake --github'
+        )
+        assert isinstance(override_res, ModelResponse)
+        assert override_res.metadata is not None and SANDBOX_GITHUB not in override_res.metadata
+
+        # `--github` with no `gh` login still tells the user to re-run with `--github` since the setting is off.
+        def no_token(hostname: str) -> None:
+            return None
+
+        monkeypatch.setattr(sandbox, 'gh_token', no_token)
+        loaded_no_login = load(checkout, plugin_settings={'github': False})
+        no_login_msg = await plugin_of(loaded_no_login).command(['fake', '--github'])
+        assert (
+            'gh has no GitHub login here, so the sandbox cannot push or reach private repositories. '
+            'Run /workspace delete and gh auth login, then /new and /workspace fake --github again.'
+        ) in no_login_msg
+
+    async def test_github_command_saves_without_reloading_and_syncs_sessions(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
+        store = SettingsStore(tmp_path / 'settings.db')
+        here, other = Commands(), Commands()
+        plugins, others = self._loader(store, here, checkout), self._loader(store, other, checkout)
+        try:
+            await plugins.load_all()
+            await others.load_all()
+            plugin = self._loaded_plugin(plugins)
+            other_plugin = self._loaded_plugin(others)
+            assert plugin.github() is True
+            assert await here.execute_async('/workspace github') == (
+                'GitHub access in new sandboxes is on: new sandboxes get your gh login. '
+                '/workspace github off turns it off.'
+            )
+            assert await here.execute_async('/workspace github on') == 'GitHub access in new sandboxes is already on.'
+
+            open_sandbox = plugin.sandbox(WorkspaceRef(provider='fake', id='sbx-9'))
+            assert await here.execute_async('/workspace github off') == (
+                'GitHub access in new sandboxes is off: new sandboxes get no token and no origin remote. '
+                'Pass --github to enable it for one sandbox, or /workspace github on to turn it on.'
+            )
+            assert self._loaded_plugin(plugins) is plugin
+            assert plugin.sandbox(open_sandbox.ref) is open_sandbox
+            assert plugin.github() is False
+            assert store.plugins()[0].settings == {'bubblewrap': False, 'github': False}
+            assert store.plugin_requirements('workspace') == {
+                'bubblewrap': ['sandbox-bubblewrap'],
+                'github': ['sandbox-github'],
+            }
+            assert await here.execute_async('/workspace github off') == (
+                'GitHub access in new sandboxes is already off.'
+            )
+
+            # Turning bubblewrap on from the other session preserves `github=False`.
+            await other.execute_async('/workspace bubblewrap on')
+            assert other_plugin.github() is False
+            assert store.plugins()[0].settings == {'bubblewrap': True, 'github': False}
+
+            # Launching a sandbox in the other session respects `github=False`.
+            message = await other_plugin.command(['fake'])
+            assert 'GitHub access is off for this sandbox' in message
+            assert provider.created == [None]
+
+            # Turning GitHub back on reaches the first session on its next turn.
+            assert await other.execute_async('/workspace github on') == (
+                'GitHub access in new sandboxes is on: new sandboxes get your gh login. '
+                'Pass --no-github to skip it for one sandbox, or /workspace github off to turn it off.'
+            )
+            assert plugin.github() is False
+            loaded_here = plugins.entries()[0].loaded
+            assert loaded_here is not None
+            await loaded_here.dispatch(TurnStart(text='go'))
+            assert plugin.github() is True
+            assert plugin.bubblewrap() is True
+        finally:
+            await plugins.close('exit')
+            await others.close('exit')
+
+    async def test_github_command_needs_a_session(self, checkout: Path) -> None:
+        with pytest.raises(ValueError, match=r'^/workspace github needs a Pax session\.$'):
+            await plugin_of(load(checkout)).command(['github', 'off'])
+
+    async def test_a_build_without_sandbox_github_feature_uses_default(self, checkout: Path, tmp_path: Path) -> None:
+        store = SettingsStore(tmp_path / 'settings.db')
+        declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
+        store.save_plugin(
+            declaration.model_copy(update={'settings': {'github': False}}),
+            requires={'github': frozenset({'sandbox-github'})},
+        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'sandbox-github'})
+            plugins = self._loader(store, Commands(), checkout)
+            try:
+                await plugins.load_all()
+                plugin = self._loaded_plugin(plugins)
+                assert plugin.github() is True
+                loaded_entry = plugins.entries()[0].loaded
+                assert loaded_entry is not None
+                await loaded_entry.dispatch(TurnStart(text='go'))
+                assert plugin.github() is True
+            finally:
+                await plugins.close('exit')
+        assert store.plugins()[0].settings == {'github': False}
+
+    def test_settings_menu(self, checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        loaded = load(checkout)
+        menu = plugin_of(loaded).settings_menu()
+        rows = {row.key: row for row in menu.source.rows()}
+        assert list(rows) == ['github', 'bubblewrap']
+        assert menu.source.current(rows['github']) == 'true'
+        assert menu.source.current(rows['bubblewrap']) == 'false'
+        assert menu.source.problem(rows['github'], 'maybe') is not None
+        assert menu.source.problem(rows['github'], 'false') is None
+        menu.source.apply(rows['github'], 'false')
+        assert menu.source.current(rows['github']) == 'false'
+
+        monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: 'Bubblewrap needs bwrap.')
+        assert menu.source.problem(rows['bubblewrap'], 'true') == 'Bubblewrap needs bwrap.'
+        assert menu.source.problem(rows['bubblewrap'], 'false') is None
+        monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
+        assert menu.source.problem(rows['bubblewrap'], 'true') is None
