@@ -938,21 +938,21 @@ job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the job
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
 starts none of them.
 
-# `CI` tests `main` once an hour
+# `CI` tests `main` every two hours
 
 Pull requests and the merge queue run the same jobs, on Python 3.14 only. `test-python-3-13` adds the tests
-that need an older Python. A push to `main` starts no `CI` run. An hourly `schedule` run tests the head of
+that need an older Python. A push to `main` starts no `CI` run. A scheduled run every two hours tests the head of
 `main` on every supported Python, and so does a tag. So a failure on another Python version can reach `main`,
-and the next hourly run finds it. `report-main-run` files the failure as one issue, comments on it while
+and the next scheduled run finds it. `report-main-run` files the failure as one issue, comments on it while
 `main` stays red, and closes it when a run passes.
 
-An hourly run on a commit that an earlier hourly run finished on tests nothing. `classify` outputs
+A scheduled run on a commit that an earlier scheduled run finished on tests nothing. `classify` outputs
 `already_tested`, every job that checks it skips, and the run ends with the earlier run's result. After a
 flake, re-run the oldest failed run on the commit: a later one only repeats that run's result.
 A re-run reports nothing once a newer commit has a result.
 
 A run on `main` is what saves the uv caches and the test-durations baseline. After a merge that changes a file
-that keys a cache, such as `uv.lock`, other runs miss that cache until the next hourly run saves it.
+that keys a cache, such as `uv.lock`, other runs miss that cache until the next scheduled run saves it.
 
 A new job checks `needs.classify.outputs.already_tested` in its `if:` and goes into the `already_tested` list of
 `check`'s `allowed-skips`, which `.github/scripts/test_ci_matrix.py` checks. A check that runs on one Python version

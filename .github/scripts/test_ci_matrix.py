@@ -1,4 +1,4 @@
-"""Pull requests and merge groups test one Python version; the hourly run on `main` and tags test all of them.
+"""Pull requests and merge groups test one Python version; `main` (every two hours) and tags test all of them.
 
 The one exception is `test-python-3-13`, which runs the tests that need an older Python. Pull requests and
 merge groups run the same legs: if the merge queue collected coverage the pull request did not, a

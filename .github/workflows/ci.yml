@@ -1,4 +1,4 @@
-# description: Runs quality checks and tests on Python 3.14 for pull requests and the merge queue, runs the full Python matrix hourly on main and on tags, and publishes tagged releases to PyPI.
+# description: Runs quality checks and tests on Python 3.14 for pull requests and the merge queue, runs the full Python matrix every two hours on main and on tags, and publishes tagged releases to PyPI.
 name: CI
 
 on:
@@ -8,15 +8,15 @@ on:
       # Moved by `pax-bleeding.yml` for every Pax change on `main`; not a release to build or publish.
       - "!clai2-bleeding"
   # Tests the head of `main` on every Python version, once per commit: `classify` outputs
-  # `already_tested` when an earlier hourly run finished on it, and every other job then skips.
+  # `already_tested` when an earlier scheduled run finished on it, and every other job then skips.
   # `report-main-run` files a failure as an issue. Off the top of the hour, when GitHub delays
   # scheduled runs the most.
   schedule:
-    - cron: "41 * * * *"
+    - cron: "41 */2 * * *"
   # Pull requests and merge groups test Python 3.14, plus the tests that need an older Python in
   # `test-python-3-13`. Both run the same legs, so the coverage gate comes out the same under both.
   # `.github/scripts/test_ci_matrix.py` checks that. A failure on another version reaches `main`, where
-  # the hourly run finds it.
+  # the scheduled run finds it.
   pull_request: {}
   # The merge queue: a pull request reaches `main` only through a merge group that passed this workflow.
   merge_group:
@@ -43,7 +43,7 @@ permissions:
 
 concurrency:
   # PRs: one group per ref so newer pushes cancel superseded in-flight runs.
-  # schedule/tag/merge group: one group per run_id so hourly, tag and merge-queue runs never share a
+  # schedule/tag/merge group: one group per run_id so scheduled, tag and merge-queue runs never share a
   # group (avoids GitHub's pending-run cancellation between distinct main commits, and never
   # cancels a merge group the queue is waiting on).
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -54,7 +54,7 @@ jobs:
     name: classify changes
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
-      # `actions: read` is for finding the earlier hourly runs on this commit.
+      # `actions: read` is for finding the earlier scheduled runs on this commit.
       actions: read
       contents: read
       pull-requests: read
@@ -254,7 +254,7 @@ jobs:
       # The oldest finished run is the one that tested the commit, and a re-run of it updates its result.
       # Later runs repeat that result, so `main` never reads green over a failure. A cancelled run
       # tested nothing. A failed lookup runs everything.
-      - name: Skip a commit an earlier hourly run tested
+      - name: Skip a commit an earlier scheduled run tested
         id: already-tested
         if: github.event_name == 'schedule'
         env:
@@ -262,7 +262,7 @@ jobs:
         run: |
           if ! runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&branch=main&head_sha=$GITHUB_SHA&status=completed&per_page=100" \
             --jq ".workflow_runs[] | select(.id < $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | [.conclusion, .html_url] | @tsv"); then
-            echo '::warning::Could not list the earlier hourly runs; running full CI.'
+            echo '::warning::Could not list the earlier scheduled runs; running full CI.'
             exit 0
           fi
           [ -n "$runs" ] || exit 0
@@ -270,7 +270,7 @@ jobs:
           tested=$(tail -n 1 <<< "$runs")
           echo 'already_tested=true' >> "$GITHUB_OUTPUT"
           IFS=$'\t' read -r conclusion url <<< "$tested"
-          echo "An earlier hourly run tested this commit: $conclusion, $url"
+          echo "An earlier scheduled run tested this commit: $conclusion, $url"
           [ "$conclusion" = success ] || { echo "::error::$GITHUB_SHA failed in $url. Re-run that run, or fix main."; exit 1; }
 
   quality:
@@ -348,7 +348,7 @@ jobs:
       # release is pinned by tag and checksum, and used only when it ports the pyright version
       # `uv.lock` installs, so a pyright bump is never checked by an older port. When the install or
       # the pyright-rs check fails, pyright checks, and its result counts, so neither ever fails on a
-      # pyright-rs mistake. The hourly run on `main` and a tag check with pyright alone, so an
+      # pyright-rs mistake. The scheduled run on `main` and a tag check with pyright alone, so an
       # error that pyright-rs missed fails there.
       - name: Install pyright-rs
         id: pyright-rs
@@ -393,14 +393,14 @@ jobs:
       - name: Type-check with Pyright
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
         # Fail a pyright run that stalls. A stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group, hourly
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group, scheduled
         # `main` run, or tag makes two runs here, then one for `.github/scripts`; together they took
         # at most 994 s on 2026-12-23 and 24, and 20 minutes is 1.2x that.
         timeout-minutes: 20
         env:
           # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
           # even in the middle of a file, and can then report a used `import a.b` as unused or a
-          # type as unknown (#15632). So merge groups, hourly `main` runs, and tags check the root project as two
+          # type as unknown (#15632). So merge groups, scheduled `main` runs, and tags check the root project as two
           # single-process runs, one after the other, each over half of pyright's file list, with a
           # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
           # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
@@ -700,7 +700,7 @@ jobs:
         with:
           persist-credentials: false
           # The base is `HEAD^1`: on a pull request, the base branch tip its merge commit was made on;
-          # on a merge group, hourly `main` run, or tag, the commit before it on the branch.
+          # on a merge group, scheduled `main` run, or tag, the commit before it on the branch.
           fetch-depth: 2
 
       - uses: $/.github/actions/setup-uv
@@ -888,7 +888,7 @@ jobs:
         # `REPORT_ROW_LIMIT` in `.github/scripts/ci_duration.py` must stay above, or the duration
         # report truncates. That constant's comment enumerates all four.
         # `all-extras` is the slowest install shape -- it runs sharded in `test-all-extras` instead.
-        # Pull requests and merge groups test 3.14 only, plus `test-python-3-13`. The hourly run on `main` and tags
+        # Pull requests and merge groups test 3.14 only, plus `test-python-3-13`. The scheduled run on `main` and tags
         # test every version.
         python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.14"]' || '["3.11", "3.12", "3.13", "3.14", "3.15"]') }}
         install:
@@ -1041,8 +1041,8 @@ jobs:
   # that baseline once here means every shard of this run splits from the same file, so each module
   # runs exactly once even if the API fails (the files are then empty and the split falls back to
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
-  # plus one per newer hourly run that skipped a tested commit and so has no durations,
-  # so only the hourly `main` run makes it, and caches the result; every other
+  # plus one per newer scheduled run that skipped a tested commit and so has no durations,
+  # so only the scheduled `main` run makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
   # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
   # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
@@ -1086,7 +1086,7 @@ jobs:
         with:
           path: test-durations
           key: ${{ steps.key.outputs.key }}
-          # The hourly `main` run takes only this hour's baseline, so it refreshes a stale one.
+          # The scheduled `main` run takes only this hour's baseline, so it refreshes a stale one.
           restore-keys: >-
             ${{ github.event_name != 'schedule' && steps.key.outputs.prefix || '' }}
 
@@ -1395,7 +1395,7 @@ jobs:
           pg_isready -h 127.0.0.1 -p 5432 -t 5 || status=$?
           test "$status" -eq 2
 
-      # Only hourly `main` runs are ever read back as the baseline (`shard_durations.py fetch`).
+      # Only scheduled `main` runs are ever read back as the baseline (`shard_durations.py fetch`).
       - name: store test durations
         if: ${{ !cancelled() && github.event_name == 'schedule' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1782,7 +1782,7 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}-${{ matrix.shard }}
           HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
 
-      # Only hourly `main` runs are ever read back as the baseline (`shard_durations.py fetch`).
+      # Only scheduled `main` runs are ever read back as the baseline (`shard_durations.py fetch`).
       - name: store test durations
         if: ${{ !cancelled() && github.event_name == 'schedule' && env.SPLITS == '2' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1989,7 +1989,7 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-lowest-versions-${{ matrix.shard }}
           PYTHON_VERSION: ${{ matrix.python-version }}
 
-      # Only hourly `main` runs are ever read back as the baseline (`shard_durations.py fetch`).
+      # Only scheduled `main` runs are ever read back as the baseline (`shard_durations.py fetch`).
       - name: store test durations
         if: ${{ !cancelled() && github.event_name == 'schedule' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2572,7 +2572,7 @@ jobs:
         env:
           # A pull request's `base.sha` can predate the base its merge commit was built on, and then every base
           # change since counts as the PR's: diff the merge commit against its first parent, that base.
-          # A merge group is diffed against the `main` commit it was built on. The hourly run has no base, so it
+          # A merge group is diffed against the `main` commit it was built on. The scheduled run has no base, so it
           # runs every suite.
           BASE_SHA: >-
             ${{ github.event_name == 'pull_request' && format('{0}^1', github.sha)
@@ -3270,10 +3270,10 @@ jobs:
           # Each reduced path must run its selected checks.
           # The harness integration jobs run only when their paths change (always on tags), and
           # LocalStack also skips where its secret is unreadable. `test-pax-clipboard` runs only when
-          # a change reaches `pydantic-ai-pax` (on every hourly run that tests), and never on tags.
+          # a change reaches `pydantic-ai-pax` (on every scheduled run that tests), and never on tags.
           # `test-pax-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
           # A `pydantic-ai-harness`-only change runs `docs-only` exactly when it changes documentation.
-          # An hourly run on a commit that already passed skips every job gated on `already_tested`.
+          # A scheduled run on a commit that already passed skips every job gated on `already_tested`.
           allowed-skips: >-
             ${{
               needs.classify.outputs.content_only == 'true'
@@ -3297,18 +3297,18 @@ jobs:
             }}
           jobs: ${{ toJSON(needs) }}
 
-  # Files the hourly run's failure as an issue, comments on the open one while `main` stays red, and closes
+  # Files the scheduled run's failure as an issue, comments on the open one while `main` stays red, and closes
   # it once a run passes. A run that only repeats an earlier result reports nothing. This job runs no
   # repository code, so it alone holds `issues: write`.
   report-main-run:
-    name: report the hourly run
+    name: report the scheduled run
     needs: [classify, check]
     if: >-
       ${{ !cancelled() && github.repository == 'pydantic/pydantic-ai' && github.event_name == 'schedule'
       && needs.classify.outputs.already_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Two hourly runs can overlap; listing and then filing must not race.
+    # Two scheduled runs can overlap; listing and then filing must not race.
     concurrency:
       group: report-main-run
       cancel-in-progress: false
@@ -3321,7 +3321,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RESULT: ${{ needs.check.result }}
-          TITLE: The hourly CI run on `main` fails
+          TITLE: The scheduled CI run on `main` fails
         run: |
           # A re-run on an older commit must not close or update an issue that a newer commit's run settled.
           newer=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&branch=main&status=completed&per_page=100" \
@@ -3347,7 +3347,7 @@ jobs:
             echo "${jobs:-No job reported a failure; the run was cut short.}"
             if [ -n "$green" ]; then
               echo
-              echo "Merged since the last green hourly run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$green...$GITHUB_SHA"
+              echo "Merged since the last green scheduled run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$green...$GITHUB_SHA"
             fi
             echo
             echo "Pull requests test Python 3.14 only, so a failure on another version shows up here first."

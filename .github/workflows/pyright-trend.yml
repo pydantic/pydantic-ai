@@ -1,4 +1,4 @@
-# description: Checks hourly whether Pyright got much slower on main and opens an issue when it did.
+# description: Checks every two hours whether Pyright got much slower on main and opens an issue when it did.
 name: Pyright trend
 
 # No CI run fails on how long Pyright took, because one shared runner can take twice as long as another on the
@@ -8,9 +8,10 @@ name: Pyright trend
 
 on:
   schedule:
-    # Hourly keeps a check inside the stretch of `main` runs in which a slowdown has moved the newer median but not
-    # yet the older one. Off the hour, since GitHub delays or drops more scheduled runs at the top of it.
-    - cron: '17 * * * *'
+    # Every two hours, after CI's scheduled run finishes, keeps a check inside the stretch of `main` runs in
+    # which a slowdown has moved the newer median but not yet the older one. Off the hour, since GitHub delays
+    # or drops more scheduled runs at the top of it.
+    - cron: '17 1-23/2 * * *'
   workflow_dispatch: {}
 
 permissions:

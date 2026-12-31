@@ -146,7 +146,7 @@ def test_too_few_runs_with_the_step_are_not_judged(outputs: Path):
 
 
 def test_a_window_whose_newest_run_is_older_than_fresh_for_is_not_judged(outputs: Path):
-    api = FakeApi([*[300.0] * 20, *[200.0] * 20], newest_finished=NOW - timedelta(minutes=91))
+    api = FakeApi([*[300.0] * 20, *[200.0] * 20], newest_finished=NOW - timedelta(minutes=151))
 
     pyright_trend.main(api, NOW)
 
@@ -160,21 +160,21 @@ def test_no_main_runs_are_not_judged(outputs: Path):
     pyright_trend.main(api, NOW)
 
     assert (outputs / 'output').read_text() == 'slower=false\n'
-    assert 'No `main` run finished in the last 90 minutes' in (outputs / 'summary.md').read_text()
+    assert 'No `main` run finished in the last 150 minutes' in (outputs / 'summary.md').read_text()
     assert len(api.calls) == 1
 
 
 def test_duplicate_head_sha_repeats_are_skipped_and_freshness_uses_oldest_run(outputs: Path):
     # Newer repeat runs on the head commit finished recently, but the oldest run that actually
-    # tested it finished 100 minutes ago (past FRESH_FOR), so no `/jobs` calls should be made.
-    head_shas = ['head'] * 101 + [f'sha-{i}' for i in range(40)]
-    durations: list[float | None] = [None] * 100 + [300.0] + [200.0] * 40
+    # tested it finished 155 minutes ago (past FRESH_FOR), so no `/jobs` calls should be made.
+    head_shas = ['head'] * 156 + [f'sha-{i}' for i in range(40)]
+    durations: list[float | None] = [None] * 155 + [300.0] + [200.0] * 40
     api = FakeApi(durations, newest_finished=NOW, head_shas=head_shas)
 
     assert pyright_trend.main(api, NOW) == 0
 
     assert (outputs / 'output').read_text() == 'slower=false\n'
-    assert 'No `main` run finished in the last 90 minutes' in (outputs / 'summary.md').read_text()
+    assert 'No `main` run finished in the last 150 minutes' in (outputs / 'summary.md').read_text()
     assert not any('/jobs' in call for call in api.calls)
     assert len(api.calls) == 2
 

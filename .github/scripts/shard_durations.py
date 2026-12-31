@@ -145,7 +145,7 @@ def _is_completed_result(run: Mapping[str, object]) -> bool:
 
 
 def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api) -> tuple[int, Durations] | None:
-    """The merged durations of the newest hourly `main` run created before `before` that uploaded all `shards`.
+    """The merged durations of the newest scheduled `main` run created before `before` that uploaded all `shards`.
 
     A run created before this one has either uploaded its artifacts or is still running; requiring all
     `shards` of them skips the latter, so a re-run (which keeps the run's creation time) picks the same
@@ -170,7 +170,7 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
         has_more = len(batch) == MAX_CANDIDATE_RUNS and page < MAX_RUN_PAGES
         candidates = deferred + batch
         # For each `head_sha`, only the oldest completed success/failure run ran the suite and
-        # uploaded artifacts; newer hourly runs on the same commit repeat its result with none.
+        # uploaded artifacts; newer scheduled runs on the same commit repeat its result with none.
         oldest_completed_idx: dict[str, int] = {}
         last_completed_sha: str | None = None
         for idx, run in enumerate(candidates):

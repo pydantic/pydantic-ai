@@ -134,11 +134,11 @@ def _already_tested_step() -> dict[str, object]:
     return step
 
 
-def test_only_the_hourly_run_skips_a_tested_commit():
+def test_only_the_scheduled_run_skips_a_tested_commit():
     """On a merge group, `already_tested` would let `check` skip every job in the merge queue."""
     assert _already_tested_step()['if'] == "github.event_name == 'schedule'"
     job = JOB_ADAPTER.validate_python(_workflow()['jobs']['classify'])
-    # The lookup of earlier runs needs `actions: read`; without it every hourly run tests the commit again.
+    # The lookup of earlier runs needs `actions: read`; without it every scheduled run tests the commit again.
     assert job['permissions'] == {'actions': 'read', 'contents': 'read', 'pull-requests': 'read'}
 
 
@@ -161,7 +161,7 @@ def test_only_the_hourly_run_skips_a_tested_commit():
         pytest.param(None, False, True, id='lookup-fails'),
     ],
 )
-def test_hourly_run_repeats_the_result_of_a_tested_commit(
+def test_scheduled_run_repeats_the_result_of_a_tested_commit(
     tmp_path: Path, runs: list[tuple[int, str]] | None, tested: bool, passes: bool
 ):
     gh = tmp_path / 'gh'
@@ -213,7 +213,7 @@ jq -r "$5" <<< "$GH_RUNS"
         pytest.param('success', '7', (98, 'older', 'failure'), 'issue close 7', id='older-run'),
     ],
 )
-def test_hourly_run_reports_to_one_issue(
+def test_scheduled_run_reports_to_one_issue(
     tmp_path: Path, result: str, open_issue: str, other_run: tuple[int, str, str] | None, expected: str
 ):
     job = JOB_ADAPTER.validate_python(_workflow()['jobs']['report-main-run'])
@@ -269,7 +269,7 @@ esac
         assert 'https://github.com/pydantic/pydantic-ai/compare/green...head' in body
 
 
-def test_hourly_run_issue_lookup_excludes_prs_and_avoids_sigpipe(tmp_path: Path):
+def test_scheduled_run_issue_lookup_excludes_prs_and_avoids_sigpipe(tmp_path: Path):
     job = JOB_ADAPTER.validate_python(_workflow()['jobs']['report-main-run'])
     (step,) = JOB_STEPS_ADAPTER.validate_python(job)['steps']
     gh = tmp_path / 'gh'
@@ -905,7 +905,7 @@ def test_aggregate_requires_the_selected_lightweight_job():
     harness_docs_skips = set(branches[3].split(','))
     harness_skips = set(branches[4].split(','))
     tag_skips = set(branches[5].split(','))
-    # `branches[6]` is the hourly run on a commit that already passed (see `test_ci_matrix.py`).
+    # `branches[6]` is the scheduled run on a commit that already passed (see `test_ci_matrix.py`).
     default_skips = set(branches[7].split(','))
     assert len(branches) == 8
 

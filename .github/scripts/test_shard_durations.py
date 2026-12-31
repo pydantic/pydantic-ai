@@ -387,7 +387,7 @@ def test_fetch_without_a_complete_run():
 
 
 def test_fetch_paginates_run_artifacts_past_100():
-    # A full hourly `main` run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
+    # A full scheduled `main` run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
     page1_noise = [_artifact(i, f'coverage-other-{i}') for i in range(1, 101)]
     page2_wanted = [_artifact(101, f'{PREFIX}1'), _artifact(102, f'{PREFIX}2')]
     api = FakeApi(
