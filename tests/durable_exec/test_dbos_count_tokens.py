@@ -119,10 +119,14 @@ def _ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('ok')])
 
 
+def _backup_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('from backup')])
+
+
 _failing_count_agent = Agent(
     _FailingCountModel(_ok, model_name='primary'),
     name='dbos_failed_count',
-    capabilities=[ModelFallback('backup'), DBOSDurability(models={'backup': _WorkingCountModel(_ok)})],
+    capabilities=[ModelFallback('backup'), DBOSDurability(models={'backup': _WorkingCountModel(_backup_reply)})],
 )
 
 
@@ -150,6 +154,6 @@ async def test_dbos_a_failed_count_moves_on_only_with_the_patch(
     with SetWorkflowID(workflow_id):
         output = await run_workflow()
 
-    assert output == ('ok' if patched else 'failed 529')
+    assert output == ('from backup' if patched else 'failed 529')
     steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
     assert len([step for step in steps if 'model.request' in step]) == (1 if patched else 0)

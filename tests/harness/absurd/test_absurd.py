@@ -1871,13 +1871,16 @@ async def test_a_failed_token_count_moves_on_only_with_the_patch(
     def ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')])
 
+    def backup_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('from backup')])
+
     agent = Agent(
         FailingCountModel(ok, model_name='primary'),
         name='failed_count',
-        capabilities=[ModelFallback('backup'), AbsurdDurability(models={'backup': WorkingCountModel(ok)})],
+        capabilities=[ModelFallback('backup'), AbsurdDurability(models={'backup': WorkingCountModel(backup_reply)})],
     )
     marker = 'pydantic_ai:patch:pydantic_ai:failed_token_count_is_failed_attempt'
-    expected = 'ok' if started_with_patch else 'failed 529'
+    expected = 'from backup' if started_with_patch else 'failed 529'
 
     async def before_the_patch(ctx: RunContext[object], patch_id: str) -> bool:
         return False

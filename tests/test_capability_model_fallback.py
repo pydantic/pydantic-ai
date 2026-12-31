@@ -1320,9 +1320,15 @@ async def test_tokens_are_counted_for_each_candidate():
 
 class _CountingModel(FunctionModel):
     def __init__(self, name: str, *, count_fails: bool = False, request_fails: bool = False):
+        def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(f'hello from {name}')])
+
+        async def reply_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield f'hello from {name}'
+
         super().__init__(
-            failure if request_fails else success,
-            stream_function=failure_stream if request_fails else success_stream,
+            failure if request_fails else reply,
+            stream_function=failure_stream if request_fails else reply_stream,
             model_name=name,
         )
         self.count_fails = count_fails
@@ -1360,7 +1366,7 @@ async def test_a_failed_token_count_moves_on_to_the_next_model(
         models.append(_CountingModel('b', count_fails=True))
     models.append(_CountingModel('healthy'))
 
-    assert await _run_counted(models, stream) == 'hello'
+    assert await _run_counted(models, stream) == 'hello from healthy'
 
 
 @pytest.mark.parametrize('stream', [False, True])
