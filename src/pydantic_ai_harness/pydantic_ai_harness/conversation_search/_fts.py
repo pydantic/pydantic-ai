@@ -33,6 +33,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import chain
 from typing import TypeVar
 
@@ -330,6 +331,12 @@ _PREPARE_FROM_RUNS = 50
 
 _MEDIA_MARKER = '"__harness_external'
 """Text every externalized-media marker holds, so a message without it skips the media walk."""
+
+_MAX_WINDOW_CANDIDATE_RELOADS = 200
+"""Maximum top BM25 candidates reloaded in a single grouped pass when filtering by `since`/`until`."""
+
+_MAX_BROWSE_DECODED_MESSAGES = 2_000
+"""Maximum unclaimed messages decoded across runs for one `browse_conversation_history` call."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1825,13 +1832,23 @@ def _collect_window_winners(
     return False
 
 
+def _has_visible_in_window(
+    messages: Sequence[ModelMessage],
+    window: TimeWindow,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+) -> bool:
+    return any(message_in_window(m, window) and any(shown(p) for p in m.parts) for m in messages)
+
+
 def _browse_meta(
     reader: _IndexReader, selected: list[RunRecord], stated: list[RunRecord]
-) -> tuple[dict[str, frozenset[str]], dict[str, int], dict[str, str]]:
-    keys = reader.message_keys({run.run_id: run.conversation_id for run in selected})
+) -> tuple[dict[str, frozenset[str]], dict[str, int], dict[str, int], dict[str, str]]:
+    ordered_asc = sorted(selected, key=lambda r: (r.started_at, r.run_id))
+    keys = reader.message_keys({run.run_id: run.conversation_id for run in ordered_asc})
+    spans = _searchable_spans(keys)
     replaced = _replaced(reader, selected, stated)
     registrations = reader.registrations([run.run_id for run in selected])
-    return replaced, {run_id: len(items) for run_id, items in keys.items()}, registrations
+    return replaced, spans, {run_id: len(items) for run_id, items in keys.items()}, registrations
 
 
 def _locate_meta(
@@ -1995,69 +2012,81 @@ class SqliteIndexedHistorySource:
         limit: int,
         context_lines: int,
     ) -> list[tuple[str, int, int, int]]:
-        """Select up to `limit` in-window matches from `ranked` without letting out-of-window hits shadow neighbors."""
-        batch_size = max(limit * 4, 32)
+        """Select up to `limit` in-window matches from the top ranked candidates in one grouped reload per run."""
         shown: set[tuple[str, int]] = set()
         winning: list[tuple[str, int, int, int]] = []
-        for offset in range(0, len(ranked), batch_size):
-            batch = [(rid, pos) for rid, pos in ranked[offset : offset + batch_size] if (rid, pos) not in shown]
-            if not batch:
-                continue
-            probes = [
-                _Window(
-                    run=by_run[rid],
-                    registration=registrations[rid],
-                    start=pos,
-                    match_offset=0,
-                    keys=corpus.keys[rid][pos : pos + 1],
-                    replaced=corpus.replaced[rid],
-                )
-                for rid, pos in batch
-            ]
-            reloaded = await self._reload(probes)
-            if _collect_window_winners(
-                reloaded, corpus, shown, winning, window=window, limit=limit, context_lines=context_lines
-            ):
-                return winning
+        probes = [
+            _Window(
+                run=by_run[rid],
+                registration=registrations[rid],
+                start=pos,
+                match_offset=0,
+                keys=corpus.keys[rid][pos : pos + 1],
+                replaced=corpus.replaced[rid],
+            )
+            for rid, pos in ranked[:_MAX_WINDOW_CANDIDATE_RELOADS]
+        ]
+        reloaded = await self._reload(probes)
+        _collect_window_winners(
+            reloaded, corpus, shown, winning, window=window, limit=limit, context_lines=context_lines
+        )
         return winning
 
-    async def _load_one_browse_run(self, run_id: str, run_len: int, expected_reg: str | None) -> list[ModelMessage]:
-        if run_len == 0 or expected_reg is None:
-            return []
-        try:
-            [(_, raw)] = await self._index.windows(run_id, [(0, run_len)])
-            return raw
-        except _Undecodable:
-            _logger.warning('Browse skipped run %s: a stored message it holds does not decode', run_id)
-            return []
+    async def _drop_reregistered_runs(
+        self,
+        loaded_ids: list[str],
+        expected_regs: Mapping[str, str],
+        raw_histories: dict[str, list[ModelMessage]],
+        kept_histories: dict[str, list[ModelMessage]],
+    ) -> None:
+        if not loaded_ids:
+            return
+        after_regs = await self._index.read(lambda reader: reader.registrations(loaded_ids))
+        for run_id in loaded_ids:
+            if after_regs.get(run_id) != expected_regs.get(run_id):
+                raw_histories.pop(run_id, None)
+                kept_histories.pop(run_id, None)
 
     async def _load_browse_histories(
-        self, selected: list[RunRecord], all_runs: list[RunRecord]
-    ) -> tuple[dict[str, list[ModelMessage]], dict[str, list[ModelMessage]]]:
+        self,
+        selected: list[RunRecord],
+        all_runs: list[RunRecord],
+        *,
+        stop_window: TimeWindow | None,
+        shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    ) -> tuple[dict[str, list[ModelMessage]], dict[str, list[ModelMessage]], dict[str, int], bool]:
         selected_convs = {r.conversation_id for r in selected}
         stated = [r for r in all_runs if r.conversation_id in selected_convs]
         await self._index.refresh([r.run_id for r in stated], every_run=False)
-        replaced_by_run, lengths, expected_regs = await self._index.read(
+        replaced_by_run, spans, lengths, expected_regs = await self._index.read(
             lambda reader: _browse_meta(reader, selected, stated)
         )
         raw_histories: dict[str, list[ModelMessage]] = {}
         kept_histories: dict[str, list[ModelMessage]] = {}
         loaded_ids: list[str] = []
+        decoded_total = 0
+        truncated = False
         for run in selected:
-            raw = await self._load_one_browse_run(run.run_id, lengths.get(run.run_id, 0), expected_regs.get(run.run_id))
+            start, end = spans.get(run.run_id, 0), lengths.get(run.run_id, 0)
+            if start >= end or expected_regs.get(run.run_id) is None:
+                continue
+            if decoded_total > 0 and decoded_total + (end - start) > _MAX_BROWSE_DECODED_MESSAGES:
+                truncated = True
+                break
+            try:
+                [(_, raw)] = await self._index.windows(run.run_id, [(start, end)])
+            except _Undecodable:
+                _logger.warning('Browse skipped run %s: a stored message it holds does not decode', run.run_id)
+                continue
+            decoded_total += len(raw)
+            kept = _without_replaced(raw, replaced_by_run[run.run_id])
             raw_histories[run.run_id] = raw
-            kept_histories[run.run_id] = _without_replaced(raw, replaced_by_run[run.run_id]) if raw else []
-            if raw:
-                loaded_ids.append(run.run_id)
-        if loaded_ids:
-            # Recheck each run's registration after loading so a run deleted and reused under another conversation
-            # between metadata lookup and window load cannot leak into this conversation's browse page.
-            after_regs = await self._index.read(lambda reader: reader.registrations(loaded_ids))
-            for run_id in loaded_ids:
-                if after_regs.get(run_id) != expected_regs.get(run_id):
-                    raw_histories[run_id] = []
-                    kept_histories[run_id] = []
-        return raw_histories, kept_histories
+            kept_histories[run.run_id] = kept
+            loaded_ids.append(run.run_id)
+            if stop_window is not None and _has_visible_in_window(kept, stop_window, shown):
+                break
+        await self._drop_reregistered_runs(loaded_ids, expected_regs, raw_histories, kept_histories)
+        return raw_histories, kept_histories, spans, truncated
 
     async def _browse_turns(
         self,
@@ -2070,21 +2099,27 @@ class SqliteIndexedHistorySource:
         mint_refs: bool,
     ) -> BrowseResult:
         all_runs = await self._store.list_runs(conversation_id=conversation_id)
-        selected, partial = select_browse_runs(all_runs, window=window, before=before)
+        selected, partial_runs = select_browse_runs(all_runs, window=window, before=before)
         if not selected:
-            return BrowseResult(turns=[], has_more=False, partial=partial, unindexed_partial=partial)
-        raw_histories, kept_histories = await self._load_browse_histories(selected, all_runs)
+            return BrowseResult(turns=[], has_more=False, partial=partial_runs, unindexed_partial=partial_runs)
+        stop_window = window if (limit == 1 and before is None and not mint_refs) else None
+        raw_histories, kept_histories, spans, truncated = await self._load_browse_histories(
+            selected, all_runs, stop_window=stop_window, shown=shown
+        )
         return await anyio.to_thread.run_sync(
-            build_run_browse_result,
-            selected,
-            raw_histories,
-            kept_histories,
-            window,
-            before,
-            limit,
-            shown,
-            mint_refs,
-            partial,
+            partial(
+                build_run_browse_result,
+                selected,
+                raw_histories,
+                kept_histories,
+                window,
+                before,
+                limit,
+                shown,
+                mint_refs,
+                partial_runs or truncated,
+                offsets=spans,
+            )
         )
 
     async def _search_hits_with_counts(

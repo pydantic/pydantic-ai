@@ -25,10 +25,13 @@ from pydantic_ai_harness.conversation_search._toolset import (
     ConversationSearchToolset,
     SearchScope,
     SearchWhen,
+    TimezoneResolver,
     check_allow_browse,
     check_allow_read,
     check_scope,
     check_search_when,
+    check_timezone,
+    resolve_timezone,
     with_browsed_at,
     with_searched_at,
 )
@@ -52,11 +55,9 @@ _Source = Annotated[
     GetPydanticSchema(lambda _, __: core_schema.is_instance_schema((HistorySource, SearchableHistorySource))),
 ]
 
-_Timezone = Annotated[
-    tzinfo,
-    # `tzinfo` is an abstract stdlib class that Pydantic cannot build a JSON schema for; treat it like `_Source`.
-    GetPydanticSchema(lambda _, __: core_schema.is_instance_schema(tzinfo)),
-]
+_TimezoneSchema = GetPydanticSchema(
+    lambda _, __: core_schema.union_schema([core_schema.is_instance_schema(tzinfo), core_schema.callable_schema()])
+)
 
 
 class _SearchOperation(Protocol[AgentDepsT]):
@@ -230,14 +231,20 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """
 
     allow_browse: bool = False
-    """Expose `browse_conversation_history` and `since`/`until` search bounds for supported sources.
+    """Expose `browse_conversation_history` and enable ISO-8601 `since`/`until` bounds on `search_conversation_history`.
 
-    Defaults to `False` to preserve the existing tool surface and schema. Set `allow_browse=True` to let the
-    model browse turns chronologically and filter searches by ISO-8601 time ranges.
+    Defaults to `False` to preserve the existing tool surface and `search_conversation_history` schema. Setting
+    `allow_browse=True` both registers `browse_conversation_history` and adds `since`/`until` parameters to
+    `search_conversation_history`. Passing `allow_browse=True` with a custom `SearchableHistorySource` or a subclass
+    of a built-in searchable source raises `UserError`.
     """
 
-    timezone: _Timezone = UTC
-    """Time zone used to interpret naive ISO-8601 `since`/`until` bounds and format displayed timestamps."""
+    timezone: Annotated[tzinfo | TimezoneResolver[AgentDepsT], _TimezoneSchema] = UTC
+    """Time zone used to interpret naive ISO-8601 `since`/`until` bounds and format displayed timestamps.
+
+    Pass a fixed `tzinfo` (default `UTC`) or a sync callable `(ctx: RunContext[AgentDepsT]) -> tzinfo` to resolve
+    each user's time zone per run on a shared `Agent` (fails closed with `UserError` if it returns a non-`tzinfo`).
+    """
 
     id: str | None = 'conversation_search'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
@@ -264,6 +271,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         check_search_when(self.search_when)
         check_allow_read(self.source, allow_read=self.allow_read)
         check_allow_browse(self.source, allow_browse=self.allow_browse)
+        check_timezone(self.timezone)
         if self.domain is not None and self.search_when != 'always':
             raise UserError("`domain` is only used with `search_when='always'`.")
         if self.domain is not None and not self.domain.strip():
@@ -334,9 +342,9 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     ) -> Any:
         """Stamp deterministic current time in workflow context when a tool ran inside an activity without `ctx.messages`."""
         if tool_def.tool_kind == CONVERSATION_SEARCH_KIND.id and isinstance(result, str):
-            return with_searched_at(ctx, result, tz=self.timezone)
+            return with_searched_at(ctx, result, tz=resolve_timezone(self.timezone, ctx))
         if tool_def.tool_kind == CONVERSATION_BROWSE_KIND.id and isinstance(result, str):
-            return with_browsed_at(ctx, result, tz=self.timezone)
+            return with_browsed_at(ctx, result, tz=resolve_timezone(self.timezone, ctx))
         return result
 
     def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:

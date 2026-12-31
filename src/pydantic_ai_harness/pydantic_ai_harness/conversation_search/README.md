@@ -127,7 +127,7 @@ Each call is bounded to 8,000 characters (exempt from `ToolOutputLimits`), rende
 
 ## Browsing history chronologically
 
-Keyword search needs good search terms, which fails when the model wants to answer a time-based question ("what did we work on yesterday?") or narrow a keyword search to a specific period. Pass `allow_browse=True` (default `False` so existing agents keep their tool surface and schema unchanged) to also expose `browse_conversation_history` and add optional ISO-8601 `since` / `until` bounds to `search_conversation_history`. Pass `timezone` (default `UTC`) to interpret naive `since` / `until` inputs and format displayed timestamps across search, read, and browse headers in the user's zone:
+Keyword search needs good search terms, which fails when the model wants to answer a time-based question ("what did we work on yesterday?") or narrow a keyword search to a specific period. Pass `allow_browse=True` (default `False` so existing agents keep their tool surface and schema unchanged) to also expose `browse_conversation_history` and add optional ISO-8601 `since` / `until` bounds to `search_conversation_history`. Pass `timezone` (default `UTC`) as a fixed `tzinfo` or a sync callable `(ctx) -> tzinfo` (fails closed with `UserError` on invalid returns) to interpret naive `since` / `until` inputs and format displayed timestamps across search, read, and browse headers in each user's zone:
 
 ```python
 from zoneinfo import ZoneInfo

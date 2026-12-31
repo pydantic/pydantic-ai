@@ -284,7 +284,7 @@ Across all sources, search, read, and browse tool calls and returns are tagged w
 `CONVERSATION_READ_KIND`, and `CONVERSATION_BROWSE_KIND` and excluded from indexing, excerpts, and browsed turns so
 past searches, reads, and browses do not echo back (history saved without `tool_kind` stays searchable as before), and
 when the active run's latest request carries a timestamp the result opens with `Searched at:` or `Browsed at:` in the
-configured `timezone` (default `UTC`). For plain `HistorySource` and the exact built-in searchable sources (passing
+configured `timezone` (default `UTC`, accepting either a fixed `tzinfo` or a sync callable `(ctx) -> tzinfo`). For plain `HistorySource` and the exact built-in searchable sources (passing
 `allow_read=True` or `allow_browse=True` on subclasses or custom `SearchableHistorySource` implementations raises
 `UserError`), pass `allow_read=True` on `ConversationSearch` (default `False` to preserve the single-tool surface) to
 also register `read_conversation_history(ref, part=None, offset=0)`, exempt from `ToolOutputLimits`, bounded per call

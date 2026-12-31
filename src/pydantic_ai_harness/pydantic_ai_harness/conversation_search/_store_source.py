@@ -40,8 +40,10 @@ from pydantic_ai_harness.conversation_search._browse import (
     TimelineBackend,
     TimeWindow,
     TurnKey,
+    datetime_to_us,
     extract_turns,
     message_in_window,
+    message_timestamp,
     turn_comes_after_cursor,
     turn_sort_key,
 )
@@ -80,6 +82,9 @@ _logger = logging.getLogger(__name__)
 
 _MAX_STAGE2_CONVERSATIONS = 50
 """Upper bound on conversations loaded in Stage 2 per indexed search, bounding RAM when many hits are rewritten."""
+
+_MAX_BROWSE_LOADED_MESSAGES = 4_000
+"""Upper bound on decoded messages retained across conversations for one `browse_conversation_history` call."""
 
 
 @dataclass(frozen=True)
@@ -400,7 +405,10 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         conv_ids, partial_scan, unindexed_partial = await self._select_unindexed_browse_conversations(
             scope, conversation_id, window
         )
-        loaded_convs = await self._load_browse_conversations(conv_ids, scope, conversation_id)
+        stop_window = window if (limit == 1 and before is None and not mint_refs) else None
+        loaded_convs, msg_truncated = await self._load_browse_conversations(
+            conv_ids, scope, conversation_id, stop_window=stop_window, shown=shown
+        )
         return await anyio.to_thread.run_sync(
             _build_store_browse_result,
             loaded_convs,
@@ -409,9 +417,56 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             limit,
             shown,
             mint_refs,
-            partial_scan,
-            unindexed_partial,
+            partial_scan or msg_truncated,
+            unindexed_partial or msg_truncated,
         )
+
+    async def _run_indexed_browse_batch(
+        self,
+        backend: IndexedSearchBackend,
+        scope: str | None,
+        *,
+        window: TimeWindow,
+        before: TurnKey | None,
+        limit: int,
+        batch_limit: int,
+        shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+        mint_refs: bool,
+    ) -> tuple[BrowseResult, list[tuple[str, list[ModelMessage], list[str], int, str | None]], bool, bool] | None:
+        since_ts = window.since.timestamp() if window.since is not None else None
+        until_ts = window.until.timestamp() if window.until is not None else None
+        before_ts = (
+            before.started_at_us / 1_000_000 if before is not None and before.started_at_us is not None else None
+        )
+        before_conv_id = before.tie_id if before_ts is not None and before is not None else None
+        batch = await backend.browse_conversations(
+            scope=scope,
+            conversation_id=None,
+            since=since_ts,
+            until=until_ts,
+            before=before_ts,
+            before_conversation_id=before_conv_id,
+            limit=batch_limit,
+        )
+        if batch is None:
+            return None
+        conv_ids, more_convs = batch
+        stop_window = window if (limit == 1 and before is None and not mint_refs) else None
+        loaded_convs, msg_truncated = await self._load_browse_conversations(
+            conv_ids, scope, None, stop_window=stop_window, shown=shown
+        )
+        result = await anyio.to_thread.run_sync(
+            _build_store_browse_result,
+            loaded_convs,
+            window,
+            before,
+            limit,
+            shown,
+            mint_refs,
+            False,
+            False,
+        )
+        return result, loaded_convs, more_convs, msg_truncated
 
     async def _browse_indexed(
         self,
@@ -427,65 +482,43 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         backend = search_backend(self._store)
         if backend is None or not _uses_base_store_reads(self._store):
             return None
-        since_ts = window.since.timestamp() if window.since is not None else None
-        until_ts = window.until.timestamp() if window.until is not None else None
-        before_ts = (
-            before.started_at_us / 1_000_000 if before is not None and before.started_at_us is not None else None
+        initial_limit = 4 if (limit == 1 and before is None) else min(MAX_BROWSE_CONVERSATIONS, max(limit * 2, 40))
+        first = await self._run_indexed_browse_batch(
+            backend,
+            scope,
+            window=window,
+            before=before,
+            limit=limit,
+            batch_limit=initial_limit,
+            shown=shown,
+            mint_refs=mint_refs,
         )
-        before_conv_id = before.tie_id if before_ts is not None and before is not None else None
-        initial_limit = min(MAX_BROWSE_CONVERSATIONS, max(limit * 2, 40))
-        batch = await backend.browse_conversations(
-            scope=scope,
-            conversation_id=None,
-            since=since_ts,
-            until=until_ts,
-            before=before_ts,
-            before_conversation_id=before_conv_id,
-            limit=initial_limit,
-        )
-        if batch is None:
+        if first is None:
             return None
-        conv_ids, more_convs = batch
-        loaded_convs = await self._load_browse_conversations(conv_ids, scope, None)
-        result = await anyio.to_thread.run_sync(
-            _build_store_browse_result,
+        result, loaded_convs, more_convs, msg_truncated = first
+        if _should_expand_indexed_browse(
             loaded_convs,
+            result,
             window,
-            before,
-            limit,
-            shown,
-            mint_refs,
-            False,
-            False,
-        )
-        if more_convs and not result.has_more and initial_limit < MAX_BROWSE_CONVERSATIONS:
-            expanded = await backend.browse_conversations(
-                scope=scope,
-                conversation_id=None,
-                since=since_ts,
-                until=until_ts,
-                before=before_ts,
-                before_conversation_id=before_conv_id,
-                limit=MAX_BROWSE_CONVERSATIONS,
+            limit=limit,
+            more_convs=more_convs,
+            msg_truncated=msg_truncated,
+            initial_limit=initial_limit,
+        ):
+            expanded = await self._run_indexed_browse_batch(
+                backend,
+                scope,
+                window=window,
+                before=before,
+                limit=limit,
+                batch_limit=MAX_BROWSE_CONVERSATIONS,
+                shown=shown,
+                mint_refs=mint_refs,
             )
             if expanded is None:
                 return None
-            conv_ids, more_convs = expanded
-            loaded_convs = await self._load_browse_conversations(conv_ids, scope, None)
-            result = await anyio.to_thread.run_sync(
-                _build_store_browse_result,
-                loaded_convs,
-                window,
-                before,
-                limit,
-                shown,
-                mint_refs,
-                False,
-                False,
-            )
-        if more_convs:
-            # When turns were produced, keyset pagination reaches older conversations cleanly without a cap warning;
-            # only flag `partial=True` if the batch produced no turns at all despite older conversations existing.
+            result, _, more_convs, msg_truncated = expanded
+        if more_convs or msg_truncated:
             return BrowseResult(
                 turns=result.turns,
                 has_more=result.has_more or bool(result.turns),
@@ -500,14 +533,31 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         conv_ids: Sequence[str],
         scope: str | None,
         conversation_id: str | None,
-    ) -> list[tuple[str, list[ModelMessage], list[str], int, str | None]]:
+        *,
+        stop_window: TimeWindow | None = None,
+        shown: Callable[[ModelRequestPart | ModelResponsePart], bool] | None = None,
+    ) -> tuple[list[tuple[str, list[ModelMessage], list[str], int, str | None]], bool]:
         loaded_convs: list[tuple[str, list[ModelMessage], list[str], int, str | None]] = []
         seen: set[str] = set()
+        loaded_messages = 0
+        truncated = False
         for conv_id in conv_ids:
             loaded = await self._load_one_browse_conversation(conv_id, scope, conversation_id is not None, seen)
-            if loaded is not None:
-                loaded_convs.append(loaded)
-        return loaded_convs
+            if loaded is None:
+                continue
+            msg_count = len(loaded[1])
+            if loaded_messages > 0 and loaded_messages + msg_count > _MAX_BROWSE_LOADED_MESSAGES:
+                truncated = True
+                break
+            loaded_convs.append(loaded)
+            loaded_messages += msg_count
+            if (
+                stop_window is not None
+                and shown is not None
+                and any(message_in_window(m, stop_window) and any(shown(p) for p in m.parts) for m in loaded[1])
+            ):
+                break
+        return loaded_convs, truncated
 
     async def _load_one_browse_conversation(
         self,
@@ -969,6 +1019,46 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             searched,
             None if stopped_early else total_messages,
         )
+
+
+def _should_expand_indexed_browse(
+    loaded_convs: Sequence[tuple[str, list[ModelMessage], list[str], int, str | None]],
+    result: BrowseResult,
+    window: TimeWindow,
+    *,
+    limit: int,
+    more_convs: bool,
+    msg_truncated: bool,
+    initial_limit: int,
+) -> bool:
+    if not more_convs or msg_truncated or initial_limit >= MAX_BROWSE_CONVERSATIONS:
+        return False
+    if not result.has_more:
+        return not (limit == 1 and result.turns)
+    batch_min_max_us = _min_conv_max_ts_us(loaded_convs, window)
+    cursor_us = result.turns[-1].key.started_at_us if result.turns else None
+    return (
+        not (limit == 1 and result.turns)
+        and batch_min_max_us is not None
+        and (cursor_us is None or cursor_us < batch_min_max_us)
+    )
+
+
+def _min_conv_max_ts_us(
+    loaded_convs: Sequence[tuple[str, list[ModelMessage], list[str], int, str | None]],
+    window: TimeWindow,
+) -> int | None:
+    """Return the smallest per-conversation latest in-window message timestamp (us) across `loaded_convs`."""
+    conv_maxes: list[int] = []
+    for _, messages, _, _, _ in loaded_convs:
+        ts_values = [
+            datetime_to_us(ts)
+            for msg in messages
+            if (ts := message_timestamp(msg)) is not None and (window.until is None or ts < window.until)
+        ]
+        if ts_values:
+            conv_maxes.append(max(ts_values))
+    return min(conv_maxes) if conv_maxes else None
 
 
 def _skip_unindexed_record(record: object, seen: set[str], window: TimeWindow | None) -> bool:

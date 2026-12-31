@@ -6,7 +6,7 @@ import base64
 import binascii
 import re
 import unicodedata
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from functools import partial
@@ -26,7 +26,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness.compaction._shared import describe_harness_data
 from pydantic_ai_harness.conversation_search._read import PartFilter, SearchHit, encode_run_ref
-from pydantic_ai_harness.conversation_search._source import delta_keys, inherited_count, part_hashes
 from pydantic_ai_harness.step_persistence import RunRecord
 
 MAX_CURSOR_CHARS = 1024
@@ -381,15 +380,14 @@ def format_timestamp(dt: datetime, *, tz: tzinfo = UTC, with_weekday: bool = Fal
     """Format an aware timestamp in `tz` (`YYYY-MM-DD HH:MM UTC` or `YYYY-MM-DD HH:MM +HH:MM`)."""
     local = dt.astimezone(tz)
     offset = local.utcoffset()
+    assert offset is not None
     if tz is UTC or (offset == timedelta(0) and (local.tzname() or '').upper() in ('UTC', 'UTC+00:00')):
         tz_label = 'UTC'
-    elif offset is not None:
+    else:
         total_min = int(offset.total_seconds() // 60)
         sign = '+' if total_min >= 0 else '-'
         h, m = divmod(abs(total_min), 60)
         tz_label = f'{sign}{h:02d}:{m:02d}'
-    else:  # pragma: no cover
-        tz_label = 'UTC'
     stamp = f'{local.strftime("%Y-%m-%d %H:%M")} {tz_label}'
     return f'{stamp} ({local.strftime("%A")})' if with_weekday else stamp
 
@@ -930,8 +928,8 @@ def _no_ref(_idx: int) -> str | None:
     return None
 
 
-def _mint_run_ref(idx: int, *, run_id: str, raw: Sequence[ModelMessage]) -> str | None:
-    return encode_run_ref(run_id, idx, raw[idx])
+def _mint_run_ref(idx: int, *, run_id: str, raw: Sequence[ModelMessage], base_offset: int = 0) -> str | None:
+    return encode_run_ref(run_id, idx, raw[idx - base_offset])
 
 
 def build_run_browse_result(
@@ -944,25 +942,20 @@ def build_run_browse_result(
     shown: PartFilter,
     mint_refs: bool,
     partial_scan: bool,
+    offsets: Mapping[str, int],
 ) -> BrowseResult:
-    """Group loaded run histories into chronological turns overlapping `window`, deduplicating inherited messages."""
-    # Deduplicate inherited history in oldest-first order (matching search) so threaded runs never repeat turns.
-    seen_per_conv: dict[str | None, set[str]] = {}
-    inherited: dict[str, int] = {}
-    for run in sorted(runs, key=lambda r: (r.started_at, r.run_id)):
-        raw = raw_histories[run.run_id]
-        keys = [[*part_hashes(msg), *delta_keys(msg)] for msg in raw]
-        inherited[run.run_id] = inherited_count(keys, seen_per_conv.setdefault(run.conversation_id, set()))
-
+    """Group pre-sliced run histories into chronological turns overlapping `window`."""
     all_turns: list[HistoryTurn] = []
     skipped_undated = 0
     for run in runs:
-        raw = raw_histories[run.run_id]
-        offset = inherited[run.run_id]
-        kept = kept_histories[run.run_id][offset:]
-        if not kept:
+        raw = raw_histories.get(run.run_id)
+        if not raw:
             continue
-        mint: Callable[[int], str | None] = partial(_mint_run_ref, run_id=run.run_id, raw=raw) if mint_refs else _no_ref
+        offset = offsets[run.run_id]
+        kept = kept_histories[run.run_id]
+        mint: Callable[[int], str | None] = (
+            partial(_mint_run_ref, run_id=run.run_id, raw=raw, base_offset=offset) if mint_refs else _no_ref
+        )
         turns, skipped = extract_turns(
             kept,
             conversation_id=run.conversation_id,
