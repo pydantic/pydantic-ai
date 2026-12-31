@@ -439,7 +439,7 @@ def deep_match_hints(
         window = clip_window(raw_text, cap, terms)
         if window is None or window.start < _DEEP_MATCH_THRESHOLD:
             continue
-        jump_offset = window.start - 500
+        jump_offset = max(0, window.start - excerpt_chars)
         hints.append(
             f'Deep match in {pos_desc}part {part_idx} ({len(raw_text)} chars): '
             f'call `{read_tool}(ref="{hit_ref}", part={part_idx}, offset={jump_offset})`'

@@ -26,12 +26,15 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import PrefixTools, PrepareTools
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationRecord, InMemoryConversationStore
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilitySource,
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolReturnPart,
     StatePart,
     SystemPromptPart,
     TextPart,
@@ -310,8 +313,6 @@ class TestReadAcrossBackends:
 
         # Verify a rebuilt `ModelResponse` containing a `NativeToolReturnPart` and a `ModelRequest` with a
         # non-timestamped part (`CompactionPart`) produce identical fingerprints regardless of timestamp drift.
-        from pydantic_ai.messages import CompactionPart, NativeToolReturnPart
-
         class _ClockDriftSource:
             async def list_runs(self) -> list[RunRecord]:
                 return [RunRecord(run_id='drift-r1', conversation_id='c1')]
@@ -1203,8 +1204,6 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert 'EMPTY_CONV_HIT' in empty_conv_out and 'ref: ' not in empty_conv_out
 
     async def test_durable_run_context_and_prefixed_isolated_durability_resolve_read_tool(self) -> None:
-        from pydantic_ai.durable_exec import DurableRunContext
-
         store_a = InMemoryConversationStore()
         deep_a = 'pad ' * 1_500 + 'NEEDLE_ALPHA ' + 'end ' * 500
         await store_a.save(
