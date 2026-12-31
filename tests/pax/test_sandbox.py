@@ -4823,3 +4823,25 @@ class TestGitHubOption:
         assert menu.source.problem(rows['bubblewrap'], 'false') is None
         monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
         assert menu.source.problem(rows['bubblewrap'], 'true') is None
+
+    async def test_settings_menu_reads_and_preserves_other_sessions_saves(
+        self, checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
+        store = SettingsStore(tmp_path / 'settings.db')
+        here, other = Commands(), Commands()
+        plugins, others = self._loader(store, here, checkout), self._loader(store, other, checkout)
+        try:
+            await plugins.load_all()
+            await others.load_all()
+            await here.execute_async('/workspace github off')
+
+            menu = self._loaded_plugin(others).settings_menu()
+            rows = {row.key: row for row in menu.source.rows()}
+            assert menu.source.current(rows['github']) == 'false'
+            assert menu.source.current(rows['bubblewrap']) == 'false'
+            menu.source.apply(rows['bubblewrap'], 'true')
+            assert store.plugins()[0].settings == {'bubblewrap': True, 'github': False}
+        finally:
+            await plugins.close('exit')
+            await others.close('exit')

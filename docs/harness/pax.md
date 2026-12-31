@@ -450,11 +450,15 @@ temporary index that no branch points to. If your checkout is on GitHub, the san
 GitHub signed in as you and only the commits that clone lacks are sent; any other checkout travels
 whole.
 
-`git` and `gh` inside the sandbox act as your `gh` login, and where that token sits depends on the
+By default, `git` and `gh` inside the sandbox act as your `gh` login, and where that token sits depends on the
 provider. With E2B, boxd, Daytona and OpenSandbox, the provider's proxy adds the token to GitHub
 requests from outside the sandbox, which holds only a stand-in. With local smol and BoxLite, Modal,
 Render, Sprites, Kubernetes and Agent37, the token is saved in the sandbox, where anything run there can read
 it, until the sandbox is deleted. Pax tells you which of the two you have when the sandbox starts.
+To skip GitHub access for one sandbox, pass `--no-github` (for example `/workspace local smol --no-github`);
+to disable it by default for new sandboxes, run `/workspace github off` (and pass `--github` on a launch
+that needs it, or `/workspace github on` to re-enable it). With GitHub access off, no token goes to the
+sandbox or the provider's proxy, and the checkout is copied whole without an `origin` remote.
 If your origin is not on GitHub, pushing from the sandbox needs credentials the sandbox does not
 have. For what a sandboxed workspace can and cannot reach, and for
 running your own agent the same way, see [the workspace docs](../workspace.md#run-it-in-a-sandbox).

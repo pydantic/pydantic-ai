@@ -646,11 +646,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             self._minting[sandbox.ref] = asyncio.create_task(self._mint_watch_link(sandbox), name='pax-watch-live')
 
     def settings_menu(self) -> SettingsMenu:
-        return SettingsMenu(
-            source=_SandboxSettingsSource(
-                self.host, SandboxSettings, title='Workspace settings', rows=(_GITHUB_ROW, _BUBBLEWRAP_ROW)
-            )
-        )
+        return SettingsMenu(source=_SandboxSettingsSource(self.host))
 
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
@@ -1024,7 +1020,19 @@ _BUBBLEWRAP_ROW = FieldRow(
 
 
 class _SandboxSettingsSource(ModelFieldSource[SandboxSettings]):
-    """`workspace` settings in `/plugins configure workspace`; refuses `bubblewrap` where it cannot run."""
+    """`workspace` settings in `/plugins configure workspace`; reads `settings.db` and refuses unavailable `bubblewrap`."""
+
+    def __init__(self, host: PluginHost[None]) -> None:
+        super().__init__(host, SandboxSettings, title='Workspace settings', rows=(_GITHUB_ROW, _BUBBLEWRAP_ROW))
+        self._plugin_host = host
+
+    @property
+    def settings(self) -> SandboxSettings:
+        """The latest saved settings, including `/workspace` toggles from other live sessions."""
+        current = super().settings
+        if (database := self._plugin_host.settings_database) is None:
+            return current
+        return _saved_settings(database, self._plugin_host.name, current)
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         if (problem := super().problem(row, text)) is not None:
