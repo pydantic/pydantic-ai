@@ -13365,7 +13365,7 @@ async def test_partial_application_results_beside_a_non_empty_resume_fails_the_w
 
 @pytestmark_interrupts
 async def test_resume_answering_every_interrupt_beside_an_unanswered_frontend_call_resumes_the_run() -> None:
-    """A frontend tool's call is answered by a tool message, not an interrupt, so `resume[]` doesn't have to answer it."""
+    """A frontend tool's call is excluded from the `resume[]` check because the client answers it with a tool message, not an interrupt; this test leaves it unanswered to pin that exclusion and the fallback stripping."""
     executed: list[str] = []
 
     agent = Agent(model=TestModel(call_tools=[]), output_type=[str, DeferredToolRequests])
