@@ -13266,7 +13266,7 @@ def _mixed_approval_and_deferred_agent() -> tuple[Agent[None, str | DeferredTool
         return f'deleted {path}'
 
     @agent.tool_plain
-    def refresh_cache(key: str) -> str:
+    def refresh_cache(key: str) -> str:  # pragma: no cover
         executed_refresh.append(key)
         raise CallDeferred
 
