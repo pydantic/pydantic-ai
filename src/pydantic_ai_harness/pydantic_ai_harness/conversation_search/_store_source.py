@@ -39,7 +39,6 @@ from pydantic_ai_harness.conversation_search._read import (
     RunRef,
     SearchHit,
     StoreRef,
-    dropped_part_indices,
     encode_store_ref,
 )
 from pydantic_ai_harness.conversation_search._source import (
@@ -200,7 +199,6 @@ def _match_from_owner(
         ref=encode_store_ref(conversation_id, entry_id),
         match_offset=pos - start,
         original_match_message=prepared.original_messages[pos],
-        dropped_part_indices=dropped_part_indices(prepared.original_messages[pos], prepared.messages[pos]),
     )
 
 
@@ -340,11 +338,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         if pos is None:
             return None
         located_messages = [
-            LocatedMessage(
-                original=orig,
-                kept=kept,
-                dropped_parts=dropped_part_indices(orig, kept),
-            )
+            LocatedMessage(original=orig, kept=kept)
             for orig, kept in zip(prepared.original_messages, prepared.messages, strict=True)
         ]
         return LocatedHistory(
@@ -668,7 +662,6 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                     ref=encode_store_ref(conv_id, entry_id),
                     match_offset=match - window.start,
                     original_match_message=orig_msg,
-                    dropped_part_indices=dropped_part_indices(orig_msg, kept_msg),
                 )
             )
         return (

@@ -111,7 +111,6 @@ class SearchHit:
     ref: str | None = None
     match_offset: int = 0
     original_match_message: ModelMessage | None = None
-    dropped_part_indices: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -120,7 +119,6 @@ class LocatedMessage:
 
     original: ModelMessage
     kept: ModelMessage
-    dropped_parts: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -277,22 +275,39 @@ def decode_ref(token: str) -> StoreRef | RunRef:
         raise MalformedRefError('invalid ref payload') from exc
 
 
-def dropped_part_indices(original: ModelMessage, kept: ModelMessage) -> frozenset[int]:
-    """Return the indices of parts in `original.parts` not preserved by identity in `kept.parts`."""
+def _kept_index_by_orig_index(original: ModelMessage, kept: ModelMessage) -> dict[int, int]:
+    """Map each surviving index in `original.parts` to its index in `kept.parts`.
+
+    Matches parts in order by object identity or, for statements revived from `UnknownCapabilityPart` by
+    `drop_rewritten_state`, by shared `record_id`.
+    """
     if original is kept:
-        return frozenset()
-    kept_ids = {id(part) for part in kept.parts}
-    return frozenset(idx for idx, part in enumerate(original.parts) if id(part) not in kept_ids)
+        return {idx: idx for idx in range(len(original.parts))}
+    mapping: dict[int, int] = {}
+    kept_parts = kept.parts
+    ki = 0
+    for orig_idx, orig_part in enumerate(original.parts):
+        if ki >= len(kept_parts):
+            break
+        kept_part = kept_parts[ki]
+        if kept_part is orig_part or (
+            isinstance(orig_part, CapabilityPart)
+            and isinstance(kept_part, CapabilityPart)
+            and orig_part.record_id == kept_part.record_id
+        ):
+            mapping[orig_idx] = ki
+            ki += 1
+    return mapping
 
 
 def _replaced_context_prompt_indices(message: ModelMessage) -> frozenset[int]:
-    """Indices of `SystemPromptPart`s superseded by a later `SystemPromptPart` with the same `context_id` in `message`."""
+    """Indices of persistent `SystemPromptPart`s superseded by a later one with the same `context_id` in `message`."""
     if not isinstance(message, ModelRequest):
         return frozenset()
     latest: dict[str, int] = {}
     replaced: set[int] = set()
     for idx, part in enumerate(message.parts):
-        if isinstance(part, SystemPromptPart) and part.context_id is not None:
+        if isinstance(part, SystemPromptPart) and part.context_id is not None and part.scope != 'request':
             if (prev := latest.get(part.context_id)) is not None:
                 replaced.add(prev)
             latest[part.context_id] = idx
@@ -396,9 +411,9 @@ def _fit_part_slice(
 
 
 def deep_match_hints(
-    message: ModelMessage,
+    original: ModelMessage,
+    kept: ModelMessage,
     *,
-    dropped_parts: frozenset[int],
     terms: frozenset[str],
     match_pos: int | None,
     hit_ref: str,
@@ -412,10 +427,11 @@ def deep_match_hints(
     """Hints pointing `read_conversation_history` straight at a matched term deep inside a long part."""
     hints: list[str] = []
     pos_desc = f'message {match_pos} ' if match_pos is not None else ''
-    for part_idx in range(len(message.parts)):
-        if part_idx in dropped_parts:
+    replaced_ctx = _replaced_context_prompt_indices(kept)
+    for part_idx, kept_idx in _kept_index_by_orig_index(original, kept).items():
+        if kept_idx in replaced_ctx:
             continue
-        info = _part_raw_text(message, part_idx, tag=tag, shown=shown)
+        info = _part_raw_text(kept, kept_idx, tag=tag, shown=shown)
         if info is None:
             continue
         role, raw_text = info
@@ -487,12 +503,12 @@ def _format_part_page(
     format_header: HeaderFormatter,
     section_label: str,
 ) -> str:
-    """Render one character-offset page of `located.messages[target_index].original.parts[part_index]`."""
+    """Render one character-offset page of `located.messages[target_index]` at original part index `part_index`."""
     entry = located.messages[located.target_index]
-    superseded = entry.dropped_parts | _replaced_context_prompt_indices(entry.original)
-    if part_index < 0 or part_index >= len(entry.original.parts) or part_index in superseded:
+    kept_idx = _kept_index_by_orig_index(entry.original, entry.kept).get(part_index)
+    if kept_idx is None or kept_idx in _replaced_context_prompt_indices(entry.kept):
         return NOT_FOUND_MESSAGE
-    info = _part_raw_text(entry.original, part_index, tag=tag, shown=shown)
+    info = _part_raw_text(entry.kept, kept_idx, tag=tag, shown=shown)
     if info is None:
         return NOT_FOUND_MESSAGE
     _, raw_text = info
@@ -519,9 +535,7 @@ def _format_part_page(
     jump_pad = len(' (further offsets: )') + _MAX_JUMP_HINTS * (len(str(full_len)) + 2)
     overhead = len(header) + sum(len(line) + 1 for line in worst_nav) + jump_pad + len(str(full_len)) * 2 + 2
     body_budget = max(1, READ_MAX_CHARS - overhead)
-    rendered, emitted_end = _fit_part_slice(
-        entry.original, part_index, offset, full_len, body_budget, tag=tag, shown=shown
-    )
+    rendered, emitted_end = _fit_part_slice(entry.kept, kept_idx, offset, full_len, body_budget, tag=tag, shown=shown)
     nav_lines = _part_nav_lines(
         part_index=part_index,
         offset=offset,
@@ -563,14 +577,15 @@ def _visible_part_lengths(
     *,
     tag: RegisteredTag,
     shown: PartFilter,
-) -> list[tuple[int, int]]:
-    visible: list[tuple[int, int]] = []
-    superseded = entry.dropped_parts | _replaced_context_prompt_indices(entry.original)
-    for idx in range(len(entry.original.parts)):
-        if idx in superseded:
+) -> list[tuple[int, int, int]]:
+    """Return `(orig_idx, kept_idx, raw_len)` for each visible, non-superseded part of `entry`."""
+    visible: list[tuple[int, int, int]] = []
+    replaced_ctx = _replaced_context_prompt_indices(entry.kept)
+    for orig_idx, kept_idx in _kept_index_by_orig_index(entry.original, entry.kept).items():
+        if kept_idx in replaced_ctx:
             continue
-        if (info := _part_raw_text(entry.original, idx, tag=tag, shown=shown)) is not None:
-            visible.append((idx, len(info[1])))
+        if (info := _part_raw_text(entry.kept, kept_idx, tag=tag, shown=shown)) is not None:
+            visible.append((orig_idx, kept_idx, len(info[1])))
     return visible
 
 
@@ -595,7 +610,7 @@ def _render_target_within_budget(
     visible_parts = _visible_part_lengths(entry, tag=tag, shown=shown)
     if not visible_parts:
         return '[no text content]', []
-    if sum(length for _, length in visible_parts) <= budget:
+    if sum(length for _, _, length in visible_parts) <= budget:
         full = _render_messages_full([entry.kept], tag=tag, shown=shown)
         if len(full) <= budget:
             return entry.kept, []
@@ -606,7 +621,7 @@ def _render_target_within_budget(
         len(f'\n[parts {last_idx}-{last_idx} omitted: pass `part={last_idx}` to read]') if len(visible_parts) > 1 else 0
     )
     remaining = max(0, budget - omit_reserve)
-    for pos_in_list, (part_idx, full_len) in enumerate(visible_parts):
+    for pos_in_list, (part_idx, kept_idx, full_len) in enumerate(visible_parts):
         parts_left = len(visible_parts) - pos_in_list
         hint_reserve = _max_part_cut_hint_len(part_idx, full_len, target_ref, read_tool)
         if rendered_parts and remaining < _MIN_PART_BUDGET + hint_reserve:
@@ -614,8 +629,8 @@ def _render_target_within_budget(
             break
         part_budget = max(_MIN_PART_BUDGET, (remaining - hint_reserve) // parts_left)
         piece, emitted_end = _fit_part_slice(
-            entry.original,
-            part_idx,
+            entry.kept,
+            kept_idx,
             0,
             full_len,
             min(part_budget, max(1, remaining - hint_reserve)),
@@ -737,7 +752,7 @@ def _try_add_neighbor(
     visible = _visible_part_lengths(entry, tag=tag, shown=shown)
     if not visible:
         return True
-    raw_total = sum(length for _, length in visible)
+    raw_total = sum(length for _, _, length in visible)
     candidates: list[ModelMessage | str] = []
     if raw_total <= READ_MAX_CHARS:
         candidates.append(entry.kept)

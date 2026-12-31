@@ -75,7 +75,6 @@ from pydantic_ai_harness.conversation_search._read import (
     StoreRef,
     decode_ref,
     deep_match_hints,
-    dropped_part_indices,
     encode_run_ref,
     message_fingerprint,
     read_backend_of,
@@ -551,8 +550,7 @@ async def _locate_history_source(
         return None
     kept_messages = (await without_rewritten_state(source, runs, {run.run_id: raw_messages}))[run.run_id]
     located_messages = [
-        LocatedMessage(original=orig, kept=kept, dropped_parts=dropped_part_indices(orig, kept))
-        for orig, kept in zip(raw_messages, kept_messages, strict=True)
+        LocatedMessage(original=orig, kept=kept) for orig, kept in zip(raw_messages, kept_messages, strict=True)
     ]
     return LocatedHistory(
         messages=located_messages,
@@ -634,11 +632,12 @@ def _format_hit_excerpt(hit: SearchHit, terms: frozenset[str], *, read_tool: str
     )
     body = _render_excerpt(hit.match.messages, terms)
     if hit_ref is not None and read_tool is not None and hit.match.messages:
-        orig = hit.original_match_message or hit.match.messages[hit.match_offset]
+        kept = hit.match.messages[hit.match_offset]
+        orig = hit.original_match_message or kept
         match_pos = None if hit.match.first_index is None else hit.match.first_index + hit.match_offset
         hints = deep_match_hints(
             orig,
-            dropped_parts=hit.dropped_part_indices,
+            kept,
             terms=terms,
             match_pos=match_pos,
             hit_ref=hit_ref,
@@ -1201,7 +1200,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if hit_ref is not None and read_tool is not None:
             hints = deep_match_hints(
                 orig_msg,
-                dropped_parts=dropped_part_indices(orig_msg, kept_msg),
+                kept_msg,
                 terms=terms,
                 match_pos=section.first_index + match,
                 hit_ref=hit_ref,

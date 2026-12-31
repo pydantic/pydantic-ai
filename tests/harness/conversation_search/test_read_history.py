@@ -28,6 +28,7 @@ from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationRecord, InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CapabilitySource,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -37,6 +38,7 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -1000,7 +1002,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
 
         agent = Agent(
             FunctionModel(_prefix_model),
-            name='read-agent',
+            name='searcher',
             capabilities=[
                 durability,
                 ToolOutputLimits(bands=[Band(over=2_000, action=Truncate(max_chars=400))]),
@@ -1021,7 +1023,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert 2_000 < len(read_returns[0]) <= 8_000
         assert 'mem_read_conversation_history(ref="' in read_returns[0]
         assert 'UNIQUE_BUILD_ERROR_999' in read_returns[0]
-        assert any('read' in name for name, _ in durability.calls)
+        assert 'searcher__capability__conversation_search.read' in [name for name, _ in durability.calls]
 
         # Verify tool_kind stamps on saved history and confirm read tool calls/returns do not echo in future searches.
         read_calls = [
@@ -1445,6 +1447,122 @@ Window: `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIs
         assert 'LIVE_SAME_MSG_POLICY' in await same_ts.read_conversation_history(
             _ctx('c-same-ctx'), same_ref, part=1, offset=0
         )
+
+        # A request-scoped `SystemPromptPart` with the same `context_id` does not supersede an earlier persistent one.
+        req_store = InMemoryStepStore()
+        await _seed_step_run(
+            req_store,
+            'r-req-ctx',
+            [
+                ModelRequest(
+                    parts=[
+                        SystemPromptPart('PERSISTENT_CTX_POLICY', context_id='same', timestamp=ts0),
+                        SystemPromptPart('REQUEST_ONLY_POLICY', context_id='same', scope='request', timestamp=ts0),
+                        UserPromptPart('REQUEST_SCOPE_ANCHOR ' + 'x' * 9_000, timestamp=ts0),
+                    ],
+                    timestamp=ts0,
+                )
+            ],
+            conversation_id='c-req-ctx',
+        )
+        req_ts = ConversationSearchToolset[None](
+            SnapshotHistorySource(req_store),
+            tool_id='req-ctx',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_read=True,
+        )
+        req_ref = _extract_first_ref(
+            await req_ts.search_conversation_history(_ctx('c-req-ctx'), 'REQUEST_SCOPE_ANCHOR')
+        )
+        req_window = await req_ts.read_conversation_history(_ctx('c-req-ctx'), req_ref)
+        assert 'PERSISTENT_CTX_POLICY' in req_window
+        assert 'PERSISTENT_CTX_POLICY' in await req_ts.read_conversation_history(
+            _ctx('c-req-ctx'), req_ref, part=0, offset=0
+        )
+
+    async def test_read_revived_unknown_state_part(self) -> None:
+        """Unimported `StatePart` subclasses stored as `UnknownCapabilityPart` survive clipped, `part=`, and deep reads."""
+        ts0 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+
+        def _unknown_state(content: str, *, record_id: str, key: str = 'plan') -> UnknownCapabilityPart:
+            return UnknownCapabilityPart(
+                kind='unimported-state',
+                content=content,
+                source=CapabilitySource('unimported', authority='operator'),
+                record_id=record_id,
+                timestamp=ts0,
+                data={
+                    'base_kind': 'pydantic_ai.state',
+                    'key': key,
+                    'base_hash': None,
+                    'change': None,
+                    'on_change': 'rewrite',
+                    'withdrawn': False,
+                    'description': None,
+                },
+            )
+
+        store = InMemoryConversationStore()
+        long_statement = 'REVIVED_HEAD ' + ('a' * 5_000) + ' REVIVED_DEEP_TOKEN ' + ('b' * 4_500)
+        await store.save(
+            Conversation(
+                conversation_id='c-revived',
+                messages=[
+                    ModelRequest(
+                        parts=[
+                            _unknown_state('STALE_UNKNOWN_STATE', record_id='rec-stale', key='rewritten'),
+                            _unknown_state('SHORT_LIVE_STATE', record_id='rec-short', key='short'),
+                            UserPromptPart('SHORT_ANCHOR', timestamp=ts0),
+                            _unknown_state('TRAILING_STALE_STATE', record_id='rec-stale-2', key='rewritten'),
+                        ],
+                        timestamp=ts0,
+                    ),
+                    ModelRequest(
+                        parts=[
+                            _unknown_state('CURRENT_REWRITTEN_STATE', record_id='rec-current', key='rewritten'),
+                            _unknown_state(long_statement, record_id='rec-long', key='plan'),
+                        ],
+                        timestamp=ts0,
+                    ),
+                ],
+            ),
+            scope='ada',
+        )
+        ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](store, conversation_scope='ada'),
+            tool_id='revived',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
+        )
+
+        # Short message fits in full window: live revived statement renders framed with `key="short"`, stale one is dropped.
+        short_ref = _extract_first_ref(await ts.search_conversation_history(_ctx('other'), 'SHORT_ANCHOR'))
+        short_window = await ts.read_conversation_history(_ctx('other'), short_ref)
+        assert 'key="short"' in short_window and 'SHORT_LIVE_STATE' in short_window
+        assert 'STALE_UNKNOWN_STATE' not in short_window
+        assert await ts.read_conversation_history(_ctx('other'), short_ref, part=0, offset=0) == _NOT_FOUND
+        short_part = await ts.read_conversation_history(_ctx('other'), short_ref, part=1, offset=0)
+        assert 'key="short"' in short_part and 'SHORT_LIVE_STATE' in short_part
+        # Sibling part after dropped index 0 keeps its original `part=2` index.
+        assert 'SHORT_ANCHOR' in await ts.read_conversation_history(_ctx('other'), short_ref, part=2, offset=0)
+
+        # Long revived statement triggers deep-match hint, renders framed in clipped window, and pages via `part=1`.
+        search_out = await ts.search_conversation_history(_ctx('other'), 'REVIVED_DEEP_TOKEN')
+        deep = _DEEP_MATCH_RE.search(search_out)
+        assert deep is not None
+        assert int(deep.group(1)) == 1
+        long_ref = deep.group(4)
+        clipped = await ts.read_conversation_history(_ctx('other'), long_ref)
+        assert 'key="plan"' in clipped and 'REVIVED_HEAD' in clipped
+        assert 'key="rewritten"' in clipped and 'CURRENT_REWRITTEN_STATE' in clipped
+        deep_page = await ts.read_conversation_history(
+            _ctx('other'), long_ref, part=int(deep.group(5)), offset=int(deep.group(6))
+        )
+        assert 'key="plan"' in deep_page and 'REVIVED_DEEP_TOKEN' in deep_page
 
     async def test_sqlite_indexed_source_locates_slice_from_index(self, tmp_path: Path) -> None:
         db_path = tmp_path / 'fts_slice.db'

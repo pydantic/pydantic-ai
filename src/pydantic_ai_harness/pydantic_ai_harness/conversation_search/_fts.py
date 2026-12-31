@@ -67,7 +67,6 @@ from pydantic_ai_harness.conversation_search._read import (
     RunRef,
     SearchHit,
     StoreRef,
-    dropped_part_indices,
     encode_run_ref,
     message_fingerprint,
 )
@@ -1931,8 +1930,7 @@ class SqliteIndexedHistorySource:
             return None
         kept_messages = _without_replaced(raw_messages, replaced)
         located_messages = [
-            LocatedMessage(original=orig, kept=kept, dropped_parts=dropped_part_indices(orig, kept))
-            for orig, kept in zip(raw_messages, kept_messages, strict=True)
+            LocatedMessage(original=orig, kept=kept) for orig, kept in zip(raw_messages, kept_messages, strict=True)
         ]
         return LocatedHistory(
             messages=located_messages,
@@ -1990,7 +1988,6 @@ class SqliteIndexedHistorySource:
             # Filtered after the keys check, which compares the record as indexed.
             cleaned = _without_replaced(messages, window.replaced)
             orig_match = messages[window.match_offset]
-            kept_match = cleaned[window.match_offset]
             hits.append(
                 SearchHit(
                     match=HistoryMatch(
@@ -2003,7 +2000,6 @@ class SqliteIndexedHistorySource:
                     ref=encode_run_ref(window.run.run_id, window.start + window.match_offset, orig_match),
                     match_offset=window.match_offset,
                     original_match_message=orig_match,
-                    dropped_part_indices=dropped_part_indices(orig_match, kept_match),
                 )
             )
         return hits
