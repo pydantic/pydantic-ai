@@ -1776,11 +1776,14 @@ def _is_replaced(part: ModelRequestPart, replaced: frozenset[str]) -> bool:
     return isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id in replaced
 
 
-def _locate_meta(reader: _IndexReader, run: RunRecord, stated: list[RunRecord]) -> tuple[frozenset[str], int]:
-    """Return `(replaced_record_ids, run_length)` for `run` directly from the SQLite index."""
+def _locate_meta(
+    reader: _IndexReader, run: RunRecord, stated: list[RunRecord]
+) -> tuple[frozenset[str], int, str | None]:
+    """Return `(replaced_record_ids, run_length, registration)` for `run` directly from the SQLite index."""
     keys = reader.message_keys({run.run_id: run.conversation_id}).get(run.run_id, [])
     replaced = _replaced(reader, [run], stated)[run.run_id]
-    return replaced, len(keys)
+    registration = reader.registrations([run.run_id]).get(run.run_id)
+    return replaced, len(keys), registration
 
 
 def _without_replaced(messages: list[ModelMessage], replaced: frozenset[str]) -> list[ModelMessage]:
@@ -1905,8 +1908,8 @@ class SqliteIndexedHistorySource:
             return None
         run = runs[0]
         await self._index.refresh([r.run_id for r in stated], every_run=False)
-        replaced, run_len = await self._index.read(lambda reader: _locate_meta(reader, run, stated))
-        if ref.i >= run_len:
+        replaced, run_len, registration = await self._index.read(lambda reader: _locate_meta(reader, run, stated))
+        if registration is None or ref.i >= run_len:
             return None
         # Load at most 11 messages around `ref.i` (covering max +/-4 directional window plus +/-1 neighbor for nav refs).
         start = max(0, ref.i - 5)
@@ -1916,8 +1919,15 @@ class SqliteIndexedHistorySource:
         except _Undecodable:
             _logger.warning('Read in run %s left out: a stored message it shows does not decode', run.run_id)
             return None
+        # Recheck the run's registration after loading (as `_reload` does) so a run deleted and reused under another
+        # conversation between metadata lookup and window load cannot leak neighboring messages.
+        after_registration = await self._index.read(lambda reader: reader.registrations([run.run_id]).get(run.run_id))
         local_target = ref.i - start
-        if local_target >= len(raw_messages) or message_fingerprint(raw_messages[local_target]) != ref.h:
+        if (
+            after_registration != registration
+            or local_target >= len(raw_messages)
+            or message_fingerprint(raw_messages[local_target]) != ref.h
+        ):
             return None
         kept_messages = _without_replaced(raw_messages, replaced)
         located_messages = [

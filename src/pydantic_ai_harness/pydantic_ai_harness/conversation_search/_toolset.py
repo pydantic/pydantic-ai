@@ -1047,7 +1047,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         located = await _locate_in(resolved, decoded, conversation_id=conversation_id)
         if located is None:
             return NOT_FOUND_MESSAGE
-        read_tool = ctx.tool_name_for_kind(CONVERSATION_READ_KIND) or READ_TOOL_NAME
+        read_tool = _read_tool_name(ctx, registered=True)
         return await anyio.to_thread.run_sync(
             partial(
                 render_read_page,

@@ -285,6 +285,20 @@ def dropped_part_indices(original: ModelMessage, kept: ModelMessage) -> frozense
     return frozenset(idx for idx, part in enumerate(original.parts) if id(part) not in kept_ids)
 
 
+def _replaced_context_prompt_indices(message: ModelMessage) -> frozenset[int]:
+    """Indices of `SystemPromptPart`s superseded by a later `SystemPromptPart` with the same `context_id` in `message`."""
+    if not isinstance(message, ModelRequest):
+        return frozenset()
+    latest: dict[str, int] = {}
+    replaced: set[int] = set()
+    for idx, part in enumerate(message.parts):
+        if isinstance(part, SystemPromptPart) and part.context_id is not None:
+            if (prev := latest.get(part.context_id)) is not None:
+                replaced.add(prev)
+            latest[part.context_id] = idx
+    return frozenset(replaced)
+
+
 def _single_part_message(message: ModelMessage, part_index: int) -> ModelMessage:
     # Branch on `ModelRequest` so Pyright narrows `message.parts` to the matching part sequence type.
     if isinstance(message, ModelRequest):
@@ -445,19 +459,20 @@ def _part_nav_lines(
     emitted_end: int,
     full_len: int,
     target_ref: str | None,
-    read_tool: str,
+    read_tool: str | None,
 ) -> list[str]:
     nav_lines = [f'Part {part_index} (chars {offset}-{emitted_end} of {full_len}):']
-    if emitted_end < full_len and target_ref is not None:
+    if target_ref is None or read_tool is None:
+        return nav_lines
+    if emitted_end < full_len:
         next_hint = f'Next: `{read_tool}(ref="{target_ref}", part={part_index}, offset={emitted_end})`'
         if jumps := _jump_offsets(emitted_end, full_len, emitted_end - offset):
             next_hint += f' (further offsets: {", ".join(str(j) for j in jumps)})'
         nav_lines.append(next_hint)
-    if offset > 0 and target_ref is not None:
+    if offset > 0:
         prev_offset = max(0, offset - max(emitted_end - offset, 1))
         nav_lines.append(f'Previous: `{read_tool}(ref="{target_ref}", part={part_index}, offset={prev_offset})`')
-    if target_ref is not None:
-        nav_lines.append(f'Window: `{read_tool}(ref="{target_ref}")`')
+    nav_lines.append(f'Window: `{read_tool}(ref="{target_ref}")`')
     return nav_lines
 
 
@@ -466,7 +481,7 @@ def _format_part_page(
     *,
     part_index: int,
     offset: int,
-    read_tool: str,
+    read_tool: str | None,
     tag: RegisteredTag,
     shown: PartFilter,
     format_header: HeaderFormatter,
@@ -474,7 +489,8 @@ def _format_part_page(
 ) -> str:
     """Render one character-offset page of `located.messages[target_index].original.parts[part_index]`."""
     entry = located.messages[located.target_index]
-    if part_index < 0 or part_index >= len(entry.original.parts) or part_index in entry.dropped_parts:
+    superseded = entry.dropped_parts | _replaced_context_prompt_indices(entry.original)
+    if part_index < 0 or part_index >= len(entry.original.parts) or part_index in superseded:
         return NOT_FOUND_MESSAGE
     info = _part_raw_text(entry.original, part_index, tag=tag, shown=shown)
     if info is None:
@@ -549,16 +565,17 @@ def _visible_part_lengths(
     shown: PartFilter,
 ) -> list[tuple[int, int]]:
     visible: list[tuple[int, int]] = []
+    superseded = entry.dropped_parts | _replaced_context_prompt_indices(entry.original)
     for idx in range(len(entry.original.parts)):
-        if idx in entry.dropped_parts:
+        if idx in superseded:
             continue
         if (info := _part_raw_text(entry.original, idx, tag=tag, shown=shown)) is not None:
             visible.append((idx, len(info[1])))
     return visible
 
 
-def _max_part_cut_hint_len(part_idx: int, full_len: int, target_ref: str | None, read_tool: str) -> int:
-    if target_ref is None:
+def _max_part_cut_hint_len(part_idx: int, full_len: int, target_ref: str | None, read_tool: str | None) -> int:
+    if target_ref is None or read_tool is None:
         return 0
     base = len(_part_cut_hint(part_idx, full_len, full_len, target_ref, read_tool))
     jump_pad = len(' (further offsets: )') + _MAX_JUMP_HINTS * (len(str(full_len)) + 2)
@@ -570,7 +587,7 @@ def _render_target_within_budget(
     *,
     target_ref: str | None,
     budget: int,
-    read_tool: str,
+    read_tool: str | None,
     tag: RegisteredTag,
     shown: PartFilter,
 ) -> tuple[ModelMessage | str, list[str]]:
@@ -607,7 +624,7 @@ def _render_target_within_budget(
         )
         rendered_parts.append(piece)
         remaining = max(0, remaining - len(piece) - 1)
-        if emitted_end < full_len and target_ref is not None:
+        if emitted_end < full_len and target_ref is not None and read_tool is not None:
             hint = _part_cut_hint(part_idx, emitted_end, full_len, target_ref, read_tool)
             hints.append(hint)
             remaining = max(0, remaining - len(hint) - 1)
@@ -622,8 +639,8 @@ def _candidate_offsets(direction: ReadDirection) -> tuple[int, ...]:
     return _AROUND_OFFSETS
 
 
-def _neighbor_stub(pos: int, size: int, neighbor_ref: str | None, read_tool: str) -> str:
-    if neighbor_ref is not None:
+def _neighbor_stub(pos: int, size: int, neighbor_ref: str | None, read_tool: str | None) -> str:
+    if neighbor_ref is not None and read_tool is not None:
         return f'[message {pos} omitted ({size} chars): call `{read_tool}(ref="{neighbor_ref}")`]'
     return f'[message {pos} omitted ({size} chars)]'
 
@@ -632,21 +649,21 @@ def _window_navigation(
     located: LocatedHistory,
     win_start: int,
     win_end: int,
-    read_tool: str,
+    read_tool: str | None,
     mint_ref: Callable[[int, ReadDirection], str | None],
 ) -> list[str]:
     lines: list[str] = []
     if win_start > 0:
-        earlier_ref = mint_ref(win_start - 1, 'before')
-        if earlier_ref is not None:
+        earlier_ref = mint_ref(win_start - 1, 'before') if read_tool is not None else None
+        if earlier_ref is not None and read_tool is not None:
             lines.append(
                 f'Earlier (before message {located.index_offset + win_start}): `{read_tool}(ref="{earlier_ref}")`'
             )
     else:
         lines.append(f'(start of this {located.boundary_label})')
     if win_end + 1 < len(located.messages):
-        later_ref = mint_ref(win_end + 1, 'after')
-        if later_ref is not None:
+        later_ref = mint_ref(win_end + 1, 'after') if read_tool is not None else None
+        if later_ref is not None and read_tool is not None:
             lines.append(f'Later (after message {located.index_offset + win_end}): `{read_tool}(ref="{later_ref}")`')
     else:
         lines.append(f'(end of this {located.boundary_label})')
@@ -681,7 +698,7 @@ def _assemble_window_page(
     *,
     items_by_idx: dict[int, ModelMessage | str],
     part_hints: Sequence[str],
-    read_tool: str,
+    read_tool: str | None,
     tag: RegisteredTag,
     shown: PartFilter,
     format_header: HeaderFormatter,
@@ -708,7 +725,7 @@ def _try_add_neighbor(
     idx: int,
     items_by_idx: dict[int, ModelMessage | str],
     part_hints: Sequence[str],
-    read_tool: str,
+    read_tool: str | None,
     tag: RegisteredTag,
     shown: PartFilter,
     format_header: HeaderFormatter,
@@ -749,7 +766,7 @@ def _expand_neighbors(
     *,
     items_by_idx: dict[int, ModelMessage | str],
     part_hints: Sequence[str],
-    read_tool: str,
+    read_tool: str | None,
     tag: RegisteredTag,
     shown: PartFilter,
     format_header: HeaderFormatter,
@@ -781,7 +798,7 @@ def _expand_neighbors(
 def _format_window_page(
     located: LocatedHistory,
     *,
-    read_tool: str,
+    read_tool: str | None,
     tag: RegisteredTag,
     shown: PartFilter,
     format_header: HeaderFormatter,
@@ -848,7 +865,7 @@ def render_read_page(
     *,
     part: int | None,
     offset: int,
-    read_tool: str,
+    read_tool: str | None,
     tag: RegisteredTag,
     shown: PartFilter,
     format_header: HeaderFormatter,

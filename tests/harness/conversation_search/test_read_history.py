@@ -1256,6 +1256,11 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         )
         hidden_durable_out = await iso_ts.search_conversation_history(hidden_durable_ctx, 'NEEDLE_ALPHA')
         assert 'NEEDLE_ALPHA' in hidden_durable_out and 'ref: ' not in hidden_durable_out
+        valid_ref = _extract_first_ref(await iso_ts.search_conversation_history(_ctx(), 'NEEDLE_ALPHA'))
+        hidden_read_out = await iso_ts.read_conversation_history(hidden_durable_ctx, valid_ref)
+        assert 'NEEDLE_ALPHA' in hidden_read_out and 'read_conversation_history(ref=' not in hidden_read_out
+        hidden_part_out = await iso_ts.read_conversation_history(hidden_durable_ctx, valid_ref, part=0, offset=0)
+        assert 'Next:' not in hidden_part_out and 'Window:' not in hidden_part_out
 
         seen_by_tool: dict[str, str] = {}
 
@@ -1407,6 +1412,40 @@ Window: `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIs
         assert 'OLD_POLICY_VERSION' not in page
         assert 'step="0"' in page and 'step="1"' in page
 
+        # Same-message replaced `SystemPromptPart(context_id=...)` is omitted on clipped windows and `part=` reads.
+        clipped_store = InMemoryStepStore()
+        await _seed_step_run(
+            clipped_store,
+            'r-same-ctx',
+            [
+                ModelRequest(
+                    parts=[
+                        SystemPromptPart('STALE_SAME_MSG_POLICY', context_id='same', timestamp=ts0),
+                        SystemPromptPart('LIVE_SAME_MSG_POLICY ' + 'x' * 9_000, context_id='same', timestamp=ts0),
+                    ],
+                    timestamp=ts0,
+                )
+            ],
+            conversation_id='c-same-ctx',
+        )
+        same_ts = ConversationSearchToolset[None](
+            SnapshotHistorySource(clipped_store),
+            tool_id='same-ctx',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_read=True,
+        )
+        same_ref = _extract_first_ref(
+            await same_ts.search_conversation_history(_ctx('c-same-ctx'), 'LIVE_SAME_MSG_POLICY')
+        )
+        same_window = await same_ts.read_conversation_history(_ctx('c-same-ctx'), same_ref)
+        assert 'LIVE_SAME_MSG_POLICY' in same_window and 'STALE_SAME_MSG_POLICY' not in same_window
+        assert await same_ts.read_conversation_history(_ctx('c-same-ctx'), same_ref, part=0, offset=0) == _NOT_FOUND
+        assert 'LIVE_SAME_MSG_POLICY' in await same_ts.read_conversation_history(
+            _ctx('c-same-ctx'), same_ref, part=1, offset=0
+        )
+
     async def test_sqlite_indexed_source_locates_slice_from_index(self, tmp_path: Path) -> None:
         db_path = tmp_path / 'fts_slice.db'
         step_store = SqliteStepStore(database=db_path)
@@ -1460,7 +1499,43 @@ Window: `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIs
         assert await ts.read_conversation_history(_ctx('c-long'), oob_ref) == _NOT_FOUND
 
         # Corrupting a stored message payload triggers `_Undecodable` and returns uniform `_NOT_FOUND`.
-        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        corrupt_db = tmp_path / 'fts_corrupt.db'
+        corrupt_store = SqliteStepStore(database=corrupt_db)
+        await _seed_step_run(corrupt_store, 'r-corrupt', msgs[:2], conversation_id='c-corrupt')
+        corrupt_ts = ConversationSearchToolset[None](
+            SqliteIndexedHistorySource(corrupt_store),
+            tool_id='fts-corrupt',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_read=True,
+        )
+        corrupt_ref = _extract_first_ref(
+            await corrupt_ts.search_conversation_history(_ctx('c-corrupt'), 'SLICE_MARKER_0')
+        )
+        with contextlib.closing(sqlite3.connect(corrupt_db)) as conn:
             conn.execute('UPDATE snapshot_messages SET message = \'{"kind": "request"}\'')
             conn.commit()
-        assert await ts.read_conversation_history(_ctx('c-long'), ref) == _NOT_FOUND
+        assert await corrupt_ts.read_conversation_history(_ctx('c-corrupt'), corrupt_ref) == _NOT_FOUND
+
+        # A run deleted and re-registered under another conversation between metadata lookup and window load fails closed.
+        fts_source = SqliteIndexedHistorySource(step_store)
+        fts_ts = ConversationSearchToolset[None](
+            fts_source, tool_id='fts-race', max_matches=5, context_lines=0, scope='conversation', allow_read=True
+        )
+        orig_windows = fts_source._index.windows  # pyright: ignore[reportPrivateUsage]
+
+        async def _raced_windows(run_id: str, spans: Sequence[tuple[int, int]]):
+            res = await orig_windows(run_id, spans)
+
+            def _delete_run() -> None:
+                with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                    conn.execute('DELETE FROM runs WHERE run_id = ?', (run_id,))
+                    conn.commit()
+
+            await anyio.to_thread.run_sync(_delete_run)
+            await step_store.register_run(RunRecord(run_id=run_id, conversation_id='other-conv', started_at=ts0))
+            return res
+
+        fts_source._index.windows = _raced_windows  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+        assert await fts_ts.read_conversation_history(_ctx('c-long'), ref) == _NOT_FOUND
