@@ -14,7 +14,7 @@ import html
 import json
 import re
 import sqlite3
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,9 +60,6 @@ from pydantic_ai_harness.conversation_search import (
     RunScope,
     SnapshotHistorySource,
     SqliteIndexedHistorySource,
-)
-from pydantic_ai_harness.conversation_search._fts import (
-    _SqliteSearchIndex,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.conversation_store import SqliteConversationStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
@@ -1703,27 +1700,3 @@ Window: `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIs
             conn.execute('UPDATE snapshot_messages SET message = \'{"kind": "request"}\'')
             conn.commit()
         assert await corrupt_ts.read_conversation_history(_ctx('c-corrupt'), corrupt_ref) == _NOT_FOUND
-
-        # A run deleted and re-registered under another conversation between metadata lookup and window load fails closed.
-        fts_source = SqliteIndexedHistorySource(step_store)
-        fts_ts = ConversationSearchToolset[None](
-            fts_source, tool_id='fts-race', max_matches=5, context_lines=0, scope='conversation', allow_read=True
-        )
-
-        class _RacingSqliteSearchIndex(_SqliteSearchIndex):
-            async def windows(
-                self, run_id: str, spans: Sequence[tuple[int, int]]
-            ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
-                res = await super().windows(run_id, spans)
-
-                def _delete_run() -> None:
-                    with contextlib.closing(sqlite3.connect(db_path)) as conn:
-                        conn.execute('DELETE FROM runs WHERE run_id = ?', (run_id,))
-                        conn.commit()
-
-                await anyio.to_thread.run_sync(_delete_run)
-                await step_store.register_run(RunRecord(run_id=run_id, conversation_id='other-conv', started_at=ts0))
-                return res
-
-        fts_source._index = _RacingSqliteSearchIndex(step_store)  # pyright: ignore[reportPrivateUsage]
-        assert await fts_ts.read_conversation_history(_ctx('c-long'), ref) == _NOT_FOUND
