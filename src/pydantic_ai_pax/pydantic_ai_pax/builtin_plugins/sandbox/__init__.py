@@ -87,7 +87,6 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend, Snapshot, seed, snapshot
 from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import TRUST_ORDER, SandboxTrustStore
-from pydantic_ai_pax.builtin_plugins.settings_rows import toggle_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.config.api_keys import load_keys
@@ -104,7 +103,6 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     ConversationWorkspace,
     LocalWrapper,
@@ -183,7 +181,7 @@ def _github_disabled(messages: Sequence[ModelMessage]) -> bool:
         isinstance(message, ModelResponse)
         and message.metadata is not None
         and message.metadata.get(SANDBOX_GITHUB) is False
-        for message in reversed(messages)
+        for message in messages
     )
 
 
@@ -645,9 +643,6 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if running is None or running.done():
             self._minting[sandbox.ref] = asyncio.create_task(self._mint_watch_link(sandbox), name='pax-watch-live')
 
-    def settings_menu(self) -> SettingsMenu:
-        return SettingsMenu(source=_SandboxSettingsSource(self.host))
-
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
         await self._refresh_settings()
@@ -770,7 +765,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                 )
             case _:
                 raise ValueError(
-                    f'Usage: /workspace [{" | ".join(PROVIDERS)} [--no-github | --github] | '
+                    f'Usage: /workspace [({" | ".join(PROVIDERS)}) [--no-github | --github] | '
                     'github [on | off] | bubblewrap [on | off] | delete]'
                 )
 
@@ -1002,55 +997,12 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 BUBBLEWRAP_OFF = '/workspace bubblewrap off turns it off.'
 
 
-_GITHUB_ROW = toggle_row(
-    'github',
-    label='GitHub access',
-    description=SandboxSettings.model_fields['github'].description or '',
-    labels=('on', 'off'),
-)
-_BUBBLEWRAP_ROW = FieldRow(
-    key='bubblewrap',
-    label='Bubblewrap',
-    description=SandboxSettings.model_fields['bubblewrap'].description or '',
-    default='false',
-    choices=('true', 'false'),
-    choice_labels={'true': 'on', 'false': 'off'},
-    allow_custom=False,
-)
-
-
-class _SandboxSettingsSource(ModelFieldSource[SandboxSettings]):
-    """`workspace` settings in `/plugins configure workspace`; reads `settings.db` and refuses unavailable `bubblewrap`."""
-
-    def __init__(self, host: PluginHost[None]) -> None:
-        super().__init__(host, SandboxSettings, title='Workspace settings', rows=(_GITHUB_ROW, _BUBBLEWRAP_ROW))
-        self._plugin_host = host
-
-    @property
-    def settings(self) -> SandboxSettings:
-        """The latest saved settings, including `/workspace` toggles from other live sessions."""
-        current = super().settings
-        if (database := self._plugin_host.settings_database) is None:
-            return current
-        return _saved_settings(database, self._plugin_host.name, current)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        if (problem := super().problem(row, text)) is not None:
-            return problem
-        if row.key == 'bubblewrap' and self.parse(row, text) is True:
-            return bubblewrap_missing()
-        return None
-
-
 def _parse_launch(args: list[str]) -> tuple[SandboxProvider, bool | None] | None:
-    """Parse `PROVIDER [--no-github | --github]` (or flag before `PROVIDER`); `None` if not a launch."""
+    """Parse `PROVIDER [--no-github | --github]`; `None` if not a launch."""
     github: bool | None = None
     if args[-1] in ('--github', '--no-github'):
         github = args[-1] == '--github'
         words = args[:-1]
-    elif args[0] in ('--github', '--no-github'):
-        github = args[0] == '--github'
-        words = args[1:]
     else:
         words = args
     provider = PROVIDERS.get(' '.join(words))

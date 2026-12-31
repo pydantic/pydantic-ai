@@ -61,7 +61,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/diffs [all\|uncommitted\|since-review]` | Browse Git diffs with persistent review checkpoints (`Ctrl+A`) and line-anchored notes (`Ctrl+N`) that go into the prompt draft |
 | `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
-| `/workspace [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|agent37 [--no-github\|--github]\|github [on\|off]\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. Pass `--no-github` to skip GitHub access for one sandbox (or `--github` when `/workspace github off` disabled it by default). See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
+| `/workspace [(local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|agent37) [--no-github\|--github]\|github [on\|off]\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. Pass `--no-github` to skip GitHub access for one sandbox (or `--github` when `/workspace github off` disabled it by default). See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
 | `/sandbox ...` | Deprecated alias of `/workspace` |
 | `/cd [DIR]` | Under `pax --web`, start a new session in DIR, an absolute path; bare, show where this one works |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
@@ -4844,9 +4844,9 @@ whole history from this machine instead, and needs nothing from GitHub.
 
 To start one sandbox without GitHub access, pass `--no-github` (for example `/workspace local smol --no-github`).
 To turn GitHub access off for all new sandboxes, run `/workspace github off` (the `workspace` plugin's `github`
-setting, also in `/plugins configure workspace`, saved for every session on this machine; a Pax build that predates
-it ignores it). `/workspace github` shows the current setting, `/workspace github on` turns it back on, and
-`/workspace PROVIDER --github` enables GitHub access for a single launch while the setting is off.
+setting, saved for every session on this machine; a Pax build that predates it ignores it). `/workspace github`
+shows the current setting, `/workspace github on` turns it back on, and `/workspace PROVIDER --github` enables
+GitHub access for a single launch while the setting is off.
 
 | Provider | Install extra | Keys | Where your GitHub token is | Who can read it |
 |---|---|---|---|---|

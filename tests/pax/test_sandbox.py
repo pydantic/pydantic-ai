@@ -647,6 +647,7 @@ class TestCommand:
             ['nope'],
             ['fake', 'extra'],
             ['--no-github'],
+            ['--no-github', 'fake'],
             ['fake', '--no-github', '--github'],
             ['--no-github', 'fake', '--github'],
             ['github', 'maybe'],
@@ -659,7 +660,7 @@ class TestCommand:
         with pytest.raises(
             ValueError,
             match=(
-                r'^Usage: /workspace \[fake \[--no-github \| --github\] \| github \[on \| off\] \| '
+                r'^Usage: /workspace \[\(fake\) \[--no-github \| --github\] \| github \[on \| off\] \| '
                 r'bubblewrap \[on \| off\] \| delete\]$'
             ),
         ):
@@ -3463,7 +3464,7 @@ class TestLocal:
         )
         assert plugin.host.conversation.messages == []
         with pytest.raises(
-            ValueError, match=r'^Usage: /workspace \[local smol \| local boxlite \| e2b \| .* \| delete\]$'
+            ValueError, match=r'^Usage: /workspace \[\(local smol \| local boxlite \| e2b \| .* \| delete\]$'
         ):
             await plugin.command(['local', 'smolvm'])
         with pytest.raises(ValueError, match=r'^Usage: '):
@@ -4579,7 +4580,6 @@ class TestGitHubOption:
         assert loaded is not None
         return plugin_of(loaded)
 
-    @pytest.mark.parametrize('args', [['fake', '--no-github'], ['--no-github', 'fake']])
     @pytest.mark.parametrize('token_in_sandbox', [False, True], ids=['proxy', 'in_sandbox'])
     async def test_no_github_flag_skips_token_and_origin(
         self,
@@ -4587,7 +4587,6 @@ class TestGitHubOption:
         provider: FakeProvider,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
-        args: list[str],
         token_in_sandbox: bool,
     ) -> None:
         provider.token_in_sandbox = token_in_sandbox
@@ -4601,7 +4600,7 @@ class TestGitHubOption:
 
         loaded = load(checkout)
         plugin = plugin_of(loaded)
-        message = await plugin.command(args)
+        message = await plugin.command(['fake', '--no-github'])
         assert gh_calls == []
         head = git(checkout, 'rev-parse', '--short=7', 'HEAD')
         assert message == (
@@ -4692,9 +4691,9 @@ class TestGitHubOption:
         assert isinstance(request, ModelRequest)
         assert isinstance(request.parts[0], SandboxCommandPart) and request.parts[0].content == '/workspace fake'
 
-        # `--github` overrides the off setting for one launch (leading or trailing).
+        # `--github` overrides the off setting for one launch.
         loaded_override = load(checkout, plugin_settings={'github': False})
-        override_msg = await plugin_of(loaded_override).command(['--github', 'fake'])
+        override_msg = await plugin_of(loaded_override).command(['fake', '--github'])
         assert 'act as @Ada' in override_msg
         assert provider.created[-1] == GitHubCredential(login='Ada', token='gho_secret')
         override_req, override_res = loaded_override.host.conversation.messages
@@ -4804,43 +4803,3 @@ class TestGitHubOption:
             finally:
                 await plugins.close('exit')
         assert store.plugins()[0].settings == {'github': False}
-
-    def test_settings_menu(self, checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        loaded = load(checkout)
-        menu = plugin_of(loaded).settings_menu()
-        rows = {row.key: row for row in menu.source.rows()}
-        assert list(rows) == ['github', 'bubblewrap']
-        assert menu.source.current(rows['github']) == 'true'
-        assert menu.source.current(rows['bubblewrap']) == 'false'
-        assert menu.source.problem(rows['github'], 'maybe') is not None
-        assert menu.source.problem(rows['github'], 'false') is None
-        menu.source.apply(rows['github'], 'false')
-        assert menu.source.current(rows['github']) == 'false'
-
-        monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: 'Bubblewrap needs bwrap.')
-        assert menu.source.problem(rows['bubblewrap'], 'true') == 'Bubblewrap needs bwrap.'
-        assert menu.source.problem(rows['bubblewrap'], 'false') is None
-        monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
-        assert menu.source.problem(rows['bubblewrap'], 'true') is None
-
-    async def test_settings_menu_reads_and_preserves_other_sessions_saves(
-        self, checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
-        store = SettingsStore(tmp_path / 'settings.db')
-        here, other = Commands(), Commands()
-        plugins, others = self._loader(store, here, checkout), self._loader(store, other, checkout)
-        try:
-            await plugins.load_all()
-            await others.load_all()
-            await here.execute_async('/workspace github off')
-
-            menu = self._loaded_plugin(others).settings_menu()
-            rows = {row.key: row for row in menu.source.rows()}
-            assert menu.source.current(rows['github']) == 'false'
-            assert menu.source.current(rows['bubblewrap']) == 'false'
-            menu.source.apply(rows['bubblewrap'], 'true')
-            assert store.plugins()[0].settings == {'bubblewrap': True, 'github': False}
-        finally:
-            await plugins.close('exit')
-            await others.close('exit')

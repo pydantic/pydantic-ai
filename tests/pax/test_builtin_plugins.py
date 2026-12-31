@@ -607,9 +607,7 @@ async def test_old_sandbox_and_workspaces_ids_reach_workspace_and_worktrees(tmp_
             'workspace': False,
             'worktrees': False,
         }
-        assert await plugins.command(['enable', 'sandbox']) == (
-            'Enabled workspace.\nConfigure Workspace settings from a terminal: /plugins configure workspace'
-        )
+        assert await plugins.command(['enable', 'sandbox']) == 'Enabled workspace.'
         assert (await plugins.command(['enable', 'workspaces'])).startswith('Enabled worktrees.')
         assert [entry.name for entry in plugins.entries()] == ['workspace', 'worktrees']
         with closing(sqlite3.connect(store.path)) as connection:
