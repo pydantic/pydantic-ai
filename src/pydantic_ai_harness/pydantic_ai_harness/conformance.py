@@ -77,6 +77,7 @@ from .planning import Planning, SqlitePlanStore
 from .pydantic_ai_docs import PydanticAIDocs
 from .repo_context import RepoContext
 from .report_tool_errors import ReportToolErrors
+from .schedules import InMemoryScheduleBackend, Schedules
 from .shell import Shell
 from .spend_limits import Budget, SpendLimits
 from .step_persistence import InMemoryStepStore, StepPersistence
@@ -496,6 +497,10 @@ def _peers(directory: Path) -> list[AbstractCapability[None]]:
     return [Peers[None](network=_ConformancePeerNetwork(directory / 'peers.sqlite'), address='alice')]
 
 
+def _schedules(_: Path) -> list[AbstractCapability[None]]:
+    return [Schedules[None](backend=InMemoryScheduleBackend(), scope='conformance')]
+
+
 CALLS: Mapping[str, Calls] = {
     'AskUser': Calls(
         (('ask_user_question', {'questions': [_QUESTION]}),), build=lambda _: [AskUser(answerer=_pick_first)]
@@ -610,6 +615,23 @@ CALLS: Mapping[str, Calls] = {
     # `read_file`, which the nested instructions need.
     'RepoContext': Calls((('read_file', {'path': 'src/app.py'}),), build=_nested_repo_context),
     'ReportToolErrors': Calls(_ECHO, build=_with_echo(ReportToolErrors)),
+    'Schedules': Calls(
+        (
+            (
+                'create_schedule',
+                {
+                    'name': 'Daily check',
+                    'prompt': 'Check the deployment status.',
+                    'timezone': 'UTC',
+                    'cron': '0 9 * * 1',
+                },
+            ),
+            ('list_schedules', {}),
+            ('update_schedule', {'schedule_id': 'sched_1', 'paused': True}),
+            ('delete_schedule', {'schedule_id': 'sched_1'}),
+        ),
+        build=_schedules,
+    ),
     'Shell': Calls((('run_command', {'command': 'echo hi'}),), build=_workspace(Shell)),
     'Skills': Calls((('list_skills', {}), ('load_skill', {'name': 'weather'})), build=_lowered_skills),
     'SpendLimits': Calls((('get_spend', {}),), build=_spend_limits),
@@ -663,6 +685,10 @@ _COUNTED_METHODS: tuple[tuple[str, type, str], ...] = (
     ('plan.set_items', SqlitePlanStore, 'set_items'),
     ('plan.add_item', SqlitePlanStore, 'add_item'),
     ('history.list_runs', SnapshotHistorySource, 'list_runs'),
+    ('schedules.create', InMemoryScheduleBackend, 'create'),
+    ('schedules.list', InMemoryScheduleBackend, 'list'),
+    ('schedules.update', InMemoryScheduleBackend, 'update'),
+    ('schedules.delete', InMemoryScheduleBackend, 'delete'),
 )
 """The store methods `HarnessDurableEngineSuite` counts, each under its key: the requests a recovered run must not
 make again."""

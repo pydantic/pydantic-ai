@@ -313,6 +313,7 @@ How the agent thinks and divides the work.
 | [Advisor](advisor.md) | Harness | Let an executor consult a stronger model mid-run |
 | [Background Tools](background-tools.md) | Harness | Run selected tools concurrently; results arrive as follow-up messages |
 | [Timers](timers.md) | Harness | Schedule one-shot or recurring wake-up timers instead of polling or sleeping |
+| [Schedules](schedules.md) | Harness | Manage durable wall-clock cron and one-shot schedules in an application-owned `ScheduleBackend` |
 
 ### Context management
 

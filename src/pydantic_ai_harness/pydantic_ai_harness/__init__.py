@@ -149,6 +149,7 @@ if TYPE_CHECKING:
         RequireVerification,
     )
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
+    from .schedules import Schedules
     from .shell import (
         LLM_API_KEY_ENV_PATTERNS,
         RUN_SCOPED_TOOL_NAMES,
@@ -334,6 +335,7 @@ __all__ = [
     'RestateChangedInstructions',
     'RunningCall',
     'RunningCalls',
+    'Schedules',
     'Slack',
     'Timers',
     'SSHWorkspace',
@@ -528,6 +530,7 @@ _LAZY_EXPORTS = {
     'RestateChangedInstructions': 'system_reminders',
     'RunningCall': 'background_tools',
     'RunningCalls': 'background_tools',
+    'Schedules': 'schedules',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',

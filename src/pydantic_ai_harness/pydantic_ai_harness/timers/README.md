@@ -1,6 +1,6 @@
 # Timers
 
-Let an agent schedule deferred wake-up timers for itself instead of polling or running shell `sleep` commands. Use `Timers` for one-shot check-ins ("check CI in 5 minutes") or recurring polls with an optional maximum fire count.
+Let an agent schedule deferred wake-up timers for itself instead of polling or running shell `sleep` commands. Use `Timers` for one-shot check-ins ("check CI in 5 minutes") or recurring polls with an optional maximum fire count. For durable wall-clock schedules in a named time zone that outlive a process, use `Schedules` instead.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/timers/)
 

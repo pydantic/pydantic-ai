@@ -191,6 +191,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'prefect.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
+        'schedules.md',
         'skills.md',
         'smart-search.md',
         'temporal.md',
