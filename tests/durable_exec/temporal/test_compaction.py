@@ -357,9 +357,16 @@ def _lowered_statement_history() -> list[ModelMessage]:
     ]
 
 
+class _LoweredStatementModel(_ThresholdModel):
+    """The same window, for a history whose lowered statement reaches the model next to the prompt."""
+
+    def _respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+
 _lowered_native = NativeCompaction()
 _lowered_agent = Agent(
-    _ThresholdModel(),
+    _LoweredStatementModel(),
     name='temporal_lowered_estimate',
     capabilities=[
         CompactionThreshold(tokens=500, capability=_lowered_native),
