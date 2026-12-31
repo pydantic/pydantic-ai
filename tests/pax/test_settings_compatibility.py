@@ -30,6 +30,7 @@ from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
 from pydantic_ai_pax.builtin_plugins.notion import NotionSettings, NotionSource
 from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalSource
 from pydantic_ai_pax.builtin_plugins.pylon import PylonSettings
+from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin
 from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesSettings, WorkspacesSource
 from pydantic_ai_pax.cli.cli import _settings_for  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -3234,3 +3235,48 @@ def test_saved_read_only_choice_survives_the_read_only_default(
         NotionSettings if name == 'notion' else PylonSettings
     )
     assert settings.read_only is read_only
+
+
+async def test_workspace_github_setting_upgrades_from_bubblewrap_only_row(tmp_path: Path) -> None:
+    """A stored `workspace` row from before `github` defaults `github` to `True`, and saving `github` keeps `bubblewrap`.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'settings.db')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
+    previous = declaration.model_copy(update={'settings': {'bubblewrap': True}})
+    store.save_plugin(previous, requires={'bubblewrap': frozenset({'sandbox-bubblewrap'})})
+    commands = Commands()
+    loader = PluginLoader[None](
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=commands,
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(declaration,),
+        workspace=lambda: tmp_path,
+    )
+    try:
+        await loader.load_all()
+        loaded = loader.entries()[0].loaded
+        assert loaded is not None and isinstance(loaded.plugin, SandboxPlugin)
+        assert loaded.plugin.bubblewrap() is True
+        assert loaded.plugin.github() is True
+        assert store.plugins() == [previous]
+
+        await commands.execute_async('/workspace github off')
+        [saved] = store.plugins()
+        assert saved.settings == {'bubblewrap': True, 'github': False}
+        requirements = store.plugin_requirements('workspace')
+        assert requirements == {
+            'bubblewrap': ['sandbox-bubblewrap'],
+            'github': ['sandbox-github'],
+        }
+        old_view = apply_requirements(
+            saved.settings,
+            stored_requirements(requirements, saved.settings),
+            defaults={},
+            supported=frozenset({'sandbox-bubblewrap'}),
+        )
+        assert old_view.settings == {'bubblewrap': True}
+    finally:
+        await loader.close('exit')

@@ -541,10 +541,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             if host.settings_database is None
             else SandboxTrustStore(host.settings_database.with_name('sessions.db'))
         )
-        self._bubblewrap_on = settings.bubblewrap
-        """The saved `bubblewrap`, read again at each turn start, so a session follows `/workspace bubblewrap` in another."""
-        self._github_on = settings.github
-        """The saved `github`, read again at each turn start and before starting a sandbox, so sessions stay in sync."""
+        self._saved = settings
+        """The saved settings, read again at each turn start and before starting or toggling, so sessions stay in sync."""
         self._armed_for: str | None = None
         """The conversation whose next `/workspace PROVIDER` gets a desktop, as `/computer-use` ran before it."""
         self._minting: dict[WorkspaceRef, asyncio.Task[None]] = {}
@@ -688,9 +686,13 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     async def _refresh_settings(self) -> None:
         """Read the saved settings again, which another session may have changed."""
         if (database := self.host.settings_database) is not None:
-            current = SandboxSettings(bubblewrap=self._bubblewrap_on, github=self._github_on)
-            saved = await to_thread.run_sync(_saved_settings, database, self.host.name, current)
-            self._bubblewrap_on, self._github_on = saved.bubblewrap, saved.github
+            self._saved = await to_thread.run_sync(_saved_settings, database, self.host.name, self._saved)
+
+    def _save_settings(self, **changes: bool) -> None:
+        """Persist `changes` on top of the latest refreshed settings without reloading the plugin."""
+        updated = self._saved.model_copy(update=changes)
+        self.host.save_settings(updated)
+        self._saved = updated
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         return render_computer_event(event)
@@ -717,11 +719,11 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     def bubblewrap(self) -> bool:
         """Whether `bubblewrap` is on: `/workspace bubblewrap` saves it without reloading the plugin."""
-        return self._bubblewrap_on
+        return self._saved.bubblewrap
 
     def github(self) -> bool:
         """Whether new sandboxes get GitHub access by default: `/workspace github on|off` saves it without reloading."""
-        return self._github_on
+        return self._saved.github
 
     def _armed(self) -> bool:
         return self._armed_for == self.host.conversation.conversation_id
@@ -801,8 +803,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             raise ValueError(missing)
         if self.host.plugins is None:
             raise ValueError('/workspace bubblewrap needs a Pax session.')
-        self.host.save_settings(SandboxSettings(bubblewrap=on, github=self._github_on))
-        self._bubblewrap_on = on
+        self._save_settings(bubblewrap=on)
         if not on:
             return "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         return (
@@ -831,8 +832,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             return f'GitHub access in new sandboxes is already {"on" if on else "off"}.'
         if self.host.plugins is None:
             raise ValueError('/workspace github needs a Pax session.')
-        self.host.save_settings(SandboxSettings(bubblewrap=self._bubblewrap_on, github=on))
-        self._github_on = on
+        self._save_settings(github=on)
         if on:
             return (
                 'GitHub access in new sandboxes is on: new sandboxes get your gh login. '
@@ -912,7 +912,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if (missing := await to_thread.run_sync(partial(provider.missing, desktop=desktop))) is not None:
             raise ValueError(missing)
         await self._refresh_settings()
-        use_github = self._github_on if github_enabled is None else github_enabled
+        use_github = self._saved.github if github_enabled is None else github_enabled
         github = await to_thread.run_sync(_github) if use_github else None
         checkout = await to_thread.run_sync(snapshot, self.host.directory)
         # A command runs with the editor and status row put away, so these lines are all the user sees meanwhile.
@@ -959,7 +959,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             checkout,
             github=github,
             github_disabled=not use_github,
-            github_flag=github_enabled is True and not self._github_on,
+            github_flag=github_enabled is True and not self._saved.github,
             desktop=desktop,
             needs_full=self._needs_full(),
         )
@@ -1015,11 +1015,11 @@ def _is_directory(word: str) -> bool:
 
 
 def _saved_settings(database: Path, name: str, current: SandboxSettings) -> SandboxSettings:
-    """The saved settings, validated as at load; `current` while the saved settings are invalid."""
+    """The saved settings, validated as at load; `current` when no row is stored or the saved settings are invalid."""
     store = SettingsStore(database)
     saved = next((plugin for plugin in store.plugins() if plugin.id == name), None)
     if saved is None:
-        return SandboxSettings()
+        return current
     requirements = stored_requirements(store.plugin_requirements(name), saved.settings)
     applied = apply_requirements(saved.settings, requirements, defaults={}).settings
     try:

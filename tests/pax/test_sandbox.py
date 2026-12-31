@@ -4440,9 +4440,8 @@ def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: 
 
 
 def test_the_shell_hint_names_the_wrapper_and_the_history_s_sandbox(tmp_path: Path, provider: FakeProvider) -> None:
-    plugin = plugin_of(load(tmp_path))
+    plugin = plugin_of(load(tmp_path, plugin_settings={'bubblewrap': True}))
     [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
-    plugin._bubblewrap_on = True  # pyright: ignore[reportPrivateUsage]
     assert workspace.local_wrapper_name() == 'the bubblewrap wrapper'
     ref = WorkspaceRef(provider=provider.name, id='sbx-1')
     history = [ModelResponse(parts=[TextPart('ok')], workspace_ref=ref)]
@@ -4801,3 +4800,23 @@ class TestGitHubOption:
             finally:
                 await plugins.close('exit')
         assert store.plugins()[0].settings == {'github': False}
+
+    async def test_absent_store_row_preserves_loaded_github_false(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A `github: false` loaded from project settings or overrides is not reset when `settings.db` has no row."""
+        database = tmp_path / 'settings.db'
+        SettingsStore(database)
+        gh_calls: list[str] = []
+        monkeypatch.setattr(sandbox, 'gh_token', gh_calls.append)
+        monkeypatch.setattr(sandbox, 'gh_user', gh_calls.append)
+
+        loaded = load(checkout, plugin_settings={'github': False}, database=database)
+        plugin = plugin_of(loaded)
+        await loaded.dispatch(TurnStart(text='go'))
+        assert plugin.github() is False
+
+        message = await plugin.command(['fake'])
+        assert 'GitHub access is off for this sandbox' in message
+        assert gh_calls == []
+        assert provider.created == [None]
