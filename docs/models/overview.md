@@ -70,6 +70,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [SambaNova](compatible-apis.md#sambanova) | Inference platform | `sambanova:` |
 | [Sarvam AI](compatible-apis.md#sarvam-ai) | Model developer; inference platform | `sarvam:` |
 | [Snowflake Cortex](snowflake.md) | Cloud platform | `snowflake:` |
+| [SpicyAPI](compatible-apis.md#spicyapi) | Gateway | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Stav](compatible-apis.md#stav) | Gateway | `stav:` |
 | [System One API](system-one.md) | [Decision models](decision.md) such as CLM, Laya, and Ollama's | `system-one:` |
 | [Together AI](compatible-apis.md#together-ai) | Inference platform | `together:` |
