@@ -18,13 +18,12 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, assert_never, get_args
+from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
 import anyio
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
-from pydantic_ai._framing import neutralize_tags
 from pydantic_ai._history_data import render_relabeled_history_as_data
 from pydantic_ai._state_parts import drop_rewritten_state, may_hold_state
 from pydantic_ai.exceptions import UserError
@@ -309,6 +308,24 @@ def _format_capability_part(part: CapabilityPart) -> str | None:
     return f'[{part.kind}]: {capability_part_text(part)}'
 
 
+def _format_response_part(part: ModelResponsePart) -> str | None:
+    """Render one response part to a line of index text, or `None` for non-indexed parts."""
+    if isinstance(part, TextPart):
+        return f'Assistant: {part.content}'
+    if isinstance(part, ToolCallPart):
+        if part.tool_kind in _OWN_KINDS:
+            return None
+        args = json.dumps(part.args_as_dict(), ensure_ascii=False)
+        return f'Tool Call [{part.tool_name}]: {args}'
+    if isinstance(part, SpeechPart) and part.transcript:
+        # `SpeechPart` is in the response union too: a realtime assistant turn. Index the
+        # transcript so spoken replies are searchable. Any other response part (thinking,
+        # file, native-tool bookkeeping) is deliberately skipped rather than misrendered,
+        # so a new upstream part degrades to "not indexed" instead of crashing the run.
+        return f'Speech [{part.speaker}]: {part.transcript}'
+    return None
+
+
 def format_message(message: ModelMessage) -> str:
     """Render one message to the text the BM25 index and `SqliteIndexedHistorySource` search.
 
@@ -318,29 +335,10 @@ def format_message(message: ModelMessage) -> str:
     A message's text is its parts' lines joined, with nothing rendered for the message as a whole:
     `SqliteIndexedHistorySource` caches words part by part and relies on it.
     """
-    lines: list[str] = []
-
     if isinstance(message, ModelRequest):
-        for part in message.parts:
-            line = _format_request_part(part)
-            if line is not None:
-                lines.append(line)
+        lines = [line for part in message.parts if (line := _format_request_part(part)) is not None]
     else:
-        for part in message.parts:
-            if isinstance(part, TextPart):
-                lines.append(f'Assistant: {part.content}')
-            elif isinstance(part, ToolCallPart):
-                if part.tool_kind in _OWN_KINDS:
-                    continue
-                args = json.dumps(part.args_as_dict(), ensure_ascii=False)
-                lines.append(f'Tool Call [{part.tool_name}]: {args}')
-            elif isinstance(part, SpeechPart) and part.transcript:
-                # `SpeechPart` is in the response union too: a realtime assistant turn. Index the
-                # transcript so spoken replies are searchable. Any other response part (thinking,
-                # file, native-tool bookkeeping) is deliberately skipped rather than misrendered,
-                # so a new upstream part degrades to "not indexed" instead of crashing the run.
-                lines.append(f'Speech [{part.speaker}]: {part.transcript}')
-
+        lines = [line for part in message.parts if (line := _format_response_part(part)) is not None]
     return '\n'.join(lines)
 
 
@@ -396,7 +394,7 @@ def _format_utc(dt: datetime) -> str:
     return aware.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')
 
 
-def _latest_request_timestamp(ctx: RunContext[Any]) -> datetime | None:
+def _latest_request_timestamp(ctx: RunContext[AgentDepsT]) -> datetime | None:
     """Return the latest `ModelRequest`'s timestamp from `ctx.messages`, or `None` when absent or unavailable.
 
     Inside a durable-execution unit (such as a directly registered `ConversationSearchToolset` running in a
@@ -412,7 +410,7 @@ def _latest_request_timestamp(ctx: RunContext[Any]) -> datetime | None:
 
 
 def _sanitize_title(title: str | None) -> str | None:
-    """Sanitize a conversation title for an excerpt header: strip control/format chars, clip, neutralize tags, quote."""
+    """Sanitize a conversation title for an excerpt header: strip control/format chars, clip, escape `<`, quote."""
     if title is None:
         return None
     cleaned = ''.join(
@@ -423,7 +421,7 @@ def _sanitize_title(title: str | None) -> str | None:
     if not collapsed:
         return None
     clipped = collapsed if len(collapsed) <= _MAX_TITLE_CHARS else collapsed[: _MAX_TITLE_CHARS - 3].rstrip() + '...'
-    return json.dumps(neutralize_tags(clipped), ensure_ascii=False)
+    return json.dumps(clipped.replace('<', '&lt;'), ensure_ascii=False)
 
 
 def _excerpt_header(

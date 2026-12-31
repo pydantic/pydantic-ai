@@ -483,22 +483,27 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         cache[conversation_id] = prepared
         return prepared
 
+    async def _load_conversation(
+        self, scope: str | None, conversation_id: str, run_id: str | None
+    ) -> tuple[_Loaded, dict[str, str | None], bool]:
+        entries = await self._store.load_entries(conversation_id, scope=scope)
+        if entries is None:
+            return [], {}, False
+        record = await self._store.read_record(conversation_id)
+        if record is None or (scope is not None and record.scope != scope):
+            return [], {}, False
+        messages, first_index = _unclaimed_messages(entries, set(), run_id)
+        return (
+            ([(conversation_id, messages, first_index)] if messages else []),
+            {conversation_id: record.title},
+            False,
+        )
+
     async def _load(
         self, scope: str | None, conversation_id: str | None, run_id: str | None
     ) -> tuple[_Loaded, dict[str, str | None], bool]:
         if conversation_id is not None:
-            entries = await self._store.load_entries(conversation_id, scope=scope)
-            if entries is None:
-                return [], {}, False
-            record = await self._store.read_record(conversation_id)
-            if record is None or (scope is not None and record.scope != scope):
-                return [], {}, False
-            messages, first_index = _unclaimed_messages(entries, set(), run_id)
-            return (
-                ([(conversation_id, messages, first_index)] if messages else []),
-                {conversation_id: record.title},
-                False,
-            )
+            return await self._load_conversation(scope, conversation_id, run_id)
 
         records = await self._store.list_conversations(scope=scope)
         # Break equal-timestamp ties deterministically so forks and the scan window stay stable across backends.

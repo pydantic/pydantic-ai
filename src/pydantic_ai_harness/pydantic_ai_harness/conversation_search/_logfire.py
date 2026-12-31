@@ -307,8 +307,9 @@ class _Run:
     run_id: str
     conversation_id: str | None
     messages: list[ModelMessage]
-    started_at: datetime | None = None
-    new_index: int | None = 0
+    started_at: datetime | None
+    new_index: int | None
+    """Index in `messages` where this run's own messages start, or `None` when the span's attribute was unparseable."""
 
 
 class LogfireHistorySource:
@@ -609,7 +610,7 @@ class LogfireHistorySource:
         rows = await self._query(sql, 1)
         if not rows:
             return []
-        new_index = int(str(rows[0].get('new_index') or 0))
+        new_index = _parse_new_index(rows[0].get('new_index')) or 0
         return otel_to_messages(_json(rows[0].get('messages')), start=new_index)
 
 
