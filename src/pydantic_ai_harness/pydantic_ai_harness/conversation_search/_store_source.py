@@ -36,13 +36,11 @@ from pydantic_ai_harness.conversation_search._read import (
     LocatedHistory,
     LocatedMessage,
     ReadableBackend,
-    ReadableHistorySource,
     RunRef,
     SearchHit,
     StoreRef,
     dropped_part_indices,
     encode_store_ref,
-    uses_base_search,
 )
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
@@ -206,7 +204,7 @@ def _match_from_owner(
     )
 
 
-class ConversationStoreHistorySource(ReadableHistorySource, Generic[AgentDepsT]):
+class ConversationStoreHistorySource(Generic[AgentDepsT]):
     """A `SearchableHistorySource` over a [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore].
 
     When `store` has its database search index enabled (`search_index=True`), each search queries the index for
@@ -312,7 +310,7 @@ class ConversationStoreHistorySource(ReadableHistorySource, Generic[AgentDepsT])
         )
 
     def _read_backend(self) -> ReadableBackend | None:
-        if not uses_base_search(self, ConversationStoreHistorySource):
+        if type(self) is not ConversationStoreHistorySource:
             return None
         return BoundReadBackend(self._search_hits, self._locate_ref)
 

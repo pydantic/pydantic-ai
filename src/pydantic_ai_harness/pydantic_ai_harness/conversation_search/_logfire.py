@@ -46,13 +46,11 @@ from pydantic_ai_harness.conversation_search._read import (
     LocatedHistory,
     LocatedMessage,
     ReadableBackend,
-    ReadableHistorySource,
     RunRef,
     SearchHit,
     StoreRef,
     encode_run_ref,
     message_fingerprint,
-    uses_base_search,
 )
 from pydantic_ai_harness.conversation_search._source import HistoryMatch, RunScope
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
@@ -325,7 +323,7 @@ class _Run:
     """Index in `messages` where this run's own messages start, or `None` when the span's attribute was unparsable."""
 
 
-class LogfireHistorySource(ReadableHistorySource):
+class LogfireHistorySource:
     """A `SearchableHistorySource` over the agent run spans an instrumented agent sends to Logfire.
 
     Pass it to `ConversationSearch` to let an agent search its own past runs where they already are, with nothing
@@ -596,7 +594,7 @@ class LogfireHistorySource(ReadableHistorySource):
         return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
 
     def _read_backend(self) -> ReadableBackend | None:
-        if not uses_base_search(self, LogfireHistorySource):
+        if type(self) is not LogfireHistorySource:
             return None
         return BoundReadBackend(self._search_hits_with_counts, self._locate_ref)
 

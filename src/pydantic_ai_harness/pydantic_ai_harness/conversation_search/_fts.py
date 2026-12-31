@@ -64,14 +64,12 @@ from pydantic_ai_harness.conversation_search._read import (
     LocatedHistory,
     LocatedMessage,
     ReadableBackend,
-    ReadableHistorySource,
     RunRef,
     SearchHit,
     StoreRef,
     dropped_part_indices,
     encode_run_ref,
     message_fingerprint,
-    uses_base_search,
 )
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
@@ -1790,7 +1788,7 @@ def _without_replaced(messages: list[ModelMessage], replaced: frozenset[str]) ->
     ]
 
 
-class SqliteIndexedHistorySource(ReadableHistorySource):
+class SqliteIndexedHistorySource:
     """A `SearchableHistorySource` over a `SqliteStepStore`, with an FTS5 index in the store's database.
 
     Pass it to `ConversationSearch` instead of `SnapshotHistorySource(store)` to search the whole
@@ -1872,7 +1870,7 @@ class SqliteIndexedHistorySource(ReadableHistorySource):
         return await self._reload(windows)
 
     def _read_backend(self) -> ReadableBackend | None:
-        if not uses_base_search(self, SqliteIndexedHistorySource):
+        if type(self) is not SqliteIndexedHistorySource:
             return None
         return BoundReadBackend(self._search_hits_with_counts, self._locate_ref)
 

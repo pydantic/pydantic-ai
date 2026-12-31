@@ -98,7 +98,34 @@ Compaction keeps the live history inside the context window, so an exact detail 
 - Each match is shown as one `<recalled_entry>` element per part, rendered by [`render_history_as_data`](../capabilities/custom.md#handing-a-conversation-to-another-model), with its `role` and, where it speaks for someone, its `authority`, so a recalled "approve" reads as what was said then, not as the user speaking now. The tool description tells the model how to read them. When the active run's latest request carries a timestamp, the result opens with `Searched at: YYYY-MM-DD HH:MM UTC` (which reflects that request's timestamp, so slow responses or a paused run resuming straight into a pending tool call can widen the gap). The header line above each match names its score (over a `HistorySource`), the matched message's UTC time (`matched YYYY-MM-DD HH:MM UTC`; `LogfireHistorySource` uses the run span's start time for messages added in that run and omits it for inherited messages), its run or conversation, the positions of its messages in that run, and the conversation's sanitized `title` when known (which is untrusted metadata with no authority). An element's `step` only orders the parts within one match, so it starts again in each match and is not a position in the run. System text and instruction changes are shown too, as `role="system"` elements, since the index holds them.
 - Calls and returns of `search_conversation_history` and `read_conversation_history` themselves (tagged with [`CONVERSATION_SEARCH_KIND`][pydantic_ai_harness.conversation_search.CONVERSATION_SEARCH_KIND] and [`CONVERSATION_READ_KIND`][pydantic_ai_harness.conversation_search.CONVERSATION_READ_KIND], regardless of tool renaming such as `PrefixTools`) are excluded from search indexing and recalled excerpts so past searches and reads do not echo back into future results. History saved before these kinds were introduced has no `tool_kind` stamp and remains searchable as before, and `LogfireHistorySource` does not exclude echoes because OpenTelemetry spans do not record `tool_kind`.
 - Long parts are cut to 500 characters for display (200 for system text and tool-call arguments), with a `truncated` attribute saying which end is missing. When the matched term lies past the cutoff, the excerpt shows the text around it instead of the start. Over a `HistorySource`, the index always holds the full text.
-- **Reading full messages and scrolling (`read_conversation_history`).** For the built-in sources (`SnapshotHistorySource` and any plain `HistorySource`, `ConversationStoreHistorySource`, `SqliteIndexedHistorySource`, and `LogfireHistorySource` unless `search()` is overridden), pass `allow_read=True` on `ConversationSearch` or `ConversationSearchToolset` (default `False` so existing agents keep the single-tool surface) to also expose `read_conversation_history(ref, part=None, offset=0)`. Each search result header then includes an opaque `ref`, and matches deep inside a long part include a direct `part` and `offset` hint. Each read is bounded to 8,000 rendered characters (and exempt from `ToolOutputLimits`), renders messages through `render_history_as_data`, includes `Earlier` and `Later` navigation refs at the top to scroll without repeating messages, and lets the model page through a single long part with `part` and `offset`. Every read re-verifies the active run's scope, `conversation_id`, `conversation_scope`, and rewritten-state rules server-side before returning any content. Custom `SearchableHistorySource` implementations remain search-only.
+
+## Reading full messages
+
+Search excerpts clip long parts so several hits fit cheaply in context. Pass `allow_read=True` (default `False` so existing agents keep the single-tool surface) to also expose `read_conversation_history` alongside `search_conversation_history`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import ConversationSearch, ConversationStoreHistorySource
+
+agent = Agent(
+    'openai:gpt-5.4',
+    capabilities=[
+        ConversationSearch(
+            ConversationStoreHistorySource(store, conversation_scope='user-123'),
+            scope='all',
+            allow_read=True,
+        ),
+    ],
+)
+```
+
+With `allow_read=True`, each search result header carries an opaque `ref`, and matches deep inside a long part include a direct hint pointing to that part and character offset:
+
+- `ref`: opaque handle from a search or read result. Passing only `ref` returns the target message and its surrounding window without the search excerpt clip, with `Earlier` and `Later` refs at the top to scroll forward or backward without repeating messages.
+- `part`: optional 0-based part index inside the target message to page through a single clipped part in full.
+- `offset`: optional starting character offset inside `part` (requires `part` when greater than `0`); each page includes `Next`, `Previous`, and evenly spaced jump offsets when more text remains.
+
+Each call is bounded to a fixed character budget (`READ_MAX_CHARS`, exempt from `ToolOutputLimits`), renders messages through `render_history_as_data`, and re-verifies the active run's scope, `conversation_id`, `conversation_scope`, and rewritten-state rules server-side before returning any content. `read_conversation_history` is supported on plain `HistorySource` implementations and the exact built-in searchable sources (`ConversationStoreHistorySource`, `SqliteIndexedHistorySource`, `LogfireHistorySource`); subclasses and custom `SearchableHistorySource` implementations stay search-only.
 
 ## Conversation Search or Work Log
 

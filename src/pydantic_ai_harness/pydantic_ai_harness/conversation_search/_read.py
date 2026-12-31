@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import base64
 import binascii
-from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -187,26 +186,16 @@ class BoundReadBackend:
         return await self._locate(ref, conversation_id)
 
 
-class ReadableHistorySource(ABC):
-    """Internal base for `SearchableHistorySource` implementations that opt into `read_conversation_history`."""
-
-    @abstractmethod
-    def _read_backend(self) -> ReadableBackend | None:
-        """Return the active `ReadableBackend`, or `None` when reads are disabled (for example on a redacting subclass)."""
-        raise NotImplementedError  # pragma: no cover
-
-    @staticmethod
-    def read_backend_of(source: object) -> ReadableBackend | None:
-        """Return `source`'s `ReadableBackend`, or `None` when it does not declare read support."""
-        if isinstance(source, ReadableHistorySource):
-            return source._read_backend()
-        return None
+@runtime_checkable
+class _ProvidesReadBackend(Protocol):
+    def _read_backend(self) -> ReadableBackend | None: ...  # pragma: no cover
 
 
-def uses_base_search(source: object, base: type[object]) -> bool:
-    """Whether `type(source)` resolves `search` to `base`'s own method (catching subclass and mixin overrides)."""
-    resolved = next((cls.__dict__['search'] for cls in type(source).__mro__ if 'search' in cls.__dict__), None)
-    return resolved is base.__dict__['search']
+def read_backend_of(source: object) -> ReadableBackend | None:
+    """Return `source`'s `ReadableBackend`, or `None` when it does not declare read support."""
+    if isinstance(source, _ProvidesReadBackend):
+        return source._read_backend()  # pyright: ignore[reportPrivateUsage]
+    return None
 
 
 def message_fingerprint(message: ModelMessage) -> str:

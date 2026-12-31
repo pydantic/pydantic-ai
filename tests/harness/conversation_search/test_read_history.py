@@ -478,10 +478,10 @@ class TestReadSecurityAndValidation:
         assert 'hello' in await ts.read_conversation_history(ada_ctx, ref)
         assert await ts.read_conversation_history(bob_ctx, ref) == _NOT_FOUND
 
-        # Calling `_locate` directly on an unbound callable source raises UserError.
+        # Calling `_locate` via a RunScopedHistorySource returning an unbound exact `ConversationStoreHistorySource` raises UserError.
         class _BypassRunScope(ConversationStoreHistorySource[str]):
             async def for_run(self, ctx: RunContext[str]) -> RunScope:
-                return RunScope(self)
+                return RunScope(scoped_source)
 
         bypass_ts = ConversationSearchToolset[str](
             _BypassRunScope(store, conversation_scope=_resolve),
@@ -865,11 +865,15 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         class _RedactingLogfireSource(_RedactingMixin, LogfireHistorySource):
             pass
 
+        class _SilentSubStoreSource(ConversationStoreHistorySource[None]):
+            pass
+
         for source in (
             _CustomSearchable(),
             _DualCustom(),
             _RedactingStoreSource(store, conversation_scope='ada'),
             _MixinStoreSource(store, conversation_scope='ada'),
+            _SilentSubStoreSource(store, conversation_scope='ada'),
             _RedactingFtsSource(SqliteStepStore(database=':memory:')),
             _RedactingLogfireSource(_FakeLogfireClient([]), service_name='svc', environment='prod', agents='all'),
         ):

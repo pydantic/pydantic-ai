@@ -55,12 +55,7 @@ class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
     operation: Callable[[RunContext[AgentDepsT], str, str | None], Awaitable[str]]
     read_operation: Callable[[RunContext[AgentDepsT], str, int | None, int], Awaitable[str]]
 
-    async def _search(
-        self,
-        ctx: RunContext[AgentDepsT],
-        query: str,
-        run_id: str | None,
-    ) -> str:
+    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         return await self.operation(ctx, query, run_id)
 
     async def _read(
@@ -188,8 +183,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """Expose `read_conversation_history` alongside `search_conversation_history` for supported sources.
 
     Defaults to `False` to preserve the single-tool surface for existing agents. Set `allow_read=True` to
-    include `ref` handles in search results and register `read_conversation_history` (custom
-    `SearchableHistorySource` implementations and subclasses overriding `search()` stay search-only).
+    include `ref` handles in search results and register `read_conversation_history` (subclasses and custom
+    `SearchableHistorySource` implementations stay search-only).
     """
 
     id: str | None = 'conversation_search'
@@ -234,12 +229,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         return self._toolset
 
     @durable_operation('search')
-    async def _search(
-        self,
-        ctx: RunContext[AgentDepsT],
-        query: str,
-        run_id: str | None,
-    ) -> str:
+    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
         # The toolset is new for every search, so the "already warned" state lives here instead.
         # Call `_search` directly: `search_conversation_history` on the outer `_OperationToolset` already

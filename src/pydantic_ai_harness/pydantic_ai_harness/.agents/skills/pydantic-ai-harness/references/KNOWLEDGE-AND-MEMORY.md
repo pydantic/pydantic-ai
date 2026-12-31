@@ -283,11 +283,12 @@ memory, since search can find them; `Memory` then holds lasting facts and prefer
 Across all sources, search and read tool calls and returns are tagged with `CONVERSATION_SEARCH_KIND` and
 `CONVERSATION_READ_KIND` and excluded from indexing and excerpts so past searches and reads do not echo back (history
 saved without `tool_kind` stays searchable as before), and when the active run's latest request carries a timestamp the
-search result opens with `Searched at: YYYY-MM-DD HH:MM UTC`. For plain `HistorySource` and the built-in searchable
-sources (when `search()` is not overridden), pass `allow_read=True` on `ConversationSearch` (default `False` to
-preserve the single-tool surface) to also register `read_conversation_history(ref, part=None, offset=0)`, exempt from
-`ToolOutputLimits`, bounded to 8,000 rendered characters per call, with top `Earlier`/`Later` scroll refs and
-server-side scope/fingerprint re-authorization on every call.
+search result opens with `Searched at: YYYY-MM-DD HH:MM UTC`. For plain `HistorySource` and the exact built-in
+searchable sources (subclasses and custom `SearchableHistorySource` implementations stay search-only), pass
+`allow_read=True` on `ConversationSearch` (default `False` to preserve the single-tool surface) to also register
+`read_conversation_history(ref, part=None, offset=0)`, exempt from `ToolOutputLimits`, bounded per call to
+`READ_MAX_CHARS`, with top `Earlier`/`Later` scroll refs and server-side scope/fingerprint re-authorization on every
+call.
 
 To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
 `LogfireHistorySource()` (install `pydantic-ai-harness[logfire]` with `logfire>=5.0.0`; a given `client` is reused

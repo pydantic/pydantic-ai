@@ -70,7 +70,6 @@ from pydantic_ai_harness.conversation_search._read import (
     LocatedHistory,
     LocatedMessage,
     MalformedRefError,
-    ReadableHistorySource,
     RunRef,
     SearchHit,
     StoreRef,
@@ -79,6 +78,7 @@ from pydantic_ai_harness.conversation_search._read import (
     dropped_part_indices,
     encode_run_ref,
     message_fingerprint,
+    read_backend_of,
     render_read_page,
 )
 from pydantic_ai_harness.conversation_search._source import (
@@ -157,13 +157,13 @@ _RESULTS_NOTE = (
 """How to read a result, which every description ends with."""
 
 _READ_HINT_NOTE = (
-    f' When a result header includes a `ref`, pass it to `{READ_TOOL_NAME}` to read clipped parts in full '
+    ' When a result header includes a `ref`, pass it to the companion read tool to read clipped parts in full '
     'or scroll to earlier and later messages.'
 )
 
 _READ_DESCRIPTION = (
-    f'Read messages around a `ref` returned by `search_conversation_history` or an earlier `{READ_TOOL_NAME}` '
-    f'call, without the search excerpt clip. Output is bounded to {READ_MAX_CHARS:,} characters per call and includes '
+    'Read messages around a `ref` returned by the search tool or an earlier read call, '
+    f'without the search excerpt clip. Output is bounded to {READ_MAX_CHARS:,} characters per call and includes '
     '`Earlier` and `Later` refs at the top to scroll through adjacent messages. When a single message part is cut '
     'short (or a search result notes a deep match), pass `part` and `offset` to read further character ranges of that '
     'part.\n\n'
@@ -511,7 +511,7 @@ def _supports_read(source: HistorySource | SearchableHistorySource) -> bool:
     """Whether `source` supports `read_conversation_history`."""
     if not isinstance(source, SearchableHistorySource):
         return True
-    return ReadableHistorySource.read_backend_of(source) is not None
+    return read_backend_of(source) is not None
 
 
 def _read_tool_name(ctx: RunContext[AgentDepsT], *, registered: bool) -> str | None:
@@ -570,7 +570,7 @@ async def _locate_in(
             if isinstance(ref, RunRef)
             else None
         )
-    backend = ReadableHistorySource.read_backend_of(source)
+    backend = read_backend_of(source)
     return None if backend is None else await backend.locate(ref, conversation_id=conversation_id)
 
 
@@ -585,7 +585,7 @@ async def _fetch_source_hits(
     read_tool: str | None,
 ) -> tuple[list[SearchHit], str | None]:
     """Run `source`'s search, collecting `SearchHit`s (with read refs) when `source` supports read."""
-    backend = ReadableHistorySource.read_backend_of(source) if read_tool is not None else None
+    backend = read_backend_of(source) if read_tool is not None else None
     if backend is not None:
         hits, searched_messages, total_messages = await backend.search_hits(
             query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
@@ -939,12 +939,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         # The parameter descriptions the model sees come from this docstring, so they promise no ranking method.
         return await self.search_conversation_history(ctx, query, run_id)
 
-    async def _search(
-        self,
-        ctx: RunContext[AgentDepsT],
-        query: str,
-        run_id: str | None,
-    ) -> str:
+    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
         # operation, so it runs inside that operation and the engine journals the stopped result. Around the
         # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
@@ -1054,12 +1049,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
         )
 
-    async def _search_within_deadline(
-        self,
-        ctx: RunContext[AgentDepsT],
-        query: str,
-        run_id: str | None,
-    ) -> str:
+    async def _search_within_deadline(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         conversation_id: str | None = None
         if self._scope == 'conversation':
             # Fail closed. Filtering on `conversation_id is None` would match every
