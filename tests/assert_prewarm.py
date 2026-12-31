@@ -25,6 +25,7 @@ from time import perf_counter
 import pytest
 
 _SCRIPT = __file__
+# Only there so that a hung process can't hang the run: rewriting the whole suite in one process takes about a minute.
 _TIMEOUT_SECONDS = 120
 
 
@@ -72,7 +73,9 @@ def _files_to_collect(config: pytest.Config) -> list[Path]:
             pending.extend(
                 child
                 for child in path.iterdir()
-                if not config.hook.pytest_ignore_collect(collection_path=child, config=config)
+                # Cassettes and other data files outnumber the modules, and never need the hook.
+                if (child.suffix == '.py' or child.is_dir())
+                and not config.hook.pytest_ignore_collect(collection_path=child, config=config)
             )
         elif path.suffix == '.py' and (
             path in named or path.name == 'conftest.py' or any(path.match(pattern) for pattern in patterns)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import NoReturn
 
 import pytest
@@ -87,16 +88,30 @@ def test_a_failure_is_logged_and_the_run_is_unchanged(pytester: pytest.Pytester,
     )
 
 
-@pytest.mark.parametrize(('ci', 'assert_mode'), [('', 'rewrite'), ('true', 'plain')])
-def test_it_runs_only_in_ci_with_rewriting_on(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, ci: str, assert_mode: str
+@pytest.mark.parametrize(
+    ('ci', 'assert_mode', 'workers', 'dont_write_bytecode'),
+    [
+        ('', 'rewrite', 2, False),
+        ('true', 'plain', 2, False),
+        ('true', 'rewrite', 1, False),
+        ('true', 'rewrite', 2, True),
+    ],
+)
+def test_when_it_does_not_run(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    ci: str,
+    assert_mode: str,
+    workers: int,
+    dont_write_bytecode: bool,
 ):
     monkeypatch.setenv('CI', ci)
     config = pytester.parseconfig(f'--assert={assert_mode}')
+    monkeypatch.setattr(sys, 'dont_write_bytecode', dont_write_bytecode)
 
     def refuse() -> NoReturn:
         raise AssertionError('the prewarm started')  # pragma: no cover
 
     monkeypatch.setattr(assert_prewarm, 'perf_counter', refuse)
 
-    assert_prewarm.pytest_xdist_setupnodes(config, specs=[object(), object()])
+    assert_prewarm.pytest_xdist_setupnodes(config, specs=[object()] * workers)
