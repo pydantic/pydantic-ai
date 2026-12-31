@@ -9,7 +9,6 @@ Not VCR tests: they pin when the engine is asked, which no provider response sho
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import pytest
 
@@ -33,6 +32,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     DynamicCapability,
     ModelFallback,
+    ValidatedToolArgs,
 )
 from pydantic_ai.durable_exec._base import LOWERED_STATEMENT_ESTIMATE_PATCH
 from pydantic_ai.exceptions import ModelHTTPError
@@ -76,21 +76,21 @@ class _Engine(JournalDurability):
         return await super()._patched(patch_id)
 
 
-class _Declines(AbstractCapability[Any]):
+class _Declines(AbstractCapability[object]):
     """Takes a requested compaction and compacts nothing."""
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
         return None
 
 
 @dataclass
-class _Reader(AbstractCapability[Any]):
+class _Reader(AbstractCapability[object]):
     """Reads the estimate where `CompactionThreshold` does."""
 
     log: list[object]
 
     async def prepare_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.log.append(estimate_token_count(request_context.messages, _count_rule))
         return request_context
@@ -222,14 +222,14 @@ async def test_a_compaction_asks_before_its_handlers_read_the_estimate():
     """A handler that keeps the request holding the statement, ahead of its summary, adds the boundary itself."""
     log: list[object] = []
 
-    class Compact(AbstractCapability[Any]):
+    class Compact(AbstractCapability[object]):
         async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             ctx.request_compaction()
             return request_context
 
-        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
             part = CompactionPart(content='Summary.')
             messages = [request.messages[0], ModelRequest(parts=[part]), request.messages[-1]]
             log.append(estimate_token_count(messages, _count_rule))
@@ -260,13 +260,13 @@ async def test_a_nested_run_takes_its_own_answer():
 
 
 @dataclass
-class _EarlyReader(AbstractCapability[Any]):
+class _EarlyReader(AbstractCapability[object]):
     """Reads the estimate ahead of the step's instruction recording."""
 
     log: list[object]
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.log.append(('before_model_request', estimate_token_count(request_context.messages, _count_rule)))
         return request_context
@@ -307,28 +307,28 @@ async def test_a_resumed_request_is_asked_about_before_before_model_request():
 
 
 @dataclass
-class _Watcher(AbstractCapability[Any]):
+class _Watcher(AbstractCapability[object]):
     """Logs whether each attempt is sent a window, and reads the estimate before the second step and its tool."""
 
     log: list[object]
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if ctx.run_step > 1:
             self.log.append(('before_model_request', estimate_token_count(request_context.messages, _count_rule)))
         return request_context
 
     async def prepare_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         window = any(isinstance(p, InstructionBaselinePart) for m in request_context.messages for p in m.parts)
         self.log.append((request_context.model.model_name, window))
         return request_context
 
     async def before_tool_execute(
-        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
         self.log.append(('before_tool_execute', estimate_token_count(ctx.messages, _count_rule)))
         return args
 

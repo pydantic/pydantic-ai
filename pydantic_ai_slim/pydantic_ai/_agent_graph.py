@@ -8252,7 +8252,8 @@ def build_run_context(
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `_activated_capabilities`, `_run_state`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_lowered_estimate`, `_cancellation`,
+    # `_activated_capabilities`, `_run_state`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`,
+    # `_lowered_estimate`, `_cancellation`,
     # `_in_flight`, `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking

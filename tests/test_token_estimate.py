@@ -258,7 +258,7 @@ async def _history_and_sent(
     ],
 )
 async def test_lowered_statement_from_an_earlier_window_is_counted(capability: AbstractCapability[object]):
-    """Not VCR: it pins the estimate a replayed workflow decides with, which no provider response shows."""
+    """Not VCR: it pins the estimate of a history, which no provider response shows."""
     history, sent = await _history_and_sent(capability, ['a', 'b'])
 
     assert sent == 1
