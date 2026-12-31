@@ -2896,7 +2896,7 @@ Window: all history, newest first
         paged_pg = await ts.browse_conversation_history(_ctx(), cursor=nov_cursor)
         assert 'PG_OCT_TURN' in paged_pg and 'PG_NOV_TURN' not in paged_pg
         found_pg = await _call_search(ts, _ctx(), 'PG_OCT_TURN', since='2026-10-01', until='2026-10-31')
-        assert 'PG_OCT_TURN' in found_pg
+        assert 'Found 1 match(es)' in found_pg and 'pg-oct' in found_pg
 
     async def test_logfire_windowed_search_handles_empty_followup_and_invalid_cursor(self) -> None:
         now_utc = datetime.now(UTC).replace(microsecond=0)
