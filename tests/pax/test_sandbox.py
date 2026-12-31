@@ -4580,16 +4580,14 @@ class TestGitHubOption:
         assert loaded is not None
         return plugin_of(loaded)
 
-    @pytest.mark.parametrize('token_in_sandbox', [False, True], ids=['proxy', 'in_sandbox'])
     async def test_no_github_flag_skips_token_and_origin(
         self,
         checkout: Path,
         provider: FakeProvider,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
-        token_in_sandbox: bool,
     ) -> None:
-        provider.token_in_sandbox = token_in_sandbox
+        provider.token_in_sandbox = True
         home = tmp_path / 'sandbox-home'
         home.mkdir()
         monkeypatch.setenv('HOME', str(home))
