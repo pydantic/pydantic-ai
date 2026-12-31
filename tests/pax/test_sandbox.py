@@ -4595,15 +4595,14 @@ class TestGitHubOption:
         home.mkdir()
         monkeypatch.setenv('HOME', str(home))
 
-        def fail_if_called(hostname: str) -> str:
-            raise AssertionError(f'gh_token({hostname!r}) must not be called when GitHub access is off')
-
-        monkeypatch.setattr(sandbox, 'gh_token', fail_if_called)
-        monkeypatch.setattr(sandbox, 'gh_user', fail_if_called)
+        gh_calls: list[str] = []
+        monkeypatch.setattr(sandbox, 'gh_token', gh_calls.append)
+        monkeypatch.setattr(sandbox, 'gh_user', gh_calls.append)
 
         loaded = load(checkout)
         plugin = plugin_of(loaded)
         message = await plugin.command(args)
+        assert gh_calls == []
         head = git(checkout, 'rev-parse', '--short=7', 'HEAD')
         assert message == (
             f'This conversation now runs in Fake sandbox sbx-1. /home/user/workspace holds feature at {head}, '
