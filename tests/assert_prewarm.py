@@ -66,16 +66,20 @@ def _files_to_collect(config: pytest.Config) -> list[Path]:
     patterns: list[str] = config.getini('python_files')
     pending = [Path(os.path.abspath(config.invocation_params.dir / arg.split('::')[0])) for arg in config.args]
     named = set(pending)
+    session: pytest.Session | None = config.pluginmanager.get_plugin('session')
+    assert session is not None, 'pytest has a session by the time `pytest-xdist` sets up its workers'
     files: set[Path] = set()
     while pending:
         path = pending.pop()
         if path.is_dir():
+            # Only the `conftest.py` files that apply to this directory get a say, as when pytest collects it.
+            hooks = session.gethookproxy(path)
             pending.extend(
                 child
                 for child in path.iterdir()
                 # Cassettes and other data files outnumber the modules, and never need the hook.
                 if (child.suffix == '.py' or child.is_dir())
-                and not config.hook.pytest_ignore_collect(collection_path=child, config=config)
+                and not hooks.pytest_ignore_collect(collection_path=child, config=config)
             )
         elif path.suffix == '.py' and (
             path in named or path.name == 'conftest.py' or any(path.match(pattern) for pattern in patterns)

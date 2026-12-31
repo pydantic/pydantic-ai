@@ -58,6 +58,7 @@ def test_a_pyc_pytest_would_not_accept_is_an_error(pytester: pytest.Pytester, mo
 @pytest.mark.subprocess(reason='the prewarm rewrites in separate interpreters')
 def test_the_controller_prepares_what_will_be_collected(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv('CI', 'true')
+    monkeypatch.setattr(sys, 'dont_write_bytecode', False)
     pytester.makepyfile(test_one=FAILING_TEST, test_two=FAILING_TEST, test_other_shard=FAILING_TEST, helper='')
     # The way `tests/conftest.py` leaves other shards' modules uncollected.
     pytester.makeconftest(
@@ -66,8 +67,12 @@ def test_the_controller_prepares_what_will_be_collected(pytester: pytest.Pyteste
             return collection_path.name == 'test_other_shard.py' or None
         """
     )
+    # A `conftest.py` that ignores every module has a say only in its own directory.
+    pytester.makepyfile(**{'ignoring/conftest': 'def pytest_ignore_collect(collection_path):\n    return True\n'})
 
-    result = pytester.runpytest_inprocess('-p', 'no:pretty', '-p', 'xdist', '-n', '2', plugins=[assert_prewarm])
+    result = pytester.runpytest_inprocess(
+        '-p', 'no:pretty', '-p', 'xdist', '-n', '2', '.', 'ignoring', plugins=[assert_prewarm]
+    )
 
     result.assert_outcomes(failed=2)
     # The `conftest.py` was already rewritten as the controller loaded it.
