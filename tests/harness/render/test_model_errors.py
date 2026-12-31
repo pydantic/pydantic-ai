@@ -12,10 +12,13 @@ from render.workflows import TaskContext, TaskDefinition, Workflows
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFallback
-from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, ModelHTTPError, ModelRequestRejectedError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness import RenderWorkflows
 
 from .conftest import RecordingTaskContext, TaskBoundary
@@ -155,3 +158,57 @@ async def test_model_error_this_worker_cant_rebuild_is_a_protocol_error(record: 
 
     with pytest.raises(ValueError, match='model error this worker cannot rebuild'):
         await _run_in_task(agent, runtime, TaskBoundary(tamper_result=tamper))
+
+
+class _FailingCountModel(FunctionModel):
+    """A model whose token count refuses the request, or fails with `error`."""
+
+    def __init__(self, error: ModelHTTPError | None) -> None:
+        super().__init__(_answer_out, model_name='primary', profile=ModelProfile(supports_tools=error is not None))
+        self.error = error
+        self.counts = 0
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        self.counts += 1
+        # A real model refuses what its profile can't serve here, before it sends anything.
+        self.prepare_request(model_settings, model_request_parameters)
+        assert self.error is not None
+        raise self.error
+
+
+_COUNT_ERRORS = [
+    pytest.param(None, ModelFeatureUnsupportedError, 1, id='refusal'),
+    pytest.param(
+        ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary'),
+        ModelRequestRejectedError,
+        1,
+        id='400',
+    ),
+    pytest.param(ModelHTTPError(500, 'primary'), ModelHTTPError, 3, id='500'),
+]
+
+
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), _COUNT_ERRORS)
+async def test_token_count_error_crosses_as_itself(
+    error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
+) -> None:
+    model = _FailingCountModel(error)
+    runtime = RenderWorkflows[None](Workflows())
+    agent = Agent(model, name='a', deps_type=type(None), output_type=_Out, capabilities=[runtime])
+
+    @runtime.task
+    async def root(ctx: TaskContext) -> None:
+        del ctx
+        await agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True))
+
+    pending = root.func(FailingTaskContext())
+    assert inspect.isawaitable(pending)
+    with pytest.raises(Exception) as raised:
+        await pending
+
+    assert (type(raised.value), model.counts) == (raised_as, attempts)

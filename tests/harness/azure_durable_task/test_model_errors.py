@@ -12,10 +12,13 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFallback
-from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, ModelHTTPError, ModelRequestRejectedError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from ...conftest import try_import
 
@@ -145,3 +148,66 @@ class TestModelErrorsAcrossActivities:
             run = schedule_agent(durable_worker, agent, 'Hi', deps=None)
             with pytest.raises(OrchestrationFailedError, match='model error this worker cannot rebuild'):
                 completed(durable_worker, run)
+
+
+class _FailingCountModel(FunctionModel):
+    """A model whose token count refuses the request, or fails with `error`."""
+
+    def __init__(self, error: ModelHTTPError | None) -> None:
+        super().__init__(_answer_out, model_name='primary', profile=ModelProfile(supports_tools=error is not None))
+        self.error = error
+        self.counts = 0
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        self.counts += 1
+        # A real model refuses what its profile can't serve here, before it sends anything.
+        self.prepare_request(model_settings, model_request_parameters)
+        assert self.error is not None
+        raise self.error
+
+
+_COUNT_ERRORS = [
+    pytest.param(None, ModelFeatureUnsupportedError, 1, id='refusal'),
+    pytest.param(
+        ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary'),
+        ModelRequestRejectedError,
+        1,
+        id='400',
+    ),
+    pytest.param(ModelHTTPError(500, 'primary'), ModelHTTPError, 3, id='500'),
+]
+
+
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), _COUNT_ERRORS)
+def test_token_count_error_crosses_as_itself(
+    durable_worker: InMemoryWorker, error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
+) -> None:
+    model = _FailingCountModel(error)
+    policy = task.RetryPolicy(first_retry_interval=timedelta(seconds=1), max_number_of_attempts=3)
+    agent = Agent(model, name='a', output_type=_Out, capabilities=[AzureDurableTaskDurability(model_options=policy)])
+
+    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, str]:
+        async def body() -> str:
+            try:
+                await agent.run('Hi', usage_limits=UsageLimits(count_tokens_before_request=True))
+            except Exception as caught:
+                return type(caught).__name__
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        return (yield from run_durable(context, body))
+
+    with registered_agent(durable_worker, agent):
+        durable_worker.add_orchestrator(orchestrator)
+        run = durable_worker.schedule(orchestrator)
+        durable_worker.run_until_idle()
+        while durable_worker.timers:
+            durable_worker.fire_timers()
+            durable_worker.run_until_idle()
+        caught = completed(durable_worker, run)
+
+    assert (caught, model.counts) == (raised_as.__name__, attempts)
