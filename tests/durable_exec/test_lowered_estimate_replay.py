@@ -275,7 +275,6 @@ class _EarlyReader(AbstractCapability[Any]):
         return request_context
 
 
-@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 async def test_a_window_opening_in_this_step_is_not_there_for_before_model_request():
     """A step records its instructions after `before_model_request`, so the hook reads equal counts, unasked."""
     log: list[object] = []
