@@ -59,6 +59,16 @@ from pydantic_ai_harness._conversation_search_index import (
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
+from pydantic_ai_harness.conversation_search._browse import (
+    BoundTimelineBackend,
+    BrowseResult,
+    TimelineBackend,
+    TimeWindow,
+    TurnKey,
+    build_run_browse_result,
+    message_in_window,
+    select_browse_runs,
+)
 from pydantic_ai_harness.conversation_search._read import (
     BoundReadBackend,
     LocatedHistory,
@@ -1739,6 +1749,33 @@ def _windows(
     return windows
 
 
+def _ranked_candidates(
+    reader: _IndexReader,
+    runs: list[RunRecord],
+    stated: list[RunRecord],
+    terms: list[str],
+) -> tuple[_Corpus, list[tuple[str, int]], dict[str, str]] | None:
+    """Score every in-scope message holding one of `terms`, returning `(corpus, ranked_locations, registrations)`."""
+    keys = reader.message_keys({run.run_id: run.conversation_id for run in runs})
+    spans = _searchable_spans(keys)
+    n = sum(len(keys[run_id]) - start for run_id, start in spans.items())
+    if n == 0:
+        return None
+    replaced = _replaced(reader, runs, stated)
+    corpus = _Corpus(keys=keys, spans=spans, replaced=replaced)
+    total = reader.total_length(spans) + reader.statement_length(spans, replaced)
+    candidates = _term_counts(reader, terms, corpus)
+    ranked = bm25_scores(
+        terms,
+        [counts for _, counts in candidates],
+        n,
+        total / n,
+        Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B),
+    )
+    registrations = reader.registrations(list(corpus.spans))
+    return corpus, [candidates[index][0] for index, _ in ranked], registrations
+
+
 def _matches(
     reader: _IndexReader,
     runs: list[RunRecord],
@@ -1751,28 +1788,49 @@ def _matches(
 
     `stated` are the runs of the conversations of `runs` whose statements decide which values were replaced.
     """
-    keys = reader.message_keys({run.run_id: run.conversation_id for run in runs})
-    spans = _searchable_spans(keys)
-    n = sum(len(keys[run_id]) - start for run_id, start in spans.items())
-    if n == 0:
+    scored = _ranked_candidates(reader, runs, stated, terms)
+    if scored is None:
         return []
-    replaced = _replaced(reader, runs, stated)
-    corpus = _Corpus(keys=keys, spans=spans, replaced=replaced)
-    total = reader.total_length(spans) + reader.statement_length(spans, replaced)
-    candidates = _term_counts(reader, terms, corpus)
-    ranked = bm25_scores(
-        terms,
-        [counts for _, counts in candidates],
-        n,
-        total / n,
-        Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B),
-    )
-    return _windows(reader, runs, corpus, [candidates[index][0] for index, _ in ranked], limit, context_lines)
+    corpus, ranked, _ = scored
+    return _windows(reader, runs, corpus, ranked, limit, context_lines)
 
 
 def _is_replaced(part: ModelRequestPart, replaced: frozenset[str]) -> bool:
     """Whether `part` is a statement, of a `StatePart` kind this process imported or not, of `replaced`."""
     return isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id in replaced
+
+
+def _collect_window_winners(
+    reloaded: Sequence[SearchHit],
+    corpus: _Corpus,
+    shown: set[tuple[str, int]],
+    winning: list[tuple[str, int, int, int]],
+    *,
+    window: TimeWindow,
+    limit: int,
+    context_lines: int,
+) -> bool:
+    for hit in reloaded:
+        orig = hit.original_match_message
+        pos = hit.match.first_index
+        rid = hit.match.run_id
+        if orig is None or pos is None or rid is None or (rid, pos) in shown or not message_in_window(orig, window):
+            continue
+        start = max(corpus.spans[rid], pos - context_lines)
+        end = min(len(corpus.keys[rid]), pos + context_lines + 1)
+        shown.update((rid, p) for p in range(start, end))
+        winning.append((rid, pos, start, end))
+        if len(winning) == limit:
+            return True
+    return False
+
+
+def _browse_meta(
+    reader: _IndexReader, selected: list[RunRecord], stated: list[RunRecord]
+) -> tuple[dict[str, frozenset[str]], dict[str, int]]:
+    keys = reader.message_keys({run.run_id: run.conversation_id for run in selected})
+    replaced = _replaced(reader, selected, stated)
+    return replaced, {run_id: len(items) for run_id, items in keys.items()}
 
 
 def _locate_meta(
@@ -1880,6 +1938,139 @@ class SqliteIndexedHistorySource:
         if type(self) is not SqliteIndexedHistorySource:
             return None
         return BoundReadBackend(self._search_hits_with_counts, self._locate_ref)
+
+    def _timeline_backend(self) -> TimelineBackend | None:
+        if type(self) is not SqliteIndexedHistorySource:
+            return None
+        return BoundTimelineBackend(self._search_hits_window, self._browse_turns)
+
+    async def _search_hits_window(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+        window: TimeWindow,
+    ) -> tuple[list[SearchHit], int | None, int | None, str | None]:
+        runs, stated = await self._scoped_runs(conversation_id, run_id, None)
+        terms = list(dict.fromkeys(tokenize(query)))
+        if not terms or not runs or limit == 0:
+            return [], None, None, None
+        every_run = conversation_id is None and run_id is None
+        await self._index.refresh([run.run_id for run in stated], every_run=every_run)
+        scored = await self._index.read(lambda reader: _ranked_candidates(reader, runs, stated, terms))
+        if scored is None:
+            return [], None, None, None
+        corpus, ranked, registrations = scored
+        by_run = {run.run_id: run for run in runs}
+        winning = await self._filter_ranked_in_window(
+            by_run, corpus, ranked, registrations, window=window, limit=limit, context_lines=context_lines
+        )
+        if not winning:
+            return [], None, None, None
+        final_windows = [
+            _Window(
+                run=by_run[rid],
+                registration=registrations[rid],
+                start=start,
+                match_offset=pos - start,
+                keys=corpus.keys[rid][start:end],
+                replaced=corpus.replaced[rid],
+            )
+            for rid, pos, start, end in winning
+        ]
+        return await self._reload(final_windows), None, None, None
+
+    async def _filter_ranked_in_window(
+        self,
+        by_run: dict[str, RunRecord],
+        corpus: _Corpus,
+        ranked: list[tuple[str, int]],
+        registrations: dict[str, str],
+        *,
+        window: TimeWindow,
+        limit: int,
+        context_lines: int,
+    ) -> list[tuple[str, int, int, int]]:
+        """Select up to `limit` in-window matches from `ranked` without letting out-of-window hits shadow neighbors."""
+        batch_size = max(limit * 4, 32)
+        shown: set[tuple[str, int]] = set()
+        winning: list[tuple[str, int, int, int]] = []
+        for offset in range(0, len(ranked), batch_size):
+            batch = [(rid, pos) for rid, pos in ranked[offset : offset + batch_size] if (rid, pos) not in shown]
+            if not batch:
+                continue
+            probes = [
+                _Window(
+                    run=by_run[rid],
+                    registration=registrations[rid],
+                    start=pos,
+                    match_offset=0,
+                    keys=corpus.keys[rid][pos : pos + 1],
+                    replaced=corpus.replaced[rid],
+                )
+                for rid, pos in batch
+            ]
+            reloaded = await self._reload(probes)
+            if _collect_window_winners(
+                reloaded, corpus, shown, winning, window=window, limit=limit, context_lines=context_lines
+            ):
+                return winning
+        return winning
+
+    async def _load_browse_histories(
+        self, selected: list[RunRecord], all_runs: list[RunRecord]
+    ) -> tuple[dict[str, list[ModelMessage]], dict[str, list[ModelMessage]]]:
+        selected_convs = {r.conversation_id for r in selected}
+        stated = [r for r in all_runs if r.conversation_id in selected_convs]
+        await self._index.refresh([r.run_id for r in stated], every_run=False)
+        replaced_by_run, lengths = await self._index.read(lambda reader: _browse_meta(reader, selected, stated))
+        raw_histories: dict[str, list[ModelMessage]] = {}
+        kept_histories: dict[str, list[ModelMessage]] = {}
+        for run in selected:
+            run_len = lengths.get(run.run_id, 0)
+            if run_len == 0:
+                raw_histories[run.run_id] = []
+                kept_histories[run.run_id] = []
+                continue
+            try:
+                [(_, raw)] = await self._index.windows(run.run_id, [(0, run_len)])
+            except _Undecodable:
+                _logger.warning('Browse skipped run %s: a stored message it holds does not decode', run.run_id)
+                raw = []
+            raw_histories[run.run_id] = raw
+            kept_histories[run.run_id] = _without_replaced(raw, replaced_by_run[run.run_id])
+        return raw_histories, kept_histories
+
+    async def _browse_turns(
+        self,
+        *,
+        conversation_id: str | None,
+        window: TimeWindow,
+        before: TurnKey | None,
+        limit: int,
+        shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+        mint_refs: bool,
+    ) -> BrowseResult:
+        all_runs = await self._store.list_runs(conversation_id=conversation_id)
+        selected, partial = select_browse_runs(all_runs, window=window, before=before)
+        if not selected:
+            return BrowseResult(turns=[], has_more=False, partial=partial, unindexed_partial=partial)
+        raw_histories, kept_histories = await self._load_browse_histories(selected, all_runs)
+        return await anyio.to_thread.run_sync(
+            build_run_browse_result,
+            selected,
+            raw_histories,
+            kept_histories,
+            window,
+            before,
+            limit,
+            shown,
+            mint_refs,
+            partial,
+        )
 
     async def _search_hits_with_counts(
         self,

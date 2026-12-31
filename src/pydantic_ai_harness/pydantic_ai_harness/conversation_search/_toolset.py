@@ -17,7 +17,7 @@ import unicodedata
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from functools import partial
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
@@ -57,11 +57,35 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_READ_KIND, CONVERSATION_SEARCH_KIND
+from pydantic_ai_harness._conversation_search_kinds import (
+    CONVERSATION_BROWSE_KIND,
+    CONVERSATION_READ_KIND,
+    CONVERSATION_SEARCH_KIND,
+)
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip_window, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
 from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE, describe_harness_data
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
+from pydantic_ai_harness.conversation_search._browse import (
+    BROWSE_MAX_CHARS,
+    BROWSE_TOOL_NAME,
+    MALFORMED_CURSOR_MESSAGE,
+    MAX_BROWSE_TURNS,
+    BrowseResult,
+    InvalidTimeRangeError,
+    MalformedCursorError,
+    TimeWindow,
+    TurnKey,
+    build_run_browse_result,
+    format_timestamp,
+    format_window_label,
+    message_in_window,
+    render_browse_page,
+    resolve_browse_request,
+    resolve_time_window,
+    select_browse_runs,
+    timeline_backend_of,
+)
 from pydantic_ai_harness.conversation_search._read import (
     MALFORMED_REF_MESSAGE,
     NOT_FOUND_MESSAGE,
@@ -179,6 +203,25 @@ _CONVERSATION_READ_SCOPE_NOTE = (
     'conversations in the same store are not accessible.'
 )
 
+_BROWSE_HINT_NOTE = (
+    ' Pass optional ISO-8601 `since` / `until` bounds to filter search by time, or call the companion browse tool '
+    'to browse turns chronologically when you do not have specific keywords.'
+)
+
+_BROWSE_DESCRIPTION = (
+    'Browse persisted conversation history chronologically as compact turns (newest first) when you want to see '
+    "what happened recently or in a specific time window without guessing keywords. If you do not know today's "
+    'date, call this with no arguments first to see the current timestamp and recent turns. Pass ISO-8601 `since` '
+    'and/or `until` (such as "2026-11", "2026-11-18", or "2026-11-18T14:30Z"; date-only `until` includes that '
+    f'whole day), or pass `cursor` from a previous page to load older turns. Output is bounded to {BROWSE_MAX_CHARS:,} '
+    f'characters per call. Previews appear inside `recalled_entry` elements. {HARNESS_HISTORY_NOTE}'
+)
+
+_CONVERSATION_BROWSE_SCOPE_NOTE = (
+    '\n\nBrowsing covers only the current conversation; runs belonging to other '
+    'conversations in the same store are not reachable.'
+)
+
 SearchScope = Literal['all', 'conversation']
 """How much of the store one search may reach.
 
@@ -216,7 +259,7 @@ _MAX_TITLE_CHARS = 80
 _MAX_TITLE_SCAN_CHARS = 1_024
 """Maximum prefix of a conversation title scanned during sanitization, bounding work on oversized titles."""
 
-_OWN_KINDS = frozenset({CONVERSATION_SEARCH_KIND.id, CONVERSATION_READ_KIND.id})
+_OWN_KINDS = frozenset({CONVERSATION_SEARCH_KIND.id, CONVERSATION_READ_KIND.id, CONVERSATION_BROWSE_KIND.id})
 """Tool kinds of `ConversationSearch`'s own tools, excluded from indexing and recalled excerpts."""
 
 SEARCH_DEADLINE_SECONDS = 60.0
@@ -431,10 +474,10 @@ def _shown(part: ModelRequestPart | ModelResponsePart) -> bool:
     return not (isinstance(part, ToolCallPart | ToolReturnPart) and part.tool_kind in _OWN_KINDS)
 
 
-def _format_utc(dt: datetime) -> str:
-    """Format `dt` in UTC to minute precision, treating a naive datetime as UTC."""
+def _format_utc(dt: datetime, *, tz: tzinfo = UTC) -> str:
+    """Format `dt` in `tz` to minute precision, treating a naive datetime as UTC."""
     aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-    return aware.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')
+    return format_timestamp(aware, tz=tz)
 
 
 def _latest_request_timestamp(ctx: RunContext[AgentDepsT]) -> datetime | None:
@@ -452,10 +495,18 @@ def _latest_request_timestamp(ctx: RunContext[AgentDepsT]) -> datetime | None:
     return latest_request.timestamp if latest_request is not None else None
 
 
-def with_searched_at(ctx: RunContext[AgentDepsT], result: str) -> str:
-    """Prepend `Searched at: YYYY-MM-DD HH:MM UTC` from the latest `ModelRequest.timestamp` when present and not yet stamped."""
+def with_searched_at(ctx: RunContext[AgentDepsT], result: str, *, tz: tzinfo = UTC) -> str:
+    """Prepend `Searched at: ...` from the latest `ModelRequest.timestamp` when present and not yet stamped."""
     if not result.startswith('Searched at: ') and (searched_at := _latest_request_timestamp(ctx)) is not None:
-        return f'Searched at: {_format_utc(searched_at)}\n\n{result}'
+        return f'Searched at: {_format_utc(searched_at, tz=tz)}\n\n{result}'
+    return result
+
+
+def with_browsed_at(ctx: RunContext[AgentDepsT], result: str, *, tz: tzinfo = UTC) -> str:
+    """Prepend `Browsed at: ... (<Weekday>)` from the latest `ModelRequest.timestamp` when present and not yet stamped."""
+    if not result.startswith('Browsed at: ') and (browsed_at := _latest_request_timestamp(ctx)) is not None:
+        aware = browsed_at if browsed_at.tzinfo is not None else browsed_at.replace(tzinfo=UTC)
+        return f'Browsed at: {format_timestamp(aware, tz=tz, with_weekday=True)}\n\n{result}'
     return result
 
 
@@ -483,6 +534,7 @@ def _excerpt_header(
     count: int,
     ref: str | None = None,
     title: str | None = None,
+    tz: tzinfo = UTC,
 ) -> str:
     """The line above an excerpt: score, match timestamp, source labels, message range, ref, and sanitized title.
 
@@ -494,7 +546,7 @@ def _excerpt_header(
     if score is not None:
         parts.append(f'score: {score:.1f}')
     if timestamp is not None:
-        parts.append(f'matched {_format_utc(timestamp)}')
+        parts.append(f'matched {_format_utc(timestamp, tz=tz)}')
     parts.extend(label for label in labels if label)
     if first is not None:
         parts.append(f'message {first}' if count == 1 else f'messages {first}-{first + count - 1}')
@@ -523,6 +575,23 @@ def check_allow_read(source: HistorySource | SearchableHistorySource, *, allow_r
         )
 
 
+def _supports_browse(source: HistorySource | SearchableHistorySource) -> bool:
+    """Whether `source` supports time-bounded search and `browse_conversation_history`."""
+    if not isinstance(source, SearchableHistorySource):
+        return True
+    return timeline_backend_of(source) is not None
+
+
+def check_allow_browse(source: HistorySource | SearchableHistorySource, *, allow_browse: bool) -> None:
+    """Reject `allow_browse=True` when `source` does not support `browse_conversation_history`."""
+    if allow_browse and not _supports_browse(source):
+        raise UserError(
+            f'`allow_browse=True` is not supported for {type(source).__name__}. '
+            'Use a plain `HistorySource` or one of the built-in searchable sources '
+            '(`ConversationStoreHistorySource`, `SqliteIndexedHistorySource`, `LogfireHistorySource`).'
+        )
+
+
 def _read_tool_name(ctx: RunContext[AgentDepsT], *, registered: bool) -> str | None:
     """The active `read_conversation_history` tool name in `ctx`, or `None` when disabled or hidden."""
     if not registered:
@@ -533,6 +602,81 @@ def _read_tool_name(ctx: RunContext[AgentDepsT], *, registered: bool) -> str | N
     if ctx.tool_manager is None and not isinstance(ctx, DurableRunContext):
         return READ_TOOL_NAME
     return None
+
+
+def _browse_tool_name(ctx: RunContext[AgentDepsT], *, registered: bool) -> str | None:
+    """The active `browse_conversation_history` tool name in `ctx`, or `None` when disabled or hidden."""
+    if not registered:
+        return None
+    if (name := ctx.tool_name_for_kind(CONVERSATION_BROWSE_KIND)) is not None:
+        return name
+    if ctx.tool_manager is None and not isinstance(ctx, DurableRunContext):
+        return BROWSE_TOOL_NAME
+    return None
+
+
+async def _browse_history_source(
+    source: HistorySource,
+    *,
+    conversation_id: str | None,
+    window: TimeWindow,
+    before: TurnKey | None,
+    limit: int,
+    mint_refs: bool,
+) -> BrowseResult:
+    """Browse chronological turns across a plain `HistorySource`, respecting scope and rewritten-state rules."""
+    runs = await source.list_runs()
+    if conversation_id is not None:
+        runs = [r for r in runs if r.conversation_id == conversation_id]
+    selected, partial = select_browse_runs(runs, window=window, before=before)
+    raw_histories: dict[str, list[ModelMessage]] = {}
+    for run in selected:
+        raw_histories[run.run_id] = await source.run_history(run_id=run.run_id)
+    kept_histories = await without_rewritten_state(source, runs, raw_histories)
+    return await anyio.to_thread.run_sync(
+        build_run_browse_result,
+        selected,
+        raw_histories,
+        kept_histories,
+        window,
+        before,
+        limit,
+        _shown,
+        mint_refs,
+        partial,
+    )
+
+
+async def _browse_in(
+    source: HistorySource | SearchableHistorySource,
+    *,
+    conversation_id: str | None,
+    window: TimeWindow,
+    before: TurnKey | None,
+    limit: int,
+    mint_refs: bool,
+) -> BrowseResult | None:
+    """Dispatch chronological browse to `source`, returning `None` when unsupported."""
+    if not isinstance(source, SearchableHistorySource):
+        return await _browse_history_source(
+            source,
+            conversation_id=conversation_id,
+            window=window,
+            before=before,
+            limit=limit,
+            mint_refs=mint_refs,
+        )
+    backend = timeline_backend_of(source)
+    if backend is None:
+        return None
+    return await backend.browse_turns(
+        conversation_id=conversation_id,
+        window=window,
+        before=before,
+        limit=limit,
+        shown=_shown,
+        mint_refs=mint_refs,
+    )
 
 
 async def _locate_history_source(
@@ -582,6 +726,36 @@ async def _locate_in(
     return None if backend is None else await backend.locate(ref, conversation_id=conversation_id)
 
 
+def _cut_note(searched: int | None, total: int | None) -> str | None:
+    if searched is not None and (total is None or searched < total):
+        return _searched_note(searched, total)
+    return None
+
+
+async def _fetch_windowed_hits(
+    source: SearchableHistorySource,
+    query: str,
+    *,
+    conversation_id: str | None,
+    run_id: str | None,
+    limit: int,
+    context_lines: int,
+    window: TimeWindow,
+) -> tuple[list[SearchHit], str | None, str | None]:
+    timeline = timeline_backend_of(source)
+    if timeline is None:
+        return [], None, 'Time-bounded search (`since`/`until`) is not supported by this history source.'
+    hits, searched_messages, total_messages, notice = await timeline.search_hits_window(
+        query,
+        conversation_id=conversation_id,
+        run_id=run_id,
+        limit=limit,
+        context_lines=context_lines,
+        window=window,
+    )
+    return hits, _cut_note(searched_messages, total_messages), notice
+
+
 async def _fetch_source_hits(
     source: SearchableHistorySource,
     query: str,
@@ -591,19 +765,25 @@ async def _fetch_source_hits(
     limit: int,
     context_lines: int,
     read_tool: str | None,
-) -> tuple[list[SearchHit], str | None]:
-    """Run `source`'s search, collecting `SearchHit`s (with read refs) when `source` supports read."""
+    window: TimeWindow | None = None,
+) -> tuple[list[SearchHit], str | None, str | None]:
+    """Run `source`'s search, collecting `SearchHit`s (with read refs / window filtering) when supported."""
+    if window is not None and (window.since is not None or window.until is not None):
+        return await _fetch_windowed_hits(
+            source,
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=limit,
+            context_lines=context_lines,
+            window=window,
+        )
     backend = read_backend_of(source) if read_tool is not None else None
     if backend is not None:
         hits, searched_messages, total_messages = await backend.search_hits(
             query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
         )
-        cut = (
-            _searched_note(searched_messages, total_messages)
-            if searched_messages is not None and (total_messages is None or searched_messages < total_messages)
-            else None
-        )
-        return hits, cut
+        return hits, _cut_note(searched_messages, total_messages), None
     matches = await source.search(
         query,
         conversation_id=conversation_id,
@@ -611,16 +791,11 @@ async def _fetch_source_hits(
         limit=limit,
         context_lines=context_lines,
     )
-    cut = (
-        _searched_note(matches.searched_messages, matches.total_messages)
-        if isinstance(matches, HistoryMatches)
-        and (matches.total_messages is None or matches.searched_messages < matches.total_messages)
-        else None
-    )
-    return [SearchHit(match=match) for match in matches], cut
+    cut = _cut_note(matches.searched_messages, matches.total_messages) if isinstance(matches, HistoryMatches) else None
+    return [SearchHit(match=match) for match in matches], cut, None
 
 
-def _format_hit_excerpt(hit: SearchHit, terms: frozenset[str], *, read_tool: str | None) -> str:
+def _format_hit_excerpt(hit: SearchHit, terms: frozenset[str], *, read_tool: str | None, tz: tzinfo = UTC) -> str:
     hit_ref = hit.ref if read_tool is not None else None
     header = _excerpt_header(
         _section_label(hit.match.run_id, hit.match.conversation_id),
@@ -629,6 +804,7 @@ def _format_hit_excerpt(hit: SearchHit, terms: frozenset[str], *, read_tool: str
         count=len(hit.match.messages),
         ref=hit_ref,
         title=hit.match.title,
+        tz=tz,
     )
     body = _render_excerpt(hit.match.messages, terms)
     if hit_ref is not None and read_tool is not None and hit.match.messages:
@@ -697,7 +873,13 @@ def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: in
 
 
 def rank_windows(
-    query: str, sections: list[Section], params: Bm25Params, *, limit: int, context_lines: int
+    query: str,
+    sections: list[Section],
+    params: Bm25Params,
+    *,
+    limit: int,
+    context_lines: int,
+    match_filter: Callable[[ModelMessage], bool] | None = None,
 ) -> tuple[bool, list[tuple[Section, range, int, float]]]:
     """The best `limit` matches over `sections`, as `(section, window, match, score)`, indices into the section.
 
@@ -715,20 +897,24 @@ def rank_windows(
 
     windows: list[tuple[Section, range, int, float]] = []
     shown: set[tuple[int, int]] = set()
+    any_matched = False
     ranked = bm25_rank(query, flat_index_lines, params)
     for doc_index, score in ranked:
+        section_index, line_index = locations[doc_index]
+        section = sections[section_index]
+        if match_filter is not None and not match_filter(section.messages[line_index]):
+            continue
+        any_matched = True
         if len(windows) == limit:
             break
-        section_index, line_index = locations[doc_index]
         if (section_index, line_index) in shown:
             continue
-        section = sections[section_index]
         window = range(max(0, line_index - context_lines), min(len(section.messages), line_index + context_lines + 1))
         # Record the whole emitted window so a neighbouring match whose context
         # overlaps this one is skipped instead of repeating the same lines.
         shown.update((section_index, index) for index in window)
         windows.append((section, window, line_index, score))
-    return bool(ranked), windows
+    return any_matched, windows
 
 
 def _searched_note(searched: int, total: int | None) -> str:
@@ -831,7 +1017,9 @@ async def without_rewritten_state(
     return {run.run_id: kept[run.run_id] for run in runs if run.run_id in histories}
 
 
-def _search_description(*, searchable: bool, search_when: SearchWhen, scope: SearchScope, readable: bool) -> str:
+def _search_description(
+    *, searchable: bool, search_when: SearchWhen, scope: SearchScope, readable: bool, browsable: bool
+) -> str:
     description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
     if search_when == 'always':
         description = description.replace(_IN_CONTEXT_BULLET, '')
@@ -840,11 +1028,13 @@ def _search_description(*, searchable: bool, search_when: SearchWhen, scope: Sea
     description += _RESULTS_NOTE
     if readable:
         description += _READ_HINT_NOTE
+    if browsable:
+        description += _BROWSE_HINT_NOTE
     return description
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
-    """The `search_conversation_history` (and, when supported, `read_conversation_history`) tools over a history source."""
+    """The `search_conversation_history` (and optional `read` / `browse`) tools over a history source."""
 
     def __init__(
         self,
@@ -859,6 +1049,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
         search_when: SearchWhen = 'when_needed',
         allow_read: bool = False,
+        allow_browse: bool = False,
+        timezone: tzinfo = UTC,
     ) -> None:
         super().__init__(id=tool_id)
         check_scope(scope)
@@ -888,8 +1080,11 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 'as `RunScopedHistorySource` requires.'
             )
         check_allow_read(source, allow_read=allow_read)
+        check_allow_browse(source, allow_browse=allow_browse)
         self._source = source
         self._readable = allow_read
+        self._browsable = allow_browse
+        self._timezone = timezone
         self._max_scanned_messages = max_scanned_messages
         # One warning per instance, so a retrying model does not repeat it on every call. A
         # `ConversationSearch` hands its own flag in here and reads it back, since it builds a
@@ -899,11 +1094,22 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         self._context_lines = context_lines
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
+        self._register_tools(searchable=searchable, search_when=search_when, scope=scope)
+
+    def _register_tools(self, *, searchable: bool, search_when: SearchWhen, scope: SearchScope) -> None:
         description = _search_description(
-            searchable=searchable, search_when=search_when, scope=scope, readable=self._readable
+            searchable=searchable,
+            search_when=search_when,
+            scope=scope,
+            readable=self._readable,
+            browsable=self._browsable,
         )
+        if self._browsable:
+            search_fn = self._search_source_timeline_tool if searchable else self._search_timeline_tool
+        else:
+            search_fn = self._search_source_tool if searchable else self.search_conversation_history
         self.add_function(
-            self._search_source_tool if searchable else self.search_conversation_history,
+            search_fn,
             name='search_conversation_history',
             description=description,
             tool_kind=CONVERSATION_SEARCH_KIND,
@@ -915,6 +1121,16 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 name=READ_TOOL_NAME,
                 description=read_description,
                 tool_kind=CONVERSATION_READ_KIND,
+            )
+        if self._browsable:
+            browse_description = _BROWSE_DESCRIPTION + (
+                _CONVERSATION_BROWSE_SCOPE_NOTE if scope == 'conversation' else ''
+            )
+            self.add_function(
+                self.browse_conversation_history,
+                name=BROWSE_TOOL_NAME,
+                description=browse_description,
+                tool_kind=CONVERSATION_BROWSE_KIND,
             )
 
     async def search_conversation_history(
@@ -933,9 +1149,29 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             run_id: Search only this run's history. Use it to resolve a run
                 another tool or a compaction receipt referenced.
         """
-        check_query(query)
-        result = await self._search(ctx, query, run_id)
-        return with_searched_at(ctx, result)
+        return await self._search_entry(ctx, query, run_id, since=None, until=None)
+
+    async def _search_timeline_tool(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
+        """Search persisted conversation history using BM25 ranking.
+
+        Args:
+            ctx: The active run context.
+            query: Text to search for. Multi-word queries search each word
+                independently -- rare terms score higher than common ones.
+                At most 1,000 characters and 32 unique terms.
+            run_id: Search only this run's history. Use it to resolve a run
+                another tool or a compaction receipt referenced.
+            since: Optional ISO-8601 inclusive lower time bound (e.g. "2026-11-18" or "2026-11-18T14:30Z").
+            until: Optional ISO-8601 upper time bound (inclusive at the precision written; e.g. "2026-11-18" includes all of that day).
+        """
+        return await self._search_entry(ctx, query, run_id, since=since, until=until)
 
     async def _search_source_tool(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
         """Search persisted conversation history.
@@ -949,12 +1185,59 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         # The parameter descriptions the model sees come from this docstring, so they promise no ranking method.
         return await self.search_conversation_history(ctx, query, run_id)
 
-    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+    async def _search_source_timeline_tool(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
+        """Search persisted conversation history.
+
+        Args:
+            ctx: The active run context.
+            query: Text to search for. At most 1,000 characters and 32 unique terms.
+            run_id: Search only this run's history. Use it to resolve a run
+                another tool or a compaction receipt referenced.
+            since: Optional ISO-8601 inclusive lower time bound (e.g. "2026-11-18" or "2026-11-18T14:30Z").
+            until: Optional ISO-8601 upper time bound (inclusive at the precision written; e.g. "2026-11-18" includes all of that day).
+        """
+        return await self._search_entry(ctx, query, run_id, since=since, until=until)
+
+    async def _search_entry(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        *,
+        since: str | None,
+        until: str | None,
+    ) -> str:
+        check_query(query)
+        if since is not None or until is not None:
+            try:
+                resolve_time_window(since, until, tz=self._timezone)
+            except InvalidTimeRangeError as exc:
+                return str(exc)
+            result = await self._search(ctx, query, run_id, since, until)
+        else:
+            result = await self._search(ctx, query, run_id)
+        return with_searched_at(ctx, result, tz=self._timezone)
+
+    async def _search(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
         # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
         # operation, so it runs inside that operation and the engine journals the stopped result. Around the
         # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
         with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
-            return await self._search_within_deadline(ctx, query, run_id)
+            return await self._search_within_deadline(ctx, query, run_id, since=since, until=until)
         # Not an error: the model gets a result it can act on, and the next turn is unaffected.
         stopped = (
             f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
@@ -968,6 +1251,45 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         return (
             f"{stopped} The history in scope is too large to search in full; pass `run_id` to search one run's history."
         )
+
+    async def browse_conversation_history(
+        self,
+        ctx: RunContext[AgentDepsT],
+        since: str | None = None,
+        until: str | None = None,
+        cursor: str | None = None,
+    ) -> str:
+        """Browse persisted conversation history chronologically as compact turns, newest first.
+
+        Args:
+            ctx: The active run context.
+            since: Optional ISO-8601 inclusive lower time bound (e.g. "2026-11", "2026-11-18", or "2026-11-18T14:30Z").
+            until: Optional ISO-8601 upper time bound (inclusive at the precision written; e.g. "2026-11-18" includes all of that day).
+            cursor: Opaque pagination cursor from an earlier `browse_conversation_history` result.
+        """
+        if not self._browsable:
+            raise UserError(
+                f'`{BROWSE_TOOL_NAME}` is not enabled on this toolset. Pass `allow_browse=True` to enable it.'
+            )
+        try:
+            resolve_browse_request(since, until, cursor, tz=self._timezone)
+        except MalformedCursorError:
+            return MALFORMED_CURSOR_MESSAGE
+        except InvalidTimeRangeError as exc:
+            return str(exc)
+        result = await self._browse(ctx, since, until, cursor)
+        return with_browsed_at(ctx, result, tz=self._timezone)
+
+    async def _browse(
+        self,
+        ctx: RunContext[AgentDepsT],
+        since: str | None,
+        until: str | None,
+        cursor: str | None,
+    ) -> str:
+        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
+            return await self._browse_within_deadline(ctx, since, until, cursor)
+        return f'The history browse stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing.'
 
     async def read_conversation_history(
         self,
@@ -1018,6 +1340,53 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
         return scope.source, scope.notice
 
+    async def _browse_within_deadline(
+        self,
+        ctx: RunContext[AgentDepsT],
+        since: str | None,
+        until: str | None,
+        cursor: str | None,
+    ) -> str:
+        window, before = resolve_browse_request(since, until, cursor, tz=self._timezone)
+        conversation_id: str | None = None
+        if self._scope == 'conversation':
+            if ctx.conversation_id is None:
+                return (
+                    'Conversation-scoped browse needs a conversation id, and this run has none. '
+                    'Pass `conversation_id=` to `Agent.run(...)` so browsing can tell this '
+                    "conversation's history from other conversations in the same store."
+                )
+            conversation_id = ctx.conversation_id
+        resolved, scope_notice = await self._resolve_run_source(ctx)
+        mint_refs = _read_tool_name(ctx, registered=self._readable) is not None
+        browse_result = await _browse_in(
+            resolved,
+            conversation_id=conversation_id,
+            window=window,
+            before=before,
+            limit=MAX_BROWSE_TURNS,
+            mint_refs=mint_refs,
+        )
+        if browse_result is None:
+            return 'Chronological browsing is not supported by this history source.'
+        browse_tool = _browse_tool_name(ctx, registered=True) or BROWSE_TOOL_NAME
+        # Reserve room for `Browsed at: ...` (up to ~64 chars) and any `scope_notice` so the final output stays <= 8,000 chars.
+        overhead = 64 + (len(scope_notice) + 2 if scope_notice else 0)
+        page_budget = max(200, BROWSE_MAX_CHARS - overhead)
+        page = await anyio.to_thread.run_sync(
+            partial(
+                render_browse_page,
+                browse_result,
+                window=window,
+                tag=_RECALLED_ENTRY,
+                sanitize_title=_sanitize_title,
+                tz=self._timezone,
+                browse_tool=browse_tool,
+                budget=page_budget,
+            )
+        )
+        return f'{scope_notice}\n\n{page}' if scope_notice else page
+
     async def _read_within_deadline(
         self,
         ctx: RunContext[AgentDepsT],
@@ -1056,12 +1425,23 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 read_tool=read_tool,
                 tag=_RECALLED_ENTRY,
                 shown=_shown,
-                format_header=_excerpt_header,
+                format_header=partial(_excerpt_header, tz=self._timezone),
                 section_label=_section_label(located.run_id, located.conversation_id),
             )
         )
 
-    async def _search_within_deadline(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+    async def _search_within_deadline(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
+        window = (
+            resolve_time_window(since, until, tz=self._timezone) if since is not None or until is not None else None
+        )
         conversation_id: str | None = None
         if self._scope == 'conversation':
             # Fail closed. Filtering on `conversation_id is None` would match every
@@ -1077,8 +1457,49 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
 
         resolved, notice = await self._resolve_run_source(ctx)
         active_read_tool = _read_tool_name(ctx, registered=self._readable)
-        result = await self._search_in(resolved, query, run_id, conversation_id, read_tool=active_read_tool)
+        active_browse_tool = _browse_tool_name(ctx, registered=self._browsable)
+        result = await self._search_in(
+            resolved,
+            query,
+            run_id,
+            conversation_id,
+            read_tool=active_read_tool,
+            browse_tool=active_browse_tool,
+            window=window,
+            since_raw=since,
+            until_raw=until,
+        )
         return f'{notice}\n\n{result}' if notice else result
+
+    async def _empty_window_hint(
+        self,
+        source: HistorySource | SearchableHistorySource,
+        *,
+        conversation_id: str | None,
+        window: TimeWindow,
+        since_raw: str | None,
+        until_raw: str | None,
+        browse_tool: str | None,
+    ) -> str:
+        """Check with a 1-turn probe whether any activity exists in `window` after a 0-hit dated search."""
+        probe = await _browse_in(
+            source,
+            conversation_id=conversation_id,
+            window=window,
+            before=None,
+            limit=1,
+            mint_refs=False,
+        )
+        assert probe is not None
+        if probe.turns and browse_tool is not None:
+            args = [
+                *([] if since_raw is None else [f'since={since_raw!r}']),
+                *([] if until_raw is None else [f'until={until_raw!r}']),
+            ]
+            return f' There is other activity in this window: `{browse_tool}({", ".join(args)})`.'
+        if not probe.turns and not probe.partial:
+            return ' No dated history is recorded in this window.'
+        return ''
 
     async def _search_in(
         self,
@@ -1088,9 +1509,23 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         conversation_id: str | None,
         *,
         read_tool: str | None,
+        browse_tool: str | None = None,
+        window: TimeWindow | None = None,
+        since_raw: str | None = None,
+        until_raw: str | None = None,
     ) -> str:
         if isinstance(source, SearchableHistorySource):
-            return await self._search_source(source, query, run_id, conversation_id, read_tool=read_tool)
+            return await self._search_source(
+                source,
+                query,
+                run_id,
+                conversation_id,
+                read_tool=read_tool,
+                browse_tool=browse_tool,
+                window=window,
+                since_raw=since_raw,
+                until_raw=until_raw,
+            )
 
         sections, total_messages = await self._load_sections(source, run_id, conversation_id)
         if run_id is not None and not sections:
@@ -1115,7 +1550,20 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 'on a shared store).'
             )
 
-        return self._render_matches(query, sections, total_messages, read_tool=read_tool)
+        rendered, matched = self._render_matches(query, sections, total_messages, read_tool=read_tool, window=window)
+        if not matched and window is not None:
+            hint = await self._empty_window_hint(
+                source,
+                conversation_id=conversation_id,
+                window=window,
+                since_raw=since_raw,
+                until_raw=until_raw,
+                browse_tool=browse_tool,
+            )
+            return f'Window: {format_window_label(window, tz=self._timezone)}\n\n{rendered}{hint}'
+        if window is not None:
+            return f'Window: {format_window_label(window, tz=self._timezone)}\n\n{rendered}'
+        return rendered
 
     async def _search_source(
         self,
@@ -1125,8 +1573,12 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         conversation_id: str | None,
         *,
         read_tool: str | None,
+        browse_tool: str | None = None,
+        window: TimeWindow | None = None,
+        since_raw: str | None = None,
+        until_raw: str | None = None,
     ) -> str:
-        hits, cut = await _fetch_source_hits(
+        hits, cut, source_notice = await _fetch_source_hits(
             source,
             query,
             conversation_id=conversation_id,
@@ -1134,6 +1586,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             limit=self._max_matches,
             context_lines=self._context_lines,
             read_tool=read_tool,
+            window=window,
         )
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         hits = [
@@ -1143,12 +1596,28 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             and (run_id is None or hit.match.run_id is None or hit.match.run_id == run_id)
         ][: self._max_matches]
         echoed = _echo_query(query)
+        prefix_lines: list[str] = []
+        if source_notice:
+            prefix_lines.append(source_notice)
+        if window is not None:
+            prefix_lines.append(f'Window: {format_window_label(window, tz=self._timezone)}')
+        prefix = ('\n\n'.join(prefix_lines) + '\n\n') if prefix_lines else ''
         if not hits:
-            return f"No matches for '{echoed}' in {cut or 'persisted history'}."
+            hint = ''
+            if window is not None and source_notice is None:
+                hint = await self._empty_window_hint(
+                    source,
+                    conversation_id=conversation_id,
+                    window=window,
+                    since_raw=since_raw,
+                    until_raw=until_raw,
+                    browse_tool=browse_tool,
+                )
+            return f"{prefix}No matches for '{echoed}' in {cut or 'persisted history'}.{hint}"
         terms = frozenset(tokenize(query))
-        results = [_format_hit_excerpt(hit, terms, read_tool=read_tool) for hit in hits]
+        results = [_format_hit_excerpt(hit, terms, read_tool=read_tool, tz=self._timezone) for hit in hits]
         where = '' if cut is None else f' in {cut}'
-        return f"Found {len(results)} match(es) for '{echoed}'{where}:\n\n" + '\n\n---\n\n'.join(results)
+        return f"{prefix}Found {len(results)} match(es) for '{echoed}'{where}:\n\n" + '\n\n---\n\n'.join(results)
 
     def _describe_searched_scope(self, total_messages: int, scanned_messages: int) -> str:
         """Describe the scored corpus, warning once per toolset when the scan limit cut it."""
@@ -1195,6 +1664,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             first=section.first_index + window.start,
             count=len(window),
             ref=hit_ref,
+            tz=self._timezone,
         )
         body = _render_excerpt([section.messages[index] for index in window], terms)
         if hit_ref is not None and read_tool is not None:
@@ -1216,26 +1686,45 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         return header + body
 
     def _render_matches(
-        self, query: str, sections: list[Section], total_messages: int, *, read_tool: str | None
-    ) -> str:
+        self,
+        query: str,
+        sections: list[Section],
+        total_messages: int,
+        *,
+        read_tool: str | None,
+        window: TimeWindow | None = None,
+    ) -> tuple[str, bool]:
         # Rank on the untruncated index text so terms past the excerpt's cut stay
         # findable, then show excerpts cut around the query terms.
+        match_filter: Callable[[ModelMessage], bool] | None = None
+        if window is not None and (window.since is not None or window.until is not None):
+            active_window = window
+
+            def _in_window(msg: ModelMessage) -> bool:
+                return message_in_window(msg, active_window)
+
+            match_filter = _in_window
         matched, windows = rank_windows(
-            query, sections, self._params, limit=self._max_matches, context_lines=self._context_lines
+            query,
+            sections,
+            self._params,
+            limit=self._max_matches,
+            context_lines=self._context_lines,
+            match_filter=match_filter,
         )
         echoed = _echo_query(query)
         searched = self._describe_searched_scope(total_messages, sum(len(section.index_lines) for section in sections))
         if not matched:
-            return f"No matches for '{echoed}' in {searched}."
+            return f"No matches for '{echoed}' in {searched}.", False
 
         terms = frozenset(tokenize(query))
         results = [
-            self._format_window(section, window, match, score, terms, read_tool=read_tool)
-            for section, window, match, score in windows
+            self._format_window(section, win, match, score, terms, read_tool=read_tool)
+            for section, win, match, score in windows
         ]
 
         header = f"Found {len(results)} match(es) for '{echoed}' in {searched}:\n\n"
-        return header + '\n\n---\n\n'.join(results)
+        return header + '\n\n---\n\n'.join(results), True
 
     async def _load_sections(
         self, source: HistorySource, run_id: str | None, conversation_id: str | None

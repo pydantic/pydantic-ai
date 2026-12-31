@@ -13,7 +13,7 @@ import inspect
 import json
 import uuid
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -41,6 +41,18 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
+from pydantic_ai_harness.conversation_search._browse import (
+    BoundTimelineBackend,
+    BrowseResult,
+    HistoryTurn,
+    TimelineBackend,
+    TimeWindow,
+    TurnKey,
+    datetime_to_us,
+    extract_turns,
+    format_timestamp,
+    us_to_datetime,
+)
 from pydantic_ai_harness.conversation_search._read import (
     BoundReadBackend,
     LocatedHistory,
@@ -528,14 +540,32 @@ class LogfireHistorySource:
             return [configured or '']
         return [self._environment] if isinstance(self._environment, str) else list(self._environment)
 
-    def _where(self, conversation_id: str | None, run_id: str | None) -> str:
+    def _where(self, conversation_id: str | None, run_id: str | None, window: TimeWindow | None = None) -> str:
         # The scope and each filter are parenthesized, so a filter can only narrow the scope, never widen it.
         where = f'({self._scope})'
         if conversation_id is not None:
             where += f" AND (attributes->>'gen_ai.conversation.id' = {_literal(conversation_id)})"
         if run_id is not None:
             where += f' AND ({_RUN_ID} = {_literal(run_id)})'
+        if window is not None and window.since is not None:
+            where += f' AND (start_timestamp >= {_literal(window.since.isoformat())})'
+        if window is not None and window.until is not None:
+            where += f' AND (start_timestamp < {_literal(window.until.isoformat())})'
         return where
+
+    def _lookback_notice(self, window: TimeWindow) -> tuple[bool, str | None]:
+        cutoff = datetime.now(UTC) - self._lookback
+        if window.until is not None and window.until <= cutoff:
+            return (
+                True,
+                f"Requested window ends before this Logfire source's lookback cutoff ({format_timestamp(cutoff)}).",
+            )
+        if window.since is not None and window.since < cutoff:
+            return (
+                False,
+                f"Note: history before {format_timestamp(cutoff)} is outside this Logfire source's configured lookback.",
+            )
+        return False, None
 
     async def search(
         self,
@@ -560,6 +590,7 @@ class LogfireHistorySource:
         run_id: str | None,
         limit: int,
         context_lines: int,
+        window: TimeWindow | None = None,
     ) -> list[SearchHit]:
         terms = list(dict.fromkeys(tokenize(query)))
         # Spans without a conversation id record it as '', which must never select those runs.
@@ -575,28 +606,124 @@ class LogfireHistorySource:
         ] or terms
         held = [f'CASE WHEN strpos({text}, {_literal(term)}) > 0 THEN 1 ELSE 0 END' for term in selecting]
         hits = '(' + ' + '.join(held) + ')'
-        # A run without a conversation id is a conversation of its own, not one shared by all such runs.
-        conversation = f'coalesce({_CONVERSATION_ID}, span_id)'
-        # Conversations holding more of the query's words come first, so a common word can't fill `max_runs` with
-        # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
-        # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
-        sql = (
-            'SELECT run_id, conversation_id, messages, start_timestamp, new_index FROM ('
-            f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
-            f"attributes->'pydantic_ai.all_messages' AS messages, "
-            f"attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp, {hits} AS hits, "
-            f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
-            f'FROM records WHERE {self._where(conversation_id, run_id)} AND ({hits} > 0)'
-            ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
-        )
+        # When filtering by a time window, do not collapse to one span per conversation: a newer run inherits
+        # earlier runs' messages and would shadow an earlier in-window run's own added messages.
+        windowed = window is not None and (window.since is not None or window.until is not None)
+        if windowed:
+            # Order ties oldest-first so the run that originated a term is never crowded out by later runs inheriting it.
+            sql = (
+                f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
+                "attributes->'pydantic_ai.all_messages' AS messages, "
+                "attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp "
+                f'FROM records WHERE {self._where(conversation_id, run_id, window)} AND ({hits} > 0) '
+                f'ORDER BY {hits} DESC, start_timestamp ASC'
+            )
+        else:
+            # A run without a conversation id is a conversation of its own, not one shared by all such runs.
+            conversation = f'coalesce({_CONVERSATION_ID}, span_id)'
+            # Conversations holding more of the query's words come first, so a common word can't fill `max_runs` with
+            # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
+            # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
+            sql = (
+                'SELECT run_id, conversation_id, messages, start_timestamp, new_index FROM ('
+                f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
+                f"attributes->'pydantic_ai.all_messages' AS messages, "
+                f"attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp, {hits} AS hits, "
+                f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
+                f'FROM records WHERE {self._where(conversation_id, run_id, window)} AND ({hits} > 0)'
+                ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
+            )
         rows = await self._query(sql, self._max_runs)
         # Rebuilding and ranking whole histories is CPU work, so it runs off the event loop.
-        return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
+        return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines, window)
 
     def _read_backend(self) -> ReadableBackend | None:
         if type(self) is not LogfireHistorySource:
             return None
         return BoundReadBackend(self._search_hits_with_counts, self._locate_ref)
+
+    def _timeline_backend(self) -> TimelineBackend | None:
+        if type(self) is not LogfireHistorySource:
+            return None
+        return BoundTimelineBackend(self._search_hits_window, self._browse_turns)
+
+    async def _search_hits_window(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+        window: TimeWindow,
+    ) -> tuple[list[SearchHit], int | None, int | None, str | None]:
+        outside, notice = self._lookback_notice(window)
+        if outside:
+            return [], None, None, notice
+        hits = await self._search_hits(
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=limit,
+            context_lines=context_lines,
+            window=window,
+        )
+        return hits, None, None, notice
+
+    def _browse_sql(self, conversation_id: str | None, window: TimeWindow, before: TurnKey | None) -> str:
+        where = self._where(conversation_id, None, window)
+        if before is not None and before.started_at_us is not None:
+            before_iso = _literal(us_to_datetime(before.started_at_us).isoformat())
+            if _quotable(before.tie_id):
+                tie_lit = _literal(before.tie_id)
+                where += f' AND ((start_timestamp < {before_iso}) OR (start_timestamp = {before_iso} AND {_RUN_ID} < {tie_lit}))'
+            else:
+                where += f' AND (start_timestamp < {before_iso})'
+        return (
+            f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
+            "attributes->'pydantic_ai.all_messages' AS messages, "
+            "attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp "
+            f'FROM records WHERE {where} ORDER BY start_timestamp DESC, {_RUN_ID} DESC'
+        )
+
+    async def _browse_turns(
+        self,
+        *,
+        conversation_id: str | None,
+        window: TimeWindow,
+        before: TurnKey | None,
+        limit: int,
+        shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+        mint_refs: bool,
+    ) -> BrowseResult:
+        if conversation_id is not None and (not conversation_id or not _quotable(conversation_id)):
+            return BrowseResult(turns=[], has_more=False)
+        outside, notice = self._lookback_notice(window)
+        if outside:
+            return BrowseResult(turns=[], has_more=False, notice=notice)
+        collected: list[HistoryTurn] = []
+        scan_before = before
+        has_more = False
+        next_key: TurnKey | None = None
+        fetch_size = max(limit, 20)
+        for _ in range(5):
+            rows = await self._query(self._browse_sql(conversation_id, window, scan_before), fetch_size + 1)
+            batch_more = len(rows) > fetch_size
+            batch_turns, last_key = await anyio.to_thread.run_sync(
+                _extract_logfire_batch, rows[:fetch_size], limit - len(collected), shown, mint_refs
+            )
+            collected.extend(batch_turns)
+            if len(collected) >= limit:
+                has_more = batch_more or last_key is not None
+                next_key = collected[-1].key
+                break
+            if not batch_more or last_key is None or last_key == scan_before:
+                has_more = False
+                break
+            scan_before = last_key
+            has_more = True
+            next_key = last_key
+        return BrowseResult(turns=collected[:limit], has_more=has_more, notice=notice, next_cursor_key=next_key)
 
     async def _search_hits_with_counts(
         self,
@@ -726,7 +853,13 @@ def _locate_row(row: dict[str, object], ref: RunRef) -> LocatedHistory | None:
     )
 
 
-def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, context_lines: int) -> list[SearchHit]:
+def _rank_rows(
+    rows: list[dict[str, object]],
+    terms: list[str],
+    limit: int,
+    context_lines: int,
+    window: TimeWindow | None = None,
+) -> list[SearchHit]:
     runs = [
         _Run(
             str(row['run_id']),
@@ -737,20 +870,45 @@ def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, cont
         )
         for row in rows
     ]
-    return _rank(runs, terms, limit, context_lines)
+    return _rank(runs, terms, limit, context_lines, window)
 
 
-def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int) -> list[SearchHit]:
+def _match_timestamp(run: _Run, position: int) -> datetime | None:
+    return run.started_at if run.new_index is not None and position >= run.new_index else None
+
+
+def _timestamp_in_window(ts: datetime | None, window: TimeWindow | None) -> bool:
+    if window is None or (window.since is None and window.until is None):
+        return True
+    if ts is None:
+        return False
+    if window.since is not None and ts < window.since:
+        return False
+    return window.until is None or ts < window.until
+
+
+def _rank_documents(runs: Sequence[_Run], window: TimeWindow | None) -> list[tuple[int, int, Counter[str]]]:
+    return [
+        (run_index, position, Counter(tokenize(format_message(message))))
+        for run_index, run in enumerate(runs)
+        for position, message in enumerate(run.messages)
+        if _timestamp_in_window(_match_timestamp(run, position), window)
+    ]
+
+
+def _rank(
+    runs: Sequence[_Run],
+    terms: list[str],
+    limit: int,
+    context_lines: int,
+    window: TimeWindow | None = None,
+) -> list[SearchHit]:
     """Rank the messages of `runs` against `terms` and return windows around the best, without repeating a message.
 
     Messages are ranked on the text a match shows, as in the other sources: thinking is not searched, so a run the
     SQL selected only for a word in its thinking returns no match rather than an excerpt that does not show it.
     """
-    documents = [
-        (run_index, position, Counter(tokenize(format_message(message))))
-        for run_index, run in enumerate(runs)
-        for position, message in enumerate(run.messages)
-    ]
+    documents = _rank_documents(runs, window)
     if not documents:
         return []
     candidates = [document for document in documents if any(term in document[2] for term in terms)]
@@ -772,6 +930,7 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
         if position in run_shown:
             continue
         run = runs[run_index]
+        match_ts = _match_timestamp(run, position)
         start, end = _window(position, len(run.messages), context_lines, run_shown)
         run_shown.update(range(start, end))
         hits.append(
@@ -781,13 +940,92 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
                     conversation_id=run.conversation_id,
                     run_id=run.run_id,
                     first_index=start,
-                    timestamp=run.started_at if run.new_index is not None and position >= run.new_index else None,
+                    timestamp=match_ts,
                 ),
                 ref=encode_run_ref(run.run_id, position, run.messages[position]),
                 match_offset=position - start,
             )
         )
     return hits
+
+
+def _turn_from_logfire_row(
+    row: dict[str, object],
+    *,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    mint_refs: bool,
+) -> tuple[HistoryTurn | None, TurnKey | None]:
+    run_id = str(row['run_id'])
+    conv_id = _str_or_none(row.get('conversation_id'))
+    started_at = _parse_timestamp(row.get('start_timestamp'))
+    scanned = (
+        TurnKey(started_at_us=datetime_to_us(started_at), tie_id=run_id, start_index=0)
+        if started_at is not None
+        else None
+    )
+    new_index = _parse_new_index(row.get('new_index'))
+    if started_at is None or new_index is None:
+        return None, scanned
+    messages = otel_to_messages(_json(row.get('messages')))
+    added = messages[new_index:]
+    if not added:
+        return None, scanned
+
+    def _mint_logfire_ref(pos: int, rid: str = run_id, full: Sequence[ModelMessage] = messages) -> str | None:
+        return encode_run_ref(rid, pos, full[pos]) if mint_refs else None
+
+    extracted, _ = extract_turns(
+        added,
+        conversation_id=conv_id,
+        run_id=run_id,
+        title=None,
+        window=TimeWindow(since=None, until=None),
+        shown=shown,
+        mint_ref=_mint_logfire_ref,
+        index_offset=new_index,
+    )
+    if not extracted:
+        return None, scanned
+    first, last = extracted[0], extracted[-1]
+    turn_key = TurnKey(started_at_us=datetime_to_us(started_at), tie_id=run_id, start_index=new_index)
+    turn = HistoryTurn(
+        key=turn_key,
+        started_at=started_at,
+        last_at=started_at,
+        message_count=sum(t.message_count for t in extracted),
+        conversation_id=conv_id,
+        run_id=run_id,
+        title=None,
+        user_part=first.user_part,
+        assistant_part=last.assistant_part,
+        ref=last.ref,
+    )
+    return turn, turn_key
+
+
+def _extract_logfire_batch(
+    rows: Sequence[dict[str, object]],
+    need: int,
+    shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+    mint_refs: bool,
+) -> tuple[list[HistoryTurn], TurnKey | None]:
+    """Extract up to `need` turns from `rows`, returning `(turns, trailing_key)`.
+
+    When fewer than `need` turns are produced, `trailing_key` is the last scanned row's key so the caller can
+    advance past skipped rows; when `need` turns are filled early, `trailing_key` is non-None iff more rows remain.
+    """
+    turns: list[HistoryTurn] = []
+    last_scanned: TurnKey | None = None
+    for idx, row in enumerate(rows):
+        turn, scanned = _turn_from_logfire_row(row, shown=shown, mint_refs=mint_refs)
+        if scanned is not None:
+            last_scanned = scanned
+        if turn is None:
+            continue
+        turns.append(turn)
+        if len(turns) == need:
+            return turns, turn.key if idx + 1 < len(rows) else None
+    return turns, last_scanned
 
 
 def _window(position: int, size: int, context_lines: int, shown: set[int]) -> tuple[int, int]:

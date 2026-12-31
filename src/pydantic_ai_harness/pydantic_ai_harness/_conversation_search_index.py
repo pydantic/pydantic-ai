@@ -149,8 +149,26 @@ class IndexedSearchBackend(Protocol):
         scope: str | None,
         conversation_id: str | None,
         run_id: str | None,
+        since: float | None = None,
+        until: float | None = None,
     ) -> IndexedSearchResult:
         """Return up to `MAX_INDEX_CANDIDATES` live in-scope entries matching any of `query_terms`, plus stats."""
+        ...  # pragma: no cover
+
+    async def browse_conversations(
+        self,
+        *,
+        scope: str | None,
+        conversation_id: str | None,
+        since: float | None,
+        until: float | None,
+        before: float | None = None,
+        limit: int,
+    ) -> tuple[list[str], bool] | None:
+        """Return up to `limit` live in-scope conversation ids active in `[since, until)`, newest first, plus `has_more`.
+
+        Returns `None` when any in-scope live entry is not indexed at the current version so callers fall back to scanning.
+        """
         ...  # pragma: no cover
 
     async def owning_conversations(
