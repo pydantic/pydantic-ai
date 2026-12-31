@@ -196,11 +196,12 @@ and the calling task run raises it again: its class, or the listed class it subc
 that names it, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
 other attributes of the error are dropped.
 
-A model task's model error, such as a `ModelHTTPError`, reaches the calling task run as itself, with its fields, so
-[`ModelFallback`](../capabilities/model-fallback.md) and `on_model_request_error` hooks see it. A request the provider
-rejected ([`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError], such as a 400) isn't
-retried. Any other model error fails the task run, which `model_options` retries, and the calling task run raises the
-model error from Render's final `TaskRunError`.
+A model task's model error, such as a `ModelHTTPError` from a request or a token count, reaches the calling task run
+as itself, with its fields. [`ModelFallback`](../capabilities/model-fallback.md) and `on_model_request_error` hooks
+see a request's. A request the provider rejected
+([`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError], such as a 400) isn't retried. Any
+other model error fails the task run, which `model_options` retries, and the calling task run raises the model error
+from Render's final `TaskRunError`.
 
 Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
@@ -210,10 +211,10 @@ idempotency keys or deduplication for writes and API requests that must not happ
 
 Render doesn't wait the delay a model error asks for in its `retry_after` (read from a provider's `Retry-After`
 header, for example). A task's `Retry` sets the wait between its attempts when the task is registered, with no way to
-change it for one failure, and a task run can't sleep durably, so a chained model request task run is retried after
-`wait_duration_ms` and `backoff_scaling` whatever the provider asked for. Size those for your provider's rate limits,
-or give model requests no retries and let a [fallback model](../capabilities/model-fallback.md)
-take over.
+change it for one failure, and a task run can't sleep durably, so a chained model request or token count task run is
+retried after `wait_duration_ms` and `backoff_scaling` whatever the provider asked for. Size those for your provider's
+rate limits, or give model requests no retries and let a [fallback model](../capabilities/model-fallback.md) take
+over.
 
 Render retries are separate from Pydantic AI's `ModelRetry`, which asks the model to correct or reconsider a call,
 and from retries in the provider SDK. Account for all three when setting retry limits and timeouts; see the

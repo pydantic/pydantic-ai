@@ -52,7 +52,9 @@ __all__ = (
 )
 
 MODEL_CALL_OPERATION_IDS = (*MODEL_OPERATION_IDS, ModelCountTokensId)
-"""The operations that call a model's provider, whose model error crosses as itself and whose `retry_after` is waited.
+"""The operations that call a model's provider, whose model error crosses as itself.
+
+AWS Lambda and Azure Durable Task also wait its `retry_after`.
 
 Absurd and pgtask wait on `MODEL_OPERATION_IDS` only: a wait is a step in their journals, which a count doesn't record.
 """
