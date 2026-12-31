@@ -562,6 +562,27 @@ If the service returns responses that don't match the OpenAI API, such as tool c
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, such as [`system` messages mid-conversation](#mid-conversation-system-messages), and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 
+### Anubis Router {#anubis-router}
+
+[Anubis Router](https://anubisrouter.com/) is a gateway to models from several vendors, with an [OpenAI-compatible Chat Completions API](https://anubisrouter.com/docs#chat-completions) at `https://api.anubisrouter.com/v1`. Pass your [Anubis Router API key](https://anubisrouter.com/docs#inicio-rapido) (`ANUBIS_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'anubis-router',
+    base_url='https://api.anubisrouter.com/v1',
+    api_key='your-anubis-router-api-key',
+)
+model = OpenAIChatModel('deepseek/deepseek-v4.1-flash', provider=provider)
+agent = Agent(model)
+...
+```
+
+Anubis Router names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. Reasoning [counts toward `max_tokens`](https://anubisrouter.com/docs#raciocinio), so leave room for it. `GET https://api.anubisrouter.com/v1/models` [lists the current model IDs](https://anubisrouter.com/docs#listar-modelos) and needs your API key; Anubis Router also publishes a [model catalog](https://anubisrouter.com/models).
+
 ### GMI Cloud {#gmi-cloud}
 
 [GMI Cloud](https://www.gmicloud.ai/) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference) at `https://api.gmi-serving.com/v1`. Pass your [GMI Cloud API key](https://docs.gmicloud.ai/cluster-engine/user-management/api-keys) (`GMI_API_KEY` in their documentation) as `api_key`:
