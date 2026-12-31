@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import gzip
 import logging
 import multiprocessing
 import socketserver
@@ -62,22 +61,26 @@ class _Engine:
 
 @contextmanager
 def _engine() -> Generator[_Engine]:
-    """A gRPC server that compresses a reply when the request was compressed, as the Hatchet engine does."""
+    """A server that records each request's encoding, which decides whether the Hatchet engine compresses its reply.
+
+    Its own replies are never compressed, so that a client without the workaround can't fail on one.
+    """
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self) -> None:
             connection = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
             connection.initiate_connection()
             self.request.sendall(connection.data_to_send())
-            compressed: dict[int, bool] = {}
             while data := self.request.recv(65535):
                 for event in connection.receive_data(data):
                     if isinstance(event, h2.events.RequestReceived):
-                        encoding = dict(event.headers).get(b'grpc-encoding')
-                        engine.request_encodings.append(encoding)
-                        compressed[event.stream_id] = encoding == b'gzip'
+                        engine.request_encodings.append(dict(event.headers).get(b'grpc-encoding'))
                     elif isinstance(event, h2.events.StreamEnded):
-                        _reply(connection, event.stream_id, compressed[event.stream_id])
+                        connection.send_headers(
+                            event.stream_id, [(':status', '200'), ('content-type', 'application/grpc')]
+                        )
+                        connection.send_data(event.stream_id, struct.pack('>BI', 0, len(b'reply')) + b'reply')
+                        connection.send_headers(event.stream_id, [('grpc-status', '0')], end_stream=True)
                 self.request.sendall(connection.data_to_send())
 
     with socketserver.ThreadingTCPServer(('127.0.0.1', 0), Handler) as server:
@@ -90,16 +93,6 @@ def _engine() -> Generator[_Engine]:
         finally:
             server.shutdown()
             thread.join(READINESS_WAIT_TIMEOUT)
-
-
-def _reply(connection: h2.connection.H2Connection, stream_id: int, compressed: bool) -> None:
-    body = gzip.compress(b'reply') if compressed else b'reply'
-    headers = [(':status', '200'), ('content-type', 'application/grpc')]
-    if compressed:
-        headers.append(('grpc-encoding', 'gzip'))
-    connection.send_headers(stream_id, headers)
-    connection.send_data(stream_id, struct.pack('>BI', compressed, len(body)) + body)
-    connection.send_headers(stream_id, [('grpc-status', '0')], end_stream=True)
 
 
 def _call_engine(address: str) -> None:
@@ -117,7 +110,7 @@ def _call_engine(address: str) -> None:
 
 
 def test_the_sdk_compresses_its_requests() -> None:
-    """Without the workaround, the SDK compresses its requests, so the engine compresses its replies.
+    """Without the workaround, the SDK compresses its requests.
 
     Not a VCR test: it speaks gRPC to a local server, to read the request headers that HTTP recordings can't see.
     """

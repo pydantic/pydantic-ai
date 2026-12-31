@@ -156,10 +156,11 @@ def uncompressed_replies() -> Generator[None]:
     """Keep the Hatchet SDK's requests uncompressed, so that the engine's replies are too.
 
     grpc can hand a compressed reply to the deserializer without decompressing it
-    (https://github.com/grpc/grpc/issues/44267), which fails as "Wire format was corrupt" (#19876, #20139). The SDK
-    compresses every request with gzip and has no setting to turn that off, and the engine compresses a reply only
-    when the request was compressed. Remove this once every grpcio version the tests run on has the fix.
+    (https://github.com/grpc/grpc/issues/44267), which fails as "Wire format was corrupt". The SDK compresses every
+    request with gzip and has no setting to turn that off, and the engine compresses a reply only when the request
+    was compressed.
     """
+    # TODO: remove once every grpcio version the tests run on has the fix for https://github.com/grpc/grpc/issues/44267
     with pytest.MonkeyPatch.context() as monkeypatch:
         # The SDK looks both constructors up on their modules each time it opens a channel.
         monkeypatch.setattr(grpc, 'insecure_channel', _without_default_compression(grpc.insecure_channel))
@@ -192,9 +193,11 @@ def _with_uncompressed_replies(function: Callable[P, ResultT], *args: P.args, **
 def reporting_undecodable_replies() -> Generator[None]:
     """Log the bytes of a gRPC reply the client can't decode, which grpc turns into `None` for the SDK to fail on.
 
-    The embedded engine's replies have occasionally failed to decode with "Wire format was corrupt" (#19876, #20139),
+    The embedded engine's replies have failed to decode with "Wire format was corrupt"
+    (https://github.com/pydantic/pydantic-ai/issues/19876, https://github.com/pydantic/pydantic-ai/issues/20139),
     after which the SDK fails later on an attribute of `None`. grpc only logs the decode error, not the message, so
-    this logs what arrived, for the test's captured log to show the cause the next time it happens.
+    this logs what arrived. A captured reply was still compressed, which `uncompressed_replies` prevents; the log
+    shows the bytes if a reply fails to decode anyway.
     """
     deserialize = grpc._common.deserialize
 
