@@ -25,6 +25,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._token_estimate import estimate_token_count
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
@@ -33,6 +34,13 @@ from pydantic_ai.capabilities import (
     NativeCompaction,
 )
 from pydantic_ai.exceptions import ModelContextWindowExceededError
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    CapabilitySource,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionId,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
@@ -225,6 +233,13 @@ async def test_native_compaction_part_crosses_an_activity_and_replays(client: Cl
     await Replayer(workflows=[NativeCompactionWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
 
 
+def _estimating_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('_estimate', {})])
+    [returned] = [part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    return ModelResponse(parts=[TextPart(str(returned))])
+
+
 class _ThresholdModel(FunctionModel):
     """A model with a 1000-token window that compacts on demand."""
 
@@ -325,6 +340,119 @@ async def test_compaction_threshold_decides_in_the_workflow_and_replays(
     monkeypatch.setattr(FunctionModel, 'context_window', property(lambda self: 100_000))
     with pytest.warns(UserWarning, match=_LIVE_WINDOW_WARNING):
         await Replayer(workflows=[CompactionThresholdWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
+
+
+def _lowered_statement_history() -> list[ModelMessage]:
+    """A 1000-token lowered statement, then a new instruction window, with no usage to measure by."""
+    statement = InstructionDeltaPart(
+        id=InstructionId(CapabilityInstructionSource(''), name='notes'),
+        content='word ' * 800,
+        source=CapabilitySource(capability_id=':notes', authority='user'),
+    )
+    return [
+        ModelRequest(parts=[UserPromptPart('Hi'), statement]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('Hi'), InstructionBaselinePart(instructions=[])]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+
+
+_lowered_native = NativeCompaction()
+_lowered_agent = Agent(
+    _ThresholdModel(),
+    name='temporal_lowered_estimate',
+    capabilities=[
+        CompactionThreshold(tokens=500, capability=_lowered_native),
+        _lowered_native,
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class LoweredEstimateWorkflow:
+    @workflow.run
+    async def run(self, history: str) -> list[str]:
+        result = await _lowered_agent.run('And now?', message_history=ModelMessagesTypeAdapter.validate_json(history))
+        return [record.reason for record in result.compactions]
+
+
+async def test_a_run_recorded_with_the_old_estimate_replays_without_compacting(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+):
+    """A lowered statement from an earlier window is now counted, which puts this history over the threshold.
+
+    A run recorded before didn't count it and didn't compact, and its replay mustn't either. Answering the patch as
+    code without the gate would, the replay schedules a compaction the history doesn't have.
+
+    Not a VCR test: it pins what Temporal replays; the model is a `FunctionModel`.
+    """
+
+    async def before_the_change(self: TemporalDurability, patch_id: str) -> bool:
+        return False
+
+    monkeypatch.setattr(TemporalDurability, '_patched', before_the_change)
+    async with Worker(
+        client, task_queue=TASK_QUEUE, workflows=[LoweredEstimateWorkflow], plugins=[AgentPlugin(_lowered_agent)]
+    ):
+        handle = await client.start_workflow(
+            LoweredEstimateWorkflow.run,
+            args=[ModelMessagesTypeAdapter.dump_json(_lowered_statement_history()).decode()],
+            id=LoweredEstimateWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+        assert await handle.result() == []
+        recorded = await handle.fetch_history()
+    monkeypatch.undo()
+
+    replayer = Replayer(workflows=[LoweredEstimateWorkflow], plugins=[PydanticAIPlugin()])
+    await replayer.replay_workflow(recorded)
+
+    async def without_the_gate(self: TemporalDurability, patch_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(TemporalDurability, '_patched', without_the_gate)
+    with pytest.raises(workflow.NondeterminismError):
+        await replayer.replay_workflow(recorded)
+
+
+async def _estimate() -> int:
+    return estimate_token_count(_lowered_statement_history())
+
+
+_estimating_agent = Agent(
+    FunctionModel(_estimating_model_fn, model_name='m'),
+    name='temporal_estimate_in_tool',
+    tools=[_estimate],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class EstimateInToolWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await _estimating_agent.run(prompt)
+        return result.output
+
+
+async def test_the_estimate_inside_a_tool_activity_counts_as_the_current_release_does(client: Client):
+    """The activity's run context carries no patch answer, and reading for one doesn't raise.
+
+    Not a VCR test: it pins what a tool sees inside an activity; the model is a `FunctionModel`.
+    """
+    async with Worker(
+        client, task_queue=TASK_QUEUE, workflows=[EstimateInToolWorkflow], plugins=[AgentPlugin(_estimating_agent)]
+    ):
+        output = await client.execute_workflow(
+            EstimateInToolWorkflow.run,
+            args=['Hello'],
+            id=EstimateInToolWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+    assert int(output) == estimate_token_count(_lowered_statement_history()) > 500
 
 
 def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

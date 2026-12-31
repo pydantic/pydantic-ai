@@ -2461,6 +2461,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             conversation_id=state.conversation_id,
             user_id=state.user_id,
             _cancellation=cancellation,
+            _lowered_estimate=state.lowered_estimate,
         )
 
         workspace, explicit_workspace, offered_ref = self._run_workspace_request(workspace, historical_workspace_ref)
@@ -2536,6 +2537,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         initial_ctx.root_capability = run_capability
+        # Before any hook can estimate the history the run was given, such as a resumed tool call's.
+        await _agent_graph.ask_lowered_estimate_patch(initial_ctx, state.message_history)
         initial_ctx.network = _run_network(initial_ctx, resolved_caps)
         _select_post_for_run_workspace(
             initial_ctx,
