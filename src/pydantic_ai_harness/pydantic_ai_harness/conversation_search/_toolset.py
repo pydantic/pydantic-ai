@@ -109,8 +109,6 @@ from pydantic_ai_harness.conversation_search._read import (
     render_read_page,
 )
 from pydantic_ai_harness.conversation_search._scope import (
-    SCOPE_ENTER_DEADLINE_SECONDS,
-    SCOPE_EXIT_DEADLINE_SECONDS,
     HistoryAccess,
     ScopeHook,
     combine_notices,
@@ -1585,9 +1583,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 self._scope,
                 ctx,
                 operate,
-                enter_deadline=SCOPE_ENTER_DEADLINE_SECONDS,
                 query_deadline=SEARCH_DEADLINE_SECONDS,
-                exit_deadline=SCOPE_EXIT_DEADLINE_SECONDS,
                 on_timeout=on_timeout,
             )
         with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):

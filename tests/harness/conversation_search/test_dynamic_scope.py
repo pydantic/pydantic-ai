@@ -2,9 +2,9 @@
 
 Not VCR tests: these tests pin exact dynamic-scope instructions, tool descriptions, effective-scope headers,
 `HistoryAccess` validation, async-context-manager enforcement, lock ordering against concurrent membership changes,
-separate enter/query/exit timeout rollback semantics, ref/cursor re-authorization on scope narrowing, per-call source
-overrides, durable replay, and `AgentSpec` schema parity directly against synthetic stores and scripted
-`FunctionModel` runs, none of which require a recorded provider exchange.
+query-deadline cleanup semantics, ref/cursor re-authorization on scope narrowing, per-call source overrides,
+concurrent multi-tenant isolation, durable replay, and `AgentSpec` schema parity directly against synthetic stores
+and scripted `FunctionModel` runs, none of which require a recorded provider exchange.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-import pydantic_ai_harness.conversation_search._toolset as conversation_search_toolset
 from pydantic_ai import Agent, AgentSpec, RunContext
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
@@ -888,26 +887,25 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
             'membership_changed',
         ]
 
-    async def test_query_timeout_completes_rollback_in_aexit(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
-        rolled_back: list[str] = []
+    async def test_query_timeout_completes_cleanup_in_aexit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
+        cleaned_up: list[str] = []
 
         @asynccontextmanager
-        async def _rollback_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
+        async def _cleanup_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
                 yield HistoryAccess(scope='all')
-            except BaseException:
-                # Awaiting inside rollback must succeed (not be cancelled by the expired query deadline).
+            finally:
+                # Awaiting inside cleanup must succeed (not be cancelled by the expired query deadline).
                 await anyio.lowlevel.checkpoint()
-                rolled_back.append('rolled_back')
-                raise
+                cleaned_up.append('cleaned_up')
 
         ts_plain = ConversationSearchToolset[None](
             _YieldingPlainSource(),
             tool_id='to-plain',
             max_matches=5,
             context_lines=0,
-            scope=_rollback_hook,
+            scope=_cleanup_hook,
             allow_read=True,
             allow_browse=True,
         )
@@ -918,7 +916,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         assert 'The search stopped after 0 seconds without finishing' in search_out
         assert read_out == 'The history read stopped after 0 seconds without finishing.'
         assert browse_out == 'The history browse stopped after 0 seconds without finishing.'
-        assert rolled_back == ['rolled_back', 'rolled_back', 'rolled_back']
+        assert cleaned_up == ['cleaned_up', 'cleaned_up', 'cleaned_up']
 
         # Also cover searchable timeout message path.
         ts_searchable = ConversationSearchToolset[None](
@@ -926,90 +924,31 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
             tool_id='to-search',
             max_matches=5,
             context_lines=0,
-            scope=_rollback_hook,
+            scope=_cleanup_hook,
         )
         searchable_out = await ts_searchable.search_conversation_history(_none_ctx('c1'), 'needle')
         assert 'The history search did not answer in time.' in searchable_out
-        assert len(rolled_back) == 4
+        assert len(cleaned_up) == 4
 
-    async def test_enter_and_exit_timeouts_and_exit_errors_discard_results(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_exit_errors_parent_cancellation_and_hook_lock_timeout(self) -> None:
         store = InMemoryConversationStore()
         await _seed_conversations(store)
         source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
 
-        # Enter timeout returns access-timeout message without running the query.
-        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_ENTER_DEADLINE_SECONDS', 0)
-
+        # Lock-acquisition timeouts belong to the hook (e.g. `anyio.fail_after(...)`) and propagate without querying.
         @asynccontextmanager
-        async def _slow_enter(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
-            await anyio.lowlevel.checkpoint()
+        async def _lock_timeout_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
+            with anyio.fail_after(0):
+                await anyio.lowlevel.checkpoint()
             yield HistoryAccess(scope='all')  # pragma: no cover
 
-        ts_enter = ConversationSearchToolset[None](
-            source, tool_id='slow-enter', max_matches=5, context_lines=0, scope=_slow_enter
+        ts_lock_timeout = ConversationSearchToolset[None](
+            _ForbiddenSource(), tool_id='lock-timeout', max_matches=5, context_lines=0, scope=_lock_timeout_hook
         )
-        enter_out = await ts_enter.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
-        assert enter_out == 'Conversation history access could not be confirmed in time.'
+        with pytest.raises(TimeoutError):
+            await ts_lock_timeout.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
 
-        # Enter boundary race: shielded `__aenter__` overruns enter deadline and still completes -> `__aexit__` runs!
-        boundary_exited: list[str] = []
-
-        class _ShieldedOverrunEnterCM:
-            async def __aenter__(self) -> HistoryAccess:
-                with anyio.CancelScope(shield=True):
-                    await anyio.lowlevel.checkpoint()
-                return HistoryAccess(scope='all')
-
-            async def __aexit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc: BaseException | None,
-                tb: TracebackType | None,
-            ) -> bool:
-                await anyio.lowlevel.checkpoint()
-                boundary_exited.append('cleaned_up')
-                return False
-
-        ts_boundary_enter = ConversationSearchToolset[None](
-            source,
-            tool_id='boundary-enter',
-            max_matches=5,
-            context_lines=0,
-            scope=lambda _ctx: _ShieldedOverrunEnterCM(),
-        )
-        assert await ts_boundary_enter.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA') == (
-            'Conversation history access could not be confirmed in time.'
-        )
-        assert boundary_exited == ['cleaned_up']
-        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_ENTER_DEADLINE_SECONDS', 30.0)
-
-        # Exit timeout discards the query result (even when `__aexit__` shields or catches cancellation) and returns access-timeout.
-        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 0)
-
-        class _ShieldedSlowExitCM:
-            async def __aenter__(self) -> HistoryAccess:
-                return HistoryAccess(scope='all')
-
-            async def __aexit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc: BaseException | None,
-                tb: TracebackType | None,
-            ) -> bool:
-                with anyio.CancelScope(shield=True):
-                    await anyio.lowlevel.checkpoint()
-                return False
-
-        ts_exit = ConversationSearchToolset[None](
-            source, tool_id='slow-exit', max_matches=5, context_lines=0, scope=lambda _ctx: _ShieldedSlowExitCM()
-        )
-        exit_out = await ts_exit.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
-        assert exit_out == 'Conversation history access could not be confirmed in time.'
-        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 10.0)
-
-        # External parent cancellation mid-query still completes shielded `__aexit__` rollback before propagating.
+        # External parent cancellation mid-query runs hook-shielded cleanup before propagating cancellation.
         parent_cancelled_cleanup: list[str] = []
         entered_query = anyio.Event()
 
@@ -1032,9 +971,9 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
             try:
                 yield HistoryAccess(scope='all')
             finally:
-                # Shielded exit allows rollback awaits to finish even though the parent scope was cancelled.
-                await anyio.lowlevel.checkpoint()
-                parent_cancelled_cleanup.append('rolled_back_on_parent_cancel')
+                with anyio.CancelScope(shield=True):
+                    await anyio.lowlevel.checkpoint()
+                    parent_cancelled_cleanup.append('cleaned_on_parent_cancel')
 
         ts_parent_cancel = ConversationSearchToolset[None](
             _BlockingSearchSource(), tool_id='parent-cancel', max_matches=5, context_lines=0, scope=_parent_cancel_hook
@@ -1049,7 +988,29 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
                 tg.start_soon(ts_parent_cancel.search_conversation_history, _none_ctx('c1'), 'needle')
                 tg.start_soon(_cancel_parent)
         assert parent_scope.cancelled_caught
-        assert parent_cancelled_cleanup == ['rolled_back_on_parent_cancel']
+        assert parent_cancelled_cleanup == ['cleaned_on_parent_cancel']
+
+        # Native `asyncio.Task.cancel()` during a blocked query propagates `CancelledError`.
+        asyncio_entered = asyncio.Event()
+
+        class _BlockingPlainSource:
+            async def list_runs(self) -> list[RunRecord]:
+                asyncio_entered.set()
+                await asyncio.Future[None]()
+                return []  # pragma: no cover
+
+            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+                return []  # pragma: no cover
+
+        ts_asyncio_cancel = ConversationSearchToolset[None](
+            _BlockingPlainSource(), tool_id='asyncio-cancel', max_matches=5, context_lines=0, scope=_parent_cancel_hook
+        )
+        task = asyncio.create_task(ts_asyncio_cancel.search_conversation_history(_none_ctx('c1'), 'needle'))
+        await asyncio_entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert parent_cancelled_cleanup == ['cleaned_on_parent_cancel', 'cleaned_on_parent_cancel']
 
         # Failed `__aexit__` discards the query result and propagates the error.
         ts_raise_exit = ConversationSearchToolset[None](
@@ -1074,33 +1035,25 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         with pytest.raises(RuntimeError, match='db pool unavailable'):
             await ts_fail_enter.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
 
-    async def test_hook_suppressing_timeout_or_error_behavior(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Suppressing a query timeout safely returns the normal timeout message (no data was produced).
-        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
-        ts_suppress_timeout = ConversationSearchToolset[None](
-            _YieldingPlainSource(),
-            tool_id='sup-to',
-            max_matches=5,
-            context_lines=0,
-            scope=lambda _ctx: _SuppressingCM(HistoryAccess(scope='all')),
-        )
-        sup_out = await ts_suppress_timeout.search_conversation_history(_none_ctx('c1'), 'needle')
-        assert 'The search stopped after 0 seconds without finishing' in sup_out
+    async def test_hook_suppressing_exception_or_failing_cleanup_behavior(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Query timeout whose `__aexit__` raises a cleanup error propagates that error instead of returning timeout text.
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
 
-        # Query timeout whose `__aexit__` raises a different rollback error propagates that rollback error.
         @asynccontextmanager
-        async def _failing_rollback_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
+        async def _failing_cleanup_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
                 yield HistoryAccess(scope='all')
-            except BaseException as exc:
-                raise RuntimeError('rollback error') from exc
+            finally:
+                raise RuntimeError('cleanup error')
 
-        ts_fail_rollback = ConversationSearchToolset[None](
-            _YieldingPlainSource(), tool_id='fail-rb', max_matches=5, context_lines=0, scope=_failing_rollback_hook
+        ts_fail_cleanup = ConversationSearchToolset[None](
+            _YieldingPlainSource(), tool_id='fail-rb', max_matches=5, context_lines=0, scope=_failing_cleanup_hook
         )
-        with pytest.raises(RuntimeError, match='rollback error'):
-            await ts_fail_rollback.search_conversation_history(_none_ctx('c1'), 'needle')
-        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 60.0)
+        with pytest.raises(RuntimeError, match='cleanup error'):
+            await ts_fail_cleanup.search_conversation_history(_none_ctx('c1'), 'needle')
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 60.0)
 
         # Suppressing a normal query exception raises `UserError` instead of silently returning nothing.
         class _BrokenSource:
@@ -1119,6 +1072,18 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         )
         with pytest.raises(UserError, match='suppressed an exception without returning a result'):
             await ts_suppress_err.search_conversation_history(_none_ctx('c1'), 'needle')
+
+        # Hook holding `anyio.move_on_after(0)` across `yield` (absorbing cancellation of `operate`) raises `UserError`.
+        @asynccontextmanager
+        async def _self_cancelling_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
+            with anyio.move_on_after(0):
+                yield HistoryAccess(scope='all')
+
+        ts_self_cancel = ConversationSearchToolset[None](
+            _YieldingPlainSource(), tool_id='self-cancel', max_matches=5, context_lines=0, scope=_self_cancelling_hook
+        )
+        with pytest.raises(UserError, match='suppressed an exception without returning a result'):
+            await ts_self_cancel.search_conversation_history(_none_ctx('c1'), 'needle')
 
     async def test_dynamic_scope_runs_inside_durable_operation_and_skips_hook_on_replay(self) -> None:
         store = InMemoryConversationStore()
@@ -1185,7 +1150,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         assert 'Replayed result.' in replayed.output
         assert hook_calls == ['entered']
 
-    async def test_hook_holding_anyio_task_group_or_cancel_scope_across_yield_and_static_notice_unclipped(
+    async def test_hook_holding_anyio_task_group_across_yield_and_static_notice_unclipped(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         store = InMemoryConversationStore()
@@ -1193,7 +1158,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
         cleanup_log: list[str] = []
 
-        # 1. Hook holding an AnyIO task group across `yield` works on success, query timeout, and parent cancellation.
+        # Hook holding an AnyIO task group across `yield` works on success and query timeout with strict LIFO nesting.
         @asynccontextmanager
         async def _task_group_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
@@ -1214,7 +1179,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         assert cleanup_log == ['tg_cleaned']
 
         # Query timeout with a task group held across `yield` still completes cleanup cleanly.
-        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
         ts_tg_timeout = ConversationSearchToolset[None](
             _YieldingPlainSource(), tool_id='tg-to', max_matches=5, context_lines=0, scope=_task_group_hook
         )
@@ -1222,82 +1187,9 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
             _none_ctx('c1'), 'needle'
         )
         assert cleanup_log == ['tg_cleaned', 'tg_cleaned']
-        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 60.0)
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 60.0)
 
-        # 2. Hook holding `anyio.move_on_after(0)` across `yield` (absorbing its own cancellation) returns access timeout.
-        @asynccontextmanager
-        async def _self_cancelling_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
-            with anyio.move_on_after(0):
-                yield HistoryAccess(scope='all')
-
-        ts_self_cancel = ConversationSearchToolset[None](
-            _YieldingPlainSource(), tool_id='self-cancel', max_matches=5, context_lines=0, scope=_self_cancelling_hook
-        )
-        assert await ts_self_cancel.search_conversation_history(_none_ctx('c1'), 'needle') == (
-            'Conversation history access could not be confirmed in time.'
-        )
-
-        # 3. Query error followed by an `__aexit__` overrun still raises the original query exception (never hides it).
-        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 0)
-
-        class _ErrSource:
-            async def list_runs(self) -> list[RunRecord]:
-                raise RuntimeError('original db failure')
-
-            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-                return []  # pragma: no cover
-
-        class _OverrunningExitCM:
-            async def __aenter__(self) -> HistoryAccess:
-                return HistoryAccess(scope='all')
-
-            async def __aexit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc: BaseException | None,
-                tb: TracebackType | None,
-            ) -> bool:
-                await anyio.lowlevel.checkpoint()
-                return False  # pragma: no cover
-
-        ts_err_overrun = ConversationSearchToolset[None](
-            _ErrSource(),
-            tool_id='err-overrun',
-            max_matches=5,
-            context_lines=0,
-            scope=lambda _ctx: _OverrunningExitCM(),
-        )
-        with pytest.raises(RuntimeError, match='original db failure'):
-            await ts_err_overrun.search_conversation_history(_none_ctx('c1'), 'needle')
-
-        # Native `asyncio.Task.cancel()` during a blocked query followed by an `__aexit__` overrun re-raises
-        # `CancelledError` instead of returning `ACCESS_TIMEOUT_MESSAGE`.
-        entered_query = asyncio.Event()
-
-        class _BlockingSource:
-            async def list_runs(self) -> list[RunRecord]:
-                entered_query.set()
-                await asyncio.Future[None]()
-                return []  # pragma: no cover
-
-            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-                return []  # pragma: no cover
-
-        ts_cancel_overrun = ConversationSearchToolset[None](
-            _BlockingSource(),
-            tool_id='cancel-overrun',
-            max_matches=5,
-            context_lines=0,
-            scope=lambda _ctx: _OverrunningExitCM(),
-        )
-        task = asyncio.create_task(ts_cancel_overrun.search_conversation_history(_none_ctx('c1'), 'needle'))
-        await entered_query.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 10.0)
-
-        # 4. Static scope keeps `RunScope.notice` > 1,000 characters unclipped (no regression for non-hook users).
+        # Static scope keeps `RunScope.notice` > 1,000 characters unclipped (no regression for non-hook users).
         long_static_notice = 'STATIC_NOTICE_' + ('x' * 1_500) + '_END'
         static_noticed = _NoticedRunScopedSource(
             source, notice=long_static_notice, lock_state=[False], observed_in_lock=[]
@@ -1307,3 +1199,119 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         )
         static_out = await ts_static.search_conversation_history(_none_ctx('c1'), 'SECRET_ALPHA')
         assert long_static_notice in static_out
+
+    async def test_concurrent_multi_tenant_agent_runs_isolate_history_via_scope_hook(self) -> None:
+        """One shared `Agent` with a `scope` hook reading `ctx.deps` isolates tenants under concurrent `asyncio.gather`."""
+        store = InMemoryConversationStore()
+        ts0 = datetime(2026, 11, 18, 9, 0, tzinfo=UTC)
+        await store.save(
+            Conversation(
+                conversation_id='ada-chat',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('PROJECT_TOKEN ADA_ONLY_SECRET', timestamp=ts0)], timestamp=ts0),
+                    ModelResponse(parts=[TextPart('Ada private notes ADA_ONLY_SECRET.')], timestamp=ts0),
+                ],
+            ),
+            scope='ada',
+        )
+        await store.save(
+            Conversation(
+                conversation_id='bob-chat',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('PROJECT_TOKEN BOB_ONLY_SECRET', timestamp=ts0)], timestamp=ts0),
+                    ModelResponse(parts=[TextPart('Bob private notes BOB_ONLY_SECRET.')], timestamp=ts0),
+                ],
+            ),
+            scope='bob',
+        )
+        await store.save(
+            Conversation(
+                conversation_id='carol-current',
+                messages=[
+                    ModelRequest(
+                        parts=[UserPromptPart('PROJECT_TOKEN CAROL_CURRENT_SECRET', timestamp=ts0)], timestamp=ts0
+                    ),
+                    ModelResponse(parts=[TextPart('Carol current thread CAROL_CURRENT_SECRET.')], timestamp=ts0),
+                ],
+            ),
+            scope='carol',
+        )
+        await store.save(
+            Conversation(
+                conversation_id='carol-other',
+                messages=[
+                    ModelRequest(
+                        parts=[UserPromptPart('PROJECT_TOKEN CAROL_OTHER_SECRET', timestamp=ts0)], timestamp=ts0
+                    ),
+                    ModelResponse(parts=[TextPart('Carol other thread CAROL_OTHER_SECRET.')], timestamp=ts0),
+                ],
+            ),
+            scope='carol',
+        )
+
+        @asynccontextmanager
+        async def _tenant_hook(ctx: RunContext[_AccessDeps]) -> AsyncGenerator[HistoryAccess]:
+            # Interleave concurrent runs while deciding per-call access from `ctx.deps`.
+            await anyio.lowlevel.checkpoint()
+            if ctx.deps.mode == 'none':
+                yield HistoryAccess(scope='none')
+                return
+            scope = 'conversation' if ctx.deps.mode == 'conversation' else 'all'
+            yield HistoryAccess(
+                scope=scope,
+                source=ConversationStoreHistorySource[_AccessDeps](store, conversation_scope=ctx.deps.tenant),
+            )
+
+        def _recall_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tool_returns = [
+                part.model_response_str()
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            if not tool_returns:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('search_conversation_history', {'query': 'PROJECT_TOKEN'}),
+                        ToolCallPart('browse_conversation_history', {}),
+                    ]
+                )
+            if len(tool_returns) == 2:
+                ref_match = _REF_RE.search(tool_returns[0])
+                if ref_match is not None:
+                    return ModelResponse(parts=[ToolCallPart('read_conversation_history', {'ref': ref_match.group(1)})])
+            return ModelResponse(parts=[TextPart('\n===\n'.join(tool_returns))])
+
+        default_source = ConversationStoreHistorySource[_AccessDeps](store, conversation_scope='unused-default')
+        shared_agent = Agent(
+            FunctionModel(_recall_model),
+            deps_type=_AccessDeps,
+            capabilities=[ConversationSearch(default_source, scope=_tenant_hook, allow_read=True, allow_browse=True)],
+        )
+
+        ada_res, bob_res, carol_res, denied_res = await asyncio.gather(
+            shared_agent.run('recall', deps=_AccessDeps(mode='all', tenant='ada'), conversation_id='ada-new'),
+            shared_agent.run('recall', deps=_AccessDeps(mode='all', tenant='bob'), conversation_id='bob-new'),
+            shared_agent.run(
+                'recall', deps=_AccessDeps(mode='conversation', tenant='carol'), conversation_id='carol-current'
+            ),
+            shared_agent.run('recall', deps=_AccessDeps(mode='none', tenant='ada'), conversation_id='ada-chat'),
+        )
+
+        assert 'ADA_ONLY_SECRET' in ada_res.output
+        assert 'BOB_ONLY_SECRET' not in ada_res.output
+        assert 'CAROL_CURRENT_SECRET' not in ada_res.output
+        assert 'CAROL_OTHER_SECRET' not in ada_res.output
+
+        assert 'BOB_ONLY_SECRET' in bob_res.output
+        assert 'ADA_ONLY_SECRET' not in bob_res.output
+        assert 'CAROL_CURRENT_SECRET' not in bob_res.output
+
+        assert 'CAROL_CURRENT_SECRET' in carol_res.output
+        assert 'CAROL_OTHER_SECRET' not in carol_res.output
+        assert 'ADA_ONLY_SECRET' not in carol_res.output
+        assert 'BOB_ONLY_SECRET' not in carol_res.output
+
+        assert denied_res.output.count('Conversation history is not available here.') == 2
+        assert 'ADA_ONLY_SECRET' not in denied_res.output

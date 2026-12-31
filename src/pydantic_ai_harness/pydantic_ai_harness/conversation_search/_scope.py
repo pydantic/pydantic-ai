@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import inspect
-import math
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from types import TracebackType
 from typing import Literal, TypeAlias
 
 import anyio
@@ -22,23 +20,8 @@ HistoryAccessScope: TypeAlias = Literal['all', 'conversation', 'none']
 ACCESS_DENIED_MESSAGE = 'Conversation history is not available here.'
 """Uniform tool result returned when a dynamic `scope` hook yields `HistoryAccess(scope='none')`."""
 
-ACCESS_TIMEOUT_MESSAGE = 'Conversation history access could not be confirmed in time.'
-"""Tool result returned when entering or exiting a dynamic `scope` hook exceeds its deadline."""
-
 MAX_NOTICE_CHARS = 1_000
 """Maximum characters kept from combined dynamic-scope notices so bounded read/browse outputs stay within 8,000 chars."""
-
-SCOPE_ENTER_DEADLINE_SECONDS = 30.0
-"""Deadline for entering a dynamic `scope` async context manager (e.g. acquiring a shared DB lock)."""
-
-SCOPE_EXIT_DEADLINE_SECONDS = 10.0
-"""Deadline for shielded `__aexit__` cleanup (e.g. rolling back a transaction or releasing a lock)."""
-
-_UNSET = object()
-
-
-class _QueryTimedOut(Exception):
-    """Internal signal raised inside a dynamic `scope` hook so `__aexit__` rolls back on query timeout."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -110,108 +93,20 @@ def combine_notices(hook_notice: str | None, run_notice: str | None) -> str | No
     return '\n\n'.join(parts) if parts else None
 
 
-@dataclass
-class _HookState:
-    """Mutable outcome state populated inside `run_with_scope_hook` so exit overruns preserve prior errors."""
-
-    value: object = _UNSET
-    query_timed_out: bool = False
-    query_exc: BaseException | None = None
-
-
-def _is_only_query_timeout(exc: BaseException) -> bool:
-    """Whether `exc` is solely `_QueryTimedOut` (possibly wrapped in an `ExceptionGroup` by a hook's task group)."""
-    if isinstance(exc, _QueryTimedOut):
-        return True
-    if isinstance(exc, BaseExceptionGroup):
-        _, rest = exc.split(_QueryTimedOut)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        return rest is None
-    return False
-
-
-def _finalize_hook_outcome(
-    *,
-    state: _HookState,
-    outer_cancelled: bool,
-    on_timeout: Callable[[], str],
-    on_access_timeout: Callable[[], str],
-) -> str:
-    if state.query_exc is not None:
-        if outer_cancelled:
-            raise state.query_exc
-        if isinstance(state.query_exc, Exception):
-            raise UserError('Dynamic `scope` hook suppressed an exception without returning a result.')
-        return on_access_timeout()
-    if state.query_timed_out:
-        return on_timeout()
-    if outer_cancelled:
-        return on_access_timeout()
-    assert isinstance(state.value, str)
-    return state.value
-
-
-async def _execute_in_query_scope(
-    access: object,
-    operate: Callable[[HistoryAccess], Awaitable[str]],
-    query_deadline: float,
-) -> str:
-    if not isinstance(access, HistoryAccess):
-        raise UserError(f'Dynamic `scope` hook must yield a `HistoryAccess`, got {type(access).__name__}.')
-    value: str | None = None
-    with anyio.move_on_after(query_deadline) as query_scope:
-        value = await operate(access)
-    if query_scope.cancel_called:
-        raise _QueryTimedOut
-    assert value is not None
-    return value
-
-
-async def _run_entered_cm(
-    cm: AbstractAsyncContextManager[HistoryAccess],
-    access: object,
-    outer: anyio.CancelScope,
-    state: _HookState,
-    operate: Callable[[HistoryAccess], Awaitable[str]],
-    *,
-    query_deadline: float,
-    exit_deadline: float,
-) -> None:
-    """Run `operate(access)` and exit `cm` under shielded `exit_deadline`, preserving LIFO nesting with `outer`."""
-    outer.deadline = math.inf
-    exc_info: tuple[type[BaseException] | None, BaseException | None, TracebackType | None] = (None, None, None)
-    try:
-        state.value = await _execute_in_query_scope(access, operate, query_deadline)
-    except _QueryTimedOut as exc:
-        state.query_timed_out = True
-        exc_info = (type(exc), exc, exc.__traceback__)
-    except BaseException as exc:
-        state.query_exc = exc
-        exc_info = (type(exc), exc, exc.__traceback__)
-    outer.shield = True
-    outer.deadline = anyio.current_time() + exit_deadline
-    suppressed = await cm.__aexit__(*exc_info)
-    if exc_info[1] is not None and not suppressed:
-        raise exc_info[1]
-
-
 async def run_with_scope_hook(
     hook: ScopeHook[AgentDepsT],
     ctx: RunContext[AgentDepsT],
     operate: Callable[[HistoryAccess], Awaitable[str]],
     *,
-    enter_deadline: float,
     query_deadline: float,
-    exit_deadline: float,
     on_timeout: Callable[[], str],
-    on_access_timeout: Callable[[], str] = lambda: ACCESS_TIMEOUT_MESSAGE,
 ) -> str:
-    """Run `operate(access)` inside `async with hook(ctx) as access` with strict LIFO AnyIO cancel scopes.
+    """Run `operate(access)` inside `async with hook(ctx) as access`, bounding only the query.
 
-    Uses one outer `CancelScope` across normal enter/query/exit (so hooks holding an `anyio.create_task_group()` or
-    `anyio.fail_after()` across `yield` always nest cleanly in LIFO order) and updates its deadline/shielding between
-    phases. If a shielded `__aenter__` completes after `enter_deadline` has already cancelled `outer`, exits `outer`
-    first and runs `__aexit__` inside a fresh shielded `CancelScope(deadline=now + exit_deadline)` so async cleanup
-    (transaction rollback or lock release) still finishes cleanly.
+    Bounding only the query inside `async with` guarantees strict LIFO AnyIO cancel-scope nesting even when the hook
+    holds an `anyio.create_task_group()` or `anyio.fail_after()` across `yield`, and leaves `__aexit__` uncancelled
+    when the query times out so cleanup (such as releasing a lock or rolling back a transaction) always runs cleanly.
+    Lock-acquisition timeouts belong to the hook itself (for example with `anyio.fail_after(...)` around lock acquire).
     """
     cm: object = hook(ctx)
     if not isinstance(cm, AbstractAsyncContextManager):
@@ -219,34 +114,17 @@ async def run_with_scope_hook(
             cm.close()
         raise UserError('Dynamic `scope` hook must return an async context manager yielding a `HistoryAccess`.')
 
-    state = _HookState()
-    enter_timed_out = False
-    try:
-        with anyio.CancelScope(deadline=anyio.current_time() + enter_deadline) as outer:
-            access = await cm.__aenter__()
-            if outer.cancel_called:
-                enter_timed_out = True
-            else:
-                await _run_entered_cm(
-                    cm,
-                    access,
-                    outer,
-                    state,
-                    operate,
-                    query_deadline=query_deadline,
-                    exit_deadline=exit_deadline,
-                )
-    except BaseException as exc:
-        if state.query_timed_out and _is_only_query_timeout(exc):
-            return on_timeout()
-        raise
-    if enter_timed_out:
-        with anyio.CancelScope(shield=True, deadline=anyio.current_time() + exit_deadline):
-            await cm.__aexit__(None, None, None)
-        return on_access_timeout()
-    return _finalize_hook_outcome(
-        state=state,
-        outer_cancelled=outer.cancel_called,
-        on_timeout=on_timeout,
-        on_access_timeout=on_access_timeout,
-    )
+    timed_out = False
+    result: str | None = None
+    async with cm as access:
+        if not isinstance(access, HistoryAccess):
+            raise UserError(f'Dynamic `scope` hook must yield a `HistoryAccess`, got {type(access).__name__}.')
+        with anyio.move_on_after(query_deadline) as query_scope:
+            result = await operate(access)
+        if query_scope.cancel_called:
+            timed_out = True
+    if timed_out:
+        return on_timeout()
+    if result is None:
+        raise UserError('Dynamic `scope` hook suppressed an exception without returning a result.')
+    return result
