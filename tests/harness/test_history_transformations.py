@@ -844,6 +844,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.ui._adapter.UIAdapter._server_held_client_messages',
             'pydantic_ai.ui._adapter._drop_revoked_capability_loads',
             'pydantic_ai.ui.ag_ui._adapter.AGUIAdapter.messages',
+            'pydantic_ai.ui.ag_ui._adapter.AGUIAdapter.sanitize_messages',
             'pydantic_ai.ui.ag_ui._adapter.AGUIAdapter._server_held_client_messages',
             'pydantic_ai.ui.vercel_ai._adapter.VercelAIAdapter.messages',
         ],
