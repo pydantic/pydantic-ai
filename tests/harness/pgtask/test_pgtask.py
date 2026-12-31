@@ -49,7 +49,8 @@ from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability, ReplayDivergenceError
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
-from tests.harness._rate_limited_model import RateLimitedCountModel, rate_limited_once, streaming_then_failing_once
+from tests.harness._failing_count_model import FailingCountModel
+from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
 from ...conftest import try_import
@@ -1463,11 +1464,12 @@ class TestRetryAfter:
 
     async def test_token_count_does_not_wait_retry_after(self, pgtask_db: PGTaskDatabase) -> None:
         """A wait is a step in the task's journal, which a token count doesn't record."""
-        model = RateLimitedCountModel()
+        model = FailingCountModel(
+            ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        )
         agent = Agent(model, name='counted', capabilities=[PGTaskDurability()])
 
         async def body(attempt: int) -> None:
-            # pgtask 0.4 raises the model error itself. Earlier versions raise a `RuntimeError` naming it.
             with pytest.raises(RuntimeError) as failure:
                 await agent.run('hi', usage_limits=UsageLimits(count_tokens_before_request=True))
             assert 'ModelRateLimitError' in repr(failure.value)

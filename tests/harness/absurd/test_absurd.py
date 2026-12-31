@@ -79,7 +79,8 @@ from pydantic_ai_harness.absurd._operation_backend import (
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
-from tests.harness._rate_limited_model import RateLimitedCountModel, rate_limited_once, streaming_then_failing_once
+from tests.harness._failing_count_model import FailingCountModel
+from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
 from .._background_job import BackgroundJobModel
@@ -1472,7 +1473,9 @@ class TestDurableSleep:
 class TestRetryAfter:
     async def test_token_count_does_not_wait_retry_after(self, absurd: AsyncAbsurd) -> None:
         """A wait is a checkpoint in the task's journal, which a token count doesn't record."""
-        model = RateLimitedCountModel()
+        model = FailingCountModel(
+            ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        )
         agent = Agent(model, name='counted', capabilities=[AbsurdDurability()])
 
         async with running_task_context(absurd, 'counted') as ctx:

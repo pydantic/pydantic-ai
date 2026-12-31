@@ -16,7 +16,6 @@ from pydantic_ai.capabilities import ModelFallback, NativeCompaction
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelEmptyResponseError,
-    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRequestRejectedError,
 )
@@ -29,14 +28,14 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 
+from .._failing_count_model import FailingCountModel, count_errors
 from .conftest import FakeDurableContext
 
 
@@ -228,41 +227,11 @@ class TestModelErrorsAcrossSteps:
         assert seen == [ModelHTTPError]
 
 
-class _FailingCountModel(FunctionModel):
-    """A model whose token count refuses the request, or fails with `error`."""
-
-    def __init__(self, error: ModelHTTPError | None) -> None:
-        super().__init__(_answer_out, model_name='primary', profile=ModelProfile(supports_tools=error is not None))
-        self.error = error
-        self.counts = 0
-
-    async def count_tokens(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> RequestUsage:
-        self.counts += 1
-        # A real model refuses what its profile can't serve here, before it sends anything.
-        self.prepare_request(model_settings, model_request_parameters)
-        assert self.error is not None
-        raise self.error
-
-
-_REJECTED = ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
-
-_COUNT_ERRORS = [
-    pytest.param(None, ModelFeatureUnsupportedError, 1, id='refusal'),
-    pytest.param(_REJECTED, type(_REJECTED), 1, id='400'),
-    pytest.param(ModelHTTPError(500, 'primary'), ModelHTTPError, 6, id='500'),
-]
-
-
-@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), _COUNT_ERRORS)
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=6))
 def test_token_count_error_crosses_as_itself(
     error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
 ) -> None:
-    model = _FailingCountModel(error)
+    model = FailingCountModel(error)
     agent = Agent(model, name='a', output_type=_Out, capabilities=[AWSLambdaDurability()])
     ctx = FakeDurableContext(sdk_failures=True)
 
@@ -273,7 +242,7 @@ def test_token_count_error_crosses_as_itself(
 
 
 def test_token_count_retry_waits_the_model_errors_retry_after() -> None:
-    model = _FailingCountModel(ModelHTTPError(429, 'primary', headers={'Retry-After': '30'}))
+    model = FailingCountModel(ModelHTTPError(429, 'primary', headers={'Retry-After': '30'}))
     agent = Agent(model, name='a', output_type=_Out, capabilities=[AWSLambdaDurability()])
     ctx = FakeDurableContext()
 
