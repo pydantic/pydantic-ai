@@ -15,7 +15,17 @@ from typing import Annotated, Any, cast
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, TypeAdapter, computed_field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    computed_field,
+)
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import (
@@ -79,6 +89,7 @@ from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN, TOOLS_CHANG
 
 from ..._inline_snapshot import snapshot
 from ...wrapped_retry_toolsets import call_probe_once, call_while_listed, failing_toolset, snapshot_probe_toolset
+from ..revalidation_errors import assert_holds_no_input, upper_once
 
 try:
     from temporalio import activity, workflow
@@ -115,6 +126,7 @@ try:
         DynamicCallToolParams,
         GetToolsParams,
         TemporalWrapperToolset,
+        call_tool_in_activity,
         heartbeating,
         resolve_tool_activity_config,
         toolset_temporal_activities,
@@ -1002,6 +1014,23 @@ async def test_temporal_dynamic_toolset_rejects_activity_opt_out():
     )
     with pytest.raises(UserError, match='activity disabled'):
         await durable.call_tool('boom', {}, ctx, tool)
+
+
+async def test_call_tool_in_activity_argument_error_leaves_out_the_input() -> None:
+    """Not a VCR test: the activity's body validates the arguments again without a model request."""
+
+    async def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    toolset = FunctionToolset[None]([note], id='tools')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['note']
+    tool_args = tool.args_validator.validate_python({'text': 'secret'})
+
+    with pytest.raises(ValidationError) as exc_info:
+        await call_tool_in_activity(toolset, 'note', tool_args, ctx, tool)
+
+    assert_holds_no_input(exc_info.value)
 
 
 async def test_temporalize_dynamic_toolset_runs_args_validator_in_activity() -> None:
