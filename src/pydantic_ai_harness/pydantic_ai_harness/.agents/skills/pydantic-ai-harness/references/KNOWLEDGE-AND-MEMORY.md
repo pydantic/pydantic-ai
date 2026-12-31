@@ -280,15 +280,18 @@ scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` 
 `SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
 memory, since search can find them; `Memory` then holds lasting facts and preferences.
 
-Across all sources, search and read tool calls and returns are tagged with `CONVERSATION_SEARCH_KIND` and
-`CONVERSATION_READ_KIND` and excluded from indexing and excerpts so past searches and reads do not echo back (history
-saved without `tool_kind` stays searchable as before), and when the active run's latest request carries a timestamp the
-search result opens with `Searched at: YYYY-MM-DD HH:MM UTC`. For plain `HistorySource` and the exact built-in
-searchable sources (passing `allow_read=True` on subclasses or custom `SearchableHistorySource` implementations raises
+Across all sources, search, read, and browse tool calls and returns are tagged with `CONVERSATION_SEARCH_KIND`,
+`CONVERSATION_READ_KIND`, and `CONVERSATION_BROWSE_KIND` and excluded from indexing, excerpts, and browsed turns so
+past searches, reads, and browses do not echo back (history saved without `tool_kind` stays searchable as before), and
+when the active run's latest request carries a timestamp the result opens with `Searched at:` or `Browsed at:` in the
+configured `timezone` (default `UTC`, accepting either a fixed `tzinfo` or a sync callable `(ctx) -> tzinfo`). For plain `HistorySource` and the exact built-in searchable sources (passing
+`allow_read=True` or `allow_browse=True` on subclasses or custom `SearchableHistorySource` implementations raises
 `UserError`), pass `allow_read=True` on `ConversationSearch` (default `False` to preserve the single-tool surface) to
 also register `read_conversation_history(ref, part=None, offset=0)`, exempt from `ToolOutputLimits`, bounded per call
 to 8,000 characters, with top `Earlier`/`Later` scroll refs and server-side scope/fingerprint re-authorization on every
-call.
+call. Pass `allow_browse=True` (default `False`) to also register `browse_conversation_history(since=None, until=None,
+cursor=None)` (up to 20 compact turns newest-first within 8,000 characters, exempt from `ToolOutputLimits`, stateless
+keyset cursor pagination) and add optional ISO-8601 `since`/`until` bounds to `search_conversation_history`.
 
 To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
 `LogfireHistorySource()` (install `pydantic-ai-harness[logfire]` with `logfire>=5.0.0`; a given `client` is reused

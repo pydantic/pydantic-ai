@@ -33,7 +33,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
-from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_READ_KIND
+from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_BROWSE_KIND, CONVERSATION_READ_KIND
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
@@ -91,6 +91,7 @@ _EXEMPT_KINDS = frozenset(
         WORK_LOG_READ_KIND.id,
         WORK_LOG_SEARCH_KIND.id,
         CONVERSATION_READ_KIND.id,
+        CONVERSATION_BROWSE_KIND.id,
         LoadCapabilityReturnPart.tool_kind,
         ToolSearchReturnPart.tool_kind,
     }
@@ -98,8 +99,8 @@ _EXEMPT_KINDS = frozenset(
 """Kinds whose returns are never reduced, whatever `tools` says.
 
 The spill query tools, `WorkLog`'s `search_work_log` and `read_work_log`, and `ConversationSearch`'s
-`read_conversation_history` return a bounded page of a stored result, so reducing one would break paging
-or store the page a second time. The others are core's `load_capability` and `search_tools`: core re-reads
+`read_conversation_history` and `browse_conversation_history` return a bounded page of a stored result, so reducing one
+would break paging or store the page a second time. The others are core's `load_capability` and `search_tools`: core re-reads
 their structured content from history to decide which capabilities are loaded and which tools are revealed,
 so a reduced return would leave those locked.
 """

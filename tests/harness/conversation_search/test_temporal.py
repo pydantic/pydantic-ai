@@ -77,9 +77,20 @@ def _echo_search_and_read_model(messages: list[ModelMessage], info: AgentInfo) -
             ref_match = re.search(r'ref: ([A-Za-z0-9_-]+)', content)
             assert ref_match is not None
             return ModelResponse(parts=[ToolCallPart('read_conversation_history', {'ref': ref_match.group(1)})])
-        prev_req = messages[-3]
-        assert isinstance(prev_req, ModelRequest) and isinstance(prev_req.parts[-1], ToolReturnPart)
-        return ModelResponse(parts=[TextPart(f'{prev_req.parts[-1].model_response_str()}\n===\n{content}')])
+        if ret.tool_name == 'read_conversation_history':
+            return ModelResponse(parts=[ToolCallPart('browse_conversation_history', {})])
+        search_req = messages[-5]
+        read_req = messages[-3]
+        assert isinstance(search_req, ModelRequest) and isinstance(search_req.parts[-1], ToolReturnPart)
+        assert isinstance(read_req, ModelRequest) and isinstance(read_req.parts[-1], ToolReturnPart)
+        return ModelResponse(
+            parts=[
+                TextPart(
+                    f'{search_req.parts[-1].model_response_str()}\n===\n'
+                    f'{read_req.parts[-1].model_response_str()}\n===\n{content}'
+                )
+            ]
+        )
     return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'zebra'})])
 
 
@@ -105,6 +116,7 @@ scoped_read_agent = Agent(
             ConversationStoreHistorySource[str](_scoped_store, conversation_scope=lambda ctx: ctx.deps),
             scope='all',
             allow_read=True,
+            allow_browse=True,
         ),
         TemporalDurability(),
     ],
@@ -210,11 +222,15 @@ async def test_search_under_temporal() -> None:
     assert outputs == ['ok', 'ok']
     assert ada_default.startswith('Searched at: ')
     assert 'ada-chat' in ada_default and 'bob-chat' not in ada_default and 'ref: ' not in ada_default
-    ada_search, ada_read = ada_out.split('\n===\n', 1)
-    bob_search, bob_read = bob_out.split('\n===\n', 1)
+    ada_search, ada_read, ada_browse = ada_out.split('\n===\n', 2)
+    bob_search, bob_read, bob_browse = bob_out.split('\n===\n', 2)
     assert ada_search.startswith('Searched at: ')
     assert bob_search.startswith('Searched at: ')
+    assert ada_browse.startswith('Browsed at: ')
+    assert bob_browse.startswith('Browsed at: ')
     assert 'ada-chat' in ada_search and 'bob-chat' not in ada_search
     assert 'bob-chat' in bob_search and 'ada-chat' not in bob_search
     assert 'zebra for ada' in ada_read and 'bob-chat' not in ada_read
     assert 'zebra for bob' in bob_read and 'ada-chat' not in bob_read
+    assert 'zebra for ada' in ada_browse and 'bob-chat' not in ada_browse
+    assert 'zebra for bob' in bob_browse and 'ada-chat' not in bob_browse

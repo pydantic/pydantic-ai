@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime
 
 import anyio
 import anyio.to_thread
@@ -832,13 +833,15 @@ class _PostgresSearchBackend:
         scope: str | None,
         conversation_id: str | None,
         run_id: str | None,
+        since: float | None = None,
+        until: float | None = None,
     ) -> IndexedSearchResult:
         await self._ensure_schema()
         cte_sql, cte_args = self._live_cte(scope, conversation_id)
         if not query_terms:
             async with self._read_snapshot() as connection:
                 indexed_live, total_live, searchable_live, sum_doc_len = await self._fetch_index_stats(
-                    connection, cte_sql, cte_args, run_id
+                    connection, cte_sql, cte_args, run_id, since, until
                 )
             return IndexedSearchResult(
                 candidates=[],
@@ -857,7 +860,9 @@ class _PostgresSearchBackend:
                 sum_doc_len,
                 has_state_match,
                 term_dfs,
-            ) = await self._fetch_stats_and_dfs(connection, cte_sql, cte_args, run_id, or_tsquery, term_tsqueries)
+            ) = await self._fetch_stats_and_dfs(
+                connection, cte_sql, cte_args, run_id, since, until, or_tsquery, term_tsqueries
+            )
             if has_state_match:
                 surviving_state, extra_searchable, extra_doc_len = await self._fetch_matching_state(
                     connection,
@@ -867,6 +872,8 @@ class _PostgresSearchBackend:
                     scope=scope,
                     conversation_id=conversation_id,
                     run_id=run_id,
+                    since=since,
+                    until=until,
                 )
             else:
                 surviving_state, extra_searchable, extra_doc_len = {}, 0, 0
@@ -885,7 +892,7 @@ class _PostgresSearchBackend:
                 ()
                 if term_tsqueries and not weighted_terms
                 else await self._fetch_index_candidates(
-                    connection, cte_sql, cte_args, or_tsquery, run_id, weighted_terms
+                    connection, cte_sql, cte_args, or_tsquery, run_id, since, until, weighted_terms
                 )
             )
         candidates, merged_term_dfs = await anyio.to_thread.run_sync(
@@ -911,18 +918,19 @@ class _PostgresSearchBackend:
         cte_sql: str,
         cte_args: Sequence[object],
         run_id: str | None,
+        since: float | None,
+        until: float | None,
     ) -> tuple[int, int | None, int, int]:
-        v_pos = len(cte_args) + 1
         args: list[object] = [*cte_args, search_index_version()]
-        stats_select = _pg_stats_select(v_pos, None if run_id is None else v_pos + 1)
-        if run_id is not None:
-            args.append(run_id)
+        v_pos = len(args)
+        entry_filter = _append_pg_entry_filters(args, run_id, since, until)
+        stats_select = _pg_stats_select(v_pos, entry_filter)
         row = await connection.fetchrow(
             f'{cte_sql} SELECT {stats_select} FROM live LEFT JOIN {self._search_entries} s ON s.entry_id = live.id',
             *args,
         )
         assert row is not None
-        return _unpack_pg_stats(row, run_id)
+        return _unpack_pg_stats(row, bool(entry_filter))
 
     async def _fetch_stats_and_dfs(
         self,
@@ -930,28 +938,25 @@ class _PostgresSearchBackend:
         cte_sql: str,
         cte_args: Sequence[object],
         run_id: str | None,
+        since: float | None,
+        until: float | None,
         or_tsquery: str,
         term_tsqueries: Sequence[str],
     ) -> tuple[int, int | None, int, int, bool, list[int]]:
         """Compute corpus stats, matching-state presence, and all per-term DFs in one statement over materialized `live`."""
         args: list[object] = [*cte_args, search_index_version()]
         v_pos = len(args)
-        r_pos: int | None = None
-        run_filter = ''
-        if run_id is not None:
-            args.append(run_id)
-            r_pos = len(args)
-            run_filter = f' AND s.run_id = ${r_pos}'
+        entry_filter = _append_pg_entry_filters(args, run_id, since, until)
         args.append(or_tsquery)
         q_pos = len(args)
-        stats_select = _pg_stats_select(v_pos, r_pos)
+        stats_select = _pg_stats_select(v_pos, entry_filter)
         ctes = [
             f'stats AS (SELECT {stats_select} FROM live LEFT JOIN {self._search_entries} s ON s.entry_id = live.id)',
             'state_hit AS (SELECT EXISTS ('
             f'SELECT 1 FROM {self._search_state} st '
             f'JOIN {self._search_entries} s ON s.entry_id = st.entry_id '
             'JOIN live ON live.id = st.entry_id '
-            f'WHERE st.tsv @@ ${q_pos}::tsquery AND s.version = ${v_pos}{run_filter}) AS has_state)',
+            f'WHERE st.tsv @@ ${q_pos}::tsquery AND s.version = ${v_pos}{entry_filter}) AS has_state)',
         ]
         select_tail = ''
         from_tail = ''
@@ -965,19 +970,20 @@ class _PostgresSearchBackend:
             ctes.append(
                 f'dfs AS (SELECT {", ".join(df_exprs)} '
                 f'FROM {self._search_entries} s JOIN live ON live.id = s.entry_id '
-                f'WHERE s.tsv @@ ${q_pos}::tsquery AND s.version = ${v_pos}{run_filter})'
+                f'WHERE s.tsv @@ ${q_pos}::tsquery AND s.version = ${v_pos}{entry_filter})'
             )
             select_tail = ', ' + ', '.join(f'dfs.df_{idx}' for idx in range(len(term_tsqueries)))
             from_tail = ', dfs'
-        stats_cols = 'stats.c0, stats.c1, stats.c2, stats.c3' + (', stats.c4' if run_id is not None else '')
+        filtered = bool(entry_filter)
+        stats_cols = 'stats.c0, stats.c1, stats.c2, stats.c3' + (', stats.c4' if filtered else '')
         row = await connection.fetchrow(
             f'{cte_sql}, {", ".join(ctes)} SELECT {stats_cols}, state_hit.has_state{select_tail} '
             f'FROM stats, state_hit{from_tail}',
             *args,
         )
         assert row is not None
-        stats_len = 5 if run_id is not None else 4
-        indexed_live, total_live, searchable_live, sum_doc_len = _unpack_pg_stats(row[:stats_len], run_id)
+        stats_len = 5 if filtered else 4
+        indexed_live, total_live, searchable_live, sum_doc_len = _unpack_pg_stats(row[:stats_len], filtered)
         has_state_match = bool(row[stats_len])
         term_dfs = [_as_int(v) for v in row[stats_len + 1 :]]
         return indexed_live, total_live, searchable_live, sum_doc_len, has_state_match, term_dfs
@@ -992,14 +998,13 @@ class _PostgresSearchBackend:
         scope: str | None,
         conversation_id: str | None,
         run_id: str | None,
+        since: float | None,
+        until: float | None,
     ) -> tuple[dict[str, tuple[int, str, int, str]], int, int]:
         match_args: list[object] = [*cte_args, or_tsquery, search_index_version()]
         q_pos = len(cte_args) + 1
         v_pos = len(cte_args) + 2
-        run_filter = ''
-        if run_id is not None:
-            match_args.append(run_id)
-            run_filter = f' AND s.run_id = ${len(match_args)}'
+        entry_filter = _append_pg_entry_filters(match_args, run_id, since, until)
         match_args.append(MAX_INDEX_CANDIDATES)
         lim_pos = len(match_args)
         raw_matches = await connection.fetch(
@@ -1009,7 +1014,7 @@ class _PostgresSearchBackend:
             f'FROM {self._search_state} st '
             f'JOIN {self._search_entries} s ON s.entry_id = st.entry_id '
             'JOIN live ON live.id = st.entry_id '
-            f'WHERE st.tsv @@ ${q_pos}::tsquery AND s.version = ${v_pos}{run_filter} '
+            f'WHERE st.tsv @@ ${q_pos}::tsquery AND s.version = ${v_pos}{entry_filter} '
             'ORDER BY s.created_at DESC NULLS LAST, st.entry_id DESC, st.ordinal DESC '
             f'LIMIT ${lim_pos}',
             *match_args,
@@ -1071,15 +1076,14 @@ class _PostgresSearchBackend:
         cte_args: Sequence[object],
         or_tsquery: str,
         run_id: str | None,
+        since: float | None,
+        until: float | None,
         weighted_terms: Sequence[tuple[str, float]],
     ) -> Sequence[Sequence[object]]:
         cand_args: list[object] = [*cte_args, or_tsquery, search_index_version()]
         q_pos = len(cte_args) + 1
         ver_pos = len(cte_args) + 2
-        run_filter = ''
-        if run_id is not None:
-            cand_args.append(run_id)
-            run_filter = f' AND s.run_id = ${len(cand_args)}'
+        entry_filter = _append_pg_entry_filters(cand_args, run_id, since, until)
         order_prefix = ''
         if len(weighted_terms) > 1:
             score_terms: list[str] = []
@@ -1096,11 +1100,63 @@ class _PostgresSearchBackend:
             f'{cte_sql} '
             'SELECT s.entry_id, s.tokens '
             f'FROM {self._search_entries} s JOIN live ON live.id = s.entry_id '
-            f'WHERE s.tsv @@ ${q_pos}::tsquery AND s.version = ${ver_pos}{run_filter} '
+            f'WHERE s.tsv @@ ${q_pos}::tsquery AND s.version = ${ver_pos}{entry_filter} '
             f'ORDER BY {order_prefix}s.created_at DESC NULLS LAST, s.entry_id DESC '
             f'LIMIT ${lim_pos}',
             *cand_args,
         )
+
+    async def browse_conversations(
+        self,
+        *,
+        scope: str | None,
+        conversation_id: str | None,
+        since: float | None,
+        until: float | None,
+        before: float | None = None,
+        before_conversation_id: str | None = None,
+        limit: int,
+    ) -> tuple[list[str], bool] | None:
+        await self._ensure_schema()
+        cte_sql, cte_args = self._live_cte(scope, conversation_id)
+        where_sql, rec_args = self._record_filters(scope, conversation_id)
+        version = search_index_version()
+        async with self._read_snapshot() as connection:
+            counts = await connection.fetchrow(
+                f'{cte_sql} '
+                'SELECT COUNT(*) AS c0, '
+                f'COALESCE(SUM(CASE WHEN s.version = ${len(cte_args) + 1} THEN 1 ELSE 0 END), 0) AS c1 '
+                f'FROM live LEFT JOIN {self._search_entries} s ON s.entry_id = live.id',
+                *cte_args,
+                version,
+            )
+            assert counts is not None
+            if _as_int(counts[0]) != _as_int(counts[1]):
+                return None
+            args: list[object] = [*rec_args, version]
+            v_pos = len(args)
+            having_sql, order_sql = _append_pg_browse_having_and_order(
+                args, since, until, before, before_conversation_id
+            )
+            args.append(limit + 1)
+            lim_pos = len(args)
+            rows = await connection.fetch(
+                'WITH RECURSIVE chain (conversation_id, updated_at, id) AS ('
+                f'SELECT conversation_id, updated_at, head_id FROM {self._records} WHERE {where_sql} '
+                'UNION '
+                'SELECT c.conversation_id, c.updated_at, e.parent_id '
+                f'FROM {self._entries} e JOIN chain c ON e.id = c.id '
+                'WHERE e.parent_id IS NOT NULL) '
+                'SELECT c.conversation_id '
+                f'FROM chain c JOIN {self._search_entries} s ON s.entry_id = c.id '
+                f'WHERE s.version = ${v_pos} '
+                f'GROUP BY c.conversation_id{having_sql} '
+                f'ORDER BY {order_sql}, MAX(c.updated_at) DESC, c.conversation_id DESC '
+                f'LIMIT ${lim_pos}',
+                *args,
+            )
+        ids = [str(r[0]) for r in rows]
+        return ids[:limit], len(ids) > limit
 
     async def owning_conversations(
         self,
@@ -1132,25 +1188,79 @@ class _PostgresSearchBackend:
         return owners
 
 
-def _pg_stats_select(v_pos: int, r_pos: int | None) -> str:
-    if r_pos is None:
+def _to_pg_ts(ts: float | None) -> datetime | None:
+    """Convert an epoch-second float bound to a timezone-aware UTC `datetime` for asyncpg `TIMESTAMPTZ` parameters."""
+    return None if ts is None else datetime.fromtimestamp(ts, tz=UTC)
+
+
+def _append_pg_browse_having_and_order(
+    args: list[object],
+    since: float | None,
+    until: float | None,
+    before: float | None,
+    before_conversation_id: str | None = None,
+) -> tuple[str, str]:
+    """Use interval-overlap `HAVING` + bounded `ORDER BY` so straddling turns and `until` pages never drop."""
+    having_parts: list[str] = []
+    u_pos: int | None = None
+    if (since_dt := _to_pg_ts(since)) is not None:
+        args.append(since_dt)
+        having_parts.append(f'MAX(s.created_at) >= ${len(args)}')
+    if (until_dt := _to_pg_ts(until)) is not None:
+        args.append(until_dt)
+        u_pos = len(args)
+        having_parts.append(f'MIN(s.created_at) < ${u_pos}')
+    if (before_dt := _to_pg_ts(before)) is not None:
+        assert before_conversation_id is not None
+        args.append(before_dt)
+        b_pos = len(args)
+        args.append(before_conversation_id)
+        bc_pos = len(args)
+        cond = f'(s.created_at < ${b_pos} OR (s.created_at = ${b_pos} AND c.conversation_id <= ${bc_pos}))'
+        having_parts.append(f'MAX(CASE WHEN {cond} OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
+        order_sql = f'MAX(CASE WHEN {cond} THEN s.created_at END) DESC NULLS LAST'
+    elif u_pos is not None:
+        order_sql = f'MAX(CASE WHEN s.created_at < ${u_pos} THEN s.created_at END) DESC NULLS LAST'
+    else:
+        order_sql = 'MAX(s.created_at) DESC NULLS LAST'
+    having_sql = f' HAVING {" AND ".join(having_parts)}' if having_parts else ''
+    return having_sql, order_sql
+
+
+def _append_pg_entry_filters(args: list[object], run_id: str | None, since: float | None, until: float | None) -> str:
+    parts: list[str] = []
+    if run_id is not None:
+        args.append(run_id)
+        parts.append(f' AND s.run_id = ${len(args)}')
+    if (since_dt := _to_pg_ts(since)) is not None:
+        args.append(since_dt)
+        parts.append(f' AND s.created_at >= ${len(args)}')
+    if (until_dt := _to_pg_ts(until)) is not None:
+        args.append(until_dt)
+        parts.append(f' AND s.created_at < ${len(args)}')
+    return ''.join(parts)
+
+
+def _pg_stats_select(v_pos: int, entry_filter: str) -> str:
+    if not entry_filter:
         return (
             'COUNT(*) AS c0, '
             f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN 1 ELSE 0 END), 0) AS c1, '
             f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.doc_len > 0 THEN 1 ELSE 0 END), 0) AS c2, '
             f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN s.doc_len ELSE 0 END), 0) AS c3'
         )
+    cond = f's.version = ${v_pos}{entry_filter}'
     return (
         'COUNT(*) AS c0, '
         f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} THEN 1 ELSE 0 END), 0) AS c1, '
-        f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} THEN 1 ELSE 0 END), 0) AS c2, '
-        f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} AND s.doc_len > 0 THEN 1 ELSE 0 END), 0) AS c3, '
-        f'COALESCE(SUM(CASE WHEN s.version = ${v_pos} AND s.run_id = ${r_pos} THEN s.doc_len ELSE 0 END), 0) AS c4'
+        f'COALESCE(SUM(CASE WHEN {cond} THEN 1 ELSE 0 END), 0) AS c2, '
+        f'COALESCE(SUM(CASE WHEN {cond} AND s.doc_len > 0 THEN 1 ELSE 0 END), 0) AS c3, '
+        f'COALESCE(SUM(CASE WHEN {cond} THEN s.doc_len ELSE 0 END), 0) AS c4'
     )
 
 
-def _unpack_pg_stats(row: Sequence[object], run_id: str | None) -> tuple[int, int | None, int, int]:
-    if run_id is None:
+def _unpack_pg_stats(row: Sequence[object], filtered: bool) -> tuple[int, int | None, int, int]:
+    if not filtered:
         return _as_int(row[1]), _as_int(row[0]), _as_int(row[2]), _as_int(row[3])
     total_live_all = _as_int(row[0])
     all_indexed_live = _as_int(row[1])

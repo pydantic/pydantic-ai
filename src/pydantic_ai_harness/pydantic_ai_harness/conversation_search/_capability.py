@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Annotated, Any, TypeVar, assert_never
+from datetime import UTC, tzinfo
+from typing import Annotated, Any, Protocol, TypeVar, assert_never
 
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
@@ -16,7 +17,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_SEARCH_KIND
+from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_BROWSE_KIND, CONVERSATION_SEARCH_KIND
 from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
@@ -24,9 +25,14 @@ from pydantic_ai_harness.conversation_search._toolset import (
     ConversationSearchToolset,
     SearchScope,
     SearchWhen,
+    TimezoneResolver,
+    check_allow_browse,
     check_allow_read,
     check_scope,
     check_search_when,
+    check_timezone,
+    resolve_timezone,
+    with_browsed_at,
     with_searched_at,
 )
 
@@ -49,15 +55,42 @@ _Source = Annotated[
     GetPydanticSchema(lambda _, __: core_schema.is_instance_schema((HistorySource, SearchableHistorySource))),
 ]
 
+_TimezoneSchema = GetPydanticSchema(
+    lambda _, __: core_schema.union_schema([core_schema.is_instance_schema(tzinfo), core_schema.callable_schema()])
+)
+
+
+class _SearchOperation(Protocol[AgentDepsT]):
+    def __call__(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> Awaitable[str]: ...  # pragma: no cover
+
 
 class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
-    """Searches and reads through `ConversationSearch`'s durable `search` and `read` operations."""
+    """Searches, reads, and browses through `ConversationSearch`'s durable operations."""
 
-    operation: Callable[[RunContext[AgentDepsT], str, str | None], Awaitable[str]]
+    operation: _SearchOperation[AgentDepsT]
     read_operation: Callable[[RunContext[AgentDepsT], str, int | None, int], Awaitable[str]]
+    browse_operation: Callable[[RunContext[AgentDepsT], str | None, str | None, str | None], Awaitable[str]]
 
-    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
-        return await self.operation(ctx, query, run_id)
+    async def _search(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
+        # Omit `since`/`until` when both are `None` so existing durable journals and cache keys for unbounded searches
+        # keep the exact 3-argument `(ctx, query, run_id)` operation signature.
+        if since is None and until is None:
+            return await self.operation(ctx, query, run_id)
+        return await self.operation(ctx, query, run_id, since, until)
 
     async def _read(
         self,
@@ -67,6 +100,15 @@ class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
         offset: int,
     ) -> str:
         return await self.read_operation(ctx, ref, part, offset)
+
+    async def _browse(
+        self,
+        ctx: RunContext[AgentDepsT],
+        since: str | None,
+        until: str | None,
+        cursor: str | None,
+    ) -> str:
+        return await self.browse_operation(ctx, since, until, cursor)
 
 
 @dataclass
@@ -188,6 +230,22 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     with a custom `SearchableHistorySource` or a subclass of a built-in searchable source raises `UserError`.
     """
 
+    allow_browse: bool = False
+    """Expose `browse_conversation_history` and enable ISO-8601 `since`/`until` bounds on `search_conversation_history`.
+
+    Defaults to `False` to preserve the existing tool surface and `search_conversation_history` schema. Setting
+    `allow_browse=True` both registers `browse_conversation_history` and adds `since`/`until` parameters to
+    `search_conversation_history`. Passing `allow_browse=True` with a custom `SearchableHistorySource` or a subclass
+    of a built-in searchable source raises `UserError`.
+    """
+
+    timezone: Annotated[tzinfo | TimezoneResolver[AgentDepsT], _TimezoneSchema] = UTC
+    """Time zone used to interpret naive ISO-8601 `since`/`until` bounds and format displayed timestamps.
+
+    Pass a fixed `tzinfo` (default `UTC`) or a sync callable `(ctx: RunContext[AgentDepsT]) -> tzinfo` to resolve
+    each user's time zone per run on a shared `Agent` (fails closed with `UserError` if it returns a non-`tzinfo`).
+    """
+
     id: str | None = 'conversation_search'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 
@@ -212,6 +270,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         check_scope(self.scope)
         check_search_when(self.search_when)
         check_allow_read(self.source, allow_read=self.allow_read)
+        check_allow_browse(self.source, allow_browse=self.allow_browse)
+        check_timezone(self.timezone)
         if self.domain is not None and self.search_when != 'always':
             raise UserError("`domain` is only used with `search_when='always'`.")
         if self.domain is not None and not self.domain.strip():
@@ -223,21 +283,29 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         return one_per_id(capabilities)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Provide the `search_conversation_history` (and `read_conversation_history`) tools over the source, built once."""
+        """Provide the search (and optional read/browse) tools over the source, built once."""
         if self._toolset is None:
             self._toolset = self._build_toolset(_OperationToolset[AgentDepsT])
             self._toolset.operation = self._search
             self._toolset.read_operation = self._read
+            self._toolset.browse_operation = self._browse
         return self._toolset
 
     @durable_operation('search')
-    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+    async def _search(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
         toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
         # The toolset is new for every search, so the "already warned" state lives here instead.
         # Call `_search` directly: `search_conversation_history` on the outer `_OperationToolset` already
         # validated `query` and prepends `Searched at:` from the live `ctx.messages` outside the durable unit.
         toolset._scan_limit_warned = self._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
-        result = await toolset._search(ctx, query, run_id)  # pyright: ignore[reportPrivateUsage]
+        result = await toolset._search(ctx, query, run_id, since, until)  # pyright: ignore[reportPrivateUsage]
         self._scan_limit_warned = toolset._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
         return result
 
@@ -252,6 +320,17 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
         return await toolset._read(ctx, ref, part, offset)  # pyright: ignore[reportPrivateUsage]
 
+    @durable_operation('browse')
+    async def _browse(
+        self,
+        ctx: RunContext[AgentDepsT],
+        since: str | None,
+        until: str | None,
+        cursor: str | None,
+    ) -> str:
+        toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
+        return await toolset._browse(ctx, since, until, cursor)  # pyright: ignore[reportPrivateUsage]
+
     async def after_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -261,13 +340,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        """Stamp `Searched at:` in workflow context when the tool ran inside an activity without `ctx.messages`.
-
-        `ConversationSearchToolset.search_conversation_history` also stamps it so direct toolset callers and
-        hook-bypassing routes (such as Code Mode) still get the header; `with_searched_at` is idempotent.
-        """
+        """Stamp deterministic current time in workflow context when a tool ran inside an activity without `ctx.messages`."""
         if tool_def.tool_kind == CONVERSATION_SEARCH_KIND.id and isinstance(result, str):
-            return with_searched_at(ctx, result)
+            return with_searched_at(ctx, result, tz=resolve_timezone(self.timezone, ctx))
+        if tool_def.tool_kind == CONVERSATION_BROWSE_KIND.id and isinstance(result, str):
+            return with_browsed_at(ctx, result, tz=resolve_timezone(self.timezone, ctx))
         return result
 
     def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:
@@ -282,6 +359,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             max_scanned_messages=self.max_scanned_messages,
             search_when=self.search_when,
             allow_read=self.allow_read,
+            allow_browse=self.allow_browse,
+            timezone=self.timezone,
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
