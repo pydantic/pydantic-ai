@@ -2644,15 +2644,15 @@ class MermaidGraph:
             render_end_id = '[*]' if edge.end_id == EndNode.id else edge.end_id
             edge_line = f'  {render_start_id} --> {render_end_id}'
             if edge.label and edge_labels:
-                edge_line += f': {_escape_label_newlines(edge.label)}'
+                edge_line += f': {_escape_mermaid_label(edge.label)}'
             lines.append(edge_line)
 
         return '\n'.join(lines)
 
 
-def _escape_label_newlines(label: str) -> str:
-    """Write newlines in a label as Mermaid line breaks, so they don't split the statement."""
-    return _LINE_BREAK.sub('<br/>', label)
+def _escape_mermaid_label(label: str) -> str:
+    """Escape newlines and semicolons in a label so they don't split Mermaid statements."""
+    return _LINE_BREAK.sub('<br/>', label).replace(';', '#59;')
 
 
 def _mermaid_node_lines(node: MermaidNode) -> list[str]:
@@ -2662,7 +2662,7 @@ def _mermaid_node_lines(node: MermaidNode) -> list[str]:
         case 'step':
             line = f'  {node.id}'
             if node.label:
-                line += f': {_escape_label_newlines(node.label)}'
+                line += f': {_escape_mermaid_label(node.label)}'
             return [line]
         case 'join':
             return [f'  state {node.id} <<join>>']

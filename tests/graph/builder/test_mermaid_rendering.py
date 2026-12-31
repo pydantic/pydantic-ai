@@ -303,3 +303,24 @@ async def test_render_newline_free_labels_unchanged():
     assert g.build().render() == (
         'stateDiagram-v2\n  process: Process Data\n\n  [*] --> process: start edge\n  process --> [*]'
     )
+
+def test_render_step_and_edge_labels_with_semicolon():
+    from pydantic_graph.beta import GraphBuilder, StepContext
+
+    g = GraphBuilder(state_type=None)
+
+    @g.step(label='a; b')
+    async def first(ctx: StepContext[None, None, None]) -> None:
+        return None
+
+    g.add(
+        g.edge_from(g.start_node).label('start; go').to(first),
+        g.edge_from(first).to(g.end_node),
+    )
+    graph = g.build()
+    assert graph.render() == (
+        'stateDiagram-v2\n'
+        '  first: a#59; b\n\n'
+        '  [*] --> first: start#59; go\n'
+        '  first --> [*]'
+    )
