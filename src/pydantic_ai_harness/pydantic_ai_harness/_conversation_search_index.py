@@ -163,6 +163,7 @@ class IndexedSearchBackend(Protocol):
         since: float | None,
         until: float | None,
         before: float | None = None,
+        before_conversation_id: str | None = None,
         limit: int,
     ) -> tuple[list[str], bool] | None:
         """Return up to `limit` live in-scope conversation ids active in `[since, until)`, newest first, plus `has_more`.

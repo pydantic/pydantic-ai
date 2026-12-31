@@ -13,6 +13,7 @@ import logging
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Generic, TypeAlias
 
 import anyio.to_thread
@@ -326,10 +327,22 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 context_lines=context_lines,
                 window=window,
             )
-        loaded, originals, entry_ids, titles, stopped_early = await self._load(scope, conversation_id, run_id)
+        loaded, originals, entry_ids, first_indices, titles, stopped_early = await self._load(
+            scope, conversation_id, run_id, window=window
+        )
         # Rendering and ranking are CPU work, so they run off the event loop.
         return await anyio.to_thread.run_sync(
-            self._rank, query, loaded, originals, entry_ids, titles, stopped_early, limit, context_lines, window
+            self._rank,
+            query,
+            loaded,
+            originals,
+            entry_ids,
+            first_indices,
+            titles,
+            stopped_early,
+            limit,
+            context_lines,
+            window,
         )
 
     def _read_backend(self) -> ReadableBackend | None:
@@ -378,8 +391,14 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 '`ConversationStoreHistorySource` with a callable `conversation_scope` must be bound with '
                 '`await source.for_run(ctx)` before calling `browse_conversation_history()`.'
             )
-        conv_ids, partial, unindexed_partial = await self._select_browse_conversations(
-            scope, conversation_id, window, before
+        if conversation_id is None:
+            indexed_result = await self._browse_indexed(
+                scope, window=window, before=before, limit=limit, shown=shown, mint_refs=mint_refs
+            )
+            if indexed_result is not None:
+                return indexed_result
+        conv_ids, partial_scan, unindexed_partial = await self._select_unindexed_browse_conversations(
+            scope, conversation_id, window
         )
         loaded_convs = await self._load_browse_conversations(conv_ids, scope, conversation_id)
         return await anyio.to_thread.run_sync(
@@ -390,9 +409,91 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             limit,
             shown,
             mint_refs,
-            partial,
+            partial_scan,
             unindexed_partial,
         )
+
+    async def _browse_indexed(
+        self,
+        scope: str | None,
+        *,
+        window: TimeWindow,
+        before: TurnKey | None,
+        limit: int,
+        shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
+        mint_refs: bool,
+    ) -> BrowseResult | None:
+        """Browse using the store's SQL index in a compact first batch, expanding to `MAX_BROWSE_CONVERSATIONS` if needed."""
+        backend = search_backend(self._store)
+        if backend is None or not _uses_base_store_reads(self._store):
+            return None
+        since_ts = window.since.timestamp() if window.since is not None else None
+        until_ts = window.until.timestamp() if window.until is not None else None
+        before_ts = (
+            before.started_at_us / 1_000_000 if before is not None and before.started_at_us is not None else None
+        )
+        before_conv_id = before.tie_id if before_ts is not None and before is not None else None
+        initial_limit = min(MAX_BROWSE_CONVERSATIONS, max(limit * 2, 40))
+        batch = await backend.browse_conversations(
+            scope=scope,
+            conversation_id=None,
+            since=since_ts,
+            until=until_ts,
+            before=before_ts,
+            before_conversation_id=before_conv_id,
+            limit=initial_limit,
+        )
+        if batch is None:
+            return None
+        conv_ids, more_convs = batch
+        loaded_convs = await self._load_browse_conversations(conv_ids, scope, None)
+        result = await anyio.to_thread.run_sync(
+            _build_store_browse_result,
+            loaded_convs,
+            window,
+            before,
+            limit,
+            shown,
+            mint_refs,
+            False,
+            False,
+        )
+        if more_convs and not result.has_more and initial_limit < MAX_BROWSE_CONVERSATIONS:
+            expanded = await backend.browse_conversations(
+                scope=scope,
+                conversation_id=None,
+                since=since_ts,
+                until=until_ts,
+                before=before_ts,
+                before_conversation_id=before_conv_id,
+                limit=MAX_BROWSE_CONVERSATIONS,
+            )
+            if expanded is None:
+                return None
+            conv_ids, more_convs = expanded
+            loaded_convs = await self._load_browse_conversations(conv_ids, scope, None)
+            result = await anyio.to_thread.run_sync(
+                _build_store_browse_result,
+                loaded_convs,
+                window,
+                before,
+                limit,
+                shown,
+                mint_refs,
+                False,
+                False,
+            )
+        if more_convs:
+            # When turns were produced, keyset pagination reaches older conversations cleanly without a cap warning;
+            # only flag `partial=True` if the batch produced no turns at all despite older conversations existing.
+            return BrowseResult(
+                turns=result.turns,
+                has_more=result.has_more or bool(result.turns),
+                skipped_undated=result.skipped_undated,
+                partial=not result.turns,
+                unindexed_partial=False,
+            )
+        return result
 
     async def _load_browse_conversations(
         self,
@@ -431,34 +532,11 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             return None
         return conv_id, messages, entry_ids, first_index, record.title
 
-    async def _select_indexed_browse_conversations(
-        self, scope: str | None, window: TimeWindow, before: TurnKey | None
-    ) -> tuple[list[str], bool] | None:
-        backend = search_backend(self._store)
-        if backend is None or not _uses_base_store_reads(self._store):
-            return None
-        since_ts = window.since.timestamp() if window.since is not None else None
-        until_ts = window.until.timestamp() if window.until is not None else None
-        before_ts = (
-            before.started_at_us / 1_000_000 if before is not None and before.started_at_us is not None else None
-        )
-        return await backend.browse_conversations(
-            scope=scope,
-            conversation_id=None,
-            since=since_ts,
-            until=until_ts,
-            before=before_ts,
-            limit=MAX_BROWSE_CONVERSATIONS,
-        )
-
-    async def _select_browse_conversations(
-        self, scope: str | None, conversation_id: str | None, window: TimeWindow, before: TurnKey | None
+    async def _select_unindexed_browse_conversations(
+        self, scope: str | None, conversation_id: str | None, window: TimeWindow
     ) -> tuple[list[str], bool, bool]:
         if conversation_id is not None:
             return [conversation_id], False, False
-        indexed = await self._select_indexed_browse_conversations(scope, window, before)
-        if indexed is not None:
-            return indexed[0], indexed[1], False
         records = await self._store.list_conversations(scope=scope)
         records = sorted(records, key=lambda r: (r.updated_at, r.conversation_id), reverse=True)
         non_empty = [
@@ -466,8 +544,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             for r in records
             if r.head_id is not None and (window.since is None or r.updated_at >= window.since)
         ]
-        partial = len(non_empty) > MAX_BROWSE_CONVERSATIONS
-        return non_empty[:MAX_BROWSE_CONVERSATIONS], partial, partial
+        partial_scan = len(non_empty) > MAX_BROWSE_CONVERSATIONS
+        return non_empty[:MAX_BROWSE_CONVERSATIONS], partial_scan, partial_scan
 
     async def _locate_ref(self, ref: StoreRef | RunRef, conversation_id: str | None) -> LocatedHistory | None:
         if not isinstance(ref, StoreRef):
@@ -543,9 +621,21 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 UserWarning,
                 stacklevel=2,
             )
-            loaded, originals, entry_ids, titles, stopped_early = await self._load(scope, conversation_id, run_id)
+            loaded, originals, entry_ids, first_indices, titles, stopped_early = await self._load(
+                scope, conversation_id, run_id, window=window
+            )
             return await anyio.to_thread.run_sync(
-                self._rank, query, loaded, originals, entry_ids, titles, stopped_early, limit, context_lines, window
+                self._rank,
+                query,
+                loaded,
+                originals,
+                entry_ids,
+                first_indices,
+                titles,
+                stopped_early,
+                limit,
+                context_lines,
+                window,
             )
         if limit == 0 or not result.candidates:
             return [], result.indexed_live, result.total_live
@@ -747,25 +837,45 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
 
     async def _load_conversation(
         self, scope: str | None, conversation_id: str, run_id: str | None
-    ) -> tuple[_Loaded, dict[str, list[ModelMessage]], dict[str, list[str]], dict[str, str | None], bool]:
+    ) -> tuple[
+        _Loaded,
+        dict[str, list[ModelMessage]],
+        dict[str, list[str]],
+        dict[str, int],
+        dict[str, str | None],
+        bool,
+    ]:
         entries = await self._store.load_entries(conversation_id, scope=scope)
         if entries is None:
-            return [], {}, {}, {}, False
+            return [], {}, {}, {}, {}, False
         record = await self._store.read_record(conversation_id)
         if record is None or (scope is not None and record.scope != scope):
-            return [], {}, {}, {}, False
+            return [], {}, {}, {}, {}, False
         messages, originals, entry_ids, first_index = _unclaimed_messages(entries, set(), run_id)
         return (
             ([(conversation_id, messages, first_index)] if messages else []),
             {conversation_id: originals},
             {conversation_id: entry_ids},
+            {conversation_id: first_index},
             {conversation_id: record.title},
             False,
         )
 
     async def _load(
-        self, scope: str | None, conversation_id: str | None, run_id: str | None
-    ) -> tuple[_Loaded, dict[str, list[ModelMessage]], dict[str, list[str]], dict[str, str | None], bool]:
+        self,
+        scope: str | None,
+        conversation_id: str | None,
+        run_id: str | None,
+        *,
+        window: TimeWindow | None = None,
+    ) -> tuple[
+        _Loaded,
+        dict[str, list[ModelMessage]],
+        dict[str, list[str]],
+        dict[str, int],
+        dict[str, str | None],
+        bool,
+    ]:
         if conversation_id is not None:
             return await self._load_conversation(scope, conversation_id, run_id)
 
@@ -773,16 +883,20 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         # Break equal-timestamp ties deterministically so forks and the scan window stay stable across backends.
         records = sorted(records, key=lambda record: (record.updated_at, record.conversation_id), reverse=True)
 
+        active_window = (
+            window if window is not None and (window.since is not None or window.until is not None) else None
+        )
         loaded: _Loaded = []
         originals_by_conv: dict[str, list[ModelMessage]] = {}
         entry_ids_by_conv: dict[str, list[str]] = {}
+        first_indices: dict[str, int] = {}
         titles: dict[str, str | None] = {}
         # A fork shares its entries with the conversation it came from. The most recently saved one keeps them.
         seen: set[str] = set()
         loaded_count = 0
         stopped_early = False
         for record in records:
-            if record.head_id is None or record.head_id in seen:
+            if _skip_unindexed_record(record, seen, active_window):
                 continue
             if loaded_count >= self._max_scanned_messages:
                 stopped_early = True
@@ -790,14 +904,17 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             # `None` for another owner's conversation, as for one the store doesn't have.
             entries = await self._store.load_entries(record.conversation_id, scope=scope) or []
             messages, originals, entry_ids, first_index = _unclaimed_messages(entries, seen, run_id)
-            if messages:
-                loaded.append((record.conversation_id, messages, first_index))
-                originals_by_conv[record.conversation_id] = originals
-                entry_ids_by_conv[record.conversation_id] = entry_ids
-                titles[record.conversation_id] = record.title
-                loaded_count += len(messages)
+            counted = _count_windowed_messages(messages, active_window)
+            if counted == 0:
+                continue
+            loaded_count += counted
+            loaded.append((record.conversation_id, messages, first_index))
+            originals_by_conv[record.conversation_id] = originals
+            entry_ids_by_conv[record.conversation_id] = entry_ids
+            first_indices[record.conversation_id] = first_index
+            titles[record.conversation_id] = record.title
         loaded.reverse()
-        return loaded, originals_by_conv, entry_ids_by_conv, titles, stopped_early
+        return loaded, originals_by_conv, entry_ids_by_conv, first_indices, titles, stopped_early
 
     def _rank(
         self,
@@ -805,32 +922,25 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         loaded: _Loaded,
         originals_by_conv: Mapping[str, list[ModelMessage]],
         entry_ids_by_conv: Mapping[str, list[str]],
+        first_indices: Mapping[str, int],
         titles: Mapping[str, str | None],
         stopped_early: bool,
         limit: int,
         context_lines: int,
         window: TimeWindow | None = None,
     ) -> tuple[list[SearchHit], int, int | None]:
-        sections, total_messages = newest_sections(loaded, self._max_scanned_messages)
-        params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
-        match_filter: Callable[[ModelMessage], bool] | None = None
-        if window is not None and (window.since is not None or window.until is not None):
-            active_window = window
-
-            def _in_window(msg: ModelMessage) -> bool:
-                return message_in_window(msg, active_window)
-
-            match_filter = _in_window
-        _, windows = rank_windows(
-            query, sections, params, limit=limit, context_lines=context_lines, match_filter=match_filter
+        sections, total_messages = newest_sections(
+            loaded, self._max_scanned_messages, window=window, context_lines=context_lines
         )
+        params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
+        _, windows = rank_windows(query, sections, params, limit=limit, context_lines=context_lines, window=window)
         hits: list[SearchHit] = []
         for section, window_range, match, _ in windows:
             conv_id = section.label
             conv_ids = entry_ids_by_conv[conv_id]
             conv_origs = originals_by_conv[conv_id]
-            # `newest_sections` may have trimmed older messages from the front of the oldest section.
-            trim_offset = len(conv_ids) - len(section.messages)
+            # `newest_sections` may have trimmed messages from the front (and/or back when windowed).
+            trim_offset = section.first_index - first_indices[conv_id]
             entry_id = conv_ids[trim_offset + match]
             orig_msg = conv_origs[trim_offset + match]
             kept_msg = section.messages[match]
@@ -849,11 +959,40 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                     original_match_message=orig_msg,
                 )
             )
+        searched = (
+            sum(1 for section in sections for message in section.messages if message_in_window(message, window))
+            if window is not None and (window.since is not None or window.until is not None)
+            else sum(len(section.messages) for section in sections)
+        )
         return (
             hits,
-            sum(len(section.messages) for section in sections),
+            searched,
             None if stopped_early else total_messages,
         )
+
+
+def _skip_unindexed_record(record: object, seen: set[str], window: TimeWindow | None) -> bool:
+    head_id = getattr(record, 'head_id', None)
+    if head_id is None or head_id in seen:
+        return True
+    if window is not None and window.since is not None:
+        updated_at = getattr(record, 'updated_at', None)
+        return updated_at is not None and updated_at < window.since
+    return False
+
+
+def _count_windowed_messages(messages: Sequence[ModelMessage], window: TimeWindow | None) -> int:
+    if not messages:
+        return 0
+    if window is None:
+        return len(messages)
+    return sum(1 for msg in messages if message_in_window(msg, window))
+
+
+def _mint_store_entry_ref(
+    idx: int, *, conv_id: str, entry_ids: Sequence[str], first_index: int, mint_refs: bool
+) -> str | None:
+    return encode_store_ref(conv_id, entry_ids[idx - first_index]) if mint_refs else None
 
 
 def _build_store_browse_result(
@@ -863,21 +1002,12 @@ def _build_store_browse_result(
     limit: int,
     shown: Callable[[ModelRequestPart | ModelResponsePart], bool],
     mint_refs: bool,
-    partial: bool,
+    partial_scan: bool,
     unindexed_partial: bool = False,
 ) -> BrowseResult:
     all_turns: list[HistoryTurn] = []
     skipped_undated = 0
     for conv_id, messages, entry_ids, first_index, title in loaded_convs:
-
-        def _mint_store_ref(
-            idx: int,
-            cid: str = conv_id,
-            eids: Sequence[str] = entry_ids,
-            off: int = first_index,
-        ) -> str | None:
-            return encode_store_ref(cid, eids[idx - off]) if mint_refs else None
-
         run_ids = [msg.run_id for msg in messages]
         turns, skipped = extract_turns(
             messages,
@@ -886,7 +1016,13 @@ def _build_store_browse_result(
             title=title,
             window=window,
             shown=shown,
-            mint_ref=_mint_store_ref,
+            mint_ref=partial(
+                _mint_store_entry_ref,
+                conv_id=conv_id,
+                entry_ids=entry_ids,
+                first_index=first_index,
+                mint_refs=mint_refs,
+            ),
             index_offset=first_index,
             run_ids=run_ids,
         )
@@ -898,6 +1034,6 @@ def _build_store_browse_result(
         turns=filtered[:limit],
         has_more=len(filtered) > limit,
         skipped_undated=skipped_undated,
-        partial=partial,
+        partial=partial_scan,
         unindexed_partial=unindexed_partial,
     )

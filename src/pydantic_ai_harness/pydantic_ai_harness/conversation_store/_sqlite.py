@@ -724,10 +724,18 @@ class _SqliteSearchBackend:
         since: float | None,
         until: float | None,
         before: float | None = None,
+        before_conversation_id: str | None = None,
         limit: int,
     ) -> tuple[list[str], bool] | None:
         return await anyio.to_thread.run_sync(
-            self._sync_browse_conversations, scope, conversation_id, since, until, before, limit
+            self._sync_browse_conversations,
+            scope,
+            conversation_id,
+            since,
+            until,
+            before,
+            before_conversation_id,
+            limit,
         )
 
     def _sync_browse_conversations(
@@ -737,6 +745,7 @@ class _SqliteSearchBackend:
         since: float | None,
         until: float | None,
         before: float | None,
+        before_conversation_id: str | None,
         limit: int,
     ) -> tuple[list[str], bool] | None:
         version = search_index_version()
@@ -751,7 +760,9 @@ class _SqliteSearchBackend:
                 ).fetchone()
                 if int(counts[0]) != int(counts[1]):
                     return None
-                having_sql, order_sql, extra_args = _sqlite_browse_having_and_order(since, until, before)
+                having_sql, order_sql, extra_args = _sqlite_browse_having_and_order(
+                    since, until, before, before_conversation_id
+                )
                 args: list[object] = [*rec_args, version, *extra_args, limit + 1]
                 rows = conn.execute(
                     'WITH RECURSIVE chain (conversation_id, updated_at, id) AS ('
@@ -871,7 +882,10 @@ def _sqlite_materialize_live(conn: sqlite3.Connection, scope: str | None, conver
 
 
 def _sqlite_browse_having_and_order(
-    since: float | None, until: float | None, before: float | None
+    since: float | None,
+    until: float | None,
+    before: float | None,
+    before_conversation_id: str | None = None,
 ) -> tuple[str, str, list[object]]:
     """Use interval-overlap `HAVING` + bounded `ORDER BY` so straddling turns and `until` pages never drop."""
     having_parts: list[str] = []
@@ -883,10 +897,17 @@ def _sqlite_browse_having_and_order(
         having_parts.append('MIN(s.created_at) < ?')
         args.append(until)
     if before is not None:
-        having_parts.append('MAX(CASE WHEN s.created_at <= ? OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
-        args.append(before)
-        order_sql = 'MAX(CASE WHEN s.created_at <= ? THEN s.created_at END) DESC NULLS LAST'
-        args.append(before)
+        if before_conversation_id is not None:
+            cond = '(s.created_at < ? OR (s.created_at = ? AND c.conversation_id <= ?))'
+            having_parts.append(f'MAX(CASE WHEN {cond} OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
+            args.extend((before, before, before_conversation_id))
+            order_sql = f'MAX(CASE WHEN {cond} THEN s.created_at END) DESC NULLS LAST'
+            args.extend((before, before, before_conversation_id))
+        else:
+            having_parts.append('MAX(CASE WHEN s.created_at <= ? OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
+            args.append(before)
+            order_sql = 'MAX(CASE WHEN s.created_at <= ? THEN s.created_at END) DESC NULLS LAST'
+            args.append(before)
     elif until is not None:
         order_sql = 'MAX(CASE WHEN s.created_at < ? THEN s.created_at END) DESC NULLS LAST'
         args.append(until)

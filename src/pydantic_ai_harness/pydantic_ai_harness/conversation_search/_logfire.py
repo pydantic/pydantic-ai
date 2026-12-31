@@ -16,6 +16,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import anyio.to_thread
@@ -610,32 +611,64 @@ class LogfireHistorySource:
         # earlier runs' messages and would shadow an earlier in-window run's own added messages.
         windowed = window is not None and (window.since is not None or window.until is not None)
         if windowed:
-            # Order ties oldest-first so the run that originated a term is never crowded out by later runs inheriting it.
-            sql = (
-                f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
-                "attributes->'pydantic_ai.all_messages' AS messages, "
-                "attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp "
-                f'FROM records WHERE {self._where(conversation_id, run_id, window)} AND ({hits} > 0) '
-                f'ORDER BY {hits} DESC, start_timestamp ASC'
+            return await self._search_windowed_batches(
+                terms,
+                hits_expr=hits,
+                where=self._where(conversation_id, run_id, window),
+                limit=limit,
+                context_lines=context_lines,
+                window=window,
             )
-        else:
-            # A run without a conversation id is a conversation of its own, not one shared by all such runs.
-            conversation = f'coalesce({_CONVERSATION_ID}, span_id)'
-            # Conversations holding more of the query's words come first, so a common word can't fill `max_runs` with
-            # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
-            # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
-            sql = (
-                'SELECT run_id, conversation_id, messages, start_timestamp, new_index FROM ('
-                f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
-                f"attributes->'pydantic_ai.all_messages' AS messages, "
-                f"attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp, {hits} AS hits, "
-                f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
-                f'FROM records WHERE {self._where(conversation_id, run_id, window)} AND ({hits} > 0)'
-                ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
-            )
+        # A run without a conversation id is a conversation of its own, not one shared by all such runs.
+        conversation = f'coalesce({_CONVERSATION_ID}, span_id)'
+        # Conversations holding more of the query's words come first, so a common word can't fill `max_runs` with
+        # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
+        # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
+        sql = (
+            'SELECT run_id, conversation_id, messages, start_timestamp, new_index FROM ('
+            f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
+            "attributes->'pydantic_ai.all_messages' AS messages, "
+            f"attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp, {hits} AS hits, "
+            f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
+            f'FROM records WHERE {self._where(conversation_id, run_id, window)} AND ({hits} > 0)'
+            ') AS runs WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC'
+        )
         rows = await self._query(sql, self._max_runs)
         # Rebuilding and ranking whole histories is CPU work, so it runs off the event loop.
         return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines, window)
+
+    async def _search_windowed_batches(
+        self,
+        terms: list[str],
+        *,
+        hits_expr: str,
+        where: str,
+        limit: int,
+        context_lines: int,
+        window: TimeWindow | None,
+    ) -> list[SearchHit]:
+        """Fetch windowed runs in `max_runs` batches so runs whose match is only inherited cannot starve later runs."""
+        collected_rows: list[dict[str, object]] = []
+        cursor_clause = ''
+        for _ in range(5):
+            sql = (
+                f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
+                "attributes->'pydantic_ai.all_messages' AS messages, "
+                f"attributes->>'pydantic_ai.new_message_index' AS new_index, start_timestamp, {hits_expr} AS hits "
+                f'FROM records WHERE {where} AND ({hits_expr} > 0){cursor_clause} '
+                f'ORDER BY {hits_expr} DESC, start_timestamp ASC, {_RUN_ID} ASC'
+            )
+            batch = await self._query(sql, self._max_runs)
+            if not batch:
+                break
+            collected_rows.extend(batch)
+            ranked = await anyio.to_thread.run_sync(_rank_rows, collected_rows, terms, limit, context_lines, window)
+            if len(ranked) >= limit or len(batch) < self._max_runs:
+                return ranked
+            cursor_clause = _window_search_cursor(batch[-1], hits_expr)
+            if not cursor_clause:
+                return ranked
+        return await anyio.to_thread.run_sync(_rank_rows, collected_rows, terms, limit, context_lines, window)
 
     def _read_backend(self) -> ReadableBackend | None:
         if type(self) is not LogfireHistorySource:
@@ -949,6 +982,28 @@ def _rank(
     return hits
 
 
+def _window_search_cursor(last_row: dict[str, object], hits_expr: str) -> str:
+    """Build a keyset `AND (...)` predicate advancing past `last_row` in `(hits DESC, start_timestamp ASC, run_id ASC)`."""
+    last_ts = _parse_timestamp(last_row.get('start_timestamp'))
+    raw_hits = last_row.get('hits')
+    run_id = _str_or_none(last_row.get('run_id'))
+    if last_ts is None or not isinstance(raw_hits, int) or isinstance(raw_hits, bool):
+        return ''
+    ts_lit = _literal(last_ts.isoformat())
+    if run_id is not None and _quotable(run_id):
+        run_lit = _literal(run_id)
+        return (
+            f' AND (({hits_expr} < {raw_hits})'
+            f' OR ({hits_expr} = {raw_hits} AND start_timestamp > {ts_lit})'
+            f' OR ({hits_expr} = {raw_hits} AND start_timestamp = {ts_lit} AND {_RUN_ID} > {run_lit}))'
+        )
+    return f' AND (({hits_expr} < {raw_hits}) OR ({hits_expr} = {raw_hits} AND start_timestamp > {ts_lit}))'
+
+
+def _mint_logfire_run_ref(pos: int, *, run_id: str, messages: Sequence[ModelMessage], mint_refs: bool) -> str | None:
+    return encode_run_ref(run_id, pos, messages[pos]) if mint_refs else None
+
+
 def _turn_from_logfire_row(
     row: dict[str, object],
     *,
@@ -971,9 +1026,6 @@ def _turn_from_logfire_row(
     if not added:
         return None, scanned
 
-    def _mint_logfire_ref(pos: int, rid: str = run_id, full: Sequence[ModelMessage] = messages) -> str | None:
-        return encode_run_ref(rid, pos, full[pos]) if mint_refs else None
-
     extracted, _ = extract_turns(
         added,
         conversation_id=conv_id,
@@ -981,7 +1033,7 @@ def _turn_from_logfire_row(
         title=None,
         window=TimeWindow(since=None, until=None),
         shown=shown,
-        mint_ref=_mint_logfire_ref,
+        mint_ref=partial(_mint_logfire_run_ref, run_id=run_id, messages=messages, mint_refs=mint_refs),
         index_offset=new_index,
     )
     if not extracted:

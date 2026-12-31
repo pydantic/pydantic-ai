@@ -85,6 +85,8 @@ class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
         since: str | None = None,
         until: str | None = None,
     ) -> str:
+        # Omit `since`/`until` when both are `None` so existing durable journals and cache keys for unbounded searches
+        # keep the exact 3-argument `(ctx, query, run_id)` operation signature.
         if since is None and until is None:
             return await self.operation(ctx, query, run_id)
         return await self.operation(ctx, query, run_id, since, until)

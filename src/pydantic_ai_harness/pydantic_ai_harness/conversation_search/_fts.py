@@ -1827,10 +1827,11 @@ def _collect_window_winners(
 
 def _browse_meta(
     reader: _IndexReader, selected: list[RunRecord], stated: list[RunRecord]
-) -> tuple[dict[str, frozenset[str]], dict[str, int]]:
+) -> tuple[dict[str, frozenset[str]], dict[str, int], dict[str, str]]:
     keys = reader.message_keys({run.run_id: run.conversation_id for run in selected})
     replaced = _replaced(reader, selected, stated)
-    return replaced, {run_id: len(items) for run_id, items in keys.items()}
+    registrations = reader.registrations([run.run_id for run in selected])
+    return replaced, {run_id: len(items) for run_id, items in keys.items()}, registrations
 
 
 def _locate_meta(
@@ -2020,28 +2021,42 @@ class SqliteIndexedHistorySource:
                 return winning
         return winning
 
+    async def _load_one_browse_run(self, run_id: str, run_len: int, expected_reg: str | None) -> list[ModelMessage]:
+        if run_len == 0 or expected_reg is None:
+            return []
+        try:
+            [(_, raw)] = await self._index.windows(run_id, [(0, run_len)])
+            return raw
+        except _Undecodable:
+            _logger.warning('Browse skipped run %s: a stored message it holds does not decode', run_id)
+            return []
+
     async def _load_browse_histories(
         self, selected: list[RunRecord], all_runs: list[RunRecord]
     ) -> tuple[dict[str, list[ModelMessage]], dict[str, list[ModelMessage]]]:
         selected_convs = {r.conversation_id for r in selected}
         stated = [r for r in all_runs if r.conversation_id in selected_convs]
         await self._index.refresh([r.run_id for r in stated], every_run=False)
-        replaced_by_run, lengths = await self._index.read(lambda reader: _browse_meta(reader, selected, stated))
+        replaced_by_run, lengths, expected_regs = await self._index.read(
+            lambda reader: _browse_meta(reader, selected, stated)
+        )
         raw_histories: dict[str, list[ModelMessage]] = {}
         kept_histories: dict[str, list[ModelMessage]] = {}
+        loaded_ids: list[str] = []
         for run in selected:
-            run_len = lengths.get(run.run_id, 0)
-            if run_len == 0:
-                raw_histories[run.run_id] = []
-                kept_histories[run.run_id] = []
-                continue
-            try:
-                [(_, raw)] = await self._index.windows(run.run_id, [(0, run_len)])
-            except _Undecodable:
-                _logger.warning('Browse skipped run %s: a stored message it holds does not decode', run.run_id)
-                raw = []
+            raw = await self._load_one_browse_run(run.run_id, lengths.get(run.run_id, 0), expected_regs.get(run.run_id))
             raw_histories[run.run_id] = raw
-            kept_histories[run.run_id] = _without_replaced(raw, replaced_by_run[run.run_id])
+            kept_histories[run.run_id] = _without_replaced(raw, replaced_by_run[run.run_id]) if raw else []
+            if raw:
+                loaded_ids.append(run.run_id)
+        if loaded_ids:
+            # Recheck each run's registration after loading so a run deleted and reused under another conversation
+            # between metadata lookup and window load cannot leak into this conversation's browse page.
+            after_regs = await self._index.read(lambda reader: reader.registrations(loaded_ids))
+            for run_id in loaded_ids:
+                if after_regs.get(run_id) != expected_regs.get(run_id):
+                    raw_histories[run_id] = []
+                    kept_histories[run_id] = []
         return raw_histories, kept_histories
 
     async def _browse_turns(

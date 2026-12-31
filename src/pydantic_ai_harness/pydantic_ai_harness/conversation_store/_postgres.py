@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime
 
 import anyio
 import anyio.to_thread
@@ -1113,6 +1114,7 @@ class _PostgresSearchBackend:
         since: float | None,
         until: float | None,
         before: float | None = None,
+        before_conversation_id: str | None = None,
         limit: int,
     ) -> tuple[list[str], bool] | None:
         await self._ensure_schema()
@@ -1133,7 +1135,9 @@ class _PostgresSearchBackend:
                 return None
             args: list[object] = [*rec_args, version]
             v_pos = len(args)
-            having_sql, order_sql = _append_pg_browse_having_and_order(args, since, until, before)
+            having_sql, order_sql = _append_pg_browse_having_and_order(
+                args, since, until, before, before_conversation_id
+            )
             args.append(limit + 1)
             lim_pos = len(args)
             rows = await connection.fetch(
@@ -1184,24 +1188,39 @@ class _PostgresSearchBackend:
         return owners
 
 
+def _to_pg_ts(ts: float | None) -> datetime | None:
+    """Convert an epoch-second float bound to a timezone-aware UTC `datetime` for asyncpg `TIMESTAMPTZ` parameters."""
+    return None if ts is None else datetime.fromtimestamp(ts, tz=UTC)
+
+
 def _append_pg_browse_having_and_order(
-    args: list[object], since: float | None, until: float | None, before: float | None
+    args: list[object],
+    since: float | None,
+    until: float | None,
+    before: float | None,
+    before_conversation_id: str | None = None,
 ) -> tuple[str, str]:
     """Use interval-overlap `HAVING` + bounded `ORDER BY` so straddling turns and `until` pages never drop."""
     having_parts: list[str] = []
     u_pos: int | None = None
-    if since is not None:
-        args.append(since)
+    if (since_dt := _to_pg_ts(since)) is not None:
+        args.append(since_dt)
         having_parts.append(f'MAX(s.created_at) >= ${len(args)}')
-    if until is not None:
-        args.append(until)
+    if (until_dt := _to_pg_ts(until)) is not None:
+        args.append(until_dt)
         u_pos = len(args)
         having_parts.append(f'MIN(s.created_at) < ${u_pos}')
-    if before is not None:
-        args.append(before)
+    if (before_dt := _to_pg_ts(before)) is not None:
+        args.append(before_dt)
         b_pos = len(args)
-        having_parts.append(f'MAX(CASE WHEN s.created_at <= ${b_pos} OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
-        order_sql = f'MAX(CASE WHEN s.created_at <= ${b_pos} THEN s.created_at END) DESC NULLS LAST'
+        if before_conversation_id is not None:
+            args.append(before_conversation_id)
+            bc_pos = len(args)
+            cond = f'(s.created_at < ${b_pos} OR (s.created_at = ${b_pos} AND c.conversation_id <= ${bc_pos}))'
+        else:
+            cond = f's.created_at <= ${b_pos}'
+        having_parts.append(f'MAX(CASE WHEN {cond} OR s.created_at IS NULL THEN 1 ELSE 0 END) = 1')
+        order_sql = f'MAX(CASE WHEN {cond} THEN s.created_at END) DESC NULLS LAST'
     elif u_pos is not None:
         order_sql = f'MAX(CASE WHEN s.created_at < ${u_pos} THEN s.created_at END) DESC NULLS LAST'
     else:
@@ -1215,11 +1234,11 @@ def _append_pg_entry_filters(args: list[object], run_id: str | None, since: floa
     if run_id is not None:
         args.append(run_id)
         parts.append(f' AND s.run_id = ${len(args)}')
-    if since is not None:
-        args.append(since)
+    if (since_dt := _to_pg_ts(since)) is not None:
+        args.append(since_dt)
         parts.append(f' AND s.created_at >= ${len(args)}')
-    if until is not None:
-        args.append(until)
+    if (until_dt := _to_pg_ts(until)) is not None:
+        args.append(until_dt)
         parts.append(f' AND s.created_at < ${len(args)}')
     return ''.join(parts)
 

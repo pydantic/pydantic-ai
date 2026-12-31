@@ -9,6 +9,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
+from functools import partial
 from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -929,11 +930,8 @@ def _no_ref(_idx: int) -> str | None:
     return None
 
 
-def _run_ref_minter(run_id: str, raw: Sequence[ModelMessage]) -> Callable[[int], str | None]:
-    def _mint(idx: int) -> str | None:
-        return encode_run_ref(run_id, idx, raw[idx])
-
-    return _mint
+def _mint_run_ref(idx: int, *, run_id: str, raw: Sequence[ModelMessage]) -> str | None:
+    return encode_run_ref(run_id, idx, raw[idx])
 
 
 def build_run_browse_result(
@@ -945,7 +943,7 @@ def build_run_browse_result(
     limit: int,
     shown: PartFilter,
     mint_refs: bool,
-    partial: bool,
+    partial_scan: bool,
 ) -> BrowseResult:
     """Group loaded run histories into chronological turns overlapping `window`, deduplicating inherited messages."""
     # Deduplicate inherited history in oldest-first order (matching search) so threaded runs never repeat turns.
@@ -964,7 +962,7 @@ def build_run_browse_result(
         kept = kept_histories[run.run_id][offset:]
         if not kept:
             continue
-        mint: Callable[[int], str | None] = _run_ref_minter(run.run_id, raw) if mint_refs else _no_ref
+        mint: Callable[[int], str | None] = partial(_mint_run_ref, run_id=run.run_id, raw=raw) if mint_refs else _no_ref
         turns, skipped = extract_turns(
             kept,
             conversation_id=run.conversation_id,
@@ -983,6 +981,6 @@ def build_run_browse_result(
         turns=filtered[:limit],
         has_more=len(filtered) > limit,
         skipped_undated=skipped_undated,
-        partial=partial,
-        unindexed_partial=partial,
+        partial=partial_scan,
+        unindexed_partial=partial_scan,
     )
