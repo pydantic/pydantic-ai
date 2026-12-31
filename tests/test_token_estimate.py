@@ -57,6 +57,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ._inline_snapshot import snapshot
+from .function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
 TEXTS = {
     'prose': 'The quick brown fox jumps over the lazy dog, and then it naps in the warm afternoon sun.',
@@ -243,6 +244,7 @@ async def _history_and_sent(
     return history, sent[-1]
 
 
+@pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 @pytest.mark.parametrize(
     'capability',
     [
