@@ -143,9 +143,9 @@ def _finalize_hook_outcome(
     on_access_timeout: Callable[[], str],
 ) -> str:
     if query_exc is not None:
+        if outer_cancelled:
+            raise query_exc
         if isinstance(query_exc, Exception):
-            if outer_cancelled:
-                raise query_exc
             raise UserError('Dynamic `scope` hook suppressed an exception without returning a result.')
         return on_access_timeout()
     if query_timed_out:

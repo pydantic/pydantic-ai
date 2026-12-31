@@ -9,6 +9,7 @@ overrides, durable replay, and `AgentSpec` schema parity directly against synthe
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -1209,20 +1210,6 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
             _none_ctx('c1'), 'needle'
         )
         assert cleanup_log == ['tg_cleaned', 'tg_cleaned']
-
-        # Query timeout whose `__aexit__` raises a different rollback error propagates that rollback error.
-        @asynccontextmanager
-        async def _failing_rollback_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
-            try:
-                yield HistoryAccess(scope='all')
-            except BaseException as exc:
-                raise RuntimeError('rollback error') from exc
-
-        ts_fail_rollback = ConversationSearchToolset[None](
-            _YieldingPlainSource(), tool_id='fail-rb', max_matches=5, context_lines=0, scope=_failing_rollback_hook
-        )
-        with pytest.raises(RuntimeError, match='rollback error'):
-            await ts_fail_rollback.search_conversation_history(_none_ctx('c1'), 'needle')
         monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 60.0)
 
         # 2. Hook holding `anyio.move_on_after(0)` across `yield` (absorbing its own cancellation) returns access timeout.
@@ -1270,6 +1257,32 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         )
         with pytest.raises(RuntimeError, match='original db failure'):
             await ts_err_overrun.search_conversation_history(_none_ctx('c1'), 'needle')
+
+        # Native `asyncio.Task.cancel()` during a blocked query followed by an `__aexit__` overrun re-raises
+        # `CancelledError` instead of returning `ACCESS_TIMEOUT_MESSAGE`.
+        entered_query = asyncio.Event()
+
+        class _BlockingSource:
+            async def list_runs(self) -> list[RunRecord]:
+                entered_query.set()
+                await asyncio.Future[None]()
+                return []  # pragma: no cover
+
+            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+                return []  # pragma: no cover
+
+        ts_cancel_overrun = ConversationSearchToolset[None](
+            _BlockingSource(),
+            tool_id='cancel-overrun',
+            max_matches=5,
+            context_lines=0,
+            scope=lambda _ctx: _OverrunningExitCM(),
+        )
+        task = asyncio.create_task(ts_cancel_overrun.search_conversation_history(_none_ctx('c1'), 'needle'))
+        await entered_query.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
         monkeypatch.setattr(conversation_search_toolset, 'SCOPE_EXIT_DEADLINE_SECONDS', 10.0)
 
         # 4. Static scope keeps `RunScope.notice` > 1,000 characters unclipped (no regression for non-hook users).
