@@ -40,7 +40,12 @@ from ._tool_choice import resolve_tool_choice
 
 try:
     from anthropic import Omit
-    from anthropic.types.beta import BetaCompactionConfigParam, BetaContainerParams, BetaThinkingConfigParam
+    from anthropic.types.beta import (
+        BetaCompactionConfigParam,
+        BetaContainerParams,
+        BetaMessageParam,
+        BetaThinkingConfigParam,
+    )
 
     from ..providers._claude_agent_sessions import (
         BETAS_HEADER,
@@ -258,6 +263,13 @@ class ClaudeAgentModel(AnthropicModel):
                 "which it doesn't apply: Claude Code builds the request itself."
             )
         return params
+
+    @override
+    def _drop_unpaired_native_tool_calls(self, anthropic_messages: list[BetaMessageParam]) -> None:
+        """Keep the calls: a live session still runs them, and continues only from the history it holds.
+
+        A replay into a new session drops them.
+        """
 
     @override
     def _warn_unsupported_settings(
