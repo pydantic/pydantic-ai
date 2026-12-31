@@ -60,13 +60,18 @@ from pydantic_ai_harness._conversation_search_index import (
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
 from pydantic_ai_harness.conversation_search._read import (
+    BoundReadBackend,
     LocatedHistory,
     LocatedMessage,
+    ReadableBackend,
+    ReadableHistorySource,
     RunRef,
     SearchHit,
+    StoreRef,
     dropped_part_indices,
     encode_run_ref,
     message_fingerprint,
+    uses_base_search,
 )
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
@@ -1785,7 +1790,7 @@ def _without_replaced(messages: list[ModelMessage], replaced: frozenset[str]) ->
     ]
 
 
-class SqliteIndexedHistorySource:
+class SqliteIndexedHistorySource(ReadableHistorySource):
     """A `SearchableHistorySource` over a `SqliteStepStore`, with an FTS5 index in the store's database.
 
     Pass it to `ConversationSearch` instead of `SnapshotHistorySource(store)` to search the whole
@@ -1865,6 +1870,30 @@ class SqliteIndexedHistorySource:
         await self._index.refresh([run.run_id for run in stated], every_run=every_run)
         windows = await self._index.read(lambda reader: _matches(reader, runs, stated, terms, limit, context_lines))
         return await self._reload(windows)
+
+    def _read_backend(self) -> ReadableBackend | None:
+        if not uses_base_search(self, SqliteIndexedHistorySource):
+            return None
+        return BoundReadBackend(self._search_hits_with_counts, self._locate_ref)
+
+    async def _search_hits_with_counts(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> tuple[list[SearchHit], int | None, int | None]:
+        hits = await self._search_hits(
+            query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+        )
+        return hits, None, None
+
+    async def _locate_ref(self, ref: StoreRef | RunRef, conversation_id: str | None) -> LocatedHistory | None:
+        if not isinstance(ref, RunRef):
+            return None
+        return await self._locate(ref, conversation_id=conversation_id)
 
     async def _locate(self, ref: RunRef, *, conversation_id: str | None) -> LocatedHistory | None:
         """Authorize and locate `ref` inside the store for `read_conversation_history`."""

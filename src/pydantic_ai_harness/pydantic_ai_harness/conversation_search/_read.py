@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Callable, Sequence
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -36,6 +37,9 @@ MAX_REF_CHARS = 1024
 
 READ_MAX_CHARS = 8_000
 """Maximum rendered characters returned by one `read_conversation_history` call."""
+
+READ_TOOL_NAME = 'read_conversation_history'
+"""Default tool name for `read_conversation_history`."""
 
 _AROUND_OFFSETS: tuple[int, ...] = (-1, 1, -2, 2)
 _BEFORE_OFFSETS: tuple[int, ...] = (-1, -2, -3, -4)
@@ -116,6 +120,93 @@ class LocatedHistory:
     title: str | None
     boundary_label: Literal['conversation', 'run']
     mint_ref: Callable[[int, ReadDirection], str | None]
+
+
+class ReadableBackend(Protocol):
+    """Internal read-capable backend declared by searchable sources that support `read_conversation_history`."""
+
+    async def search_hits(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> tuple[list[SearchHit], int | None, int | None]:
+        """Return `(hits, searched_messages, total_messages)` with read refs attached."""
+        ...  # pragma: no cover
+
+    async def locate(
+        self,
+        ref: StoreRef | RunRef,
+        *,
+        conversation_id: str | None,
+    ) -> LocatedHistory | None:
+        """Authorize and resolve `ref` into its full message sequence."""
+        ...  # pragma: no cover
+
+
+class _SearchHitsCallable(Protocol):
+    def __call__(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> Awaitable[tuple[list[SearchHit], int | None, int | None]]: ...  # pragma: no cover
+
+
+@dataclass(frozen=True, slots=True)
+class BoundReadBackend:
+    """Adapter binding a source's hit-search and locate coroutines into a `ReadableBackend`."""
+
+    _search_hits: _SearchHitsCallable
+    _locate: Callable[[StoreRef | RunRef, str | None], Awaitable[LocatedHistory | None]]
+
+    async def search_hits(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> tuple[list[SearchHit], int | None, int | None]:
+        return await self._search_hits(
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=limit,
+            context_lines=context_lines,
+        )
+
+    async def locate(self, ref: StoreRef | RunRef, *, conversation_id: str | None) -> LocatedHistory | None:
+        return await self._locate(ref, conversation_id)
+
+
+class ReadableHistorySource(ABC):
+    """Internal base for `SearchableHistorySource` implementations that opt into `read_conversation_history`."""
+
+    @abstractmethod
+    def _read_backend(self) -> ReadableBackend | None:
+        """Return the active `ReadableBackend`, or `None` when reads are disabled (for example on a redacting subclass)."""
+        raise NotImplementedError  # pragma: no cover
+
+    @staticmethod
+    def read_backend_of(source: object) -> ReadableBackend | None:
+        """Return `source`'s `ReadableBackend`, or `None` when it does not declare read support."""
+        if isinstance(source, ReadableHistorySource):
+            return source._read_backend()
+        return None
+
+
+def uses_base_search(source: object, base: type[object]) -> bool:
+    """Whether `type(source)` resolves `search` to `base`'s own method (catching subclass and mixin overrides)."""
+    resolved = next((cls.__dict__['search'] for cls in type(source).__mro__ if 'search' in cls.__dict__), None)
+    return resolved is base.__dict__['search']
 
 
 def message_fingerprint(message: ModelMessage) -> str:
@@ -331,9 +422,9 @@ def _jump_offsets(next_offset: int, full_len: int, page_size: int) -> list[int]:
     step_chars = max(page_size, 1)
     if full_len - next_offset <= step_chars:
         return []
-    starts = list(range(next_offset + step_chars, full_len, step_chars))
+    starts = range(next_offset + step_chars, full_len, step_chars)
     if len(starts) <= _MAX_JUMP_HINTS:
-        return starts
+        return list(starts)
     stride = (len(starts) - 1) / (_MAX_JUMP_HINTS - 1)
     return [starts[round(idx * stride)] for idx in range(_MAX_JUMP_HINTS)]
 

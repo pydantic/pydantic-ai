@@ -28,6 +28,7 @@ from pydantic_core import ErrorDetails
 from pydantic_ai import RunContext
 from pydantic_ai._history_data import render_relabeled_history_as_data
 from pydantic_ai._state_parts import drop_rewritten_state, may_hold_state
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
@@ -55,7 +56,7 @@ from pydantic_ai.messages import (
     error_details_ta,
 )
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset, WrapperToolset
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_READ_KIND, CONVERSATION_SEARCH_KIND
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip_window, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
@@ -64,9 +65,12 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._read import (
     MALFORMED_REF_MESSAGE,
     NOT_FOUND_MESSAGE,
+    READ_MAX_CHARS,
+    READ_TOOL_NAME,
     LocatedHistory,
     LocatedMessage,
     MalformedRefError,
+    ReadableHistorySource,
     RunRef,
     SearchHit,
     StoreRef,
@@ -153,15 +157,16 @@ _RESULTS_NOTE = (
 """How to read a result, which every description ends with."""
 
 _READ_HINT_NOTE = (
-    ' When a result header includes a `ref`, pass it to `read_conversation_history` to read clipped parts in full '
+    f' When a result header includes a `ref`, pass it to `{READ_TOOL_NAME}` to read clipped parts in full '
     'or scroll to earlier and later messages.'
 )
 
 _READ_DESCRIPTION = (
-    'Read messages around a `ref` returned by `search_conversation_history` or an earlier `read_conversation_history` '
-    'call, without the search excerpt clip. Output is bounded to 8,000 characters per call and includes `Earlier` and '
-    '`Later` refs at the top to scroll through adjacent messages. When a single message part is cut short (or a search '
-    'result notes a deep match), pass `part` and `offset` to read further character ranges of that part.\n\n'
+    f'Read messages around a `ref` returned by `search_conversation_history` or an earlier `{READ_TOOL_NAME}` '
+    f'call, without the search excerpt clip. Output is bounded to {READ_MAX_CHARS:,} characters per call and includes '
+    '`Earlier` and `Later` refs at the top to scroll through adjacent messages. When a single message part is cut '
+    'short (or a search result notes a deep match), pass `part` and `offset` to read further character ranges of that '
+    'part.\n\n'
     f'Messages are rendered as `recalled_entry` elements. {HARNESS_HISTORY_NOTE}'
 )
 
@@ -502,57 +507,23 @@ def _excerpt_header(
     return f'[{shown}]\n' if shown else ''
 
 
-AUTO_READ_TOOL = '__auto__'
-"""Sentinel default telling `_search` to resolve the sibling read tool name from `ctx`."""
-
-
-def _uses_base_search(source: object, base: type[object]) -> bool:
-    """Whether `type(source)` resolves `search` to `base`'s own method (catching subclass and mixin overrides)."""
-    resolved = next((cls.__dict__['search'] for cls in type(source).__mro__ if 'search' in cls.__dict__), None)
-    return resolved is base.__dict__['search']
-
-
 def _supports_read(source: HistorySource | SearchableHistorySource) -> bool:
-    """Whether `source` supports `read_conversation_history` without bypassing a custom `search()` implementation."""
+    """Whether `source` supports `read_conversation_history`."""
     if not isinstance(source, SearchableHistorySource):
         return True
-    from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
-    from pydantic_ai_harness.conversation_search._logfire import LogfireHistorySource
-    from pydantic_ai_harness.conversation_search._store_source import ConversationStoreHistorySource
-
-    if isinstance(source, ConversationStoreHistorySource):
-        return _uses_base_search(source, ConversationStoreHistorySource)
-    if isinstance(source, SqliteIndexedHistorySource):
-        return _uses_base_search(source, SqliteIndexedHistorySource)
-    if isinstance(source, LogfireHistorySource):
-        return _uses_base_search(source, LogfireHistorySource)
-    return False
+    return ReadableHistorySource.read_backend_of(source) is not None
 
 
-def _contains_toolset(toolset: AbstractToolset[AgentDepsT], target: AbstractToolset[AgentDepsT]) -> bool:
-    if toolset is target or (target.id is not None and toolset.id == target.id):
-        return True
-    if isinstance(toolset, WrapperToolset):
-        return _contains_toolset(toolset.wrapped, target)
-    if isinstance(toolset, CombinedToolset):
-        return any(_contains_toolset(child, target) for child in toolset.toolsets)
-    return False
-
-
-def _read_tool_name(
-    ctx: RunContext[AgentDepsT], *, toolset: AbstractToolset[AgentDepsT], registered: bool
-) -> str | None:
-    """The active `read_conversation_history` tool name belonging to `toolset`, or `None` when disabled/hidden."""
+def _read_tool_name(ctx: RunContext[AgentDepsT], *, registered: bool) -> str | None:
+    """The active `read_conversation_history` tool name in `ctx`, or `None` when disabled or hidden."""
     if not registered:
         return None
-    if ctx.tool_manager is not None:
-        for name, tool in ctx.tool_manager.tools.items():
-            if tool.tool_def.tool_kind == CONVERSATION_READ_KIND.id and _contains_toolset(tool.toolset, toolset):
-                return name
-        return None
-    if '_tool_names_by_kind' in ctx.__dict__:
-        return ctx.tool_name_for_kind(CONVERSATION_READ_KIND)
-    return 'read_conversation_history'
+    if (name := ctx.tool_name_for_kind(CONVERSATION_READ_KIND)) is not None:
+        return name
+    # Direct toolset calls (outside an agent run or durable activity) have no tool manager or snapshot.
+    if ctx.tool_manager is None and not isinstance(ctx, DurableRunContext):
+        return READ_TOOL_NAME
+    return None
 
 
 async def _locate_history_source(
@@ -599,17 +570,8 @@ async def _locate_in(
             if isinstance(ref, RunRef)
             else None
         )
-    if not _supports_read(source):
-        return None
-    from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
-    from pydantic_ai_harness.conversation_search._logfire import LogfireHistorySource
-    from pydantic_ai_harness.conversation_search._store_source import ConversationStoreHistorySource
-
-    if isinstance(source, ConversationStoreHistorySource):
-        return await source._locate(ref, conversation_id=conversation_id) if isinstance(ref, StoreRef) else None  # pyright: ignore[reportPrivateUsage]
-    if isinstance(source, SqliteIndexedHistorySource | LogfireHistorySource):
-        return await source._locate(ref, conversation_id=conversation_id) if isinstance(ref, RunRef) else None  # pyright: ignore[reportPrivateUsage]
-    return None  # pragma: no cover
+    backend = ReadableHistorySource.read_backend_of(source)
+    return None if backend is None else await backend.locate(ref, conversation_id=conversation_id)
 
 
 async def _fetch_source_hits(
@@ -623,26 +585,17 @@ async def _fetch_source_hits(
     read_tool: str | None,
 ) -> tuple[list[SearchHit], str | None]:
     """Run `source`'s search, collecting `SearchHit`s (with read refs) when `source` supports read."""
-    if read_tool is not None and _supports_read(source):
-        from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
-        from pydantic_ai_harness.conversation_search._logfire import LogfireHistorySource
-        from pydantic_ai_harness.conversation_search._store_source import ConversationStoreHistorySource
-
-        if isinstance(source, ConversationStoreHistorySource):
-            hits, searched_messages, total_messages = await source._search_hits(  # pyright: ignore[reportPrivateUsage]
-                query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
-            )
-            cut = (
-                _searched_note(searched_messages, total_messages)
-                if total_messages is None or searched_messages < total_messages
-                else None
-            )
-            return hits, cut
-        assert isinstance(source, SqliteIndexedHistorySource | LogfireHistorySource)
-        hits = await source._search_hits(  # pyright: ignore[reportPrivateUsage]
+    backend = ReadableHistorySource.read_backend_of(source) if read_tool is not None else None
+    if backend is not None:
+        hits, searched_messages, total_messages = await backend.search_hits(
             query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
         )
-        return hits, None
+        cut = (
+            _searched_note(searched_messages, total_messages)
+            if searched_messages is not None and (total_messages is None or searched_messages < total_messages)
+            else None
+        )
+        return hits, cut
     matches = await source.search(
         query,
         conversation_id=conversation_id,
@@ -896,7 +849,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         scope: SearchScope = 'conversation',
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
         search_when: SearchWhen = 'when_needed',
-        allow_read: bool = True,
+        allow_read: bool = False,
     ) -> None:
         super().__init__(id=tool_id)
         check_scope(scope)
@@ -949,7 +902,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             read_description = _READ_DESCRIPTION + (_CONVERSATION_READ_SCOPE_NOTE if scope == 'conversation' else '')
             self.add_function(
                 self.read_conversation_history,
-                name='read_conversation_history',
+                name=READ_TOOL_NAME,
                 description=read_description,
                 tool_kind=CONVERSATION_READ_KIND,
             )
@@ -971,12 +924,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 another tool or a compaction receipt referenced.
         """
         check_query(query)
-        read_tool = (
-            _read_tool_name(ctx, toolset=self, registered=self._readable)
-            if ctx.tool_manager is not None
-            else AUTO_READ_TOOL
-        )
-        result = await self._search(ctx, query, run_id, read_tool)
+        result = await self._search(ctx, query, run_id)
         return with_searched_at(ctx, result)
 
     async def _search_source_tool(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None = None) -> str:
@@ -996,13 +944,12 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         query: str,
         run_id: str | None,
-        read_tool: str | None = AUTO_READ_TOOL,
     ) -> str:
         # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
         # operation, so it runs inside that operation and the engine journals the stopped result. Around the
         # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
         with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
-            return await self._search_within_deadline(ctx, query, run_id, read_tool=read_tool)
+            return await self._search_within_deadline(ctx, query, run_id)
         # Not an error: the model gets a result it can act on, and the next turn is unaffected.
         stopped = (
             f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
@@ -1032,8 +979,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             part: Optional 0-based part index inside the target message to read in full or from `offset`.
             offset: Starting character offset inside `part` (requires `part` when greater than 0).
         """
-        read_tool = _read_tool_name(ctx, toolset=self, registered=True) or 'read_conversation_history'
-        return await self._read(ctx, ref, part, offset, read_tool)
+        return await self._read(ctx, ref, part, offset)
 
     async def _read(
         self,
@@ -1041,10 +987,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         ref: str,
         part: int | None,
         offset: int,
-        read_tool: str = 'read_conversation_history',
     ) -> str:
         with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
-            return await self._read_within_deadline(ctx, ref, part, offset, read_tool=read_tool)
+            return await self._read_within_deadline(ctx, ref, part, offset)
         return f'The history read stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing.'
 
     async def _resolve_run_source(
@@ -1072,8 +1017,6 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         ref: str,
         part: int | None,
         offset: int,
-        *,
-        read_tool: str,
     ) -> str:
         if offset < 0:
             return '`offset` must be non-negative.'
@@ -1096,6 +1039,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         located = await _locate_in(resolved, decoded, conversation_id=conversation_id)
         if located is None:
             return NOT_FOUND_MESSAGE
+        read_tool = ctx.tool_name_for_kind(CONVERSATION_READ_KIND) or READ_TOOL_NAME
         return await anyio.to_thread.run_sync(
             partial(
                 render_read_page,
@@ -1115,8 +1059,6 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         query: str,
         run_id: str | None,
-        *,
-        read_tool: str | None = AUTO_READ_TOOL,
     ) -> str:
         conversation_id: str | None = None
         if self._scope == 'conversation':
@@ -1132,9 +1074,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             conversation_id = ctx.conversation_id
 
         resolved, notice = await self._resolve_run_source(ctx)
-        active_read_tool = (
-            _read_tool_name(ctx, toolset=self, registered=self._readable) if read_tool == AUTO_READ_TOOL else read_tool
-        )
+        active_read_tool = _read_tool_name(ctx, registered=self._readable)
         result = await self._search_in(resolved, query, run_id, conversation_id, read_tool=active_read_tool)
         return f'{notice}\n\n{result}' if notice else result
 

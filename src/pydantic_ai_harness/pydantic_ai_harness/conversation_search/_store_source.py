@@ -32,12 +32,17 @@ from pydantic_ai_harness._conversation_search_index import (
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search._read import (
+    BoundReadBackend,
     LocatedHistory,
     LocatedMessage,
+    ReadableBackend,
+    ReadableHistorySource,
+    RunRef,
     SearchHit,
     StoreRef,
     dropped_part_indices,
     encode_store_ref,
+    uses_base_search,
 )
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
@@ -201,7 +206,7 @@ def _match_from_owner(
     )
 
 
-class ConversationStoreHistorySource(Generic[AgentDepsT]):
+class ConversationStoreHistorySource(ReadableHistorySource, Generic[AgentDepsT]):
     """A `SearchableHistorySource` over a [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore].
 
     When `store` has its database search index enabled (`search_index=True`), each search queries the index for
@@ -305,6 +310,16 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         return await anyio.to_thread.run_sync(
             self._rank, query, loaded, originals, entry_ids, titles, stopped_early, limit, context_lines
         )
+
+    def _read_backend(self) -> ReadableBackend | None:
+        if not uses_base_search(self, ConversationStoreHistorySource):
+            return None
+        return BoundReadBackend(self._search_hits, self._locate_ref)
+
+    async def _locate_ref(self, ref: StoreRef | RunRef, conversation_id: str | None) -> LocatedHistory | None:
+        if not isinstance(ref, StoreRef):
+            return None
+        return await self._locate(ref, conversation_id=conversation_id)
 
     async def _locate(self, ref: StoreRef, *, conversation_id: str | None) -> LocatedHistory | None:
         """Authorize and locate `ref` inside the store for `read_conversation_history`."""

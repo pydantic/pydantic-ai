@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import re
 import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -296,8 +295,7 @@ Searched at: 2026-12-31 14:40 UTC
 
 No matches for 'zebra' in the newest 2 of 4 persisted messages; older messages were not searched.\
 """)
-    giraffe = await _tool_answer(source, 'giraffe')
-    assert re.sub(r' \| ref: [A-Za-z0-9_-]+', '', giraffe) == snapshot("""\
+    assert await _tool_answer(source, 'giraffe') == snapshot("""\
 Searched at: 2026-12-31 14:40 UTC
 
 Found 1 match(es) for 'giraffe' in the newest 2 of 4 persisted messages; older messages were not searched:

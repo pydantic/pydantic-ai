@@ -9,7 +9,6 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -17,7 +16,7 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import PrefixTools, PrepareTools
 from pydantic_ai.conversation import Conversation
-from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.conversation_store import ConversationRecord, InMemoryConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -169,7 +168,7 @@ class TestReadAcrossBackends:
         await store.update('chat-1', title='Quarterly Ops Review', scope='ada')
         source = ConversationStoreHistorySource[None](store, conversation_scope='ada')
         toolset = ConversationSearchToolset[None](
-            source, tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+            source, tool_id='conversation-search', max_matches=5, context_lines=1, scope='all', allow_read=True
         )
         assert 'read_conversation_history' in toolset.tools
 
@@ -221,10 +220,15 @@ class TestReadAcrossBackends:
         await _seed_step_run(store, 'r2', r2_msgs, conversation_id='c1', minute=2)
 
         snap_ts = ConversationSearchToolset[None](
-            SnapshotHistorySource(store), tool_id='snap', max_matches=5, context_lines=0, scope='all'
+            SnapshotHistorySource(store), tool_id='snap', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         fts_ts = ConversationSearchToolset[None](
-            SqliteIndexedHistorySource(store), tool_id='fts', max_matches=5, context_lines=0, scope='all'
+            SqliteIndexedHistorySource(store),
+            tool_id='fts',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
         )
         snap_ref = _extract_first_ref(await snap_ts.search_conversation_history(_ctx(), 'configuration'))
         fts_ref = _extract_first_ref(await fts_ts.search_conversation_history(_ctx(), 'configuration'))
@@ -265,7 +269,7 @@ class TestReadAcrossBackends:
         client = _FakeLogfireClient(rows)
         source = LogfireHistorySource(client, service_name='svc', environment='prod', agents='all')
         toolset = ConversationSearchToolset[None](
-            source, tool_id='lf', max_matches=5, context_lines=0, scope='conversation'
+            source, tool_id='lf', max_matches=5, context_lines=0, scope='conversation', allow_read=True
         )
         # Direct `source.search(...)` still returns public `HistoryMatch` objects.
         direct = await source.search('FRESH_NEEDLE', conversation_id='c1', run_id=None, limit=5, context_lines=0)
@@ -323,7 +327,7 @@ class TestReadAcrossBackends:
                 ]
 
         drift_ts = ConversationSearchToolset[None](
-            _ClockDriftSource(), tool_id='drift', max_matches=5, context_lines=0, scope='conversation'
+            _ClockDriftSource(), tool_id='drift', max_matches=5, context_lines=0, scope='conversation', allow_read=True
         )
         clock[0] = datetime(2026, 12, 10, 1, 0, 0, tzinfo=UTC)
         drift_req_ref = _extract_first_ref(await drift_ts.search_conversation_history(_ctx('c1'), 'DRIFT_REQ'))
@@ -335,8 +339,10 @@ class TestReadAcrossBackends:
         # Verify `_locate` sorts newest-first (`ORDER BY start_timestamp DESC`) and handles tool_return/tool_call round-trips.
         assert any('ORDER BY start_timestamp DESC' in sql for sql in client.sqls)
 
-        # Cross-conversation, non-UUID run_id, unquotable conversation_id, missing row, and stale hash all fail closed.
+        # Cross-conversation, cross-kind ref, non-UUID run_id, unquotable conversation_id, missing row, and stale hash all fail closed.
         assert await toolset.read_conversation_history(_ctx('c2'), fresh_ref) == _NOT_FOUND
+        store_ref = _encode_json_ref({'v': 1, 'k': 'cs', 'c': 'c1', 'e': 'e1', 'd': 'around'})
+        assert await toolset.read_conversation_history(_ctx('c1'), store_ref) == _NOT_FOUND
         assert await toolset.read_conversation_history(_ctx('bad\\conv'), fresh_ref) == _NOT_FOUND
         bad_uuid_ref = _encode_json_ref({'v': 1, 'k': 'run', 'r': 'not-a-uuid', 'i': 0, 'h': '0' * 16, 'd': 'around'})
         assert await toolset.read_conversation_history(_ctx('c1'), bad_uuid_ref) == _NOT_FOUND
@@ -365,6 +371,7 @@ class TestReadSecurityAndValidation:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         bob_ts = ConversationSearchToolset[None](
             ConversationStoreHistorySource[None](store, conversation_scope='bob'),
@@ -372,6 +379,7 @@ class TestReadSecurityAndValidation:
             max_matches=5,
             context_lines=0,
             scope='conversation',
+            allow_read=True,
         )
         ada_ref = _extract_first_ref(await ada_ts.search_conversation_history(_ctx(), 'ADA_SECRET'))
         bob_ref = _extract_first_ref(await bob_ts.search_conversation_history(_ctx('bob-chat'), 'BOB_SECRET'))
@@ -397,7 +405,7 @@ class TestReadSecurityAndValidation:
         orig_read_record = store.read_record
         calls = 0
 
-        async def _raced_read_record(conversation_id: str) -> Any:
+        async def _raced_read_record(conversation_id: str) -> ConversationRecord | None:
             nonlocal calls
             calls += 1
             rec = await orig_read_record(conversation_id)
@@ -419,7 +427,7 @@ class TestReadSecurityAndValidation:
             },
         )
         list_ts = ConversationSearchToolset[None](
-            source, tool_id='list-only', max_matches=5, context_lines=0, scope='all'
+            source, tool_id='list-only', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         forged_run_ref = _encode_json_ref(
             {'v': 1, 'k': 'run', 'r': 'r-forbidden', 'i': 0, 'h': '0' * 16, 'd': 'around'}
@@ -441,6 +449,7 @@ class TestReadSecurityAndValidation:
             max_matches=5,
             context_lines=0,
             scope='conversation',
+            allow_read=True,
         )
         fts_ref = _extract_first_ref(await fts_ts.search_conversation_history(_ctx('c1'), 'alpha'))
         assert await fts_ts.read_conversation_history(_ctx('c2'), fts_ref) == _NOT_FOUND
@@ -461,7 +470,7 @@ class TestReadSecurityAndValidation:
 
         scoped_source = ConversationStoreHistorySource[str](store, conversation_scope=_resolve)
         ts = ConversationSearchToolset[str](
-            scoped_source, tool_id='scoped', max_matches=5, context_lines=0, scope='all'
+            scoped_source, tool_id='scoped', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         ada_ctx = RunContext[str](deps='ada', model=TestModel(), usage=RunUsage(), messages=[])
         bob_ctx = RunContext[str](deps='bob', model=TestModel(), usage=RunUsage(), messages=[])
@@ -480,6 +489,7 @@ class TestReadSecurityAndValidation:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         with pytest.raises(UserError, match='for_run'):
             await bypass_ts.read_conversation_history(ada_ctx, ref)
@@ -490,7 +500,12 @@ class TestReadSecurityAndValidation:
                 return RunScope(SnapshotHistorySource(InMemoryStepStore()))
 
         bad_ts = ConversationSearchToolset[str](
-            _BadRunScope(store, conversation_scope='ada'), tool_id='bad', max_matches=5, context_lines=0, scope='all'
+            _BadRunScope(store, conversation_scope='ada'),
+            tool_id='bad',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
         )
         with pytest.raises(UserError, match='support `SearchableHistorySource`'):
             await bad_ts.read_conversation_history(ada_ctx, ref)
@@ -513,6 +528,7 @@ class TestReadSecurityAndValidation:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         valid_ref = _extract_first_ref(await ts.search_conversation_history(_ctx(), 'hello'))
 
@@ -585,6 +601,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         searched = await ts.search_conversation_history(_ctx(), 'DEEP_QUASAR_TOKEN')
         hint_match = _DEEP_MATCH_RE.search(searched)
@@ -661,6 +678,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         target_ref = _extract_first_ref(await ts.search_conversation_history(_ctx(), 'part-00'))
         page = await ts.read_conversation_history(_ctx(), target_ref)
@@ -742,13 +760,23 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         ]
         await _seed_step_run(step_store, exact_run_id, run_msgs, conversation_id='c-bound')
         run_ts = ConversationSearchToolset[None](
-            SnapshotHistorySource(step_store), tool_id='rbound', max_matches=5, context_lines=0, scope='all'
+            SnapshotHistorySource(step_store),
+            tool_id='rbound',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
         )
         # Mint an exact 1024-char `after` ref targeting index 5 (window shows 5-9; `later` at index 10 overflows 1024 -> omitted).
         short_step = InMemoryStepStore()
         await _seed_step_run(short_step, 's', run_msgs, conversation_id='c-bound')
         short_ts = ConversationSearchToolset[None](
-            SnapshotHistorySource(short_step), tool_id='sbound', max_matches=5, context_lines=0, scope='all'
+            SnapshotHistorySource(short_step),
+            tool_id='sbound',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
         )
         short_ref = _extract_first_ref(await short_ts.search_conversation_history(_ctx(), 'BOUNDARY_RUN_HIT'))
         decoded_short = json.loads(base64.urlsafe_b64decode(short_ref + '=' * ((4 - len(short_ref) % 4) % 4)))
@@ -831,13 +859,23 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         class _MixinStoreSource(_RedactingMixin, ConversationStoreHistorySource[None]):
             pass
 
+        class _RedactingFtsSource(_RedactingMixin, SqliteIndexedHistorySource):
+            pass
+
+        class _RedactingLogfireSource(_RedactingMixin, LogfireHistorySource):
+            pass
+
         for source in (
             _CustomSearchable(),
             _DualCustom(),
             _RedactingStoreSource(store, conversation_scope='ada'),
             _MixinStoreSource(store, conversation_scope='ada'),
+            _RedactingFtsSource(SqliteStepStore(database=':memory:')),
+            _RedactingLogfireSource(_FakeLogfireClient([]), service_name='svc', environment='prod', agents='all'),
         ):
-            ts = ConversationSearchToolset[None](source, tool_id='ro', max_matches=5, context_lines=0, scope='all')
+            ts = ConversationSearchToolset[None](
+                source, tool_id='ro', max_matches=5, context_lines=0, scope='all', allow_read=True
+            )
             assert 'read_conversation_history' not in ts.tools
             out = await ts.search_conversation_history(_ctx(), 'secret')
             assert 'ref: ' not in out
@@ -853,6 +891,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         out = await swap_ts.search_conversation_history(_ctx(), 'secret')
         assert '[REDACTED]' in out and 'ref: ' not in out
@@ -892,7 +931,9 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         filtered_agent = Agent(
             FunctionModel(_filter_model),
             capabilities=[
-                ConversationSearch(ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all'),
+                ConversationSearch(
+                    ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all', allow_read=True
+                ),
                 PrepareTools(lambda _ctx, defs: [d for d in defs if d.name != 'read_conversation_history']),
             ],
         )
@@ -935,7 +976,9 @@ class TestDeepMatchPagingBudgetAndSubclasses:
                 ToolOutputLimits(bands=[Band(over=2_000, action=Truncate(max_chars=400))]),
                 PrefixTools(
                     ConversationSearch(
-                        ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all'
+                        ConversationStoreHistorySource[None](store, conversation_scope='ada'),
+                        scope='all',
+                        allow_read=True,
                     ),
                     prefix='mem',
                 ),
@@ -977,6 +1020,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             max_matches=5,
             context_lines=0,
             scope='conversation',
+            allow_read=True,
         )
         assert (await ts.search_conversation_history(_ctx('new-chat'), 'UNIQUE_BUILD_ERROR_999')).startswith(
             "No matches for 'UNIQUE_BUILD_ERROR_999'"
@@ -995,7 +1039,9 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             'pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS',
             0.01,
         )
-        ts = ConversationSearchToolset[None](_SlowSource(), tool_id='slow', max_matches=5, context_lines=0, scope='all')
+        ts = ConversationSearchToolset[None](
+            _SlowSource(), tool_id='slow', max_matches=5, context_lines=0, scope='all', allow_read=True
+        )
         ref = _encode_json_ref({'v': 1, 'k': 'run', 'r': 'r1', 'i': 0, 'h': '0' * 16, 'd': 'around'})
         out = await ts.read_conversation_history(_ctx(), ref)
         assert out == 'The history read stopped after 0.01 seconds without finishing.'
@@ -1005,7 +1051,12 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         long_prompt = 'filler ' * 1_000 + 'DEEP_STEP_MARKER ' + 'tail ' * 500
         await _seed_step_run(store, 'r1', [ModelRequest(parts=[UserPromptPart(long_prompt)])], conversation_id='c1')
         ts = ConversationSearchToolset[None](
-            SnapshotHistorySource(store), tool_id='step', max_matches=5, context_lines=0, scope='conversation'
+            SnapshotHistorySource(store),
+            tool_id='step',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_read=True,
         )
         searched = await ts.search_conversation_history(_ctx('c1'), 'DEEP_STEP_MARKER')
         hint = _DEEP_MATCH_RE.search(searched)
@@ -1031,14 +1082,14 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             FunctionModel(_hide_step_model),
             capabilities=[
                 StepPersistence(store=store),
-                ConversationSearch(SnapshotHistorySource(store), scope='conversation'),
+                ConversationSearch(SnapshotHistorySource(store), scope='conversation', allow_read=True),
                 PrepareTools(lambda _ctx, defs: [d for d in defs if d.name != 'read_conversation_history']),
             ],
         )
         assert (await agent.run('hi', conversation_id='c1')).output == 'ok'
         assert len(hidden_seen) == 1 and 'ref: ' not in hidden_seen[0]
 
-    async def test_allow_read_false_budget_hardening_invalid_ids_and_dual_prefixed_instances(self) -> None:
+    async def test_allow_read_default_false_budget_hardening_invalid_ids_and_prefixed_durability(self) -> None:
         store = InMemoryConversationStore()
         await store.save(
             Conversation(
@@ -1047,15 +1098,15 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             ),
             scope='ada',
         )
-        # 1. `allow_read=False` disables `read_conversation_history` and omits `ref:`.
-        cap_off = ConversationSearch(
-            ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all', allow_read=False
+        # 1. Default `allow_read=False` omits `read_conversation_history` and `ref:` (preserving single-tool surface).
+        cap_default = ConversationSearch(
+            ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all'
         )
-        ts_off = cap_off.get_toolset()
-        assert ts_off is not None and isinstance(ts_off, ConversationSearchToolset)
-        assert 'read_conversation_history' not in ts_off.tools
-        off_out = await ts_off.search_conversation_history(_ctx(), 'QUARTZ')
-        assert 'optout QUARTZ' in off_out and 'ref: ' not in off_out
+        ts_default = cap_default.get_toolset()
+        assert ts_default is not None and isinstance(ts_default, ConversationSearchToolset)
+        assert 'read_conversation_history' not in ts_default.tools
+        default_out = await ts_default.search_conversation_history(_ctx(), 'QUARTZ')
+        assert 'optout QUARTZ' in default_out and 'ref: ' not in default_out
 
         # 2. Oversized conversation_id (10k chars) and oversized element attribute (9k-char tool_name) stay <= 8,000 chars.
         step_store = InMemoryStepStore()
@@ -1074,7 +1125,12 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             conversation_id=huge_conv_id,
         )
         meta_ts = ConversationSearchToolset[None](
-            SnapshotHistorySource(step_store), tool_id='meta', max_matches=5, context_lines=0, scope='all'
+            SnapshotHistorySource(step_store),
+            tool_id='meta',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
         )
         meta_ref = _extract_first_ref(await meta_ts.search_conversation_history(_ctx(), 'HUGE_META_NEEDLE'))
         meta_window = await meta_ts.read_conversation_history(_ctx(), meta_ref)
@@ -1090,7 +1146,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             {'': [ModelRequest(parts=[UserPromptPart('EMPTY_RUN_ID_HIT')])]},
         )
         bad_ts = ConversationSearchToolset[None](
-            bad_id_source, tool_id='badid', max_matches=5, context_lines=0, scope='all'
+            bad_id_source, tool_id='badid', max_matches=5, context_lines=0, scope='all', allow_read=True
         )
         bad_out = await bad_ts.search_conversation_history(_ctx(), 'EMPTY_RUN_ID_HIT')
         assert 'EMPTY_RUN_ID_HIT' in bad_out and 'ref: ' not in bad_out
@@ -1107,101 +1163,28 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         empty_conv_out = await empty_conv_ts.search_conversation_history(_ctx(), 'EMPTY_CONV_HIT')
         assert 'EMPTY_CONV_HIT' in empty_conv_out and 'ref: ' not in empty_conv_out
 
-        # 4. Two prefixed ConversationSearch instances each route search hints & read nav to their own sibling tool.
+        # 4. Isolated durable activity (`DurableRunContext`: no `tool_manager`) resolves prefixed read name via `tool_name_for_kind`.
+        from pydantic_ai.durable_exec import DurableRunContext
+
         store_a = InMemoryConversationStore()
-        store_b = InMemoryConversationStore()
         deep_a = 'pad ' * 1_500 + 'NEEDLE_ALPHA ' + 'end ' * 500
-        deep_b = 'pad ' * 1_500 + 'NEEDLE_BETA ' + 'end ' * 500
         await store_a.save(
             Conversation(conversation_id='ca', messages=[ModelRequest(parts=[UserPromptPart(deep_a)])]), scope='ada'
         )
-        await store_b.save(
-            Conversation(conversation_id='cb', messages=[ModelRequest(parts=[UserPromptPart(deep_b)])]), scope='ada'
-        )
-        seen_by_tool: dict[str, str] = {}
-
-        def _dual_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            last = messages[-1]
-            if isinstance(last, ModelRequest) and isinstance(last.parts[-1], ToolReturnPart):
-                ret = last.parts[-1]
-                content = ret.model_response_str()
-                seen_by_tool[ret.tool_name] = content
-                if ret.tool_name == 'alpha_search_conversation_history':
-                    hint = _DEEP_MATCH_RE.search(content)
-                    assert hint is not None and hint.group(3) == 'alpha_read_conversation_history'
-                    return ModelResponse(
-                        parts=[
-                            ToolCallPart(
-                                'alpha_read_conversation_history',
-                                {'ref': hint.group(4), 'part': int(hint.group(5)), 'offset': int(hint.group(6))},
-                            )
-                        ]
-                    )
-                if ret.tool_name == 'alpha_read_conversation_history':
-                    return ModelResponse(
-                        parts=[ToolCallPart('beta_search_conversation_history', {'query': 'NEEDLE_BETA'})]
-                    )
-                if ret.tool_name == 'beta_search_conversation_history':
-                    hint = _DEEP_MATCH_RE.search(content)
-                    assert hint is not None and hint.group(3) == 'beta_read_conversation_history'
-                    return ModelResponse(
-                        parts=[
-                            ToolCallPart(
-                                'beta_read_conversation_history',
-                                {'ref': hint.group(4), 'part': int(hint.group(5)), 'offset': int(hint.group(6))},
-                            )
-                        ]
-                    )
-                return ModelResponse(parts=[TextPart('both ok')])
-            return ModelResponse(parts=[ToolCallPart('alpha_search_conversation_history', {'query': 'NEEDLE_ALPHA'})])
-
-        dual_agent = Agent(
-            FunctionModel(_dual_model),
-            name='dual-prefix-agent',
-            capabilities=[
-                SerializedContextDurability(isolated=True),
-                PrefixTools(
-                    ConversationSearch(
-                        ConversationStoreHistorySource[None](store_a, conversation_scope='ada'),
-                        scope='all',
-                        id='search-a',
-                        tool_id='search-a',
-                    ),
-                    prefix='alpha',
-                ),
-                PrefixTools(
-                    ConversationSearch(
-                        ConversationStoreHistorySource[None](store_b, conversation_scope='ada'),
-                        scope='all',
-                        id='search-b',
-                        tool_id='search-b',
-                    ),
-                    prefix='beta',
-                ),
-            ],
-        )
-        res = await dual_agent.run('check both')
-        assert res.output == 'both ok'
-        assert 'alpha_read_conversation_history(ref="' in seen_by_tool['alpha_read_conversation_history']
-        assert 'beta_read_conversation_history(ref="' in seen_by_tool['beta_read_conversation_history']
-        assert 'NEEDLE_ALPHA' in seen_by_tool['alpha_read_conversation_history']
-        assert 'NEEDLE_BETA' in seen_by_tool['beta_read_conversation_history']
-
-        # 5. Isolated durable activity (`DurableRunContext`: no `tool_manager`, `_tool_names_by_kind` present) falls back to kind lookup.
-        from pydantic_ai.durable_exec import DurableRunContext
-
         iso_ts = ConversationSearchToolset[None](
             ConversationStoreHistorySource[None](store_a, conversation_scope='ada'),
             tool_id='search-iso',
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
-        captured_serialized: list[dict[str, Any]] = []
+        captured_serialized: list[dict[str, object]] = []
 
         def _iso_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             last = messages[-1]
@@ -1217,6 +1200,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
                     ConversationSearch(
                         ConversationStoreHistorySource[None](store_a, conversation_scope='ada'),
                         scope='all',
+                        allow_read=True,
                         id='search-iso',
                         tool_id='search-iso',
                     ),
@@ -1235,7 +1219,14 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         iso_out = await iso_ts.search_conversation_history(durable_ctx, 'NEEDLE_ALPHA')
         assert 'iso_read_conversation_history(ref="' in iso_out
 
-        # 6. Deep match hints are capped at 3 per message even when 5 huge parts all match deeply.
+        # When read tool is hidden in a durable activity (`DurableRunContext` without read kind), refs are omitted.
+        hidden_durable_ctx = DurableRunContext.deserialize_run_context(
+            {**captured_serialized[0], '_tool_names_by_kind': {}}, deps=None
+        )
+        hidden_durable_out = await iso_ts.search_conversation_history(hidden_durable_ctx, 'NEEDLE_ALPHA')
+        assert 'NEEDLE_ALPHA' in hidden_durable_out and 'ref: ' not in hidden_durable_out
+
+        # 5. Deep match hints are capped at 3 per message even when 5 huge parts all match deeply.
         five_parts = [
             ToolReturnPart(
                 tool_name=f't{i}', content='pad ' * 1_500 + 'CAPPED_DEEP_TOKEN ' + 'end ' * 200, tool_call_id=f'c{i}'
@@ -1252,88 +1243,51 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             max_matches=5,
             context_lines=0,
             scope='all',
+            allow_read=True,
         )
         cap_out = await cap_ts.search_conversation_history(_ctx(), 'CAPPED_DEEP_TOKEN')
         assert len(_DEEP_MATCH_RE.findall(cap_out)) == 3
 
-        # 7. `PrefixTools` wrapping a `CombinedCapability` (producing a `CombinedToolset`) still resolves sibling read tool.
-        from pydantic_ai.capabilities import CombinedCapability
+        # 6. `PrefixTools` under `SerializedContextDurability(isolated=True)` routes deep-match hints and read nav.
+        seen_by_tool: dict[str, str] = {}
 
-        combo_seen: list[str] = []
-
-        def _combo_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        def _prefixed_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             last = messages[-1]
             if isinstance(last, ModelRequest) and isinstance(last.parts[-1], ToolReturnPart):
-                combo_seen.append(last.parts[-1].model_response_str())
-                return ModelResponse(parts=[TextPart('combo ok')])
-            return ModelResponse(parts=[ToolCallPart('grp_search_conversation_history', {'query': 'NEEDLE_ALPHA'})])
-
-        combo_agent = Agent(
-            FunctionModel(_combo_model),
-            capabilities=[
-                PrefixTools(
-                    CombinedCapability(
-                        [
-                            ConversationSearch(
-                                ConversationStoreHistorySource[None](store_a, conversation_scope='ada'),
-                                scope='all',
-                                id='search-combo',
-                                tool_id='search-combo',
+                ret = last.parts[-1]
+                content = ret.model_response_str()
+                seen_by_tool[ret.tool_name] = content
+                if ret.tool_name == 'alpha_search_conversation_history':
+                    hint = _DEEP_MATCH_RE.search(content)
+                    assert hint is not None and hint.group(3) == 'alpha_read_conversation_history'
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                'alpha_read_conversation_history',
+                                {'ref': hint.group(4), 'part': int(hint.group(5)), 'offset': int(hint.group(6))},
                             )
                         ]
-                    ),
-                    prefix='grp',
-                )
-            ],
-        )
-        assert (await combo_agent.run('combo check')).output == 'combo ok'
-        assert len(combo_seen) == 1 and 'grp_read_conversation_history(ref="' in combo_seen[0]
+                    )
+                return ModelResponse(parts=[TextPart('prefixed ok')])
+            return ModelResponse(parts=[ToolCallPart('alpha_search_conversation_history', {'query': 'NEEDLE_ALPHA'})])
 
-        # 8. Two differently prefixed `ConversationSearchToolset`s with `tool_id=None` each resolve their own sibling read tool.
-        from pydantic_ai.toolsets import PrefixedToolset
-
-        idless_seen: dict[str, str] = {}
-
-        def _idless_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            last = messages[-1]
-            assert isinstance(last, ModelRequest)
-            for part in last.parts:
-                if isinstance(part, ToolReturnPart):
-                    idless_seen[part.tool_name] = part.model_response_str()
-            if 'one_search_conversation_history' not in idless_seen:
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart('one_search_conversation_history', {'query': 'NEEDLE_ALPHA'}),
-                        ToolCallPart('two_search_conversation_history', {'query': 'NEEDLE_BETA'}),
-                    ]
-                )
-            return ModelResponse(parts=[TextPart('idless ok')])
-
-        idless_agent = Agent(
-            FunctionModel(_idless_model),
-            toolsets=[
-                PrefixedToolset(
-                    ConversationSearchToolset[None](
+        prefixed_agent = Agent(
+            FunctionModel(_prefixed_model),
+            name='prefixed-read-agent',
+            capabilities=[
+                SerializedContextDurability(isolated=True),
+                PrefixTools(
+                    ConversationSearch(
                         ConversationStoreHistorySource[None](store_a, conversation_scope='ada'),
-                        tool_id=None,
-                        max_matches=5,
-                        context_lines=0,
                         scope='all',
+                        allow_read=True,
+                        id='search-a',
+                        tool_id='search-a',
                     ),
-                    prefix='one',
-                ),
-                PrefixedToolset(
-                    ConversationSearchToolset[None](
-                        ConversationStoreHistorySource[None](store_b, conversation_scope='ada'),
-                        tool_id=None,
-                        max_matches=5,
-                        context_lines=0,
-                        scope='all',
-                    ),
-                    prefix='two',
+                    prefix='alpha',
                 ),
             ],
         )
-        assert (await idless_agent.run('check idless')).output == 'idless ok'
-        assert 'one_read_conversation_history(ref="' in idless_seen['one_search_conversation_history']
-        assert 'two_read_conversation_history(ref="' in idless_seen['two_search_conversation_history']
+        assert (await prefixed_agent.run('check prefixed')).output == 'prefixed ok'
+        assert 'alpha_read_conversation_history(ref="' in seen_by_tool['alpha_read_conversation_history']
+        assert 'NEEDLE_ALPHA' in seen_by_tool['alpha_read_conversation_history']

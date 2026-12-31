@@ -85,6 +85,7 @@ scoped_store_agent = Agent(
         ConversationSearch(
             ConversationStoreHistorySource[str](_scoped_store, conversation_scope=lambda ctx: ctx.deps),
             scope='all',
+            allow_read=True,
         ),
         TemporalDurability(),
     ],

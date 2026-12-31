@@ -42,12 +42,17 @@ from pydantic_ai.messages import (
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._read import (
+    BoundReadBackend,
     LocatedHistory,
     LocatedMessage,
+    ReadableBackend,
+    ReadableHistorySource,
     RunRef,
     SearchHit,
+    StoreRef,
     encode_run_ref,
     message_fingerprint,
+    uses_base_search,
 )
 from pydantic_ai_harness.conversation_search._source import HistoryMatch, RunScope
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
@@ -320,7 +325,7 @@ class _Run:
     """Index in `messages` where this run's own messages start, or `None` when the span's attribute was unparsable."""
 
 
-class LogfireHistorySource:
+class LogfireHistorySource(ReadableHistorySource):
     """A `SearchableHistorySource` over the agent run spans an instrumented agent sends to Logfire.
 
     Pass it to `ConversationSearch` to let an agent search its own past runs where they already are, with nothing
@@ -589,6 +594,30 @@ class LogfireHistorySource:
         rows = await self._query(sql, self._max_runs)
         # Rebuilding and ranking whole histories is CPU work, so it runs off the event loop.
         return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
+
+    def _read_backend(self) -> ReadableBackend | None:
+        if not uses_base_search(self, LogfireHistorySource):
+            return None
+        return BoundReadBackend(self._search_hits_with_counts, self._locate_ref)
+
+    async def _search_hits_with_counts(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> tuple[list[SearchHit], int | None, int | None]:
+        hits = await self._search_hits(
+            query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+        )
+        return hits, None, None
+
+    async def _locate_ref(self, ref: StoreRef | RunRef, conversation_id: str | None) -> LocatedHistory | None:
+        if not isinstance(ref, RunRef):
+            return None
+        return await self._locate(ref, conversation_id=conversation_id)
 
     async def _locate(self, ref: RunRef, *, conversation_id: str | None) -> LocatedHistory | None:
         """Authorize and locate `ref` in Logfire for `read_conversation_history`."""
