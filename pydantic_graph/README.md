@@ -71,3 +71,5 @@ async def main():
     print(result)
     #> 5
 ```
+
+To run this example as a script, import `asyncio` and pass the coroutine returned by `main` to `asyncio.run` at the end of the file.
