@@ -373,6 +373,16 @@ def test_pull_requests_and_merge_groups_test_one_python():
     assert {_text(leg['python-version']) for leg in _expand('test', 'schedule')} == set(PYTHONS)
 
 
+def test_coverage_is_reported_on_the_python_that_measured_it():
+    """An older Python counts bare annotations as statements, which Python 3.14 never executes."""
+    measured = {leg['python-version'] for leg in _expand('test-all-extras', 'pull_request')}
+    steps = [_mapping(step) for step in _list(_job('coverage')['steps'])]
+    reported = {
+        _mapping(step['with'])['python-version'] for step in steps if step.get('uses') == '$/.github/actions/setup-uv'
+    }
+    assert reported == measured == {'3.14'}
+
+
 def test_python_3_13_job_runs_every_test_that_needs_it():
     """A test only Python 3.13 can run is untested, and uncovered, on pull requests unless this job lists it."""
     root = WORKFLOW.parents[2]

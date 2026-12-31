@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 
 import pytest
-from aws_durable_execution_sdk_python.config import StepConfig
+from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, StepConfig
 from aws_durable_execution_sdk_python.context import DurableContext
 from aws_durable_execution_sdk_python.lambda_service import Operation as SDKOperation
 from aws_durable_execution_sdk_python.state import CheckpointedResult
@@ -25,7 +25,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
-from .conftest import FakeDurableContext
+from .conftest import FakeCallback, FakeDurableContext
 
 MARKER = 'pydantic_ai:patch:tests:replay_patch'
 MARKER_FALLBACK = 'pydantic_ai:patch:pydantic_ai:model_fallback_judges_streamed_responses'
@@ -175,19 +175,25 @@ def test_a_context_that_cannot_peek_fails_readably() -> None:
     """A stand-in for `DurableContext` without `_peek_next_checkpoint` gets a clear error, not an `AttributeError`."""
 
     class CannotPeek:
-        """Everything a `DurableStepContext` has, delegated to a fake, but no checkpoint lookup."""
+        """Everything a `DurableStepContext` has, but no checkpoint lookup.
 
-        def __init__(self) -> None:
-            self._fake = FakeDurableContext()
+        Each method is defined on the class, since `isinstance` doesn't see what `__getattr__` delegates.
+        """
 
-        def __getattr__(self, name: str) -> object:
-            if name == '_peek_next_checkpoint':
-                raise AttributeError(name)
-            return getattr(self._fake, name)
+        def step(
+            self, func: Callable[..., object], name: str | None = None, config: StepConfig | None = None
+        ) -> object:
+            raise NotImplementedError
+
+        def create_callback(self, name: str | None = None, config: CallbackConfig | None = None) -> FakeCallback:
+            raise NotImplementedError
+
+        def wait(self, duration: Duration, name: str | None = None) -> None:
+            raise NotImplementedError
 
     agent = _agent(_AsksReplayPatch())
     with pytest.raises(TypeError, match='CannotPeek has no `_peek_next_checkpoint`'):
-        run_durable(lambda: agent.run('go'), context=CannotPeek())  # pyright: ignore[reportArgumentType]
+        run_durable(lambda: agent.run('go'), context=CannotPeek())
 
 
 def test_the_sdk_attributes_the_patch_relies_on() -> None:

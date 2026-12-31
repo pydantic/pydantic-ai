@@ -2937,6 +2937,9 @@ jobs:
 
       - uses: $/.github/actions/setup-uv
         with:
+          # The Python that measured decides which lines count: before 3.14, a bare annotation such as
+          # `name: str` is a statement, so an older Python reports every one of them as missed.
+          python-version: "3.14"
           enable-cache: true
           cache-suffix: dev
 
