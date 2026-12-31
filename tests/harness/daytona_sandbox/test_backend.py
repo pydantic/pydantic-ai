@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Callable, Coroutine
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -45,6 +47,7 @@ from pydantic_ai_harness.daytona_sandbox import (
     DaytonaSandbox,
     DaytonaSandboxBackend,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .fake_daytona import CreateParams, FakeClient, FakeDaytona, FakeSandbox
 
@@ -64,6 +67,15 @@ _WRAPPER = 'sh -c \'exec "$@" </dev/null >/tmp/MARK.out 2>/tmp/MARK.err\' sh'
 def _unmarked(command: str | None) -> str:
     assert command is not None
     return re.sub(r'pydantic-ai-end-[0-9a-f]{32}', 'MARK', command)
+
+
+async def _stop_until(stalled: anyio.Event, stop: Callable[[], Coroutine[object, object, object]]) -> None:
+    """Run `stop` and cut it off once a request in it has stalled, as its time limit would."""
+    async with anyio.create_task_group() as group:
+        group.start_soon(stop)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await stalled.wait()
+        group.cancel_scope.cancel()
 
 
 async def started(**settings: Any) -> DaytonaSandboxBackend:
@@ -242,6 +254,35 @@ class TestCommands:
         with pytest.raises(WorkspaceTimeoutError) as exc_info:
             await backend.run(['true'], timeout=0.01)
         assert (exc_info.value.stdout, exc_info.value.stderr) == (('abc' * 20000)[-4096:], ('def' * 20000)[-4096:])
+
+    async def test_a_stalled_removal_of_the_output_files_does_not_outlive_the_run(
+        self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The client may close once the run returns, so a request still in flight then would fail unseen."""
+        backend = await started()
+        sandbox = fake_daytona.sandboxes[0]
+        original = sandbox.process.exec
+        removals: list[str] = []
+        stalled = anyio.Event()
+
+        async def stalled_removal(
+            command: str, cwd: str | None = None, env: dict[str, str] | None = None, timeout: int | None = None
+        ) -> SimpleNamespace:
+            if command.startswith('rm -f -- '):
+                removals.append('started')
+                stalled.set()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    removals.append('ended')
+            return await original(command, cwd, env, timeout)
+
+        monkeypatch.setattr(sandbox.process, 'exec', stalled_removal)
+        monkeypatch.setattr('pydantic_ai_harness.daytona_sandbox._backend.stop_shielded', partial(_stop_until, stalled))
+        sandbox.process_stdout = ['out']
+        assert (await backend.run(['true'])).stdout == 'out'
+        assert removals == ['started', 'ended']
+        assert sandbox.process_sessions == set()
 
     async def test_status_is_polled_until_the_command_exits(
         self, fake_daytona: FakeDaytona, monkeypatch: pytest.MonkeyPatch
