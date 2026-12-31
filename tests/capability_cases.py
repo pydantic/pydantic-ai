@@ -55,6 +55,8 @@ from pydantic_ai.capabilities import (
     FileUnderstanding,
     HandleDeferredToolCalls,
     ImageGeneration,
+    Inbox,
+    InboxMessage,
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
@@ -517,6 +519,18 @@ def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
     return messages
 
 
+class _EmptyInboxSource:
+    async def read(
+        self,
+        ctx: RunContext[object],
+        *,
+        address: str,
+        read_key: str,
+        at_end: bool,
+    ) -> Sequence[InboxMessage]:
+        return ()
+
+
 def _keep_model(ctx: ModelSelectionContext[None]) -> Model:
     assert ctx.model is not None
     return ctx.model
@@ -840,6 +854,17 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=ECHO_STEPS,
     ),
     'Hooks': CapabilityCase(Anonymous('several hook bundles compose')),
+    'Inbox': CapabilityCase(
+        Narrows(
+            'one inbox per id; pass distinct `id=` values to mount multiple sources',
+            lambda cls: (
+                cls(source=_EmptyInboxSource(), max_per_read=5),
+                cls(source=_EmptyInboxSource(), max_per_read=10),
+            ),
+        ),
+        build=lambda _: Inbox(source=_EmptyInboxSource()),
+        streams=(),
+    ),
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
         build=lambda _: HandleDeferredToolCalls(lambda ctx, requests: requests.build_results()),

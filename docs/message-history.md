@@ -1484,6 +1484,77 @@ calling its handler skips `before_model_request`, so it also skips that request-
       loop indefinitely. Set [`UsageLimits`][pydantic_ai.usage.UsageLimits] on the
       run as a safety net.
 
+### Folding external messages into durable runs
+
+[`AgentRun.enqueue`][pydantic_ai.run.AgentRun.enqueue] only reaches an in-process run handle and
+cannot survive durable replay across workers. Attach the
+[`Inbox`][pydantic_ai.capabilities.Inbox] capability when external callers need to send messages
+into a running agent across processes or durable execution engines.
+
+`Inbox` checks for new messages at two deterministic checkpoints: right before each model request
+and right before a run would otherwise finish (continuing the run if messages arrived during the
+final response). Each message carries a caller-supplied `id` passed as `enqueue_id`, so retried
+deliveries are deduplicated for the lifetime of the run — and both
+[`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue] and
+[`AgentRun.enqueue`][pydantic_ai.run.AgentRun.enqueue] also accept `enqueue_id=` directly for
+idempotent enqueueing.
+
+Pass an application-owned [`InboxSource`][pydantic_ai.capabilities.InboxSource] when your app owns
+the queue or mailbox table (for example, Postgres). `Inbox` runs `source.read()` inside a
+`@durable_operation`, so it works identically across every durable engine:
+
+```python {title="inbox_source.py"}
+from collections.abc import Sequence
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Inbox, InboxMessage
+from pydantic_ai.models.test import TestModel
+
+
+class QueueSource:
+    def __init__(self) -> None:
+        self.pending = [InboxMessage(id='msg-1', content='Also include totals.')]
+        self.recorded: dict[tuple[str, str], list[InboxMessage]] = {}
+
+    async def read(
+        self,
+        ctx: RunContext[object],
+        *,
+        address: str,
+        read_key: str,
+        at_end: bool,
+    ) -> Sequence[InboxMessage]:
+        # Idempotent per `(address, read_key)`: retrying the same checkpoint returns the same batch.
+        key = (address, read_key)
+        if key not in self.recorded:
+            self.recorded[key] = list(self.pending) if not at_end else []
+            if not at_end:
+                self.pending.clear()
+        return self.recorded[key]
+
+
+agent = Agent(TestModel(), capabilities=[Inbox(source=QueueSource())])
+result = agent.run_sync('Summarize Q4 revenue')
+```
+
+Your source is responsible for sender authentication, tenant isolation, and prefixing
+`InboxMessage.id` per channel if you mount multiple channels with untrusted sender IDs.
+
+If you also use [`Peers`](harness/peers.md), `Inbox` and `Peers` read two separate queues by
+default, so arrival order between them is not preserved. When you need strict ordering across
+humans, webhooks, and peers, write all of them into one shared database or queue read by your
+`InboxSource` (wrapping peer messages with `PeerMessagePart.from_message(...)`).
+
+When you don't maintain an application mailbox table, omit `source=` to use the active durable
+engine's native transport:
+
+- **Temporal** ([`send_to_run`](harness/temporal.md#sending-messages-to-a-running-workflow)): uses a
+  Workflow Update returning `'accepted'` or `'not_running'` with zero extra history events when
+  idle.
+- **DBOS** ([`send_to_run`](harness/dbos.md#sending-messages-to-a-running-workflow)): uses per-run
+  notifications with a closing-flag handshake returning `'accepted'` or `'not_running'` without
+  blocking on in-flight model or tool steps.
+
 ### Dequeuing a message or changing its priority
 
 Until it's delivered, a queued message can be changed by its `enqueue_id`.

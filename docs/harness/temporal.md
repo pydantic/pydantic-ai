@@ -1000,6 +1000,65 @@ class SummarizeWorkflow(PydanticAIWorkflow):
 
 Alternatively, run each agent run in a [child workflow](https://docs.temporal.io/develop/python/child-workflows) of its own, started with `workflow.execute_child_workflow()`. Its model requests and tool calls are then recorded in the child's history, and the parent's history grows by only a few events per run.
 
+### Sending messages to a running workflow
+
+Attach [`Inbox`][pydantic_ai.capabilities.Inbox] (without a `source`) alongside
+[`TemporalDurability`][pydantic_ai_harness.temporal.TemporalDurability] to let external callers fold
+mid-run messages into an active workflow via
+[`send_to_run`][pydantic_ai_harness.temporal.send_to_run]:
+
+```python {test="skip - connects to a Temporal server" gateway_toggle="skip"}
+from temporalio import workflow
+from temporalio.client import Client
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Inbox
+from pydantic_ai_harness.temporal import PydanticAIWorkflow, TemporalDurability, send_to_run
+
+agent = Agent(
+    '{{ openai:medium }}',
+    name='assistant',
+    capabilities=[TemporalDurability(), Inbox()],
+)
+
+
+@workflow.defn
+class AssistantWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [agent]
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await agent.run(prompt)
+        return result.output
+
+
+async def steer(client: Client, workflow_id: str) -> None:
+    status = await send_to_run(
+        client,
+        workflow_id,
+        'Focus only on the EU region.',
+        message_id='steer-1',
+    )
+    if status == 'not_running':
+        # The run already ended (or hasn't entered Inbox yet); start a follow-up workflow instead.
+        ...
+```
+
+`send_to_run` invokes a run-scoped Temporal Workflow Update so callers learn synchronously whether
+an active run buffered the message (`'accepted'`) or no matching run is currently accepting
+messages (`'not_running'`). `message_id` is deduplicated for the lifetime of the targeted run, and
+idle runs incur zero Update history events. When running multiple concurrent agents inside one
+workflow, pass `address=` to both `Inbox(address=...)` and `send_to_run(..., address=...)`.
+
+If the run pauses on `DeferredToolRequests`, accepted messages are recorded in the paused history.
+If the run instead pauses on `PendingModelResponse`, exits a finalized `run_stream()`, or fails
+with an error, buffered messages remain on the closed `AgentRun.pending_messages` — which is
+readable via `agent.iter()`, not via `agent.run()` or `run_stream()`. For application-owned
+recovery across those exits, typed parts (such as `PeerMessagePart`), authorization, or
+cross-engine mailbox transactions, pass a custom
+[`InboxSource`][pydantic_ai.capabilities.InboxSource] instead (see
+[Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
+
 ### Responses WebSocket connections
 
 An OpenAI Responses model can reuse a [Responses WebSocket](../models/openai.md#responses-websockets) across model activities when the worker holds the registered model open. Install `pydantic-ai-slim[openai-realtime]`, set [`openai_transport='websocket'`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_transport], and enter the model around the worker's lifetime:

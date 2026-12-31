@@ -5,6 +5,7 @@ Split out of `test_capabilities.py` per #7304.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import pickle
 import threading
@@ -79,6 +80,7 @@ from pydantic_ai.run import AgentRun, AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_graph import End
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 from tests.models.conftest import json_objects
 
@@ -4408,3 +4410,170 @@ async def test_a_prompt_repeating_the_resumed_request_is_delivered():
         if isinstance(part, UserPromptPart)
     ]
     assert prompts == ['Q', 'Q']
+
+
+async def test_enqueue_id_deduplication_in_run_and_after_delivery():
+    delivered_events: list[EnqueuedMessagesEvent] = []
+    seen_texts: list[str] = []
+
+    class _Tracker(AbstractCapability[object]):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def before_model_request(self, ctx: RunContext[object], request_context: object):  # type: ignore[override]
+            self.calls += 1
+            if self.calls == 1:
+                first = ctx.enqueue('first-msg', enqueue_id='dup-1')
+                second = ctx.enqueue('duplicate-before-delivery', enqueue_id='dup-1')
+                assert first == 'dup-1'
+                assert second == 'dup-1'
+            else:
+                # Already delivered in turn 1: idempotently returns the ID, ignored on delivery.
+                third = ctx.enqueue('duplicate-after-delivery', enqueue_id='dup-1')
+                assert third == 'dup-1'
+                fourth = ctx.enqueue('second-msg', enqueue_id='uniq-2')
+                assert fourth == 'uniq-2'
+            return request_context
+
+        @on_event(EnqueuedMessagesEvent)
+        async def _on_enqueued(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+            delivered_events.append(event)
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                        seen_texts.append(part.content)
+        if len(messages) < 3:
+            yield {0: DeltaToolCall(name='noop', json_args='{}')}
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), capabilities=[_Tracker()])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    result = await agent.run('start')
+    assert result.output == 'done'
+    assert [e.enqueue_id for e in delivered_events] == ['dup-1', 'uniq-2']
+    assert 'duplicate-before-delivery' not in seen_texts
+    assert 'duplicate-after-delivery' not in seen_texts
+    assert 'first-msg' in seen_texts
+    assert 'second-msg' in seen_texts
+
+
+async def test_agent_run_enqueue_id_dedup_dequeue_and_validation():
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn))
+    async with agent.iter('start') as run:
+        assert run.enqueue('hello', enqueue_id='ext-1') == 'ext-1'
+        assert run.enqueue('hello again', enqueue_id='ext-1') == 'ext-1'
+        # Dequeue removes the message while keeping its enqueue_id reserved as seen.
+        assert run.enqueue('to-remove', enqueue_id='rm-1') == 'rm-1'
+        assert run.dequeue('rm-1') is True
+        assert run.enqueue('re-sent', enqueue_id='rm-1') == 'rm-1'
+        with pytest.raises(UserError, match='non-empty string'):
+            run.enqueue('bad', enqueue_id='')
+        async for _ in run:
+            pass
+    assert run.result is not None
+    user_texts = [
+        part.content
+        for msg in run.result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+    assert user_texts == ['start', 'hello']
+
+
+def test_pending_message_queue_pickle_preserves_seen_ids():
+    """Verify `PendingMessageQueue` pickles `_seen_enqueue_ids` across serialization boundaries.
+
+    Not a VCR test: tests internal queue pickle state directly without model calls, because no
+    public VCR fixture snapshots and restores a `PendingMessageQueue` mid-run.
+    """
+    queue = PendingMessageQueue()
+    p1 = PendingMessage.from_content('one', enqueue_id='id-1')
+    assert p1 is not None
+    queue.append(p1)
+    assert len(queue) == 1
+    queue.pop_priority('asap')
+
+    restored = pickle.loads(pickle.dumps(queue))
+    p1_dup = PendingMessage.from_content('one again', enqueue_id='id-1')
+    assert p1_dup is not None
+    restored.append(p1_dup)
+    assert len(restored) == 0
+
+
+async def test_parallel_durable_tools_duplicate_enqueue_id_deterministic_order():
+    """Two parallel durable tools sharing an `enqueue_id` resolve in deterministic tool-call order, even if tool 2 finishes first."""
+    second_done = asyncio.Event()
+    delivered: list[str] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('first_tool', {}, tool_call_id='call-1'),
+                    ToolCallPart('second_tool', {}, tool_call_id='call-2'),
+                ]
+            )
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                        delivered.append(part.content)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    journal: dict[tuple[str, int], object] = {}
+
+    def build_agent() -> Agent[None, str]:
+        durability = JournalDurability(journal)
+        agent = Agent(FunctionModel(model_fn), name='parallel-dedup', capabilities=[durability])
+
+        @agent.tool
+        async def first_tool(ctx: RunContext[object]) -> str:
+            await second_done.wait()
+            ctx.enqueue('from-first', enqueue_id='shared-id')
+            ctx.enqueue('dup-in-first-tool', enqueue_id='shared-id')
+            return 'r1'
+
+        @agent.tool
+        async def second_tool(ctx: RunContext[object]) -> str:
+            ctx.enqueue('from-second', enqueue_id='shared-id')
+            second_done.set()
+            return 'r2'
+
+        return agent
+
+    # Run 1: second_tool finishes BEFORE first_tool, yet first_tool wins deterministically.
+    run1 = await build_agent().run('go')
+    assert 'from-first' in delivered
+    assert 'from-second' not in delivered
+
+    # Replay: reproduces the exact same winner in the reconstructed message history.
+    replay = await build_agent().run('go')
+    replay_texts = [
+        part.content
+        for msg in replay.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+    run1_texts = [
+        part.content
+        for msg in run1.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+    assert replay_texts == run1_texts
+    assert 'from-first' in replay_texts
+    assert 'from-second' not in replay_texts

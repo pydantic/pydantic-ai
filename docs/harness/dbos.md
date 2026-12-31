@@ -570,6 +570,58 @@ Additional toolsets can be passed per run via `agent.run(toolsets=...)`. Non-exe
 
 Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.AbstractAgent.override] inside a workflow are held to the same rule, as they also arrive after the agent's steps were registered. A toolset added at runtime also cannot reuse the `id` of one the agent was constructed with, as the `id` is what identifies which registered toolset's step a tool call is dispatched to.
 
+### Sending messages to a running workflow
+
+Attach [`Inbox`][pydantic_ai.capabilities.Inbox] (without a `source`) alongside
+[`DBOSDurability`][pydantic_ai_harness.dbos.DBOSDurability] to let external callers send mid-run
+messages via [`send_to_run`][pydantic_ai_harness.dbos.send_to_run]:
+
+```python {test="skip - requires DBOS launch" gateway_toggle="skip"}
+from dbos import DBOS
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Inbox
+from pydantic_ai_harness.dbos import DBOSDurability, send_to_run
+
+agent = Agent(
+    '{{ openai:medium }}',
+    name='assistant',
+    capabilities=[DBOSDurability(), Inbox()],
+)
+
+
+@DBOS.workflow()
+async def assistant_workflow(prompt: str) -> str:
+    result = await agent.run(prompt)
+    return result.output
+
+
+async def steer(workflow_id: str) -> None:
+    status = await send_to_run(
+        workflow_id,
+        'Focus only on the EU region.',
+        message_id='steer-1',
+    )
+    if status == 'not_running':
+        # The run already ended (or hasn't entered Inbox yet); start a follow-up workflow instead.
+        ...
+```
+
+Each run opens a per-run notification topic and uses a closing-flag handshake over DBOS events so
+`send_to_run` returns `'accepted'` or `'not_running'` without blocking on in-flight model or tool
+steps. `message_id` is deduplicated for the lifetime of the targeted run, and rejected messages
+stay isolated on the finished run's topic so they never leak into a later run. When nesting
+multiple agents in one DBOS workflow, give each a distinct `Inbox(address=...)`.
+
+If the run pauses on `DeferredToolRequests`, accepted messages are recorded in the paused history.
+If the run instead pauses on `PendingModelResponse`, exits a finalized `run_stream()`, or fails
+with an error, buffered messages remain on the closed `AgentRun.pending_messages` — which is
+readable via `agent.iter()`, not via `agent.run()` or `run_stream()`. For application-owned
+recovery across those exits, authorization, typed parts (such as `PeerMessagePart`), UI
+inspection, or cross-engine mailbox transactions, pass an application-owned
+[`InboxSource`][pydantic_ai.capabilities.InboxSource] instead (see
+[Folding external messages into durable runs](../message-history.md#folding-external-messages-into-durable-runs)).
+
 
 ## Step Configuration
 

@@ -748,6 +748,164 @@
       ]
     }
   },
+  "pydantic_ai_slim/pydantic_ai/_inbox.py": {
+    "InboxMessage": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::<module>"
+      ]
+    },
+    "InboxMessage.content": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport._recv_batch",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::_InboxReceiver.__call__"
+      ]
+    },
+    "InboxMessage.id": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport._recv_batch",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::_InboxReceiver.__call__"
+      ]
+    },
+    "InboxTransport": {
+      "engines": [
+        "dbos",
+        "durable_exec",
+        "temporal"
+      ],
+      "kinds": [
+        "annotation_only",
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::<module>"
+      ]
+    },
+    "InboxTransport.abort_run": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport.abort_run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::TemporalInboxTransport.abort_run"
+      ]
+    },
+    "InboxTransport.close_if_empty": {
+      "engines": [
+        "dbos"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport.close_if_empty"
+      ]
+    },
+    "InboxTransport.close_if_empty_sync": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::TemporalInboxTransport.close_if_empty_sync"
+      ]
+    },
+    "InboxTransport.drain_on_pause": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport.drain_on_pause",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::TemporalInboxTransport.drain_on_pause"
+      ]
+    },
+    "InboxTransport.open_run": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport.open_run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::TemporalInboxTransport.open_run"
+      ]
+    },
+    "InboxTransport.read": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport.read",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::TemporalInboxTransport.read"
+      ]
+    },
+    "InboxTransport.reopen_run": {
+      "engines": [
+        "dbos"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::DBOSInboxTransport.reopen_run"
+      ]
+    },
+    "SendToRunStatus": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "annotation_only",
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/__init__.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/__init__.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::<module>"
+      ]
+    }
+  },
   "pydantic_ai_slim/pydantic_ai/_instructions.py": {
     "AgentInstructions": {
       "engines": [
@@ -5572,6 +5730,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_inbox.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
@@ -5590,6 +5749,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_function_toolset.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_inbox.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_mcp_toolset.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",

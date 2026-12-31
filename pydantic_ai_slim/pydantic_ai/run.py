@@ -1014,6 +1014,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         *content: EnqueueContent,
         priority: PendingMessagePriority = 'asap',
         placement: PendingMessagePlacement = 'append',
+        enqueue_id: str | None = None,
     ) -> str | None:
         """Enqueue content to be injected into the conversation.
 
@@ -1041,6 +1042,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue]: `'append'` (default) after what
                 the history already holds, or `'before_prompt'` right before the user prompt in the request
                 being sent, when it holds one, for data capability parts only.
+            enqueue_id: Optional caller-chosen non-empty identifier for this enqueue call. When provided,
+                delivery is deduplicated across the run so a repeated `enqueue_id` (whether still queued or
+                already delivered) is delivered at most once; the call still returns `enqueue_id` idempotently.
 
         Returns:
             The `enqueue_id` of the queued message, echoed on the
@@ -1051,7 +1055,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             UserError: If the run has ended, since there'd be nowhere to deliver the message, or if content
                 placed `'before_prompt'` is anything but data capability parts.
         """
-        pending = PendingMessage.from_content(*content, priority=priority, placement=placement)
+        pending = PendingMessage.from_content(*content, priority=priority, placement=placement, enqueue_id=enqueue_id)
         if pending is None:
             return None
         self._graph_run.state.pending_messages.append(pending)
