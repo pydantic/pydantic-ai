@@ -402,7 +402,7 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 When access depends on runtime state that can change between runs or even between tool calls (such as a private thread that later becomes shared, a Slack channel's visibility, or a shared database advisory lock), pass an async context manager hook as `scope`:
 
 ```python
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -425,7 +425,7 @@ recall_disabled_threads: set[str] = set()
 
 
 @asynccontextmanager
-async def recall_access(ctx: RunContext[ChatDeps]) -> AsyncIterator[HistoryAccess]:
+async def recall_access(ctx: RunContext[ChatDeps]) -> AsyncGenerator[HistoryAccess, None]:
     if ctx.deps.thread_id in recall_disabled_threads:
         yield HistoryAccess(scope='none')
         return

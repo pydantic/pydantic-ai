@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -303,7 +303,7 @@ class TestDynamicScopeValidationAndSchemas:
         async def _async_hook(ctx: RunContext[None]) -> HistoryAccess:
             return HistoryAccess(scope='all')  # pragma: no cover
 
-        async def _undecorated_async_gen(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _undecorated_async_gen(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='all')  # pragma: no cover
 
         with pytest.raises(UserError, match='not an `async def` function'):
@@ -345,7 +345,7 @@ class TestDynamicScopeValidationAndSchemas:
             await ts_coro.search_conversation_history(_none_ctx(), 'alpha')
 
         @asynccontextmanager
-        async def _bad_yield(_ctx: RunContext[None]) -> AsyncIterator[object]:
+        async def _bad_yield(_ctx: RunContext[None]) -> AsyncGenerator[object]:
             yield 'all'
 
         ts_bad_yield = ConversationSearchToolset[None](
@@ -364,7 +364,7 @@ class TestDynamicScopeValidationAndSchemas:
         entered: list[str] = []
 
         @asynccontextmanager
-        async def _hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             entered.append('entered')  # pragma: no cover
             yield HistoryAccess(scope='all')  # pragma: no cover
 
@@ -426,12 +426,13 @@ class TestDynamicScopeAuthorizationAndNarrowing:
         entered: list[str] = []
 
         @asynccontextmanager
-        async def _hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             entered.append('entered')  # pragma: no cover
             yield HistoryAccess(scope='all')  # pragma: no cover
 
         agent = Agent(
             TestModel(call_tools=[], custom_output_text='plain answer'),
+            deps_type=None,
             capabilities=[ConversationSearch(source, scope=_hook, allow_read=True, allow_browse=True)],
         )
         result = await agent.run('hello')
@@ -440,7 +441,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
     async def test_none_scope_denies_all_three_tools_without_touching_source_and_excludes_echoes(self) -> None:
         @asynccontextmanager
-        async def _deny_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _deny_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='none')
 
         ts = ConversationSearchToolset[None](
@@ -465,7 +466,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         # Explicit notice on `HistoryAccess(scope='none', notice=...)` is preserved.
         @asynccontextmanager
-        async def _noticed_deny(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _noticed_deny(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='none', notice='Private recall is disabled in guest threads.')
 
         ts_noticed = ConversationSearchToolset[None](
@@ -499,6 +500,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         agent = Agent(
             FunctionModel(_call_all_three),
+            deps_type=None,
             capabilities=[
                 ConversationSearch(
                     ConversationStoreHistorySource[None](store, conversation_scope='ada'),
@@ -543,7 +545,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
         source = ConversationStoreHistorySource[_AccessDeps](store, conversation_scope='ada')
 
         @asynccontextmanager
-        async def _hook(ctx: RunContext[_AccessDeps]) -> AsyncIterator[HistoryAccess]:
+        async def _hook(ctx: RunContext[_AccessDeps]) -> AsyncGenerator[HistoryAccess]:
             if ctx.deps.mode == 'none':
                 yield HistoryAccess(scope='none')
             elif ctx.deps.mode == 'conversation':
@@ -640,7 +642,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         # Read (window + part) and browse with an oversized notice (>1,000 chars) clip the notice and stay <= 8,000 chars.
         @asynccontextmanager
-        async def _huge_notice_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _huge_notice_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='all', notice='N' * 9_000)
 
         huge_ts = ConversationSearchToolset[None](
@@ -666,7 +668,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         # Ref minted under one override source ('ada') is rejected when a later call swaps override source to 'slack:C123'.
         @asynccontextmanager
-        async def _slack_only_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _slack_only_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(
                 scope='all',
                 source=ConversationStoreHistorySource[None](store, conversation_scope='slack:C123'),
@@ -699,7 +701,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
         )
 
         @asynccontextmanager
-        async def _channel_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _channel_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             lock_state[0] = True
             try:
                 yield HistoryAccess(
@@ -729,7 +731,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         # Validation: mismatched source kind (plain HistorySource yielded for SearchableHistorySource toolset).
         @asynccontextmanager
-        async def _wrong_kind_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _wrong_kind_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='all', source=SnapshotHistorySource(InMemoryStepStore()))
 
         ts_wrong = ConversationSearchToolset[None](
@@ -742,7 +744,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
         step_source = SnapshotHistorySource(InMemoryStepStore())
 
         @asynccontextmanager
-        async def _sync_for_run_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _sync_for_run_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='all', source=_SyncForRunSource(step_source))
 
         ts_sync_for_run = ConversationSearchToolset[None](
@@ -753,7 +755,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         # Validation: override whose `for_run` returns a mismatched kind.
         @asynccontextmanager
-        async def _wrong_for_run_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _wrong_for_run_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='all', source=_WrongKindForRunSource(_ForbiddenSearchableSource()))
 
         ts_wrong_for_run = ConversationSearchToolset[None](
@@ -764,7 +766,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         # Validation: override that does not support `allow_read` or `allow_browse` raises `UserError`.
         @asynccontextmanager
-        async def _unreadable_override(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _unreadable_override(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='all', source=_ForbiddenSearchableSource())
 
         ts_read = ConversationSearchToolset[None](
@@ -791,7 +793,7 @@ class TestDynamicScopeAuthorizationAndNarrowing:
 
         # Override with a `RunScopedHistorySource` wrapper whose inner source supports read & browse works cleanly.
         @asynccontextmanager
-        async def _wrapper_override(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _wrapper_override(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             yield HistoryAccess(scope='all', source=noticed_source)
 
         ts_wrapper_both = ConversationSearchToolset[None](
@@ -839,7 +841,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
                 return res
 
         @asynccontextmanager
-        async def _locked_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _locked_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             async with lock:
                 events.append('lock_acquired')
                 try:
@@ -884,7 +886,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         rolled_back: list[str] = []
 
         @asynccontextmanager
-        async def _rollback_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _rollback_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
                 yield HistoryAccess(scope='all')
             except BaseException:
@@ -934,7 +936,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         monkeypatch.setattr(conversation_search_toolset, 'SCOPE_ENTER_DEADLINE_SECONDS', 0)
 
         @asynccontextmanager
-        async def _slow_enter(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _slow_enter(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             await anyio.lowlevel.checkpoint()
             yield HistoryAccess(scope='all')  # pragma: no cover
 
@@ -1018,7 +1020,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
                 return []  # pragma: no cover
 
         @asynccontextmanager
-        async def _parent_cancel_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _parent_cancel_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
                 yield HistoryAccess(scope='all')
             finally:
@@ -1054,7 +1056,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
 
         # Hook error in `__aenter__` propagates cleanly (never falls back to static scope).
         @asynccontextmanager
-        async def _failing_enter(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _failing_enter(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             raise RuntimeError('db pool unavailable')
             yield HistoryAccess(scope='all')  # pragma: no cover
 
@@ -1079,7 +1081,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
 
         # Query timeout whose `__aexit__` raises a different rollback error propagates that rollback error.
         @asynccontextmanager
-        async def _failing_rollback_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _failing_rollback_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
                 yield HistoryAccess(scope='all')
             except BaseException as exc:
@@ -1126,7 +1128,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         hook_calls: list[str] = []
 
         @asynccontextmanager
-        async def _hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             hook_calls.append('entered')
             yield HistoryAccess(scope='all')
 
@@ -1140,6 +1142,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         durability = RecordingDurability()
         agent = Agent(
             FunctionModel(_search_model),
+            deps_type=None,
             name='dyn_agent',
             capabilities=[
                 ConversationSearch(source, scope=_hook),
@@ -1163,6 +1166,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
         )
         replay_agent = Agent(
             FunctionModel(_search_model),
+            deps_type=None,
             name='dyn_agent',
             capabilities=[
                 ConversationSearch(source, scope=_hook),
@@ -1183,7 +1187,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
 
         # 1. Hook holding an AnyIO task group across `yield` works on success, query timeout, and parent cancellation.
         @asynccontextmanager
-        async def _task_group_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _task_group_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             try:
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(anyio.sleep_forever)
@@ -1214,7 +1218,7 @@ class TestDynamicScopeLockingTimeoutsAndDurability:
 
         # 2. Hook holding `anyio.move_on_after(0)` across `yield` (absorbing its own cancellation) returns access timeout.
         @asynccontextmanager
-        async def _self_cancelling_hook(ctx: RunContext[None]) -> AsyncIterator[HistoryAccess]:
+        async def _self_cancelling_hook(ctx: RunContext[None]) -> AsyncGenerator[HistoryAccess]:
             with anyio.move_on_after(0):
                 yield HistoryAccess(scope='all')
 
