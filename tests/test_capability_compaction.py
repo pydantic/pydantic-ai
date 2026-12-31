@@ -1909,9 +1909,9 @@ async def test_context_overflow_raised_by_the_token_count_is_compacted(recount_f
 
     errors: list[str] = []
 
-    class RecordErrors(AbstractCapability[Any]):
+    class RecordErrors(AbstractCapability[object]):
         async def on_model_request_error(
-            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, error: Exception
         ) -> ModelResponse:
             errors.append(str(error))
             raise error
