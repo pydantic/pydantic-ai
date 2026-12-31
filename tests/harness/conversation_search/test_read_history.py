@@ -1,17 +1,26 @@
-"""Tests for `read_conversation_history` on `ConversationSearch`."""
+"""Tests for `read_conversation_history` on `ConversationSearch`.
+
+Not VCR tests: these tests pin exact formatting, monotonic `step` numbering, the 8,000-character page budget,
+`context_id` system-prompt replacement across read windows, stateless `ref` validation, tenant/scope fail-closed
+guards, deep-match hint caps, and `SqliteIndexedHistorySource` index-backed slice reads directly against synthetic
+stores and scripted `FunctionModel` runs, none of which require a recorded provider exchange.
+"""
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import html
 import json
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import PrefixTools, PrepareTools
@@ -23,6 +32,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     StatePart,
+    SystemPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -51,6 +61,8 @@ from tests.harness._recording_durability import RecordingDurability, SerializedC
 
 _NOT_FOUND = 'Entry not found or not accessible. Search again if the conversation was compacted or updated.'
 _REF_RE = re.compile(r'ref: ([A-Za-z0-9_-]+)')
+_EARLIER_RE = re.compile(r'Earlier \(before message (\d+)\): `read_conversation_history\(ref="([A-Za-z0-9_-]+)"\)`')
+_LATER_RE = re.compile(r'Later \(after message (\d+)\): `read_conversation_history\(ref="([A-Za-z0-9_-]+)"\)`')
 _NEXT_OFFSET_RE = re.compile(r'Next: `[^`]*part=(\d+), offset=(\d+)\)`')
 _DEEP_MATCH_RE = re.compile(
     r'Deep match in (?:message \d+ )?part (\d+) \((\d+) chars\): call `([a-z_]+)\(ref="([A-Za-z0-9_-]+)", part=(\d+), offset=(\d+)\)`'
@@ -905,10 +917,8 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert '[REDACTED]' in out and 'ref: ' not in out
         assert await swap_ts.read_conversation_history(_ctx(), forged) == _NOT_FOUND
 
-    async def test_filter_tools_prefix_tools_tool_output_limits_echo_hygiene_and_durability(
-        self, tmp_path: Path
-    ) -> None:
-        store = SqliteConversationStore(database=tmp_path / 'agent.db', search_index=True)
+    async def test_prepare_tools_hiding_read_omits_refs_and_deep_hints(self, tmp_path: Path) -> None:
+        store = SqliteConversationStore(database=tmp_path / 'filter.db', search_index=True)
         long_log = 'prefix ' * 700 + 'UNIQUE_BUILD_ERROR_999 ' + 'suffix ' * 700
         await store.save(
             Conversation(
@@ -922,7 +932,6 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         )
         await store.update('old-chat', title='Build Failure', scope='ada')
 
-        # 1. FilterTools hiding read_conversation_history causes search to omit `ref:` and deep-match hints.
         filter_seen: list[str] = []
 
         def _filter_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -949,7 +958,21 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert 'ref: ' not in filter_seen[0]
         assert 'Deep match' not in filter_seen[0]
 
-        # 2. PrefixTools + ToolOutputLimits exemption + durable_operation('read') + read echo exclusion.
+    async def test_prefix_tools_tool_output_limits_exemption_durability_and_echo_hygiene(self, tmp_path: Path) -> None:
+        store = SqliteConversationStore(database=tmp_path / 'agent.db', search_index=True)
+        long_log = 'prefix ' * 700 + 'UNIQUE_BUILD_ERROR_999 ' + 'suffix ' * 700
+        await store.save(
+            Conversation(
+                conversation_id='old-chat',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('check ci')]),
+                    ModelRequest(parts=[ToolReturnPart(tool_name='ci', content=long_log, tool_call_id='ci1')]),
+                ],
+            ),
+            scope='ada',
+        )
+        await store.update('old-chat', title='Build Failure', scope='ada')
+
         read_returns: list[str] = []
         durability = RecordingDurability()
 
@@ -1096,7 +1119,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert (await agent.run('hi', conversation_id='c1')).output == 'ok'
         assert len(hidden_seen) == 1 and 'ref: ' not in hidden_seen[0]
 
-    async def test_allow_read_default_false_budget_hardening_invalid_ids_and_prefixed_durability(self) -> None:
+    async def test_allow_read_default_false_preserves_single_tool_surface(self) -> None:
         store = InMemoryConversationStore()
         await store.save(
             Conversation(
@@ -1105,7 +1128,6 @@ class TestDeepMatchPagingBudgetAndSubclasses:
             ),
             scope='ada',
         )
-        # 1. Default `allow_read=False` omits `read_conversation_history` and `ref:`, and direct read raises UserError.
         cap_default = ConversationSearch(
             ConversationStoreHistorySource[None](store, conversation_scope='ada'), scope='all'
         )
@@ -1119,7 +1141,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
                 _ctx(), _encode_json_ref({'v': 1, 'k': 'cs', 'c': 'c1', 'e': 'e1', 'd': 'around'})
             )
 
-        # 2. Oversized conversation_id (10k chars) and oversized element attribute (9k-char tool_name) stay <= 8,000 chars.
+    async def test_oversized_ids_and_metadata_stay_within_read_budget(self) -> None:
         step_store = InMemoryStepStore()
         huge_conv_id = 'v' * 10_000
         huge_tool_name = 't' * 9_000
@@ -1151,7 +1173,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert len(meta_part) <= 8_000
         assert 'element metadata exceeds the 8000-character read limit' in meta_part
 
-        # 3. Invalid empty run_id / conversation_id never crashes search (`ValidationError` -> `ref` omitted).
+    async def test_empty_ids_omit_refs_without_failing_search(self) -> None:
         bad_id_source = _TenantListOnlyHistorySource(
             [RunRecord(run_id='', conversation_id='c-empty')],
             {'': [ModelRequest(parts=[UserPromptPart('EMPTY_RUN_ID_HIT')])]},
@@ -1162,7 +1184,6 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         bad_out = await bad_ts.search_conversation_history(_ctx(), 'EMPTY_RUN_ID_HIT')
         assert 'EMPTY_RUN_ID_HIT' in bad_out and 'ref: ' not in bad_out
 
-        # Also exercise empty conversation_id on store ref minting.
         empty_conv_store = InMemoryConversationStore()
         await empty_conv_store.save(
             Conversation(conversation_id='', messages=[ModelRequest(parts=[UserPromptPart('EMPTY_CONV_HIT')])]),
@@ -1179,7 +1200,7 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         empty_conv_out = await empty_conv_ts.search_conversation_history(_ctx(), 'EMPTY_CONV_HIT')
         assert 'EMPTY_CONV_HIT' in empty_conv_out and 'ref: ' not in empty_conv_out
 
-        # 4. Isolated durable activity (`DurableRunContext`: no `tool_manager`) resolves prefixed read name via `tool_name_for_kind`.
+    async def test_durable_run_context_and_prefixed_isolated_durability_resolve_read_tool(self) -> None:
         from pydantic_ai.durable_exec import DurableRunContext
 
         store_a = InMemoryConversationStore()
@@ -1230,36 +1251,12 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         iso_out = await iso_ts.search_conversation_history(durable_ctx, 'NEEDLE_ALPHA')
         assert 'iso_read_conversation_history(ref="' in iso_out
 
-        # When read tool is hidden in a durable activity (`DurableRunContext` without read kind), refs are omitted.
         hidden_durable_ctx = DurableRunContext.deserialize_run_context(
             {**captured_serialized[0], '_tool_names_by_kind': {}}, deps=None
         )
         hidden_durable_out = await iso_ts.search_conversation_history(hidden_durable_ctx, 'NEEDLE_ALPHA')
         assert 'NEEDLE_ALPHA' in hidden_durable_out and 'ref: ' not in hidden_durable_out
 
-        # 5. Deep match hints are capped at 3 per message even when 5 huge parts all match deeply.
-        five_parts = [
-            ToolReturnPart(
-                tool_name=f't{i}', content='pad ' * 1_500 + 'CAPPED_DEEP_TOKEN ' + 'end ' * 200, tool_call_id=f'c{i}'
-            )
-            for i in range(5)
-        ]
-        cap_store = InMemoryConversationStore()
-        await cap_store.save(
-            Conversation(conversation_id='cap', messages=[ModelRequest(parts=five_parts)]), scope='ada'
-        )
-        cap_ts = ConversationSearchToolset[None](
-            ConversationStoreHistorySource[None](cap_store, conversation_scope='ada'),
-            tool_id='cap',
-            max_matches=5,
-            context_lines=0,
-            scope='all',
-            allow_read=True,
-        )
-        cap_out = await cap_ts.search_conversation_history(_ctx(), 'CAPPED_DEEP_TOKEN')
-        assert len(_DEEP_MATCH_RE.findall(cap_out)) == 3
-
-        # 6. `PrefixTools` under `SerializedContextDurability(isolated=True)` routes deep-match hints and read nav.
         seen_by_tool: dict[str, str] = {}
 
         def _prefixed_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1302,3 +1299,168 @@ class TestDeepMatchPagingBudgetAndSubclasses:
         assert (await prefixed_agent.run('check prefixed')).output == 'prefixed ok'
         assert 'alpha_read_conversation_history(ref="' in seen_by_tool['alpha_read_conversation_history']
         assert 'NEEDLE_ALPHA' in seen_by_tool['alpha_read_conversation_history']
+
+    async def test_deep_match_hints_capped_at_three_per_message(self) -> None:
+        five_parts = [
+            ToolReturnPart(
+                tool_name=f't{i}', content='pad ' * 1_500 + 'CAPPED_DEEP_TOKEN ' + 'end ' * 200, tool_call_id=f'c{i}'
+            )
+            for i in range(5)
+        ]
+        cap_store = InMemoryConversationStore()
+        await cap_store.save(
+            Conversation(conversation_id='cap', messages=[ModelRequest(parts=five_parts)]), scope='ada'
+        )
+        cap_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](cap_store, conversation_scope='ada'),
+            tool_id='cap',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
+        )
+        cap_out = await cap_ts.search_conversation_history(_ctx(), 'CAPPED_DEEP_TOKEN')
+        assert len(_DEEP_MATCH_RE.findall(cap_out)) == 3
+
+    async def test_rendered_format_snapshots_search_window_and_part_page(self) -> None:
+        step_store = InMemoryStepStore()
+        ts0 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        msgs: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('msg 0', timestamp=ts0)], timestamp=ts0),
+            ModelResponse(parts=[TextPart('msg 1')], timestamp=ts0),
+            ModelRequest(parts=[UserPromptPart('msg 2', timestamp=ts0)], timestamp=ts0),
+            ModelResponse(parts=[TextPart('SNAP_TARGET_TEXT')], timestamp=ts0),
+            ModelRequest(parts=[UserPromptPart('msg 4', timestamp=ts0)], timestamp=ts0),
+            ModelResponse(parts=[TextPart('msg 5')], timestamp=ts0),
+            ModelRequest(parts=[UserPromptPart('msg 6', timestamp=ts0)], timestamp=ts0),
+        ]
+        await _seed_step_run(step_store, 'r-snap', msgs, conversation_id='c-snap')
+        ts = ConversationSearchToolset[None](
+            SnapshotHistorySource(step_store),
+            tool_id='snap',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_read=True,
+        )
+        searched = await ts.search_conversation_history(_ctx('c-snap'), 'SNAP_TARGET_TEXT')
+        assert searched == snapshot("""\
+Found 1 match(es) for 'SNAP_TARGET_TEXT' in 7 persisted messages:
+
+[score: 1.9 | matched 2026-11-18 12:00 UTC | run: r-snap | conversation: c-snap | message 3 | ref: eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIsImkiOjMsImgiOiI4NWM5NjhjMWQ2MzQyNjcyIiwiZCI6ImFyb3VuZCJ9]
+<recalled_entry role="assistant" step="1">SNAP_TARGET_TEXT</recalled_entry>\
+""")
+        ref = _extract_first_ref(searched)
+        window_page = await ts.read_conversation_history(_ctx('c-snap'), ref)
+        assert window_page == snapshot("""\
+[matched 2026-11-18 12:00 UTC | run: r-snap | conversation: c-snap | messages 1-5]
+Earlier (before message 1): `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIsImkiOjAsImgiOiIzYzEwM2NiNjZhNzJkZjBmIiwiZCI6ImJlZm9yZSJ9")`
+Later (after message 5): `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIsImkiOjYsImgiOiIwOTg4ZmEzYzk4MWQ5MTQ3IiwiZCI6ImFmdGVyIn0")`
+
+<recalled_entry role="assistant" step="1">msg 1</recalled_entry>
+<recalled_entry role="user" step="1" authority="user">msg 2</recalled_entry>
+<recalled_entry role="assistant" step="2">SNAP_TARGET_TEXT</recalled_entry>
+<recalled_entry role="user" step="2" authority="user">msg 4</recalled_entry>
+<recalled_entry role="assistant" step="3">msg 5</recalled_entry>\
+""")
+        assert await ts.read_conversation_history(_ctx('c-snap'), ref, part=0, offset=5) == snapshot("""\
+[matched 2026-11-18 12:00 UTC | run: r-snap | conversation: c-snap | message 3]
+Part 0 (chars 5-16 of 16):
+Previous: `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIsImkiOjMsImgiOiI4NWM5NjhjMWQ2MzQyNjcyIiwiZCI6ImFyb3VuZCJ9", part=0, offset=0)`
+Window: `read_conversation_history(ref="eyJ2IjoxLCJrIjoicnVuIiwiciI6InItc25hcCIsImkiOjMsImgiOiI4NWM5NjhjMWQ2MzQyNjcyIiwiZCI6ImFyb3VuZCJ9")`
+
+<recalled_entry role="assistant" step="1" truncated="start">[cut] TARGET_TEXT</recalled_entry>\
+""")
+
+    async def test_read_window_omits_replaced_context_id_system_prompt(self) -> None:
+        step_store = InMemoryStepStore()
+        ts0 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        msgs: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart('OLD_POLICY_VERSION', context_id='policy', timestamp=ts0),
+                    UserPromptPart('first question', timestamp=ts0),
+                ],
+                timestamp=ts0,
+            ),
+            ModelResponse(parts=[TextPart('POLICY_ANCHOR reply')], timestamp=ts0),
+            ModelRequest(
+                parts=[
+                    SystemPromptPart('NEW_POLICY_VERSION', context_id='policy', timestamp=ts0),
+                    UserPromptPart('second question', timestamp=ts0),
+                ],
+                timestamp=ts0,
+            ),
+        ]
+        await _seed_step_run(step_store, 'r-ctx', msgs, conversation_id='c-ctx')
+        ts = ConversationSearchToolset[None](
+            SnapshotHistorySource(step_store),
+            tool_id='ctx',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_read=True,
+        )
+        ref = _extract_first_ref(await ts.search_conversation_history(_ctx('c-ctx'), 'POLICY_ANCHOR'))
+        page = await ts.read_conversation_history(_ctx('c-ctx'), ref)
+        assert 'NEW_POLICY_VERSION' in page
+        assert 'OLD_POLICY_VERSION' not in page
+        assert 'step="0"' in page and 'step="1"' in page
+
+    async def test_sqlite_indexed_source_locates_slice_from_index(self, tmp_path: Path) -> None:
+        db_path = tmp_path / 'fts_slice.db'
+        step_store = SqliteStepStore(database=db_path)
+        ts0 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        msgs: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    _state('STALE_PLAN_VALUE') if i == 6 else UserPromptPart(f'turn {i}', timestamp=ts0),
+                    UserPromptPart(f'SLICE_MARKER_{i}', timestamp=ts0),
+                ],
+                timestamp=ts0,
+            )
+            if i % 2 == 0
+            else ModelResponse(parts=[TextPart(f'SLICE_MARKER_{i}')], timestamp=ts0)
+            for i in range(14)
+        ]
+        await _seed_step_run(step_store, 'r-long', msgs, conversation_id='c-long')
+        await _seed_step_run(
+            step_store,
+            'r-rewrite',
+            [
+                ModelRequest(
+                    parts=[_state('CURRENT_PLAN_VALUE'), UserPromptPart('updated', timestamp=ts0)], timestamp=ts0
+                )
+            ],
+            conversation_id='c-long',
+        )
+        ts = ConversationSearchToolset[None](
+            SqliteIndexedHistorySource(step_store),
+            tool_id='fts-slice',
+            max_matches=5,
+            context_lines=0,
+            scope='conversation',
+            allow_read=True,
+        )
+        ref = _extract_first_ref(await ts.search_conversation_history(_ctx('c-long'), 'SLICE_MARKER_6'))
+        page = await ts.read_conversation_history(_ctx('c-long'), ref)
+        assert 'messages 4-8' in page
+        assert 'SLICE_MARKER_6' in page
+        assert 'STALE_PLAN_VALUE' not in page
+        earlier_match = _EARLIER_RE.search(page)
+        later_match = _LATER_RE.search(page)
+        assert earlier_match is not None and later_match is not None
+        earlier_page = await ts.read_conversation_history(_ctx('c-long'), earlier_match.group(2))
+        assert 'messages 0-3' in earlier_page and '(start of this run)' in earlier_page
+        later_page = await ts.read_conversation_history(_ctx('c-long'), later_match.group(2))
+        assert 'messages 9-13' in later_page and '(end of this run)' in later_page
+
+        # Out-of-bounds index fails closed without loading messages.
+        oob_ref = _encode_json_ref({'v': 1, 'k': 'run', 'r': 'r-long', 'i': 99, 'h': '0' * 16, 'd': 'around'})
+        assert await ts.read_conversation_history(_ctx('c-long'), oob_ref) == _NOT_FOUND
+
+        # Corrupting a stored message payload triggers `_Undecodable` and returns uniform `_NOT_FOUND`.
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            conn.execute('UPDATE snapshot_messages SET message = \'{"kind": "request"}\'')
+            conn.commit()
+        assert await ts.read_conversation_history(_ctx('c-long'), ref) == _NOT_FOUND

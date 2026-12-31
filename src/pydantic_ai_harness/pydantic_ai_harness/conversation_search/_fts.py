@@ -73,7 +73,6 @@ from pydantic_ai_harness.conversation_search._read import (
 )
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
-    SnapshotHistorySource,
     delta_keys,
     inherited_count,
     is_bookkeeping,
@@ -87,7 +86,6 @@ from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
     format_message,
-    without_rewritten_state,
 )
 from pydantic_ai_harness.media import MediaStore, restore_media
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
@@ -1778,6 +1776,13 @@ def _is_replaced(part: ModelRequestPart, replaced: frozenset[str]) -> bool:
     return isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id in replaced
 
 
+def _locate_meta(reader: _IndexReader, run: RunRecord, stated: list[RunRecord]) -> tuple[frozenset[str], int]:
+    """Return `(replaced_record_ids, run_length)` for `run` directly from the SQLite index."""
+    keys = reader.message_keys({run.run_id: run.conversation_id}).get(run.run_id, [])
+    replaced = _replaced(reader, [run], stated)[run.run_id]
+    return replaced, len(keys)
+
+
 def _without_replaced(messages: list[ModelMessage], replaced: frozenset[str]) -> list[ModelMessage]:
     """`messages` without the statements of `replaced`, one message for each, so positions in the run still hold."""
     return [
@@ -1894,34 +1899,42 @@ class SqliteIndexedHistorySource:
         return await self._locate(ref, conversation_id=conversation_id)
 
     async def _locate(self, ref: RunRef, *, conversation_id: str | None) -> LocatedHistory | None:
-        """Authorize and locate `ref` inside the store for `read_conversation_history`."""
-        # Always verify run membership through `list_runs` (even under `scope='all'`) so scope stays enforced.
-        runs = await self._store.list_runs(conversation_id=conversation_id)
-        run = next((r for r in runs if r.run_id == ref.r), None)
-        if run is None:
+        """Authorize and locate `ref` via the index without merging full snapshots across conversation runs."""
+        runs, stated = await self._scoped_runs(conversation_id, ref.r, None)
+        if not runs:
             return None
-        snapshot_source = SnapshotHistorySource(self._store)
-        raw_messages = await snapshot_source.run_history(run_id=run.run_id)
-        if ref.i >= len(raw_messages) or message_fingerprint(raw_messages[ref.i]) != ref.h:
+        run = runs[0]
+        await self._index.refresh([r.run_id for r in stated], every_run=False)
+        replaced, run_len = await self._index.read(lambda reader: _locate_meta(reader, run, stated))
+        if ref.i >= run_len:
             return None
-        conv_runs = [r for r in runs if r.conversation_id == run.conversation_id]
-        kept_messages = (await without_rewritten_state(snapshot_source, conv_runs, {run.run_id: raw_messages}))[
-            run.run_id
-        ]
+        # Load at most 11 messages around `ref.i` (covering max +/-4 directional window plus +/-1 neighbor for nav refs).
+        start = max(0, ref.i - 5)
+        end = min(run_len, ref.i + 6)
+        try:
+            [(_, raw_messages)] = await self._index.windows(run.run_id, [(start, end)])
+        except _Undecodable:
+            _logger.warning('Read in run %s left out: a stored message it shows does not decode', run.run_id)
+            return None
+        local_target = ref.i - start
+        if local_target >= len(raw_messages) or message_fingerprint(raw_messages[local_target]) != ref.h:
+            return None
+        kept_messages = _without_replaced(raw_messages, replaced)
         located_messages = [
             LocatedMessage(original=orig, kept=kept, dropped_parts=dropped_part_indices(orig, kept))
             for orig, kept in zip(raw_messages, kept_messages, strict=True)
         ]
         return LocatedHistory(
             messages=located_messages,
-            target_index=ref.i,
+            target_index=local_target,
+            index_offset=start,
             direction=ref.d,
             conversation_id=run.conversation_id,
             run_id=run.run_id,
-            target_timestamp=kept_messages[ref.i].timestamp,
+            target_timestamp=kept_messages[local_target].timestamp,
             title=None,
             boundary_label='run',
-            mint_ref=lambda idx, direction: encode_run_ref(run.run_id, idx, raw_messages[idx], direction),
+            mint_ref=lambda idx, direction: encode_run_ref(run.run_id, start + idx, raw_messages[idx], direction),
         )
 
     async def _scoped_runs(

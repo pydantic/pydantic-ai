@@ -129,6 +129,7 @@ class LocatedHistory:
 
     messages: Sequence[LocatedMessage]
     target_index: int
+    index_offset: int = 0
     direction: ReadDirection
     conversation_id: str | None
     run_id: str | None
@@ -348,9 +349,10 @@ def _fit_part_slice(
 ) -> tuple[str, int]:
     """Return `(rendered, emitted_end)` for the largest raw slice `[start:emitted_end]` fitting within `budget`.
 
-    Bounds the initial probe to `start + budget` so a huge part (e.g. tens of megabytes) is never rendered in full.
-    If even a 1-character slice exceeds `budget` (for example due to oversized element attributes), returns a short
-    placeholder within `budget` instead of overflowing.
+    Bounds the probe window to `start + budget` so XML rendering never serializes more than one page of text at a time
+    (note that `render_relabeled_history_as_data` still extracts the part's raw text before applying `excerpt`). If even
+    a 1-character slice exceeds `budget` (for example due to oversized element attributes), returns a short placeholder
+    within `budget` instead of overflowing.
     """
     hi = min(full_len, start + max(budget, 1))
     probe = _render_part_slice(message, part_index, start, hi, tag=tag, shown=shown)
@@ -485,7 +487,7 @@ def _format_part_page(
     header = format_header(
         section_label,
         timestamp=located.target_timestamp,
-        first=located.target_index,
+        first=located.index_offset + located.target_index,
         count=1,
         title=located.title,
     ).rstrip('\n')
@@ -515,14 +517,14 @@ def _format_part_page(
     return '\n'.join([header, *nav_lines, '', rendered])
 
 
-def _render_message_full(
-    message: ModelMessage,
+def _render_messages_full(
+    messages: Sequence[ModelMessage],
     *,
     tag: RegisteredTag,
     shown: PartFilter,
 ) -> str:
     return render_relabeled_history_as_data(
-        [message],
+        messages,
         tag=tag,
         describe=describe_harness_data,
         include_system=True,
@@ -571,15 +573,15 @@ def _render_target_within_budget(
     read_tool: str,
     tag: RegisteredTag,
     shown: PartFilter,
-) -> tuple[str, list[str]]:
-    """Render the target message within `budget` (including continuation hints and any omitted-parts marker)."""
+) -> tuple[ModelMessage | str, list[str]]:
+    """Return the target message (or a clipped string within `budget`) plus any part continuation hints."""
     visible_parts = _visible_part_lengths(entry, tag=tag, shown=shown)
     if not visible_parts:
         return '[no text content]', []
     if sum(length for _, length in visible_parts) <= budget:
-        full = _render_message_full(entry.kept, tag=tag, shown=shown)
+        full = _render_messages_full([entry.kept], tag=tag, shown=shown)
         if len(full) <= budget:
-            return full, []
+            return entry.kept, []
     rendered_parts: list[str] = []
     hints: list[str] = []
     last_idx = visible_parts[-1][0]
@@ -637,39 +639,66 @@ def _window_navigation(
     if win_start > 0:
         earlier_ref = mint_ref(win_start - 1, 'before')
         if earlier_ref is not None:
-            lines.append(f'Earlier (before message {win_start}): `{read_tool}(ref="{earlier_ref}")`')
+            lines.append(
+                f'Earlier (before message {located.index_offset + win_start}): `{read_tool}(ref="{earlier_ref}")`'
+            )
     else:
         lines.append(f'(start of this {located.boundary_label})')
     if win_end + 1 < len(located.messages):
         later_ref = mint_ref(win_end + 1, 'after')
         if later_ref is not None:
-            lines.append(f'Later (after message {win_end}): `{read_tool}(ref="{later_ref}")`')
+            lines.append(f'Later (after message {located.index_offset + win_end}): `{read_tool}(ref="{later_ref}")`')
     else:
         lines.append(f'(end of this {located.boundary_label})')
     return lines
 
 
+def _render_window_body(
+    items_by_idx: dict[int, ModelMessage | str],
+    *,
+    tag: RegisteredTag,
+    shown: PartFilter,
+) -> str:
+    """Render contiguous `ModelMessage` runs in one call each so `step` and `context_id` replacement match search."""
+    blocks: list[str] = []
+    run_msgs: list[ModelMessage] = []
+    for idx in sorted(items_by_idx):
+        item = items_by_idx[idx]
+        if isinstance(item, str):
+            if run_msgs:
+                blocks.append(_render_messages_full(run_msgs, tag=tag, shown=shown))
+                run_msgs.clear()
+            blocks.append(item)
+        else:
+            run_msgs.append(item)
+    if run_msgs:
+        blocks.append(_render_messages_full(run_msgs, tag=tag, shown=shown))
+    return '\n'.join(block for block in blocks if block)
+
+
 def _assemble_window_page(
     located: LocatedHistory,
     *,
-    rendered_by_idx: dict[int, str],
+    items_by_idx: dict[int, ModelMessage | str],
     part_hints: Sequence[str],
     read_tool: str,
+    tag: RegisteredTag,
+    shown: PartFilter,
     format_header: HeaderFormatter,
     section_label: str,
     mint_ref: Callable[[int, ReadDirection], str | None],
 ) -> str:
-    ordered_indices = sorted(rendered_by_idx)
+    ordered_indices = sorted(items_by_idx)
     win_start, win_end = ordered_indices[0], ordered_indices[-1]
     header = format_header(
         section_label,
         timestamp=located.target_timestamp,
-        first=win_start,
+        first=located.index_offset + win_start,
         count=win_end - win_start + 1,
         title=located.title,
     ).rstrip('\n')
     nav_lines = [*_window_navigation(located, win_start, win_end, read_tool, mint_ref), *part_hints]
-    body = '\n'.join(rendered_by_idx[idx] for idx in ordered_indices)
+    body = _render_window_body(items_by_idx, tag=tag, shown=shown)
     return '\n'.join([header, *nav_lines, '', body])
 
 
@@ -677,7 +706,7 @@ def _try_add_neighbor(
     located: LocatedHistory,
     *,
     idx: int,
-    rendered_by_idx: dict[int, str],
+    items_by_idx: dict[int, ModelMessage | str],
     part_hints: Sequence[str],
     read_tool: str,
     tag: RegisteredTag,
@@ -692,35 +721,33 @@ def _try_add_neighbor(
     if not visible:
         return True
     raw_total = sum(length for _, length in visible)
-    candidates: list[str] = []
+    candidates: list[ModelMessage | str] = []
     if raw_total <= READ_MAX_CHARS:
-        rendered = _render_message_full(entry.kept, tag=tag, shown=shown)
-        candidates.append(rendered)
-        size = len(rendered)
-    else:
-        size = raw_total
-    candidates.append(_neighbor_stub(idx, size, mint_ref(idx, 'around'), read_tool))
+        candidates.append(entry.kept)
+    candidates.append(_neighbor_stub(located.index_offset + idx, raw_total, mint_ref(idx, 'around'), read_tool))
     for candidate in candidates:
-        rendered_by_idx[idx] = candidate
+        items_by_idx[idx] = candidate
         page = _assemble_window_page(
             located,
-            rendered_by_idx=rendered_by_idx,
+            items_by_idx=items_by_idx,
             part_hints=part_hints,
             read_tool=read_tool,
+            tag=tag,
+            shown=shown,
             format_header=format_header,
             section_label=section_label,
             mint_ref=mint_ref,
         )
         if len(page) <= READ_MAX_CHARS:
             return True
-    del rendered_by_idx[idx]
+    del items_by_idx[idx]
     return False
 
 
 def _expand_neighbors(
     located: LocatedHistory,
     *,
-    rendered_by_idx: dict[int, str],
+    items_by_idx: dict[int, ModelMessage | str],
     part_hints: Sequence[str],
     read_tool: str,
     tag: RegisteredTag,
@@ -739,7 +766,7 @@ def _expand_neighbors(
         if not _try_add_neighbor(
             located,
             idx=idx,
-            rendered_by_idx=rendered_by_idx,
+            items_by_idx=items_by_idx,
             part_hints=part_hints,
             read_tool=read_tool,
             tag=tag,
@@ -775,7 +802,7 @@ def _format_window_page(
     base_header = format_header(
         section_label,
         timestamp=located.target_timestamp,
-        first=target_idx,
+        first=located.index_offset + target_idx,
         count=1,
         title=located.title,
     ).rstrip('\n')
@@ -783,7 +810,7 @@ def _format_window_page(
     base_overhead = len(base_header) + sum(len(line) + 1 for line in base_nav) + 2
     target_budget = max(1, READ_MAX_CHARS - base_overhead)
 
-    target_text, part_hints = _render_target_within_budget(
+    target_item, part_hints = _render_target_within_budget(
         target_entry,
         target_ref=target_ref,
         budget=target_budget,
@@ -791,10 +818,10 @@ def _format_window_page(
         tag=tag,
         shown=shown,
     )
-    rendered_by_idx: dict[int, str] = {target_idx: target_text}
+    items_by_idx: dict[int, ModelMessage | str] = {target_idx: target_item}
     _expand_neighbors(
         located,
-        rendered_by_idx=rendered_by_idx,
+        items_by_idx=items_by_idx,
         part_hints=part_hints,
         read_tool=read_tool,
         tag=tag,
@@ -805,9 +832,11 @@ def _format_window_page(
     )
     return _assemble_window_page(
         located,
-        rendered_by_idx=rendered_by_idx,
+        items_by_idx=items_by_idx,
         part_hints=part_hints,
         read_tool=read_tool,
+        tag=tag,
+        shown=shown,
         format_header=format_header,
         section_label=section_label,
         mint_ref=_cached_mint,
