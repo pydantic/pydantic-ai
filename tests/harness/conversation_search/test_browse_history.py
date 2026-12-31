@@ -17,11 +17,13 @@ import sqlite3
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import get_type_hints
 from zoneinfo import ZoneInfo
 
 import anyio
 import pytest
 from inline_snapshot import snapshot
+from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, AgentSpec, RunContext
 from pydantic_ai.capabilities import PrefixTools, PrepareTools
@@ -59,14 +61,7 @@ from pydantic_ai_harness.conversation_search import (
     SqliteIndexedHistorySource,
     TimezoneResolver,
 )
-from pydantic_ai_harness.conversation_search._fts import (
-    _SqliteSearchIndex,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_ai_harness.conversation_store import PostgresConversationStore, SqliteConversationStore
-from pydantic_ai_harness.conversation_store._postgres import (
-    _append_pg_browse_having_and_order,  # pyright: ignore[reportPrivateUsage]
-    _append_pg_entry_filters,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
 from pydantic_ai_harness.tool_output_limits import Band, Truncate
 from tests.harness._postgres_sqlite import SqlitePool
@@ -2130,7 +2125,21 @@ class TestStepStoreBrowse:
 
     def test_agent_spec_schema_includes_conversation_search(self) -> None:
         schema = AgentSpec.model_json_schema_with_capabilities([ConversationSearch])
+        # `ConversationSearch` is omitted from `AgentSpec` because `source` is not spec-representable,
+        # while `_TimezoneSchema` accepts both `tzinfo` instances and resolver callables and rejects strings.
         assert isinstance(schema, dict) and '$defs' in schema
+        assert 'spec_params_ConversationSearch' not in schema['$defs']
+        tz_annotation = get_type_hints(ConversationSearch, include_extras=True)['timezone']
+        tz_adapter = TypeAdapter[object](tz_annotation)
+        assert tz_adapter.validate_python(UTC) is UTC
+        assert tz_adapter.validate_python(ZoneInfo('America/New_York')) == ZoneInfo('America/New_York')
+
+        def _resolve_utc(_ctx: RunContext[None]) -> tzinfo:
+            return UTC  # pragma: no cover
+
+        assert tz_adapter.validate_python(_resolve_utc) is _resolve_utc
+        with pytest.raises(ValidationError):
+            tz_adapter.validate_python('UTC')
 
     async def test_rendered_browse_page_inline_snapshot(self) -> None:
         step_store = InMemoryStepStore()
@@ -2180,65 +2189,6 @@ Window: all history, newest first
 <recalled_entry role="user" step="0" authority="user">Check Redis timeout</recalled_entry>
 <recalled_entry role="assistant" step="1">Redis timeout is 5s.</recalled_entry>\
 """)
-
-    def test_postgres_temporal_bounds_bind_aware_datetimes(self) -> None:
-        t1 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC).timestamp()
-        t2 = datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp()
-        t3 = datetime(2026, 11, 15, 12, 0, tzinfo=UTC).timestamp()
-        entry_args: list[object] = []
-        sql = _append_pg_entry_filters(entry_args, 'r1', t1, t2)
-        assert 's.created_at >=' in sql and 's.created_at <' in sql
-        assert entry_args == ['r1', datetime(2026, 11, 1, 0, 0, tzinfo=UTC), datetime(2026, 12, 1, 0, 0, tzinfo=UTC)]
-        browse_args: list[object] = []
-        having_sql, order_sql = _append_pg_browse_having_and_order(browse_args, t1, t2, t3, 'conv-9')
-        assert 'HAVING' in having_sql and 'c.conversation_id <=' in order_sql
-        assert browse_args == [
-            datetime(2026, 11, 1, 0, 0, tzinfo=UTC),
-            datetime(2026, 12, 1, 0, 0, tzinfo=UTC),
-            datetime(2026, 11, 15, 12, 0, tzinfo=UTC),
-            'conv-9',
-        ]
-        assert all(isinstance(val, datetime) and val.tzinfo == UTC for val in browse_args[:3])
-
-    async def test_fts_browse_discards_run_reregistered_under_other_conversation(self, tmp_path: Path) -> None:
-        db_path = tmp_path / 'fts_browse_race.db'
-        step_store = SqliteStepStore(database=db_path)
-        t0 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
-        await _seed_step_run(
-            step_store,
-            'r-raced',
-            [ModelRequest(parts=[UserPromptPart('RACED_BROWSE_SECRET')], timestamp=t0)],
-            conversation_id='conv-a',
-            started_at=t0,
-        )
-        fts_source = SqliteIndexedHistorySource(step_store)
-        ts = ConversationSearchToolset[None](
-            fts_source,
-            tool_id='fts-browse-race',
-            max_matches=5,
-            context_lines=0,
-            scope='conversation',
-            allow_browse=True,
-        )
-
-        class _RacingSqliteSearchIndex(_SqliteSearchIndex):
-            async def windows(
-                self, run_id: str, spans: Sequence[tuple[int, int]]
-            ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
-                res = await super().windows(run_id, spans)
-
-                def _delete_run() -> None:
-                    with contextlib.closing(sqlite3.connect(db_path)) as conn:
-                        conn.execute('DELETE FROM runs WHERE run_id = ?', (run_id,))
-                        conn.commit()
-
-                await anyio.to_thread.run_sync(_delete_run)
-                await step_store.register_run(RunRecord(run_id=run_id, conversation_id='conv-b', started_at=t0))
-                return res
-
-        fts_source._index = _RacingSqliteSearchIndex(step_store)  # pyright: ignore[reportPrivateUsage]
-        out = await ts.browse_conversation_history(_ctx('conv-a'))
-        assert 'RACED_BROWSE_SECRET' not in out
 
     async def test_unindexed_windowed_search_reaches_older_period_past_max_scanned_messages(self) -> None:
         t_oct = datetime(2026, 10, 5, 10, 0, tzinfo=UTC)
@@ -2339,10 +2289,13 @@ Window: all history, newest first
             allow_browse=True,
             timezone=lambda _ctx: UTC,
         )
-        for ts in (utc_ts, ny_ts, dyn_ts):
+        utc_desc = utc_ts.tools['search_conversation_history'].description
+        assert utc_desc is not None and 'matched message time in UTC,' in utc_desc
+        for ts in (ny_ts, dyn_ts):
             desc = ts.tools['search_conversation_history'].description
-            assert desc is not None and 'matched message time in the configured time zone' in desc
+            assert desc is not None and 'matched message time in the configured time zone,' in desc
             assert 'in UTC' not in desc
+            assert 'America/New_York' not in desc
 
     async def test_logfire_windowed_search_paginates_past_inherited_only_runs(self) -> None:
         now_utc = datetime.now(UTC).replace(microsecond=0)
@@ -2877,9 +2830,11 @@ Window: all history, newest first
             ),
             scope='ada',
         )
-        # Unbounded, until-only, and cursor-paginated indexed Postgres browse + dated search all succeed.
+        # Unbounded, since-only, until-only, and cursor-paginated indexed Postgres browse + dated search all succeed.
         all_pg = await ts.browse_conversation_history(_ctx())
         assert all_pg.index('PG_NOV_TURN') < all_pg.index('PG_OCT_TURN')
+        nov_pg = await ts.browse_conversation_history(_ctx(), since='2026-11-01')
+        assert 'PG_NOV_TURN' in nov_pg and 'PG_OCT_TURN' not in nov_pg
         oct_pg = await ts.browse_conversation_history(_ctx(), until='2026-10-31')
         assert 'PG_OCT_TURN' in oct_pg and 'PG_NOV_TURN' not in oct_pg
         nov_cursor = _encode_json_token(

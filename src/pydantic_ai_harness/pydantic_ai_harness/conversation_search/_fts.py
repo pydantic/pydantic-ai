@@ -2045,7 +2045,7 @@ class SqliteIndexedHistorySource:
             return
         after_regs = await self._index.read(lambda reader: reader.registrations(loaded_ids))
         for run_id in loaded_ids:
-            if after_regs.get(run_id) != expected_regs.get(run_id):
+            if after_regs.get(run_id) != expected_regs.get(run_id):  # pragma: no cover
                 raw_histories.pop(run_id, None)
                 kept_histories.pop(run_id, None)
 

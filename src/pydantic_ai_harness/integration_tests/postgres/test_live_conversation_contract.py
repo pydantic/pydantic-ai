@@ -13,12 +13,25 @@ role of the documented `docker run` is a superuser.
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from pydantic_ai import Conversation, ModelRequest, ModelResponse, StatePart, TextPart, UserPromptPart, UserSource
-from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
+from pydantic_ai import (
+    Conversation,
+    ModelRequest,
+    ModelResponse,
+    RunContext,
+    StatePart,
+    TextPart,
+    UserPromptPart,
+    UserSource,
+)
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.conversation_search import ConversationSearchToolset, ConversationStoreHistorySource
 from pydantic_ai_harness.conversation_store import PostgresConversationStore
 from pydantic_ai_harness.media import PostgresPool
 from tests.harness._postgres_live import count_rows, live_tables
@@ -184,3 +197,129 @@ async def test_live_postgres_search_index() -> None:
                 'surviving_otter', conversation_id=None, run_id=None, limit=5, context_lines=0
             )
         ] == ['race-surviving']
+
+
+async def test_live_postgres_search_index_temporal_and_browse() -> None:
+    """Real PostgreSQL `TIMESTAMPTZ` `since`/`until` search filtering and tied-timestamp cursor browse."""
+    cursor_re = re.compile(r'cursor="([A-Za-z0-9_-]+)"')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[])
+
+    async with live_tables() as (pool, prefix):
+        indexed = PostgresConversationStore(pool, table=prefix, search_index=True)
+        t_oct = datetime(2026, 10, 15, 10, 0, tzinfo=UTC)
+        t_tie = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+        t_dec_base = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+
+        await indexed.save(
+            Conversation(
+                conversation_id='ada-oct',
+                messages=[
+                    ModelRequest(
+                        parts=[
+                            UserPromptPart('PG_LIVE_OCT billing plan', timestamp=t_oct),
+                            StatePart(
+                                key='billing',
+                                content='PG_LIVE_SUPERSEDED',
+                                source=UserSource(),
+                                on_change='rewrite',
+                            ),
+                        ],
+                        timestamp=t_oct,
+                    ),
+                    ModelRequest(
+                        parts=[
+                            StatePart(
+                                key='billing',
+                                content='PG_LIVE_ACTIVE_STATE',
+                                source=UserSource(),
+                                on_change='rewrite',
+                            )
+                        ],
+                        timestamp=t_oct,
+                    ),
+                    ModelResponse(parts=[TextPart('Moved billing to Fly.io.')], timestamp=t_oct),
+                ],
+            ),
+            scope='ada',
+        )
+        # Other tenant with matching timestamp and term must stay invisible.
+        await indexed.save(
+            Conversation(
+                conversation_id='bob-oct',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('PG_LIVE_OCT bob secret', timestamp=t_oct)], timestamp=t_oct),
+                    ModelResponse(parts=[TextPart('Bob secret.')], timestamp=t_oct),
+                ],
+            ),
+            scope='bob',
+        )
+        # Two conversations sharing the exact same timestamp to verify tied keyset cursor pagination.
+        await indexed.save(
+            Conversation(
+                conversation_id='ada-tie-a',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('PG_LIVE_TIE_ALPHA', timestamp=t_tie)], timestamp=t_tie),
+                    ModelResponse(parts=[TextPart('Tie alpha reply.')], timestamp=t_tie),
+                ],
+            ),
+            scope='ada',
+        )
+        await indexed.save(
+            Conversation(
+                conversation_id='ada-tie-b',
+                messages=[
+                    ModelRequest(parts=[UserPromptPart('PG_LIVE_TIE_BETA', timestamp=t_tie)], timestamp=t_tie),
+                    ModelResponse(parts=[TextPart('Tie beta reply.')], timestamp=t_tie),
+                ],
+            ),
+            scope='ada',
+        )
+        # Seed 19 newer conversations so page 1 (20 turns) ends on `ada-tie-b` and pages cleanly into `ada-tie-a`.
+        for idx in range(19):
+            ts = t_dec_base + timedelta(hours=idx)
+            await indexed.save(
+                Conversation(
+                    conversation_id=f'ada-dec-{idx:02d}',
+                    messages=[
+                        ModelRequest(parts=[UserPromptPart(f'PG_LIVE_DEC_{idx:02d}', timestamp=ts)], timestamp=ts),
+                        ModelResponse(parts=[TextPart(f'Dec reply {idx:02d}.')], timestamp=ts),
+                    ],
+                ),
+                scope='ada',
+            )
+
+        ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](indexed, conversation_scope='ada'),
+            tool_id='live-pg-browse',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_read=True,
+            allow_browse=True,
+        )
+        search_tool = ts.tools['search_conversation_history']
+
+        # 1. Windowed `since`/`until` search binds aware TIMESTAMPTZ cleanly, filters out other dates/tenants/rewritten state.
+        oct_hit = await search_tool.function(ctx, 'PG_LIVE_OCT', None, '2026-10-01', '2026-10-31')
+        assert 'Found 1 match(es)' in oct_hit and 'ada-oct' in oct_hit and 'bob-oct' not in oct_hit
+        state_hit = await search_tool.function(ctx, 'PG_LIVE_ACTIVE_STATE', None, '2026-10-01', '2026-10-31')
+        assert 'Found 1 match(es)' in state_hit and 'ada-oct' in state_hit
+        superseded_hit = await search_tool.function(ctx, 'PG_LIVE_SUPERSEDED', None, '2026-10-01', '2026-10-31')
+        assert 'No matches' in superseded_hit
+        nov_miss = await search_tool.function(ctx, 'PG_LIVE_OCT', None, '2026-11-01', '2026-11-30')
+        assert 'No matches' in nov_miss and 'There is other activity in this window:' in nov_miss
+
+        # 2. Browse with `since`/`until` returns both tied November conversations and nothing outside November.
+        nov_browse = await ts.browse_conversation_history(ctx, since='2026-11-01', until='2026-11-30')
+        assert 'PG_LIVE_TIE_BETA' in nov_browse and 'PG_LIVE_TIE_ALPHA' in nov_browse
+        assert 'PG_LIVE_OCT' not in nov_browse and 'PG_LIVE_DEC_00' not in nov_browse
+
+        # 3. Unbounded browse pages across the tied timestamp boundary without skipping or duplicating `ada-tie-a`/`ada-tie-b`.
+        page1 = await ts.browse_conversation_history(ctx)
+        assert 'PG_LIVE_DEC_18' in page1 and 'PG_LIVE_TIE_BETA' in page1
+        assert 'PG_LIVE_TIE_ALPHA' not in page1 and 'PG_LIVE_OCT' not in page1
+        match = cursor_re.search(page1)
+        assert match is not None
+        page2 = await ts.browse_conversation_history(ctx, cursor=match.group(1))
+        assert 'PG_LIVE_TIE_ALPHA' in page2 and 'PG_LIVE_OCT' in page2
+        assert 'PG_LIVE_TIE_BETA' not in page2 and 'bob-oct' not in page2
