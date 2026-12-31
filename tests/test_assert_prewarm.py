@@ -97,24 +97,25 @@ def test_a_failure_is_logged_and_the_run_is_unchanged(pytester: pytest.Pytester,
 
 
 @pytest.mark.parametrize(
-    ('ci', 'assert_mode', 'workers', 'dont_write_bytecode'),
+    ('ci', 'option', 'workers', 'dont_write_bytecode'),
     [
-        ('', 'rewrite', 2, False),
-        ('true', 'plain', 2, False),
-        ('true', 'rewrite', 1, False),
-        ('true', 'rewrite', 2, True),
+        ('', '--assert=rewrite', 2, False),
+        ('true', '--assert=plain', 2, False),
+        ('true', '--override-ini=enable_assertion_pass_hook=true', 2, False),
+        ('true', '--assert=rewrite', 1, False),
+        ('true', '--assert=rewrite', 2, True),
     ],
 )
 def test_when_it_does_not_run(
     pytester: pytest.Pytester,
     monkeypatch: pytest.MonkeyPatch,
     ci: str,
-    assert_mode: str,
+    option: str,
     workers: int,
     dont_write_bytecode: bool,
 ):
     monkeypatch.setenv('CI', ci)
-    config = pytester.parseconfig(f'--assert={assert_mode}')
+    config = pytester.parseconfig(option)
     monkeypatch.setattr(sys, 'dont_write_bytecode', dont_write_bytecode)
 
     def refuse() -> NoReturn:
