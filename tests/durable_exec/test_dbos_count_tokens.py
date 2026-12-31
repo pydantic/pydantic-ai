@@ -122,14 +122,16 @@ class _RateLimitedCountModel(FunctionModel):
 async def test_dbos_count_tokens_retry_waits_the_model_errors_retry_after(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Not a VCR test: what is under test is the durable wait a workflow asks DBOS for, which is replaced to not wait."""
+    """Not a VCR test: what is under test is the durable wait a workflow asks DBOS for, which is shortened to not wait."""
     model = _RateLimitedCountModel(failures=1)
     config = StepConfig(retries_allowed=True, max_attempts=3, interval_seconds=0.01)
     agent = Agent(model, name='dbos_count_retry_after', capabilities=[DBOSDurability[object](model_step_config=config)])
     waits: list[float] = []
+    sleep = DBOS.sleep_async
 
     async def record_wait(seconds: float) -> None:
         waits.append(seconds)
+        await sleep(0.01)
 
     monkeypatch.setattr(DBOS, 'sleep_async', record_wait)
 
@@ -137,10 +139,22 @@ async def test_dbos_count_tokens_retry_waits_the_model_errors_retry_after(
     async def run_workflow() -> str:
         return (await agent.run('hi', usage_limits=UsageLimits(count_tokens_before_request=True))).output
 
-    with SetWorkflowID(str(uuid.uuid4())):
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
         assert await run_workflow() == 'ok'
 
     assert (model.counts, waits) == (2, [3.0])
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == [
+        'dbos_count_retry_after__model.count_tokens',
+        'DBOS.sleep',
+        'dbos_count_retry_after__model.count_tokens',
+        'dbos_count_retry_after__model.request',
+    ]
+
+    fork = await dbos.fork_workflow_async(workflow_id, max(step['function_id'] for step in steps) + 1)
+    assert await fork.get_result() == 'ok'
+    assert model.counts == 2
 
 
 @pytest.mark.parametrize(
