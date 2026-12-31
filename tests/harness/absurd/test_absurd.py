@@ -1871,23 +1871,25 @@ async def test_a_failed_token_count_moves_on_only_with_the_patch(
     def ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')])
 
-    def backup_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('from backup')])
-
     agent = Agent(
         FailingCountModel(ok, model_name='primary'),
         name='failed_count',
-        capabilities=[ModelFallback('backup'), AbsurdDurability(models={'backup': WorkingCountModel(backup_reply)})],
+        capabilities=[
+            ModelFallback('backup'),
+            AbsurdDurability(models={'backup': WorkingCountModel(ok, model_name='backup')}),
+        ],
     )
     marker = 'pydantic_ai:patch:pydantic_ai:failed_token_count_is_failed_attempt'
-    expected = 'from backup' if started_with_patch else 'failed 529'
+    expected = 'backup' if started_with_patch else 'failed 529'
 
     async def before_the_patch(ctx: RunContext[object], patch_id: str) -> bool:
         return False
 
     async def run() -> str:
         try:
-            return (await agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True))).output
+            return (
+                await agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True))
+            ).response.model_name or ''
         except ModelHTTPError as error:
             return f'failed {error.status_code}'
 

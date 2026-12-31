@@ -337,7 +337,9 @@ _failing_count_agent = Agent(
     name='failed_count',
     capabilities=[
         ModelFallback('backup'),
-        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, models={'backup': _CountingModel(_reply)}),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG, models={'backup': _CountingModel(_reply, model_name='backup')}
+        ),
     ],
 )
 
@@ -348,7 +350,7 @@ class FailedCountWorkflow:
     async def run(self) -> str:
         limits = UsageLimits(count_tokens_before_request=True)
         try:
-            return (await _failing_count_agent.run('hi', usage_limits=limits)).output
+            return (await _failing_count_agent.run('hi', usage_limits=limits)).response.model_name or ''
         except ModelHTTPError as error:
             return f'failed {error.status_code}'
 
@@ -382,7 +384,7 @@ async def test_a_failed_count_moves_on_only_with_the_patch(
             task_queue=TASK_QUEUE,
             execution_timeout=timedelta(seconds=30),
         )
-        assert await handle.result() == ('ok' if patched else 'failed 529')
+        assert await handle.result() == ('backup' if patched else 'failed 529')
     monkeypatch.undo()
 
     history = await handle.fetch_history()
