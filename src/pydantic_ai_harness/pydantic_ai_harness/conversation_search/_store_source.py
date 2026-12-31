@@ -19,7 +19,7 @@ from typing import Generic, TypeAlias
 import anyio.to_thread
 
 from pydantic_ai._state_parts import drop_rewritten_state
-from pydantic_ai.conversation_store import ConversationEntry, ConversationStore
+from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, ConversationStore
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -1057,13 +1057,11 @@ def _min_conv_max_ts_us(
     return min(conv_maxes) if conv_maxes else None
 
 
-def _skip_unindexed_record(record: object, seen: set[str], window: TimeWindow | None) -> bool:
-    head_id = getattr(record, 'head_id', None)
-    if head_id is None or head_id in seen:
+def _skip_unindexed_record(record: ConversationRecord, seen: set[str], window: TimeWindow | None) -> bool:
+    if record.head_id is None or record.head_id in seen:
         return True
     if window is not None and window.since is not None:
-        updated_at = getattr(record, 'updated_at', None)
-        return updated_at is not None and updated_at < window.since
+        return record.updated_at < window.since
     return False
 
 
