@@ -39,7 +39,7 @@ TEMPORAL_SUITE = REPO_ROOT / 'tests' / 'durable_exec' / 'temporal'
 # `temporal` extra. `temporalio` is the one requirement that can be masked this way: it registers no
 # `pytest11` entry point, whereas masking `logfire` makes pytest's own
 # `load_setuptools_entrypoints('pytest11')` raise before it can report anything. So this covers a
-# re-added `temporalio` or version gate, and — through the shared conftest-loading path — the shape
+# re-added `temporalio` gate, and — through the shared conftest-loading path — the shape
 # of all four; it does not cover a module-level `import logfire` / `mcp` / `openai` sneaking back in,
 # which the `--all-extras` install this suite runs under would satisfy anyway.
 _BLOCK_TEMPORALIO = """

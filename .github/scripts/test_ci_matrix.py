@@ -34,7 +34,7 @@ LANE_VARS = (
     'TYPECHECK_EXAMPLES',
     'DURABLE_EXEC_MANIFEST_FRESHNESS',
 )
-REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions')
+REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions', 'test-examples')
 PULL_REQUEST_PYTHON = '3.14'
 PYTHONS = ('3.11', '3.12', '3.13', '3.14', '3.15')
 # The `classify` outputs of each route a change can take through the test jobs: the full one, and the narrower
@@ -561,7 +561,15 @@ def test_pull_requests_keep_every_leg_a_coverage_or_report_step_runs_on(job_name
     reduced = {_identity(leg) for leg in _expand(job_name, 'pull_request', route)}
     for step in map(_mapping, _list(_job(job_name)['steps'])):
         condition, run = step.get('if'), step.get('run')
-        if not isinstance(condition, str) or not isinstance(run, str):
+        if not isinstance(run, str):
+            continue
+        if condition is None:
+            if 'coverage run' in run and 'COLLECT_COVERAGE' not in run:
+                raise AssertionError(
+                    f'{job_name}: {step.get("name")!r} runs `coverage run` without gating on `COLLECT_COVERAGE`'
+                )
+            continue
+        if not isinstance(condition, str):
             continue
         if 'matrix.' not in condition or not any(command in run for command in PULL_REQUEST_STEP_COMMANDS):
             continue

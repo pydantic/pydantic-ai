@@ -46,7 +46,7 @@ PYRIGHT_THREADS ?=
 
 # Runs that check the root project one after the other, each over a consecutive slice of pyright's file
 # list, so that no single process holds the whole project's types. Unset is one run. CI uses 2 when
-# pyright checks a merge group or a push; see `check_in_parts` in scripts/typecheck_changed.py and docs/contributing.md.
+# pyright checks a merge group, hourly main run, or tag; see `check_in_parts` in scripts/typecheck_changed.py and docs/contributing.md.
 PYRIGHT_PARTS ?=
 
 # The command that runs pyright. CI's `pull_request` and `merge_group` runs set it to pyright-rs, a

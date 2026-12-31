@@ -40,6 +40,7 @@ WORKFLOW_FILE = 'ci.yml'
 # How many `main` runs back to look for one that uploaded every shard's durations. A run on a commit an
 # earlier run tested uploads none; merge-group runs are not read, as they can carry code that never merges.
 MAX_CANDIDATE_RUNS = 100
+MAX_RUN_PAGES = 5
 # Cap fallback scanning to the 5 newest completed successful contiguous runs: enough to look past a
 # streak of partial runs on `main` to find a full-suite baseline during a shard-count change.
 MAX_FALLBACK_CANDIDATES = 5
@@ -139,6 +140,10 @@ def _list_run_artifacts(api: GhApi, repo: str, run_id: int) -> list[dict[str, An
         page += 1
 
 
+def _is_completed_result(run: Mapping[str, object]) -> bool:
+    return run.get('status') == 'completed' and run.get('conclusion') in ('success', 'failure')
+
+
 def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api) -> tuple[int, Durations] | None:
     """The merged durations of the newest hourly `main` run created before `before` that uploaded all `shards`.
 
@@ -149,31 +154,55 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
     contiguous `1..k` shards, so shard balancing keeps using a full measured baseline through the
     transition rather than a narrower `harness_only` run without downloading rejected candidates' zips.
     """
-    runs: dict[str, list[dict[str, Any]]] = json.loads(
-        api(
-            f'repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs'
-            f'?branch=main&event=schedule&created=%3C{before}&per_page={MAX_CANDIDATE_RUNS}'
-        )
-    )
     wanted = {f'{prefix}{shard}' for shard in range(1, shards + 1)}
     # Keep recent completed successful contiguous runs in case no run has all `shards` yet, including
     # multiple runs with the same shard count (e.g. a newer `harness_only` run and an older full run).
     fallback_candidates: list[tuple[int, list[dict[str, Any]]]] = []
-    for run in runs.get('workflow_runs', []):
-        artifacts = [
-            artifact
-            for artifact in _list_run_artifacts(api, repo, run['id'])
-            if artifact['name'].startswith(prefix) and not artifact.get('expired')
-        ]
-        if wanted <= {artifact['name'] for artifact in artifacts}:
-            return run['id'], _merge_artifacts(api, repo, artifacts)
-        if (
-            len(fallback_candidates) < MAX_FALLBACK_CANDIDATES
-            and run.get('status') == 'completed'
-            and run.get('conclusion') == 'success'
-            and _contiguous_shard_count(artifacts, prefix) > 0
-        ):
-            fallback_candidates.append((run['id'], artifacts))
+    deferred: list[dict[str, Any]] = []
+    for page in range(1, MAX_RUN_PAGES + 1):
+        query = f'?branch=main&event=schedule&created=%3C{before}&per_page={MAX_CANDIDATE_RUNS}'
+        if page > 1:
+            query += f'&page={page}'
+        runs: dict[str, list[dict[str, Any]]] = json.loads(
+            api(f'repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs{query}')
+        )
+        batch = runs.get('workflow_runs', [])
+        has_more = len(batch) == MAX_CANDIDATE_RUNS and page < MAX_RUN_PAGES
+        candidates = deferred + batch
+        # For each `head_sha`, only the oldest completed success/failure run ran the suite and
+        # uploaded artifacts; newer hourly runs on the same commit repeat its result with none.
+        oldest_completed_idx: dict[str, int] = {}
+        last_completed_sha: str | None = None
+        for idx, run in enumerate(candidates):
+            sha = run.get('head_sha')
+            if isinstance(sha, str) and sha and _is_completed_result(run):
+                oldest_completed_idx[sha] = idx
+                last_completed_sha = sha
+        if has_more and last_completed_sha is not None:
+            cutoff = oldest_completed_idx[last_completed_sha]
+            ready, deferred = candidates[:cutoff], candidates[cutoff:]
+        else:
+            ready, deferred = candidates, []
+        for idx, run in enumerate(ready):
+            sha = run.get('head_sha')
+            if isinstance(sha, str) and sha and _is_completed_result(run) and idx < oldest_completed_idx[sha]:
+                continue
+            artifacts = [
+                artifact
+                for artifact in _list_run_artifacts(api, repo, run['id'])
+                if artifact['name'].startswith(prefix) and not artifact.get('expired')
+            ]
+            if wanted <= {artifact['name'] for artifact in artifacts}:
+                return run['id'], _merge_artifacts(api, repo, artifacts)
+            if (
+                len(fallback_candidates) < MAX_FALLBACK_CANDIDATES
+                and run.get('status') == 'completed'
+                and run.get('conclusion') == 'success'
+                and _contiguous_shard_count(artifacts, prefix) > 0
+            ):
+                fallback_candidates.append((run['id'], artifacts))
+        if not has_more:
+            break
     if fallback_candidates:
         # Pick the candidate with the largest total artifact bytes (a full run's duration zips are
         # several times larger than a `harness_only` run's, even with the same shard count) so only

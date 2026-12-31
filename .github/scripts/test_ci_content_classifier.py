@@ -191,7 +191,9 @@ jq -r "$5" <<< "$GH_RUNS"
         'GH_RUNS': '' if runs is None else '\n'.join(pages),
     }
     run = STRING_ADAPTER.validate_python(_already_tested_step()['run'])
-    process = subprocess.run(['bash', '-e', '-c', run], env=env, text=True, capture_output=True, check=False)
+    process = subprocess.run(
+        ['bash', '-e', '-o', 'pipefail', '-c', run], env=env, text=True, capture_output=True, check=False
+    )
     assert (process.returncode == 0) is passes, process.stdout + process.stderr
     assert output.read_text(encoding='utf-8') == ('already_tested=true\n' if tested else '')
 
@@ -255,7 +257,9 @@ esac
         'GITHUB_SHA': 'head',
     }
     run = STRING_ADAPTER.validate_python(step['run'])
-    process = subprocess.run(['bash', '-e', '-c', run], env=env, text=True, capture_output=True, check=False)
+    process = subprocess.run(
+        ['bash', '-e', '-o', 'pipefail', '-c', run], env=env, text=True, capture_output=True, check=False
+    )
     assert process.returncode == 0, process.stderr
     called = calls.read_text(encoding='utf-8')
     assert called.startswith(expected) and bool(called) is bool(expected)
@@ -263,6 +267,54 @@ esac
         body = (tmp_path / 'body.md').read_text(encoding='utf-8')
         assert '- [mypy](https://jobs/1)' in body
         assert 'https://github.com/pydantic/pydantic-ai/compare/green...head' in body
+
+
+def test_hourly_run_issue_lookup_excludes_prs_and_avoids_sigpipe(tmp_path: Path):
+    job = JOB_ADAPTER.validate_python(_workflow()['jobs']['report-main-run'])
+    (step,) = JOB_STEPS_ADAPTER.validate_python(job)['steps']
+    gh = tmp_path / 'gh'
+    gh.write_text(
+        """#!/usr/bin/env bash
+case "$*" in
+  api*"/issues?state=open"*) jq -r "$5" "$OPEN_ISSUES_FILE" ;;
+  api*"event=schedule&branch=main&status=completed"*) ;;
+  issue*) echo "$*" >> "$CALLS" ;;
+  *) exit 2 ;;
+esac
+""",
+        encoding='utf-8',
+    )
+    gh.chmod(0o755)
+    calls = tmp_path / 'calls'
+    calls.touch()
+    # A matching PR comes first (must be skipped), followed by enough matching issues to exceed
+    # the 64 KB pipe buffer so `head -n 1` would trigger SIGPIPE under `pipefail`.
+    issues: list[dict[str, object]] = [
+        {'number': 1, 'title': 'title', 'pull_request': {'url': 'https://api.github.com/pulls/1'}},
+        {'number': 7, 'title': 'title'},
+        *[{'number': number, 'title': 'title'} for number in range(100000, 120000)],
+    ]
+    issues_file = tmp_path / 'issues.json'
+    issues_file.write_text(json.dumps(issues), encoding='utf-8')
+    env = {
+        **os.environ,
+        'PATH': f'{tmp_path}:{os.environ["PATH"]}',
+        'CALLS': str(calls),
+        'OPEN_ISSUES_FILE': str(issues_file),
+        'RESULT': 'success',
+        'TITLE': 'title',
+        'RUNNER_TEMP': str(tmp_path),
+        'GITHUB_SERVER_URL': 'https://github.com',
+        'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
+        'GITHUB_RUN_ID': '99',
+        'GITHUB_SHA': 'head',
+    }
+    run = STRING_ADAPTER.validate_python(step['run'])
+    process = subprocess.run(
+        ['bash', '-e', '-o', 'pipefail', '-c', run], env=env, text=True, capture_output=True, check=False
+    )
+    assert process.returncode == 0, process.stderr
+    assert calls.read_text(encoding='utf-8').startswith('issue close 7')
 
 
 @pytest.mark.parametrize(

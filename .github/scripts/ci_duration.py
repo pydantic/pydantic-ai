@@ -28,7 +28,7 @@ MIN_BASELINE_SAMPLES = 10
 # Must stay above the number of tracked jobs so a full run renders every row: `no_baseline` sorts
 # into the truncated tail with `normal`, and every newly-minted signature starts there. The hourly run is
 # the largest: `ci.yml`'s matrices give it 5 pythons x 5 installs + 34 all-extras shards + 4 pythons x 6
-# lowest-versions shards + 20 durable-exec and harness-temporal legs = 103.
+# lowest-versions shards + 20 durable-exec and harness-temporal legs + 1 test-python-3-13 leg = 104.
 REPORT_ROW_LIMIT = 126
 WARNING_MIN_SECONDS = 60
 SLOW_THRESHOLD_MULTIPLIER = 1.25

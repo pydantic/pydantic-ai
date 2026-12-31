@@ -173,7 +173,7 @@ than Python 3.11, which is what it needs to read `pyproject.toml`, and a Pyright
 cannot reproduce.
 
 A full run is single-process unless `PYRIGHT_THREADS` or `PYRIGHT_PARTS` says otherwise. When CI
-runs Pyright, it sets `PYRIGHT_PARTS` to `2` on merge groups and pushes, and `PYRIGHT_THREADS` to `3`
+runs Pyright, it sets `PYRIGHT_PARTS` to `2` on merge groups, hourly `main` runs and tags, and `PYRIGHT_THREADS` to `3`
 on pull requests.
 `PYRIGHT_THREADS` turns on Pyright's parallel check phase, which reaches the same diagnostics in less
 wall time: `auto` is up to one worker per logical core, and a positive integer caps them. Only
@@ -201,7 +201,7 @@ whole type cache and re-evaluates what it still needs, which `--verbose` reports
 cache`. It can do that in the middle of a file, and then reports a used `import a.b` as unused or a
 type as unknown ([#15632](https://github.com/pydantic/pydantic-ai/issues/15632)). CI raises the limit
 with `NODE_OPTIONS`: 6 GB for each of a pull request's three workers, and 12 GB for each of the two
-parts on merge groups and pushes. On CI's runners, one process over the whole project with a 12 GB
+parts on merge groups, hourly `main` runs and tags. On CI's runners, one process over the whole project with a 12 GB
 limit still emptied its cache 46 to 51 times, two workers with 6 GB each did 11 to 44 times, and
 neither of the two parts ever did: the larger one peaked at 8.4 GB.
 

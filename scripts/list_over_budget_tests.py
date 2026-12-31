@@ -56,7 +56,7 @@ def main() -> None:
     parser.add_argument(
         '--budget', type=float, default=8.0, help='seconds of setup and call per test (default: 8, as CI sets)'
     )
-    parser.add_argument('--jobs', default=r'3\.13 \(all-extras', help='regex for the job names to read')
+    parser.add_argument('--jobs', default=r'3\.14 \(all-extras', help='regex for the job names to read')
     args = parser.parse_args()
 
     found: dict[str, tuple[float, float]] = {}
