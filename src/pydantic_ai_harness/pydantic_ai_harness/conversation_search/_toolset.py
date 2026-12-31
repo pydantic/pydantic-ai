@@ -700,6 +700,7 @@ async def _probe_history_source_window(
                 False,
                 partial_runs,
                 offsets={run.run_id: 0},
+                unindexed_partial=partial_runs,
             )
         )
         if result.turns:
@@ -830,6 +831,7 @@ async def _browse_history_source(
             mint_refs,
             partial_runs or trimmed,
             offsets=offsets,
+            unindexed_partial=partial_runs or trimmed,
         )
     )
 

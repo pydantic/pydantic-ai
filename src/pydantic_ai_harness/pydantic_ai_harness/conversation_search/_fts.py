@@ -2103,7 +2103,7 @@ class SqliteIndexedHistorySource:
         all_runs = await self._store.list_runs(conversation_id=conversation_id)
         selected, partial_runs = select_browse_runs(all_runs, window=window, before=before)
         if not selected:
-            return BrowseResult(turns=[], has_more=False, partial=partial_runs, unindexed_partial=partial_runs)
+            return BrowseResult(turns=[], has_more=False, partial=partial_runs, unindexed_partial=False)
         stop_window = window if (limit == 1 and before is None and not mint_refs) else None
         raw_histories, kept_histories, spans, truncated = await self._load_browse_histories(
             selected, all_runs, stop_window=stop_window, shown=shown
@@ -2121,6 +2121,7 @@ class SqliteIndexedHistorySource:
                 mint_refs,
                 partial_runs or truncated,
                 offsets=spans,
+                unindexed_partial=False,
             )
         )
 

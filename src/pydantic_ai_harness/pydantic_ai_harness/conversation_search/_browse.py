@@ -943,6 +943,8 @@ def build_run_browse_result(
     mint_refs: bool,
     partial_scan: bool,
     offsets: Mapping[str, int],
+    *,
+    unindexed_partial: bool,
 ) -> BrowseResult:
     """Group pre-sliced run histories into chronological turns overlapping `window`."""
     all_turns: list[HistoryTurn] = []
@@ -975,5 +977,5 @@ def build_run_browse_result(
         has_more=len(filtered) > limit,
         skipped_undated=skipped_undated,
         partial=partial_scan,
-        unindexed_partial=partial_scan,
+        unindexed_partial=unindexed_partial,
     )

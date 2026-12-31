@@ -2663,7 +2663,9 @@ Window: all history, newest first
 
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._MAX_BROWSE_DECODED_MESSAGES', 2)
         capped_fts = await fts_ts.browse_conversation_history(_ctx('c-fts'))
-        assert 'FTS_R2_PROMPT' in capped_fts and 'without a full search index' in capped_fts
+        assert 'FTS_R2_PROMPT' in capped_fts
+        assert 'pass a narrower `since`/`until` window or paginate with `cursor` to see older activity.' in capped_fts
+        assert 'without a full search index' not in capped_fts
 
     async def test_snapshot_browse_caps_multi_run_and_single_oversized_tails_and_spanning_probe(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3066,3 +3068,80 @@ Window: all history, newest first
         assert 'No persisted history turns found.' in await until_cap_ts.browse_conversation_history(
             _ctx('c-until-cap'), cursor=early_cursor
         )
+
+    async def test_sqlite_indexed_source_over_200_runs_uses_indexed_partial_footer(self, tmp_path: Path) -> None:
+        step_store = SqliteStepStore(database=tmp_path / 'over200.db')
+        base = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+        for idx in range(202):
+            ts = base + timedelta(hours=idx)
+            await _seed_step_run(
+                step_store,
+                f'r-{idx:03d}',
+                [ModelRequest(parts=[UserPromptPart(f'INDEXED_RUN_{idx:03d}')], timestamp=ts)],
+                conversation_id=f'c-{idx:03d}',
+                started_at=ts,
+            )
+        ts_browse = ConversationSearchToolset[None](
+            SqliteIndexedHistorySource(step_store),
+            tool_id='fts-200',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_browse=True,
+        )
+        page1 = await ts_browse.browse_conversation_history(_ctx())
+        assert 'INDEXED_RUN_201' in page1
+        assert 'pass a narrower `since`/`until` window or paginate with `cursor` to see older activity.' in page1
+        assert 'without a full search index' not in page1
+
+    async def test_unindexed_store_windowed_search_caps_scanned_records_and_trims_out_of_window_messages(
+        self,
+    ) -> None:
+        # 1. Empty historical window over >200 conversations stops at the record cap and reports partial search.
+        many_store = InMemoryConversationStore()
+        base = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+        for idx in range(205):
+            ts = base + timedelta(minutes=idx)
+            await many_store.save(
+                Conversation(
+                    conversation_id=f'c-{idx:03d}',
+                    messages=[ModelRequest(parts=[UserPromptPart(f'MSG_{idx}')], timestamp=ts)],
+                ),
+                scope='ada',
+            )
+        many_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](many_store, conversation_scope='ada'),
+            tool_id='many-empty',
+            max_matches=5,
+            context_lines=0,
+            scope='all',
+            allow_browse=True,
+        )
+        empty_out = await _call_search(many_ts, _ctx(), 'MSG_0', since='0002-01-01', until='0002-02-01')
+        assert 'older messages were not searched' in empty_out
+
+        # 2. Long conversations with out-of-window noise are trimmed to the in-window span + context_lines before
+        # counting toward `max_scanned_messages`.
+        trim_store = InMemoryConversationStore()
+        t_oct = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
+        t_nov = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        for idx in range(3):
+            msgs: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart(f'OCT_HIT_{idx}')], timestamp=t_oct + timedelta(minutes=idx)),
+                *(
+                    ModelRequest(parts=[UserPromptPart(f'NOV_NOISE_{idx}_{j}')], timestamp=t_nov + timedelta(minutes=j))
+                    for j in range(10)
+                ),
+            ]
+            await trim_store.save(Conversation(conversation_id=f'trim-{idx}', messages=msgs), scope='ada')
+        trim_ts = ConversationSearchToolset[None](
+            ConversationStoreHistorySource[None](trim_store, conversation_scope='ada', max_scanned_messages=4),
+            tool_id='trim-cap',
+            max_matches=5,
+            context_lines=1,
+            scope='all',
+            allow_browse=True,
+        )
+        trimmed_out = await _call_search(trim_ts, _ctx(), 'OCT_HIT_2', since='2026-10-01', until='2026-10-31')
+        assert 'Found 1 match(es)' in trimmed_out and 'OCT_HIT_2' in trimmed_out
+        assert 'older messages were not searched' in trimmed_out

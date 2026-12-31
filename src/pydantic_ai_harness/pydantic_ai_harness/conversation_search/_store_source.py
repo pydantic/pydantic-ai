@@ -333,7 +333,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 window=window,
             )
         loaded, originals, entry_ids, first_indices, titles, stopped_early = await self._load(
-            scope, conversation_id, run_id, window=window
+            scope, conversation_id, run_id, window=window, context_lines=context_lines
         )
         # Rendering and ranking are CPU work, so they run off the event loop.
         return await anyio.to_thread.run_sync(
@@ -663,7 +663,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 stacklevel=2,
             )
             loaded, originals, entry_ids, first_indices, titles, stopped_early = await self._load(
-                scope, conversation_id, run_id, window=window
+                scope, conversation_id, run_id, window=window, context_lines=context_lines
             )
             return await anyio.to_thread.run_sync(
                 self._rank,
@@ -909,6 +909,7 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         run_id: str | None,
         *,
         window: TimeWindow | None = None,
+        context_lines: int = 0,
     ) -> tuple[
         _Loaded,
         dict[str, list[ModelMessage]],
@@ -935,20 +936,24 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         # A fork shares its entries with the conversation it came from. The most recently saved one keeps them.
         seen: set[str] = set()
         loaded_count = 0
+        scanned_records = 0
         stopped_early = False
         for record in records:
             if _skip_unindexed_record(record, seen, active_window):
                 continue
-            if loaded_count >= self._max_scanned_messages:
+            if _unindexed_scan_cap_reached(loaded_count, self._max_scanned_messages, scanned_records, active_window):
                 stopped_early = True
                 break
+            scanned_records += 1
             # `None` for another owner's conversation, as for one the store doesn't have.
             entries = await self._store.load_entries(record.conversation_id, scope=scope) or []
-            messages, originals, entry_ids, first_index = _unclaimed_messages(entries, seen, run_id)
-            counted = _count_windowed_messages(messages, active_window)
-            if counted == 0:
+            trimmed = _trim_unindexed_messages(
+                *_unclaimed_messages(entries, seen, run_id), active_window, context_lines
+            )
+            if trimmed is None:
                 continue
-            loaded_count += counted
+            messages, originals, entry_ids, first_index = trimmed
+            loaded_count += len(messages)
             loaded.append((record.conversation_id, messages, first_index))
             originals_by_conv[record.conversation_id] = originals
             entry_ids_by_conv[record.conversation_id] = entry_ids
@@ -1062,12 +1067,31 @@ def _skip_unindexed_record(record: object, seen: set[str], window: TimeWindow | 
     return False
 
 
-def _count_windowed_messages(messages: Sequence[ModelMessage], window: TimeWindow | None) -> int:
+def _unindexed_scan_cap_reached(
+    loaded_count: int, max_scanned: int, scanned_records: int, window: TimeWindow | None
+) -> bool:
+    return loaded_count >= max_scanned or (window is not None and scanned_records >= MAX_BROWSE_CONVERSATIONS)
+
+
+def _trim_unindexed_messages(
+    messages: list[ModelMessage],
+    originals: list[ModelMessage],
+    entry_ids: list[str],
+    first_index: int,
+    window: TimeWindow | None,
+    context_lines: int,
+) -> tuple[list[ModelMessage], list[ModelMessage], list[str], int] | None:
+    """Drop empty conversations or trim windowed conversations to `[first_in_window - ctx, last_in_window + ctx]`."""
     if not messages:
-        return 0
+        return None
     if window is None:
-        return len(messages)
-    return sum(1 for msg in messages if message_in_window(msg, window))
+        return messages, originals, entry_ids, first_index
+    in_window = [idx for idx, msg in enumerate(messages) if message_in_window(msg, window)]
+    if not in_window:
+        return None
+    lo = max(0, in_window[0] - context_lines)
+    hi = min(len(messages), in_window[-1] + context_lines + 1)
+    return messages[lo:hi], originals[lo:hi], entry_ids[lo:hi], first_index + lo
 
 
 def _mint_store_entry_ref(
