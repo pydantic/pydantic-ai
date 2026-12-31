@@ -305,8 +305,6 @@ async def test_render_newline_free_labels_unchanged():
     )
 
 def test_render_step_and_edge_labels_with_semicolon():
-    from pydantic_graph.beta import GraphBuilder, StepContext
-
     g = GraphBuilder(state_type=None)
 
     @g.step(label='a; b')
