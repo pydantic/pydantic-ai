@@ -1,4 +1,4 @@
-"""Tests for `ConversationSearch` over a `SearchableHistorySource`.
+"""Tests for `ConversationSearch` over a `SearchableHistorySource`, and for the `RunScopedHistorySource` hook.
 
 Not VCR tests: the behavior is how the tool calls a source and renders what it returns, which no provider affects.
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+import anyio
 import pytest
 from inline_snapshot import snapshot
 
@@ -31,6 +32,8 @@ from pydantic_ai_harness.conversation_search import (
     ConversationSearchToolset,
     HistoryMatch,
     HistoryMatches,
+    RunScope,
+    RunScopedHistorySource,
     SearchScope,
 )
 from pydantic_ai_harness.step_persistence import RunRecord
@@ -295,6 +298,164 @@ Found 2 match(es) for 'q':
         assert str(exc_info.value) == (
             f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches.'
         )
+
+
+class TenantSource:
+    """A custom `RunScopedHistorySource` whose `for_run` awaits a lookup, as a per-tenant scope would."""
+
+    def __init__(self, tenant: str | None = None) -> None:
+        self.tenant = tenant
+        self.searched: list[str | None] = []
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        await anyio.sleep(0)
+        return RunScope(TenantSource(f'tenant-of-{ctx.conversation_id}'), notice='Searching your workspace only.')
+
+    async def search(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]:
+        return [
+            HistoryMatch(
+                messages=[ModelRequest(parts=[UserPromptPart(content=f'{query} in {self.tenant}')])],
+                conversation_id=None,
+            )
+        ]
+
+
+class SyncScopedSource(TenantSource):
+    def for_run(self, ctx: RunContext[None]) -> RunScope:  # type: ignore[override]
+        return RunScope(self)  # pragma: no cover
+
+
+def _ctx() -> RunContext[None]:
+    return RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1')
+
+
+@dataclass
+class _PlainSource:
+    """A `HistorySource` that records whether the search scanned it."""
+
+    listed: bool = False
+
+    async def list_runs(self) -> list[RunRecord]:
+        self.listed = True  # pragma: no cover
+        return []  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        raise AssertionError('no run is listed')  # pragma: no cover
+
+
+@dataclass
+class _ScopedTo:
+    """A searchable, run-scoped source that scopes every run to `inner`."""
+
+    inner: _IndexedSource | _PlainSource
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        return RunScope(self.inner)
+
+    async def search(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]:
+        raise AssertionError('the outer source is not searched')  # pragma: no cover
+
+
+@dataclass
+class _CannedRuns:
+    """A plain `HistorySource` holding one run per conversation, each a single user message."""
+
+    texts: dict[str, str]
+    read: list[str] = field(default_factory=list[str])
+
+    async def list_runs(self) -> list[RunRecord]:
+        return [RunRecord(run_id=f'run-{conversation}', conversation_id=conversation) for conversation in self.texts]
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        self.read.append(run_id)
+        return [ModelRequest(parts=[UserPromptPart(self.texts[run_id.removeprefix('run-')])])]
+
+
+@dataclass
+class _PlainScopedTo:
+    """A plain, run-scoped `HistorySource` that scopes every run to `inner`."""
+
+    inner: _IndexedSource | _CannedRuns
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        return RunScope(self.inner)
+
+    async def list_runs(self) -> list[RunRecord]:
+        raise AssertionError('the outer source is not scanned')  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        raise AssertionError('the outer source is not scanned')  # pragma: no cover
+
+
+class TestRunScopedHistorySource:
+    async def test_an_async_for_run_scopes_each_search(self) -> None:
+        source = TenantSource()
+        assert isinstance(source, RunScopedHistorySource)
+        toolset = ConversationSearchToolset(
+            source, tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        )
+        rendered = await toolset.search_conversation_history(
+            RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1'), 'courier'
+        )
+        first, rest = rendered.split('\n\n', 1)
+        assert first == 'Searching your workspace only.'
+        assert 'courier in tenant-of-c1' in rest
+
+    async def test_a_scope_of_a_different_class_with_the_same_capability_is_searched(self) -> None:
+        inner = _IndexedSource(
+            [HistoryMatch(messages=[ModelRequest(parts=[UserPromptPart('found it')])], conversation_id=None)]
+        )
+        rendered = await ConversationSearchToolset[None](
+            _ScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        ).search_conversation_history(_ctx(), 'found')
+        assert 'found it' in rendered
+        assert [call.query for call in inner.calls] == ['found']
+
+    async def test_a_searchable_source_scoping_to_a_plain_source_is_refused(self) -> None:
+        inner = _PlainSource()
+        toolset = ConversationSearchToolset[None](
+            _ScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        )
+        with pytest.raises(UserError) as exc_info:
+            await toolset.search_conversation_history(_ctx(), 'found')
+        assert str(exc_info.value) == snapshot(
+            '_ScopedTo.for_run returned a `RunScope` whose source, a _PlainSource, must support `SearchableHistorySource` like _ScopedTo.'
+        )
+        assert not inner.listed
+
+    async def test_a_plain_source_is_searched_through_its_scope(self) -> None:
+        """A plain source's `for_run` scope is the one scanned, as a tenant-scoped `SnapshotHistorySource` would be.
+
+        The outer source's `list_runs` and `run_history` raise if called, so a search of the unscoped corpus fails.
+        """
+        inner = _CannedRuns({'tenant-a': 'the courier weight is 31 kg'})
+        rendered = await ConversationSearchToolset[None](
+            _PlainScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        ).search_conversation_history(_ctx(), 'courier')
+        assert 'the courier weight is 31 kg' in rendered
+        assert inner.read == ['run-tenant-a']
+
+    async def test_a_plain_source_scoping_to_a_searchable_source_is_refused(self) -> None:
+        inner = _IndexedSource()
+        toolset = ConversationSearchToolset[None](
+            _PlainScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        )
+        with pytest.raises(UserError) as exc_info:
+            await toolset.search_conversation_history(_ctx(), 'found')
+        assert str(exc_info.value) == snapshot(
+            '_PlainScopedTo.for_run returned a `RunScope` whose source, a _IndexedSource, must be a plain `HistorySource` like _PlainScopedTo.'
+        )
+        assert not inner.calls
+
+    def test_a_sync_for_run_is_refused(self) -> None:
+        with pytest.raises(UserError, match=r'SyncScopedSource\.for_run must be an `async def`'):
+            ConversationSearchToolset(
+                SyncScopedSource(), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+            )
 
 
 async def test_a_search_stopped_before_it_counted_every_message_says_older_ones_were_not_searched() -> None:

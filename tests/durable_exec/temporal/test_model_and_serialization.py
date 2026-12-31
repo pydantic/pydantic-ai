@@ -1295,6 +1295,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_capability_resolutions',  # what binding and `for_run` replaced, read only by the workflow-side run span
         '_output_submitter',  # live view of the workflow's graph state; output can only be submitted from workflow code
         'workspace',  # live facade cannot cross the activity boundary; only a concrete ref is optionally carried
+        'network',  # the egress proxy carries credentials, so only its fingerprint crosses; the worker rebuilds it from the agent's capabilities
         # Live toolsets the run holds entered; an activity may run in another process, so it enters its own
         '_run_held_toolsets',
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
@@ -4692,7 +4693,7 @@ def test_a_model_feature_unsupported_error_crosses_as_itself_and_is_never_retrie
 
     Every retry policy lists `UserError` as non-retryable, so an activity raising it isn't retried even when
     `non_retryable_model_errors` lists none. The workflow-level fallback past such a model is tested in
-    `test_durability.py`; this pins the failure the activity raises.
+    `test_durability_models.py`; this pins the failure the activity raises.
     """
     error = ModelFeatureUnsupportedError('gpt-test', 'native_output', 'Native structured output is not supported.')
     with pytest.raises(ApplicationError) as raised:

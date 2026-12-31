@@ -609,7 +609,9 @@ def _flatten_unknown(
         if not is_str_dict(dumped):  # pragma: no cover
             return dumped
         if is_str_dict(data := dumped.pop('data', None)):
-            return {**data, **dumped}
+            # The envelope's fields come first, then the payload's, as the class that defines the event writes them, so
+            # the event dumps the same bytes in a process that imported that class and in one that didn't.
+            return {**dumped, **{key: field for key, field in data.items() if key not in dumped}}
         if not live_instance:
             dumped['data'] = data
         return dumped

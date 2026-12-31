@@ -17,13 +17,15 @@ from typing import Literal
 import pytest
 
 import pydantic_ai_pax.ui.rendering.splash
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import infer_model_profile
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore, StepEvent
+from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, SqliteStepStore, StepEvent
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.cli import cli, self_update
 from pydantic_ai_pax.cli.self_update import Installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import claude_code
 from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -108,6 +110,64 @@ def test_first_model_window_lookup_runs_off_the_event_loop(
     result = run_cli('--database', str(tmp_path / 'config.db'), '--model', 'openai:gpt-5', cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert on_event_loop[0] is False
+
+
+@pytest.mark.parametrize(
+    ('model', 'modules', 'missing'),
+    [
+        ('groq:llama-3.3-70b-versatile', ('groq',), 'the `groq` extra is not installed'),
+        ('claude-agent:claude-opus-5-5', ('claude_agent_sdk',), 'has no Claude Agent SDK'),
+    ],
+)
+def test_saved_model_without_its_sdk_keeps_the_session(
+    tmp_path: Path,
+    run_cli: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    modules: tuple[str, ...],
+    missing: str,
+) -> None:
+    """A saved model whose provider SDK is missing is reported at startup and on a turn, and `/model` still runs."""
+    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: None)
+    for name in modules:
+        monkeypatch.setitem(sys.modules, name, None)
+    for name in (
+        'pydantic_ai.models.groq',
+        'pydantic_ai.providers.groq',
+        'pydantic_ai.models.claude_agent',
+        'pydantic_ai.providers.claude_agent',
+        'pydantic_ai.providers._claude_agent_sessions',
+    ):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set('model', model)
+    result = run_cli('--database', str(database), cwd=tmp_path, input='hello\n/model test\n/exit\n')
+    assert result.returncode == 0, result.stderr
+    output = ' '.join(result.stdout.split())
+    assert missing in output
+    assert output.count('Run /login claude-agent' if 'claude' in model else 'uv tool install') == 2
+    assert 'Turn failed' in output
+    assert 'Saved model. Applied.' in output
+    assert 'never ran' not in output
+
+
+def test_startup_looks_in_the_claude_agent_sdk_folder_first(
+    tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK `/login claude-agent` installs in Pax's own folder is importable when the saved model's profile loads."""
+    calls: list[str] = []
+    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: calls.append('sdk path'))
+
+    def profile(model: str) -> ModelProfile:
+        calls.append(model)
+        return ModelProfile()
+
+    monkeypatch.setattr(session_runtime, 'infer_model_profile', profile)
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set('model', 'claude-agent:claude-opus-5-5')
+    result = run_cli('--database', str(database), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert calls[:2] == ['sdk path', 'claude-agent:claude-opus-5-5']
 
 
 @pytest.mark.parametrize('args', [[], ['config', 'show']])
@@ -221,6 +281,48 @@ def test_sessions_compact_stores_old_checkpoints_once(
     )
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
+
+
+@pytest.mark.parametrize('inline', [False, True], ids=['deltas-only', 'both'])
+def test_sessions_compact_rewrites_full_reference_snapshots_as_deltas(run_cli: CliRunner, inline: bool) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
+    database = config_dir() / 'sessions.db'
+    store = SqliteStepStore(database=database, media_store=None)
+
+    async def save_whole_history() -> None:
+        history: list[ModelMessage] = []
+        for turn in range(3):
+            history = [
+                *history,
+                ModelRequest(parts=[UserPromptPart(content=f'question {turn}')]),
+                ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
+            ]
+            # A direct save references the whole history, as every save did before deltas.
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=turn, messages=history))
+
+    asyncio.run(save_whole_history())
+    with closing(sqlite3.connect(database)) as conn, conn:
+        before = conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0]
+        if inline:
+            # And a checkpoint of another run as Pax saved it before 0.58, so both passes have something to report.
+            conn.execute(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                ('r0', 0, '2026-01-01T00:00:00+00:00', '[]'),
+            )
+
+    result = run_cli('sessions', 'compact')
+    assert result.returncode == 0
+    stored = 'Stored checkpoints and messages compacted: 1. ' if inline else ''
+    assert result.stdout == (
+        f'{stored}Snapshots rewritten as deltas of later ones: 2. To return the freed space to the disk, close every '
+        f"Pax and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+    )
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0] < before
+    # The compacted run still reads back whole, and a second pass finds nothing to do.
+    snap = asyncio.run(store.latest_snapshot(run_id='r1'))
+    assert snap is not None and len(snap.messages) == 6
+    assert run_cli('sessions', 'compact').stdout == 'Nothing to compact.\n'
 
 
 @pytest.mark.parametrize(

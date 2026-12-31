@@ -526,12 +526,17 @@ def _assert_not_exempt(contract: Contract, name: str, why: str) -> None:
 
 
 @pytest.mark.parametrize('name', sorted(CASES))
-def test_capability_static_contracts(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_capability_static_contracts(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shipped: dict[str, type[AbstractCapability[None]]],
+) -> None:
     """Run every non-executing contract for `name` against a single built capability instance."""
     case = CASES[name]
     if DEFAULT_ID_MATCHES_COMBINE.applies(name, case):
-        if name in _shipped():  # pragma: lax no cover
-            _assert_holds(DEFAULT_ID_MATCHES_COMBINE, name, _default_id_breaks(_shipped()[name], case.combine))
+        if name in shipped:  # pragma: lax no cover
+            _assert_holds(DEFAULT_ID_MATCHES_COMBINE, name, _default_id_breaks(shipped[name], case.combine))
     if name in PUBLIC and DECLARES_STREAMS.applies(name, case):
         declared = case.streams is not None
         _assert_holds(DECLARES_STREAMS, name, [] if declared else ['it declares no `streams`'])
@@ -736,11 +741,15 @@ def _declares_default_id_under(policy: Policy) -> bool:
             assert_never(policy)
 
 
-@cache
-def _shipped() -> dict[str, type[AbstractCapability[None]]]:
-    """Every installed capability class, private ones included, which `PUBLIC` leaves out."""
-    shipped, _ = shipped_capability_types((*CORE_CAPABILITY_PACKAGES, *HARNESS_CAPABILITY_PACKAGES))
-    return shipped
+@pytest.fixture(scope='module')
+def shipped() -> dict[str, type[AbstractCapability[None]]]:
+    """Every installed capability class, private ones included, which `PUBLIC` leaves out.
+
+    A module fixture, because finding them imports every core and Harness module: as setup shared beyond one test,
+    that's paid once per worker outside the per-test budget, rather than by whichever test asks first.
+    """
+    found, _ = shipped_capability_types((*CORE_CAPABILITY_PACKAGES, *HARNESS_CAPABILITY_PACKAGES))
+    return found
 
 
 def _default_id_breaks(capability_type: type[AbstractCapability[None]], policy: Policy) -> list[str]:
@@ -1346,9 +1355,10 @@ KEYWORD_ONLY_AFTER_THE_SUBJECT = (
 """The most-used capabilities whose constructors #12986 made keyword-only except for their subject."""
 
 
-def test_a_capability_takes_at_most_its_subject_positionally() -> None:
+def test_a_capability_takes_at_most_its_subject_positionally(
+    shipped: dict[str, type[AbstractCapability[None]]],
+) -> None:
     """Any more positional parameters would freeze the field order at 1.0, and a later field could shift onto them."""
-    shipped = _shipped()
     for name in KEYWORD_ONLY_AFTER_THE_SUBJECT:
         parameters = inspect.signature(shipped[name]).parameters.values()
         positional = [p.name for p in parameters if p.kind is not p.KEYWORD_ONLY]

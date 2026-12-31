@@ -679,6 +679,28 @@ def later(ctx: RunContext[None]) -> AbstractCapability[None] | None:
     return None
 
 
+async def test_a_capability_function_that_supplies_the_history_s_workspace_refuses_shell_lines(
+    folder: Path, tmp_path: Path
+) -> None:
+    """Pax calls no capability function to place a line, so it refuses one for a conversation that worked there."""
+
+    def supply(ctx: RunContext[None]) -> AbstractCapability[None]:
+        raise AssertionError('a `!` line calls no capability function')  # pragma: no cover
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[supply])
+    shell, output = bang_shell(load(folder), folder, tmp_path, agent)
+    shell.session.agent_folder = folder
+    shell.session.replace_messages(
+        [ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='ssh', id='box'))]
+    )
+    for line in ('!touch ran', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert "commands run in its 'ssh' workspace, which isn't available here. Nothing ran." in output.getvalue()
+    assert not (folder / 'ran').exists()
+
+
 async def test_a_capability_function_that_supplies_none_leaves_the_line_to_the_workspace_after_it(
     folder: Path, tmp_path: Path
 ) -> None:
@@ -790,7 +812,8 @@ def test_what_this_machine_lacks(
     def fake_which(name: str) -> str | None:
         return which if name == 'bwrap' else None
 
-    monkeypatch.setattr(bubblewrap.shutil, 'which', fake_which)
+    # `absolute_program`, not `shutil.which`, so a `bwrap` reachable only through a relative `PATH` entry is skipped.
+    monkeypatch.setattr(bubblewrap, 'absolute_program', fake_which)
     assert bubblewrap.bubblewrap_missing() == missing
     assert bubblewrap.bubblewrap_unsupported() == (None if platform == 'linux' else missing)
 
@@ -853,7 +876,7 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert await commands.execute_async('/workspace') == (
             'This conversation runs on this machine. /workspace local smol or /workspace local boxlite or '
             '/workspace e2b or /workspace boxd or /workspace daytona or /workspace opensandbox or /workspace modal '
-            'or /workspace render or /workspace sprites or /workspace kubernetes moves a new conversation into a '
+            'or /workspace render or /workspace sprites or /workspace kubernetes or /workspace agent37 moves a new conversation into a '
             'sandbox. Its commands run in a bubblewrap wrapper around this folder; /workspace bubblewrap off turns '
             'it off.'
         )

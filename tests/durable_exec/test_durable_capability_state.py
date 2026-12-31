@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai._capability_state import TOOL_CALL_OUTCOMES, CapabilityStateWrite
 from pydantic_ai._enqueue import UnitSideEffects
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import CallToolResult, tool_call_side_effects
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
@@ -526,6 +526,54 @@ async def test_a_unit_that_fails_with_any_other_exception_records_nothing():
         await agent.run('Go')
 
     assert [payload for (name, _), payload in journal.items() if 'call_tool' in name] == []
+
+
+async def test_a_failed_unit_delivers_its_message_but_drops_its_state_change():
+    """A tool that changed copy state and enqueued before it raised leaves the message, but not the change (#19681).
+
+    As in a run without durable execution, when a hook recovers the error: the failed call's change to its copy is
+    dropped, while the message it enqueued reaches the model.
+    """
+    ledger = Ledger()
+
+    async def recover(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return 'recovered'
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(_sequential_calls('change')),
+            name='ledger',
+            deps_type=type(None),
+            capabilities=[ledger, Hooks[None](tool_execute_error=recover), *durability],
+        )
+
+        @agent.tool
+        async def change(ctx: RunContext[None]) -> str:
+            ledger.entries(ctx).items.append('changed')
+            ctx.enqueue('The change failed halfway.')
+            raise RuntimeError('boom')
+
+        return agent
+
+    plain = await build().run('Go')
+    durable = await build(JournalDurability({})).run('Go')
+
+    assert ledger.reports == [[], []]
+    for result in (plain, durable):
+        assert [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ] == ['Go', 'The change failed halfway.']
 
 
 async def test_a_unit_change_to_state_two_capabilities_hold_under_one_key_raises():

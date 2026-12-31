@@ -5,11 +5,10 @@ import json
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
-from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, cast
@@ -40,6 +39,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelOverloadedError,
     ModelRequest,
+    ModelRequestRejectedError,
     ModelResponse,
     ModelRetry,
     NativeToolCallPart,
@@ -107,6 +107,7 @@ from pydantic_ai.native_tools import (
 )
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import NativeOutput, PromptedOutput, TextOutput, ToolOutput
+from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.result import RunUsage
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
@@ -125,7 +126,6 @@ from ..conftest import (
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
-    raise_if_exception,
     try_import,
 )
 from ..parts_from_messages import part_types_from_messages
@@ -137,7 +137,7 @@ from .conftest import (
     message_shape,
     mock_downloads,
 )
-from .mock_async_stream import MockAsyncStream
+from .mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as otel_sdk_imports_successful:
     from opentelemetry.sdk.trace import TracerProvider
@@ -147,7 +147,6 @@ with try_import() as otel_sdk_imports_successful:
 with try_import() as imports_successful:
     from anthropic import (
         DEFAULT_TIMEOUT,
-        NOT_GIVEN,
         APIConnectionError,
         APIStatusError,
         AsyncAnthropic,
@@ -161,7 +160,6 @@ with try_import() as imports_successful:
     )
     from anthropic._models import construct_type
     from anthropic.lib.tools import BetaAbstractMemoryTool
-    from anthropic.resources.beta import AsyncBeta
     from anthropic.types.beta import (
         BetaAdvisorMessageIterationUsage,
         BetaAdvisorRedactedResultBlock,
@@ -194,7 +192,6 @@ with try_import() as imports_successful:
         BetaMessageDeltaUsage,
         BetaMessageIterationUsage,
         BetaMessageParam,
-        BetaMessageTokensCount,
         BetaOutputTokensDetails,
         BetaPlainTextSource,
         BetaRawContentBlockDeltaEvent,
@@ -235,11 +232,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    MockAnthropicMessage = BetaMessage | Exception
-    MockRawMessageStreamEvent = BetaRawMessageStreamEvent | Exception
-    # One call's worth of a multi-call stream mock: the events it yields, or the error
-    # `create()` raises instead of returning a stream at all.
-    MockRawMessageStream = Sequence[MockRawMessageStreamEvent] | Exception
+    from .mock_anthropic import MockRawMessageStreamEvent
 
 if not imports_successful():  # pragma: lax no cover
     AsyncAnthropicBedrock = AsyncAnthropicBedrockMantle = AsyncAnthropicVertex = AsyncAnthropicFoundry = None
@@ -792,86 +785,6 @@ async def test_anthropic_read_error_is_raised_when_not_cancelled():
     assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
 
 
-@dataclass
-class MockAnthropic:
-    messages_: MockAnthropicMessage | Sequence[MockAnthropicMessage] | None = None
-    stream: Sequence[MockRawMessageStreamEvent] | Sequence[MockRawMessageStream] | None = None
-    index = 0
-    chat_completion_kwargs: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-    base_url: str = 'https://api.anthropic.com'
-    default_headers: dict[str, str] = field(default_factory=dict[str, str])
-
-    @property
-    def timeout(self) -> Any:
-        return DEFAULT_TIMEOUT
-
-    @cached_property
-    def beta(self) -> AsyncBeta:
-        return cast(AsyncBeta, self)
-
-    @cached_property
-    def messages(self) -> Any:
-        return type('Messages', (), {'create': self.messages_create, 'count_tokens': self.messages_count_tokens})
-
-    @classmethod
-    def create_mock(cls, messages_: MockAnthropicMessage | Sequence[MockAnthropicMessage]) -> AsyncAnthropic:
-        return cast(AsyncAnthropic, cls(messages_=messages_))
-
-    @classmethod
-    def create_stream_mock(
-        cls, stream: Sequence[MockRawMessageStreamEvent] | Sequence[MockRawMessageStream]
-    ) -> AsyncAnthropic:
-        return cast(AsyncAnthropic, cls(stream=stream))
-
-    async def messages_create(
-        self, *_args: Any, stream: bool = False, **kwargs: Any
-    ) -> BetaMessage | MockAsyncStream[MockRawMessageStreamEvent]:
-        self.chat_completion_kwargs.append({k: v for k, v in kwargs.items() if v is not NOT_GIVEN})
-
-        if stream:
-            assert self.stream is not None, 'you can only use `stream=True` if `stream` is provided'
-            if isinstance(self.stream[0], Sequence | Exception):
-                queued = self.stream[self.index]
-                self.index += 1
-                # The real SDK raises a request error out of `create()` itself, before any event is
-                # iterated, so a queued exception has to surface here rather than from the stream.
-                raise_if_exception(queued)
-                return MockAsyncStream(iter(cast(list[MockRawMessageStreamEvent], queued)))
-            response = MockAsyncStream(iter(cast(list[MockRawMessageStreamEvent], self.stream)))
-            self.index += 1
-            return response
-
-        assert self.messages_ is not None, '`messages` must be provided'
-        queued = self.messages_[self.index] if isinstance(self.messages_, Sequence) else self.messages_
-        # Advance before raising, so a queued exception is consumed like any other queued response
-        # and a retried request gets the next entry rather than the same failure again.
-        self.index += 1
-        raise_if_exception(queued)
-        return cast(BetaMessage, queued)
-
-    async def messages_count_tokens(self, *_args: Any, **kwargs: Any) -> BetaMessageTokensCount:
-        # check if we are configured to raise an exception
-        if self.messages_ is not None:
-            raise_if_exception(self.messages_ if not isinstance(self.messages_, Sequence) else self.messages_[0])
-
-        # record the kwargs used
-        self.chat_completion_kwargs.append({k: v for k, v in kwargs.items() if v is not NOT_GIVEN})
-
-        return BetaMessageTokensCount(input_tokens=10)
-
-
-def completion_message(content: list[BetaContentBlock], usage: BetaUsage) -> BetaMessage:
-    return BetaMessage(
-        id='123',
-        content=content,
-        model='claude-3-5-haiku-123',
-        role='assistant',
-        stop_reason='end_turn',
-        type='message',
-        usage=usage,
-    )
-
-
 async def test_sync_request_text_response(allow_model_requests: None):
     c = completion_message([BetaTextBlock(text='world', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
     mock_client = MockAnthropic.create_mock(c)
@@ -1182,6 +1095,33 @@ async def test_cache_point_after_replayed_mcp_tool_result(
         ]
     )
     assert [(usage.cache_write_tokens, usage.cache_read_tokens) for usage in usages] == snapshot([(3578, 0), (0, 3578)])
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_anthropic_tool_name_outside_charset_hint(allow_model_requests: None, gateway_api_key: str | None):
+    """The Claude API rejects a dotted tool name with a 400; the error hints at the tool and how to rename it.
+
+    Recorded through the Pydantic AI Gateway, which forwards the API's own error.
+    """
+    provider = gateway_provider(
+        'anthropic',
+        api_key=gateway_api_key or 'test-api-key',
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+    )
+    agent = Agent(
+        AnthropicModel('claude-haiku-4-5-20251001', provider=provider),
+        tools=[Tool(lambda: 'ok', name='admin.tools.list')],
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
 
 
 @pytest.mark.vcr()
@@ -3922,13 +3862,6 @@ async def test_tool_failed_maps_to_anthropic_error_tool_result(allow_model_reque
             'is_error': True,
         }
     )
-
-
-def get_mock_chat_completion_kwargs(async_anthropic: AsyncAnthropic) -> list[dict[str, Any]]:
-    if isinstance(async_anthropic, MockAnthropic):
-        return async_anthropic.chat_completion_kwargs
-    else:  # pragma: no cover
-        raise RuntimeError('Not a MockOpenAI instance')
 
 
 @pytest.mark.parametrize('parallel_tool_calls', [True, False])

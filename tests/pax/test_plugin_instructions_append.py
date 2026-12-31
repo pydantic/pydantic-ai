@@ -20,20 +20,22 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.agent import WrapperAgent
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, CombinedCapability
+from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
-from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart, TurnStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginLoads
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
-from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 GREETER = """
 from pydantic_ai.capabilities import Capability
@@ -104,7 +106,7 @@ class Live:
         process: ProcessPlugins[None],
         name: str,
         docs: bool = True,
-        extra: tuple[AbstractCapability[None], ...] = (),
+        extra: tuple[AgentCapability[None], ...] = (),
     ) -> None:
         self.store = process.store
         self.store.plugins_dir.mkdir(exist_ok=True)
@@ -114,7 +116,13 @@ class Live:
             instructions=BASE,
             capabilities=[PaxDocs(), *extra] if docs else list(extra),
         )
-        self.session = Session(self.agent, deps=None, workspace=tmp_path)
+        self.session = Session(
+            self.agent,
+            deps=None,
+            workspace=tmp_path,
+            conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        )
+        self.supplied: tuple[AgentCapability[None], ...] = ()
         self.commands = Commands()
         self.loader: PluginLoader[None] = PluginLoader(
             process=process,
@@ -125,10 +133,11 @@ class Live:
             workspace=lambda: tmp_path,
             live_id=name,
         )
+        self.session.on_change = self.loader.fire
 
     async def prompt(self, text: str) -> None:
         # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
-        self.session.plugins = self.loader.run_capabilities()
+        self.session.plugins = [*self.supplied, *self.loader.run_capabilities(), self.loader.prompt_plugins()]
         await self.session.prompt(text)
 
 
@@ -142,12 +151,12 @@ def write(session: Live, source: str) -> None:
     (session.store.plugins_dir / 'greeter.py').write_text(source)
 
 
-def loaded(text: str = 'Use greet to greet.') -> str:
-    return f'<system><pyai:context id="capability:plugin_greeter">\n{text}\n</pyai:context></system>'
+def loaded(text: str = 'Use greet to greet.', *, group: str = 'pax_plugin_greeter') -> str:
+    return f'<system><pyai:context id="capability:{group}">\n{text}\n</pyai:context></system>'
 
 
 def catalog(*, greeter: bool = True) -> str:
-    entry = '\n- plugin_greeter: The `greeter` plugin; already loaded.' if greeter else ''
+    entry = '\n- pax_plugin_greeter: The `greeter` plugin; already loaded.' if greeter else ''
     return (
         '<system><pyai:context id="capability:deferred_capabilities">\n'
         'The following capabilities are deferred and can be loaded using the `load_capability` tool. '
@@ -172,10 +181,10 @@ async def test_a_plugin_enabled_mid_conversation_appends_its_instructions(tmp_pa
     await session.loader.close('exit')
 
 
-def save_greeter(session: Live) -> None:
+def save_greeter(session: Live, *, name: str = 'greeter') -> None:
     session.store.save_plugin(
         PluginSettings(
-            id='greeter',
+            id=name,
             factory='pydantic_ai.capabilities:Capability',
             settings={'instructions': 'Use greet to greet.'},
         )
@@ -206,7 +215,7 @@ async def test_a_plugin_id_is_escaped_into_a_valid_group_id(tmp_path: Path, name
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
     assert model.appended(1)[1:] == [
-        f'<system><pyai:context id="capability:plugin_{group}">\nGreet.\n</pyai:context></system>'
+        f'<system><pyai:context id="capability:pax_plugin_{group}">\nGreet.\n</pyai:context></system>'
     ]
     await session.loader.close('exit')
 
@@ -282,9 +291,7 @@ async def test_a_resumed_conversation_keeps_each_plugin_where_it_was(tmp_path: P
         first.store.clear_deferred_plugins(first.session.conversation_id)
     await first.loader.close('exit')
     _, [resumed] = live(tmp_path, model=model)
-    await resumed.session.clear(first.session.conversation_id)
-    saved = ModelMessagesTypeAdapter.dump_json(first.session.messages)
-    resumed.session.replace_messages(ModelMessagesTypeAdapter.validate_json(saved))
+    await resumed.session.resume(first.session.conversation_id)
     await resumed.loader.load_all()
     await resumed.prompt('Resumed')
     assert len(set(model.instructions)) == 1
@@ -317,6 +324,123 @@ async def test_resuming_another_conversation_decides_the_plugin_modes_again(tmp_
     await second.loader.close('exit')
 
 
+async def enable_elsewhere(tmp_path: Path) -> None:
+    """Enable the greeter in another process, whose own conversation has not begun."""
+    _, [other] = live(tmp_path)
+    await other.loader.load_all()
+    write(other, greeter())
+    await other.loader.enable('greeter')
+    await other.loader.close('exit')
+
+
+@pytest.mark.parametrize('startup', [False, True], ids=['no plugins', 'one plugin'])
+@pytest.mark.parametrize('path', ['launch', 'command'])
+async def test_a_plugin_enabled_while_a_conversation_was_closed_appends(
+    tmp_path: Path, path: str, startup: bool
+) -> None:
+    model, [first] = live(tmp_path)
+    if startup:
+        first.store.save_plugin(
+            PluginSettings(id='first', factory='pydantic_ai.capabilities:Capability', settings={'instructions': 'One.'})
+        )
+    await first.loader.load_all()
+    await first.prompt('Hi')
+    await first.loader.close('exit')
+    await enable_elsewhere(tmp_path)
+    _, [resumed] = live(tmp_path, model=model)
+    if path == 'command':
+        await resumed.loader.load_all()
+    await resumed.session.resume(first.session.conversation_id)
+    if path == 'launch':
+        await resumed.loader.load_all()
+    await resumed.prompt('Resumed')
+    await resumed.prompt('Again')
+    assert len(set(model.instructions)) == 1
+    assert ('One.' in str(model.instructions[0])) is startup
+    assert [model.appended(index) for index in (1, 2)] == [[catalog(), loaded()], []]
+    await resumed.loader.close('exit')
+
+
+async def test_a_shell_resumes_with_the_plugins_of_its_saved_turn(tmp_path: Path) -> None:
+    model = Recorder()
+    store = SettingsStore(tmp_path / 'config.db')
+    agent = Agent(model.model, deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()])
+
+    def shell() -> SessionRuntime[None, str]:
+        return create_shell(
+            agent,
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=Settings(model=None, code_mode=False),
+            store=store,
+            builtin_plugins=(),
+            project=ProjectSettings(),
+            headless=True,
+            workspace=tmp_path,
+            signals=False,
+        )
+
+    first = shell()
+    await first.loader.load_all()
+    assert (await first.run_turn(TurnStart(text='Hi'), headless=True)).outcome == 'completed'
+    await first.close('exit')
+    await enable_elsewhere(tmp_path)
+    resumed = shell()
+    await resumed.session.resume(first.session.conversation_id)
+    await resumed.loader.load_all()
+    assert (await resumed.run_turn(TurnStart(text='Resumed'), headless=True)).outcome == 'completed'
+    assert model.instructions[0] == model.instructions[1]
+    assert loaded() in model.appended(1)
+    await resumed.close('exit')
+
+
+@pytest.mark.parametrize('truncated', [False, True])
+@pytest.mark.moves_cache_prefix(reason='The fork and its source continue one history in turn.')
+async def test_a_fork_keeps_the_prefix_of_its_source(tmp_path: Path, truncated: bool) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    before = len(session.session.messages)
+    source = session.session.conversation_id
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    if truncated:
+        await session.prompt('Loaded')
+    history = session.session.messages
+    await session.session.fork(message_count=before)
+    await session.prompt('Forked')
+    assert model.appended(-1) == [catalog(), loaded()]
+    await session.session.resume(source)
+    assert session.session.messages == history
+    await session.prompt('Source')
+    assert model.appended(-1) == ([] if truncated else [catalog(), loaded()])
+    assert len(set(model.instructions)) == 1
+    await session.loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='The history saved no prompt plugins, so the plugin counts as one of them.')
+async def test_a_history_without_saved_prompt_plugins_takes_those_of_its_next_request(tmp_path: Path) -> None:
+    model, [first] = live(tmp_path)
+    await first.loader.load_all()
+    first.session.plugins = first.loader.run_capabilities()
+    await first.session.prompt('Hi')
+    await first.loader.close('exit')
+    await enable_elsewhere(tmp_path)
+    for text in ('Resumed', 'Again'):
+        _, [resumed] = live(tmp_path, model=model)
+        await resumed.session.resume(first.session.conversation_id)
+        await resumed.loader.load_all()
+        await resumed.prompt(text)
+        await resumed.loader.close('exit')
+        save_greeter(resumed, name='later')
+    assert 'Use greet to greet.' in str(model.instructions[1])
+    assert model.instructions[2] == model.instructions[1]
+    assert model.appended(1) == []
+    assert 'capability:pax_plugin_later' in model.appended(2)[1]
+
+
 async def test_moving_to_another_directory_keeps_a_plugin_deferred(tmp_path: Path) -> None:
     model, [session] = live(tmp_path)
     await session.loader.load_all()
@@ -331,7 +455,7 @@ async def test_moving_to_another_directory_keeps_a_plugin_deferred(tmp_path: Pat
     assert len(set(model.instructions)) == 1
     assert model.appended(1)[1:] == [
         loaded(),
-        '<system><pyai:context id="capability:plugin_other">\nOther.\n</pyai:context></system>',
+        '<system><pyai:context id="capability:pax_plugin_other">\nOther.\n</pyai:context></system>',
     ]
     await session.loader.close('exit')
 
@@ -632,7 +756,7 @@ async def test_every_kind_of_instruction_a_plugin_declares_appends(tmp_path: Pat
     assert model.appended(1)[1:] == snapshot(
         [
             """\
-<system><pyai:context id="capability:plugin_greeter">
+<system><pyai:context id="capability:pax_plugin_greeter">
 Plain.
 
 Named.
@@ -758,10 +882,10 @@ async def test_first_deferred_plugin_moves_the_prefix_only_once(
 async def test_existing_group_id_keeps_original_binding(tmp_path: Path, owner: str) -> None:
     model = Recorder()
     process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
-    extra = (Capability[None](id='plugin_greeter', instructions='Original.'),) if owner == 'agent' else ()
+    extra = (Capability[None](id='pax_plugin_greeter', instructions='Original.'),) if owner == 'agent' else ()
     session = Live(tmp_path, model, process=process, name='custom', extra=extra)
     await session.loader.load_all()
-    source = greeter() if extra else greeter().replace('Capability(', "Capability(id='plugin_greeter', ")
+    source = greeter() if extra else greeter().replace('Capability(', "Capability(id='pax_plugin_greeter', ")
     write(session, source)
     async with session.loader.turn():
         await session.loader.enable('greeter')
@@ -771,6 +895,86 @@ async def test_existing_group_id_keeps_original_binding(tmp_path: Path, owner: s
     if extra:
         assert 'Original.' in str(model.instructions[-1])
     await session.loader.close('exit')
+
+
+@pytest.mark.parametrize('owner', ['agent', 'session'])
+@pytest.mark.parametrize(
+    'deferred',
+    [
+        pytest.param(
+            False, marks=pytest.mark.moves_cache_prefix(reason='The factory stops returning its eager instructions.')
+        ),
+        True,
+    ],
+)
+async def test_a_group_leaves_a_factory_result_its_id(tmp_path: Path, owner: str, deferred: bool) -> None:
+    model = Recorder()
+    prompts: list[str] = []
+    bound: list[AbstractCapability[None] | None] = []
+
+    @dataclass
+    class Watch(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            bound.append(ctx.capabilities.get('plugin_greeter'))
+
+    async def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        prompts.append(str(ctx.prompt))
+        await asyncio.sleep(0)
+        if ctx.prompt == 'Without':
+            return None
+        return Capability(id='plugin_greeter', instructions='Original.', description='Own.', defer_loading=deferred)
+
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    extra = (Watch(), factory) if owner == 'agent' else (Watch(),)
+    session = Live(tmp_path, model, process=process, name='custom', extra=extra)
+    session.supplied = (factory,) if owner == 'session' else ()
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('Again')
+    await session.prompt('Once more')
+    assert prompts == ['Hi', 'Again', 'Once more']
+    assert [capability and capability.get_description() for capability in bound] == ['Own.'] * 3
+    assert len(set(model.instructions)) == 1
+    assert ('Original.' in str(model.instructions[0])) is not deferred
+    assert model.appended(1)[1:] == [loaded()]
+    assert model.appended(2) == []
+    await session.prompt('Without')
+    assert bound[3] is None
+    assert 'Original.' not in str(model.instructions[3])
+    assert loaded() not in model.appended(3)
+    await session.loader.close('exit')
+
+
+async def test_a_history_with_the_former_group_id_keeps_its_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic_ai_pax.plugins import loader
+
+    model, [first] = live(tmp_path)
+    await first.loader.load_all()
+    await first.prompt('Hi')
+    write(first, greeter())
+
+    def former_id(name: str) -> str:
+        return f'plugin_{name}'
+
+    with monkeypatch.context() as former:
+        former.setattr(loader, 'group_id', former_id)
+        await first.loader.enable('greeter')
+        await first.prompt('Again')
+    first.store.clear_deferred_plugins(first.session.conversation_id)
+    await first.loader.close('exit')
+    _, [resumed] = live(tmp_path, model=model)
+    resumed.session.replace_messages(first.session.messages)
+    await resumed.loader.load_all()
+    await resumed.prompt('Resumed')
+    assert len(set(model.instructions)) == 1
+    assert model.appended(1)[1:] == [loaded(group='plugin_greeter')]
+    withdrawn = 'This context has been withdrawn, and the withdrawal stays in effect until replaced again.'
+    assert model.appended(2)[1:] == [loaded(withdrawn, group='plugin_greeter'), loaded()]
+    await resumed.loader.close('exit')
 
 
 @pytest.mark.parametrize('cancel', [True, False])
@@ -804,7 +1008,7 @@ async def test_shell_checks_supplied_capabilities_with_an_opaque_agent(tmp_path:
     shell = create_shell(
         OpaqueAgent(agent) if opaque else agent,
         deps=None,
-        plugins=[Capability[None](id='plugin_greeter', instructions='Original.')],
+        plugins=[Capability[None](id='pax_plugin_greeter', instructions='Original.')],
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=Settings(model=None, code_mode=False),

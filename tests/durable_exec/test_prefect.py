@@ -98,6 +98,7 @@ from pydantic_ai.capabilities import (
     ResolveModelId,
     SelectModel,
     Toolset,
+    ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapperCapability,
     durable_operation,
@@ -4515,6 +4516,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
+        'network',  # projected as the egress proxy's fingerprint, so keys of runs without a proxy don't change
         '_permission_layers',  # so keys of calls without a managed layer don't change
         'model_request_parameters',  # set only while `process_history` runs, so keys of tool tasks don't change
     }
@@ -4753,6 +4755,47 @@ class _EnqueuesCapabilityParts(AbstractCapability[object]):
             _CachedPagePart(content='Page text.', source=ToolResultSource(tool_name='fetch')),
         )
         return request_context
+
+
+async def test_durability_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers() -> None:
+    """A tool task that raised after it enqueued delivers the message, as a run outside Prefect does (#19681).
+
+    Not a VCR test: it reads the history a `TestModel` run records.
+    """
+
+    async def recover(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'Recovered from {type(error).__name__}.'
+
+    agent = Agent(
+        TestModel(call_tools='all'),
+        name='enqueue_then_raise_prefect_agent',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=recover), PrefectDurability()],
+    )
+
+    @agent.tool
+    async def look_up(ctx: RunContext[None]) -> str:
+        ctx.enqueue('The lookup service is flaky today.')
+        raise RuntimeError('lookup failed')
+
+    @flow
+    async def run_agent() -> list[str]:
+        result = await agent.run('Look it up')
+        return [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart | ToolReturnPart)
+        ]
+
+    assert await run_agent() == ['Look it up', 'Recovered from RuntimeError.', 'The lookup service is flaky today.']
 
 
 async def test_durability_repeated_run_with_capability_parts_hits_cache():
@@ -8487,6 +8530,24 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+def test_cache_key_run_context_projection_forks_on_the_egress_proxy() -> None:
+    """A fetch routed through one egress proxy must not replay a result fetched through another.
+
+    Not a VCR test: the cache-key projection is in-process behavior with no provider exchange to record.
+    """
+    from pydantic_ai.network import EgressProxy, Network
+
+    def projected(network: Network) -> dict[str, object]:
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), network=network)
+        return projected_cache_inputs({'ctx': ctx})['ctx']
+
+    assert 'network' not in projected(Network())
+    first = projected(Network(proxy=EgressProxy('http://user:secret@proxy-a.internal:3128')))
+    second = projected(Network(proxy=EgressProxy('http://user:secret@proxy-b.internal:3128')))
+    assert first['network'] != second['network']
+    assert 'secret' not in str(first['network'])
 
 
 _activation_hook_calls: list[str] = []

@@ -62,7 +62,7 @@ CONTROLS: tuple[ControlBinding, ...] = (
     ControlBinding(action='stop-editing', keys=('escape',), contexts=('composer',), description='stop editing'),
     ControlBinding(action='steer-next', keys=('ctrl-n',), contexts=('composer',), description='steer next'),
     ControlBinding(action='task-background', keys=('ctrl-b',), contexts=('tasks',), description='background'),
-    ControlBinding(action='task-stop', keys=('ctrl-x',), contexts=('tasks',), description='stop'),
+    ControlBinding(action='task-stop', keys=('ctrl-x',), contexts=('tasks', 'composer'), description='stop'),
     ControlBinding(action='task-resume', keys=('ctrl-r',), contexts=('tasks',), description='resume'),
     ControlBinding(action='task-move', keys=('up', 'down'), contexts=('tasks',), description='tasks'),
     ControlBinding(action='select', keys=('enter',), contexts=('choice',), description='select'),

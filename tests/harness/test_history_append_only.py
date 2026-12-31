@@ -72,6 +72,7 @@ from ..append_only import (
     Turn,
     build_capabilities,
     check_conversation,
+    collect_provider_xfails,
     discover_capabilities,
     inject_clock,
     run_conversation,
@@ -835,24 +836,26 @@ async def test_conversation_only_appends(
         skip_unless_installed(name, case.requires)
         for key, value in case.env.items():
             monkeypatch.setenv(key, value)
-    for provider in PROVIDERS:
-        provider_dir = tmp_path / provider
-        provider_dir.mkdir()
-        check: Callable[[ConversationResult], None] | None = None
-        if name in CONVERSATIONS:
-            capabilities, scenario, check = CONVERSATIONS[name](provider_dir)
-        elif name in VARIANTS:
-            fixture, scenario = VARIANTS[name]
-            capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
-        else:
-            # A case's build may write the files its stand-ins read, so it runs off the event loop.
-            capabilities = await anyio.to_thread.run_sync(
-                build_capabilities, name, CAPABILITIES[name].load, CASES[name].fixture, provider_dir
-            )
-            scenario = SCENARIOS.get(name, Scenario())
-        with monkeypatch.context() as mp:
-            clock = inject_clock(mp)
-            result = await run_conversation(provider, capabilities, scenario, clock)
-        if check is not None:
-            check(result)
-        check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name))
+    with collect_provider_xfails() as check_provider:
+        for provider in PROVIDERS:
+            provider_dir = tmp_path / provider
+            provider_dir.mkdir()
+            check: Callable[[ConversationResult], None] | None = None
+            if name in CONVERSATIONS:
+                capabilities, scenario, check = CONVERSATIONS[name](provider_dir)
+            elif name in VARIANTS:
+                fixture, scenario = VARIANTS[name]
+                capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
+            else:
+                # A case's build may write the files its stand-ins read, so it runs off the event loop.
+                capabilities = await anyio.to_thread.run_sync(
+                    build_capabilities, name, CAPABILITIES[name].load, CASES[name].fixture, provider_dir
+                )
+                scenario = SCENARIOS.get(name, Scenario())
+            with monkeypatch.context() as mp:
+                clock = inject_clock(mp)
+                result = await run_conversation(provider, capabilities, scenario, clock)
+            if check is not None:
+                check(result)
+            with check_provider(provider):
+                check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name))

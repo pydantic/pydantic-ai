@@ -26,6 +26,7 @@ from pydantic_ai._framing import (
     _VOICE_TAG_OPENERS,  # pyright: ignore[reportPrivateUsage]
     _cut_lookalike_frame,  # pyright: ignore[reportPrivateUsage]
     _json_tag_openers,  # pyright: ignore[reportPrivateUsage]
+    _long_combining_runs,  # pyright: ignore[reportPrivateUsage]
     _lookalike_frame,  # pyright: ignore[reportPrivateUsage]
     _marked_lookalike_frame,  # pyright: ignore[reportPrivateUsage]
     _tag_lookalike_pattern,  # pyright: ignore[reportPrivateUsage]
@@ -39,8 +40,8 @@ from ._regex_steps import Method, Shape, StepCounter, linearity_failure, shape
 
 PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
     '_docstring_style_patterns': {
-        f'{style}:{replacement}': (pattern.format(replacement), re.IGNORECASE | re.MULTILINE)
-        for pattern, replacements, style in _docstring_style_patterns
+        f'{index}:{style}:{replacement}': (pattern.format(replacement), re.IGNORECASE | re.MULTILINE)
+        for index, (pattern, replacements, style) in enumerate(_docstring_style_patterns)
         for replacement in replacements
     },
     '_framing': {
@@ -50,6 +51,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
             '_json_data_tag_openers': _json_tag_openers(*_BUILTIN_TAGS),
             '_VOICE_TAG_OPENERS': _VOICE_TAG_OPENERS,
             '_lookalike_frame': _lookalike_frame,
+            '_long_combining_runs': _long_combining_runs(),
             '_cut_lookalike_frame': _cut_lookalike_frame,
             '_marked_lookalike_frame': _marked_lookalike_frame,
             '_registered_lookalike': _tag_lookalike_pattern(('judge_feedback', 'plan_reminder', 'pinned')),
@@ -67,7 +69,8 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 """The built-in tables the runtime calls below compile: `_griffe`'s docstring style patterns, and the patterns
 `_framing` and `_special_tokens` compile from their built-in tags and tokens, with the flags they compile them with.
 `_data_tag_openers` and `_json_data_tag_openers` are compiled here from the built-in tags alone, as they are before any
-`register_tag` call."""
+`register_tag` call, and `_long_combining_runs` from the frozen `_COMBINING_MARK_RANGES` table, which compiles neither
+tags nor tokens."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_framing.py::_json_tag_openers': (
@@ -75,6 +78,10 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     ),
     '_framing.py::_lookalike_pattern': (
         'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` added',
+    ),
+    '_framing.py::_long_combining_runs': (
+        'a class of the code points `_COMBINING_MARK_RANGES` holds, as Unicode 17.0 has them, repeated past'
+        ' `_MAX_COMBINING_RUN`',
     ),
     '_framing.py::_tag_lookalike_pattern': (
         'an alternation of the escaped `register_tag` tags, sample registered names checked through `PATTERN_TABLES`',
@@ -404,3 +411,16 @@ def test_the_step_counter_refuses_a_construct_it_does_not_model(pattern: str, fl
 )
 def test_the_pump_units(pattern: str, expected: Shape):
     assert shape(pattern, 0) == expected
+
+
+@pytest.mark.parametrize(
+    ('pattern', 'text', 'steps'),
+    [
+        pytest.param(r'(?:ab|cd|ef)', 'ef', 9, id='alternatives-skipped-before-a-match'),
+        pytest.param(r'(?:ab|cd|ab+)x', 'abbx', 15, id='a-later-alternative-after-backtracking'),
+        pytest.param(r'(?:ab|cd)x', 'zz', 9, id='every-alternative-skipped'),
+        pytest.param(r'(?:ab|cd)', '', 3, id='alternatives-at-the-end-of-text'),
+    ],
+)
+def test_an_alternative_that_fails_on_its_first_character_counts_one_step(pattern: str, text: str, steps: int):
+    assert StepCounter(pattern).scan(text, 100).steps == steps

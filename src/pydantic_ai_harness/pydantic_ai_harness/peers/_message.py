@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Self
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -48,18 +49,25 @@ class PeerMessagePart(
     reply_to: str | None = None
     """Identifier of the earlier message this one replies to, if any."""
 
+    @classmethod
+    def from_message(cls, message: PeerMessage) -> Self:
+        """Build an untrusted `PeerMessagePart` from a host-delivered `PeerMessage`.
 
-def make_peer_message(message: PeerMessage) -> PeerMessagePart:
-    """A peer's message as data its sender wrote, with no authority."""
-    return PeerMessagePart(
-        content=message.text,
-        source=ModelSource(f'peer `{message.sender.handle}`'),
-        sender=message.sender.handle,
-        sender_id=message.sender.id if message.sender.id != message.sender.handle else None,
-        id=message.id,
-        reply_to=message.reply_to,
-        message=message,
-    )
+        Use this when a host drains peer messages from its own inbox rather than `Peers` and passes each
+        agent-authored message into the run as its own part (for example via `ctx.enqueue(...)` or a
+        `ModelRequest` part). Keep non-agent sources (such as human Slack messages or webhooks) on a distinct
+        capability part. `from_message` does not check size or id uniqueness: enforce `MAX_MESSAGE_BYTES` and
+        keep `message.id` values unique (`Peers` deduplicates against history by id).
+        """
+        return cls(
+            content=message.text,
+            source=ModelSource(f'peer `{message.sender.handle}`'),
+            sender=message.sender.handle,
+            sender_id=message.sender.id if message.sender.id != message.sender.handle else None,
+            id=message.id,
+            reply_to=message.reply_to,
+            message=message,
+        )
 
 
 def read_peer_message(part: ModelRequestPart) -> PeerMessage | None:

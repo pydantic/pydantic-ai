@@ -15,7 +15,15 @@ from unittest.mock import MagicMock
 import pytest
 
 from pydantic_ai import Agent, InstructionChangePolicy, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, Instrumentation, ProcessHistory
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionThreshold,
+    Egress,
+    EgressProxy,
+    Hooks,
+    Instrumentation,
+    ProcessHistory,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -39,6 +47,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.network import Network
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
@@ -57,6 +66,7 @@ from pydantic_ai_harness.system_reminders import (
     RestateChangedInstructions,
     SystemReminders,
 )
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import IsDatetime, IsStr, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import (
@@ -74,7 +84,7 @@ with try_import() as anthropic_imports:
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
-    from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+    from tests.models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 
 def _run() -> RunContext[None]:
@@ -91,6 +101,7 @@ def _ctx(
     run: RunContext[None] | None = None,
 ) -> Any:
     ctx = MagicMock()
+    ctx.network = Network()
     # The capability state of the run this request belongs to, which the hook keeps its request and fire counts in.
     ctx._run_state = (run or _run())._run_state  # pyright: ignore[reportPrivateUsage]
     # A generated reminder's run carries it onto its messages, which must not reach back into this mock and its state.
@@ -824,6 +835,25 @@ class TestLLMReminder:
         await agent.run('stay focused', conversation_id='conversation-1')
 
         assert generation_conversations == {'conversation-1'}
+
+    async def test_generation_run_takes_the_reminded_runs_egress_route(self) -> None:
+        proxies: list[EgressProxy | None] = []
+
+        def generate(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return ModelResponse(parts=[TextPart('refocus')])
+
+        agent = Agent(
+            TestModel(call_tools=[]),
+            capabilities=[
+                Egress('http://127.0.0.1:4750'),
+                SystemReminders(dynamic_reminders=[LLMReminder(interval=1, model=FunctionModel(generate))]),
+            ],
+        )
+
+        await agent.run('stay focused')
+
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_generation_dispatches_as_durable_operation(self) -> None:
         durability = RecordingDurability()

@@ -123,12 +123,19 @@ PROPERTY_SETTINGS = settings(
     print_blob=_long_run_examples is not None,
     suppress_health_check=[HealthCheck.too_slow],
 )
-"""A small, derandomized batch by default, so a run is reproducible, fits the per-test budget in `cost_guards`, and
-covers the same branches on every xdist worker. `HISTORY_PROPERTY_EXAMPLES` sets a long, randomized run to hunt for
-new failures, as `REALTIME_SIMULATION_EXAMPLES` does for the realtime simulation. `cost_guards` bounds each test's
-time, so Hypothesis's own check on slow drawing, which a loaded worker can trip, is off."""
+"""A small, derandomized batch by default, so a run is reproducible and covers the same branches on every xdist
+worker. `HISTORY_PROPERTY_EXAMPLES` sets a long, randomized run to hunt for new failures, as
+`REALTIME_SIMULATION_EXAMPLES` does for the realtime simulation. Hypothesis's own check on slow drawing, which a
+loaded worker can trip, is off."""
+
+PROPERTY_COST = pytest.mark.slow(
+    reason='draws a batch of Hypothesis histories per test, which can exceed the per-test budget on a loaded CI runner'
+)
+"""Exempts a property test from the per-test budget in `cost_guards`: its cost is the batch of examples it draws,
+which fewer examples would cut only by covering less."""
 
 
+@PROPERTY_COST
 @PROPERTY_SETTINGS
 @given(histories())
 def test_history_survives_serialization(history: list[ModelMessage]):
@@ -762,6 +769,7 @@ async def test_known_finding_is_still_present(finding: KnownFinding, pin: Pin):
 # --- properties --------------------------------------------------------------------------------------
 
 
+@PROPERTY_COST
 @PROPERTY_SETTINGS
 @given(
     histories(
@@ -797,6 +805,7 @@ def _run_property_group(
     check()
 
 
+@PROPERTY_COST
 @pytest.mark.parametrize('case', _params(MAPPER_CASES))
 def test_mapped_body_properties(case: MapperCase):
     """P1-P5: call id uniqueness, call/result pairing, non-empty messages/text, and mapping determinism.

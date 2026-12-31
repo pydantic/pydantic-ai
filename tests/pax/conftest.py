@@ -19,6 +19,7 @@ from pydantic_ai import models
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from tests.pax import home
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
@@ -143,6 +144,8 @@ def isolated_environment(
     """Redirect default databases, including subprocesses, away from user data."""
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    # Lets `fake_home()` tell this temporary home from a real one, so a test run without this fixture fails instead.
+    monkeypatch.setattr(home, 'isolated_root', tmp_path_factory.getbasetemp())
     # State such as the web UI's orchestrator chat, which `XDG_STATE_HOME` would otherwise keep outside `HOME`.
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     # Away from this repository's own files, such as the Agent Skills the `coder` plugin would load.
