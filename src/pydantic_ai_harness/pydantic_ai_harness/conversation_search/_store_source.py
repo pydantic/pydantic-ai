@@ -952,8 +952,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             )
             if trimmed is None:
                 continue
-            messages, originals, entry_ids, first_index = trimmed
-            loaded_count += len(messages)
+            messages, originals, entry_ids, first_index, in_window_count = trimmed
+            loaded_count += in_window_count
             loaded.append((record.conversation_id, messages, first_index))
             originals_by_conv[record.conversation_id] = originals
             entry_ids_by_conv[record.conversation_id] = entry_ids
@@ -1080,18 +1080,23 @@ def _trim_unindexed_messages(
     first_index: int,
     window: TimeWindow | None,
     context_lines: int,
-) -> tuple[list[ModelMessage], list[ModelMessage], list[str], int] | None:
-    """Drop empty conversations or trim windowed conversations to `[first_in_window - ctx, last_in_window + ctx]`."""
+) -> tuple[list[ModelMessage], list[ModelMessage], list[str], int, int] | None:
+    """Drop empty conversations or trim windowed conversations to `[first_in_window - ctx, last_in_window + ctx]`.
+
+    Returns `(messages, originals, entry_ids, first_index, counted)` where `counted` is the number of
+    in-window messages (or `len(messages)` when unbounded) so surrounding context lines do not starve
+    older in-window conversations against `max_scanned_messages`.
+    """
     if not messages:
         return None
     if window is None:
-        return messages, originals, entry_ids, first_index
+        return messages, originals, entry_ids, first_index, len(messages)
     in_window = [idx for idx, msg in enumerate(messages) if message_in_window(msg, window)]
     if not in_window:
         return None
     lo = max(0, in_window[0] - context_lines)
     hi = min(len(messages), in_window[-1] + context_lines + 1)
-    return messages[lo:hi], originals[lo:hi], entry_ids[lo:hi], first_index + lo
+    return messages[lo:hi], originals[lo:hi], entry_ids[lo:hi], first_index + lo, len(in_window)
 
 
 def _mint_store_entry_ref(
