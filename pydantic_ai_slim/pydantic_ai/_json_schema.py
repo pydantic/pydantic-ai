@@ -129,28 +129,6 @@ def _invalid_schema(path: str, what: str, value: Any) -> NoReturn:
     raise UserError(f'Invalid JSON Schema at `{path or "<root>"}`: {what}, got {value!r}')
 
 
-def _snapshot(schema: JsonSchema) -> dict[str, object]:
-    """`schema` with its containers and direct subschemas copied, and everything below them shared.
-
-    Comparing two of these stops at the shared objects, which compare by identity, so it doesn't grow with the depth.
-    The `title`, `$comment` and `examples` keywords of `schema` and its direct subschemas are left out.
-    """
-    annotations = {'title', '$comment', 'examples'}
-    copied: dict[str, object] = {
-        key: value.copy() if isinstance(value, dict | list) else value
-        for key, value in schema.items()
-        if key not in annotations
-    }
-    return map_subschemas(
-        copied,
-        lambda _, member: (
-            member
-            if isinstance(member, bool)
-            else {key: value for key, value in member.items() if key not in annotations}
-        ),
-    )
-
-
 def _check_schema_shape(node: Any, path: str = '') -> None:
     """Raise `UserError` naming the offending node if `node` is not shaped like the JSON Schema the transformers read."""
     # Draft 2020-12, section 4.3: "A JSON Schema MUST be an object or a boolean."
@@ -470,6 +448,9 @@ class JsonSchemaTransformer(ABC):
     pydantic.json_schema.GenerateJsonSchema, rather than making use of this machinery.
     """
 
+    _ANNOTATION_KEYWORDS: ClassVar[frozenset[str]] = frozenset(('title', '$comment', 'examples'))
+    """Keywords `_snapshot` leaves out, so a change to one alone doesn't count as a change by `transform()`."""
+
     def __init__(
         self,
         schema: JsonSchema,
@@ -785,6 +766,28 @@ class JsonSchemaTransformer(ABC):
         # Apply the base transform
         return self._transform_counting_changes(schema)
 
+    @staticmethod
+    def _snapshot(schema: JsonSchema) -> dict[str, object]:
+        """`schema` with its containers and direct subschemas copied, and everything below them shared.
+
+        Comparing two of these stops at the shared objects, which compare by identity, so it doesn't grow with the depth.
+        The `_ANNOTATION_KEYWORDS` of `schema` and its direct subschemas are left out.
+        """
+        annotations = JsonSchemaTransformer._ANNOTATION_KEYWORDS
+        copied: dict[str, object] = {
+            key: value.copy() if isinstance(value, dict | list) else value
+            for key, value in schema.items()
+            if key not in annotations
+        }
+        return map_subschemas(
+            copied,
+            lambda _, member: (
+                member
+                if isinstance(member, bool)
+                else {key: value for key, value in member.items() if key not in annotations}
+            ),
+        )
+
     def _transform_counting_changes(self, schema: JsonSchema) -> JsonSchema:
         """`transform()`, counting in `_transform_changes` a node it changed, where `walk()` needs the count.
 
@@ -793,9 +796,9 @@ class JsonSchemaTransformer(ABC):
         """
         if (writer := self._unwalked_ref_writer) is None or not writer.stay:
             return self.transform(schema)
-        before = _snapshot(schema)
+        before = self._snapshot(schema)
         transformed = self.transform(schema)
-        if _snapshot(transformed) != before:
+        if self._snapshot(transformed) != before:
             self._transform_changes += 1
         return transformed
 
@@ -991,7 +994,7 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     When they all resolve, they stay. If a subclass's `transform()` changes the keywords or direct subschemas of a
     definition one of them points at, or of one it leads to through `$ref`s, that `$ref` points at a second copy of the
     definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`, and `_2`, `_3` and so
-    on added where that is taken. A change to `title`, `$comment` or `examples` alone makes no copy.
+    on added where that is taken. A change to `_ANNOTATION_KEYWORDS` alone makes no copy.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
