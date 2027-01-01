@@ -49,37 +49,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  warm-douwebot-tools:
-    name: warm douwebot fallback tools
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Select tool cache key
-        id: tools-key
-        shell: bash
-        run: |
-          echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-          echo "python=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" >> "$GITHUB_OUTPUT"
-      - name: Restore fallback tools
-        id: tools-restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/douwebot-tools
-          key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools-key.outputs.image }}-${{ steps.tools-key.outputs.python }}-${{ hashFiles('.github/actions/setup-douwebot-tools/action.yml', '.github/actions/setup-douwebot-tools/package-lock.json', '.github/scripts/requirements.txt') }}
-      - uses: ./.github/actions/setup-douwebot-tools
-        with:
-          cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}
-      - name: Save fallback tools
-        if: steps.tools-restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/douwebot-tools
-          key: ${{ steps.tools-restore.outputs.cache-primary-key }}
-
   classify:
     name: classify changes
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -184,9 +153,9 @@ jobs:
             esac
           }
 
-          # Outside its own suite, only `pydantic-ai-pax` and the gh-aw shim (tested in `quality`, which
-          # still runs) import `pydantic-ai-harness`; core and its tests merely probe whether it is
-          # installed. So a change confined to the two packages and content runs the harness and
+          # Outside its own suite, only `pydantic-ai-pax` and the gh-aw shim (tested in
+          # `workflow-checks`, which still runs) import `pydantic-ai-harness`; core and its tests merely
+          # probe whether it is installed. So a change confined to the two packages and content runs the harness and
           # Pax suites -- on every install shape, resolution, and Temporal leg -- and skips the jobs
           # that exercise only the rest of the workspace. That includes a `pydantic-ai-pax` change that
           # also touches content. The harness `pyproject.toml` stays on the full path: its dependency
@@ -286,6 +255,7 @@ jobs:
       # test-durations baseline. So it runs in full when the push changes what keys those caches, and on
       # the first push of each six hours, to restore evicted ones. Any failed lookup runs in full.
       # `quality` runs either way: `pyright_trend.py` reads its Pyright step's timing from `main` runs.
+      # `workflow-checks` does too: its policy check fetches gh-aw's current compatibility file.
       - name: Reuse the merge group's test results
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -330,19 +300,23 @@ jobs:
     if: needs.classify.outputs.content_only != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # `pre-commit` installs its hooks outside `uv.lock`, so this job only restores caches. Without a saved
+    # cache for the current `.pre-commit-config.yaml`, it installs the hooks on every run.
+    cache-mode: read
     # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
     # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
-    # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
-    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum.
+    # In the newest 100 green runs of each event on 2026-12-24, the job took at most 10.8 minutes on pull
+    # requests, 25.7 in merge groups and 23.4 on `main` pushes, whose sample starts on 2026-12-23. An
+    # estimate for a merge group whose pyright-rs stalls: 25.7, plus its 5-minute limit, less the 3.4
+    # minutes or more of steps that moved to `workflow-checks` (#20213), is about 27.
     timeout-minutes: 30
-    # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
-    # it works today on `contents: read` alone only because this repo is public; declaring
-    # it keeps the step working on a private fork or mirror.
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Git aborts a fetch under 500,000 bytes per second for 60 seconds, and `actions/checkout` then retries
+        # it (https://github.com/pydantic/pydantic-ai/issues/20478). Only shallow checkouts set this.
+        env: &checkout-env
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           persist-credentials: false
 
@@ -356,6 +330,197 @@ jobs:
 
       - name: Install dependencies
         id: install
+        run: uv sync --all-extras --all-packages --group lint
+
+      # `make typecheck-changed` narrows Pyright to the files a change reaches, so a wrong
+      # answer here silently stops type errors reaching a developer's terminal.
+      # It lives outside `testpaths`, in the job that installs Pyright, because one of its
+      # tests runs Pyright for real.
+      - name: Test the incremental typecheck script
+        env:
+          UV_NO_SYNC: "1"
+        run: uv run pytest scripts/test_typecheck_changed.py
+
+      # The `complexity` job runs these scripts with only the `lint` group installed, so their tests run here.
+      - name: Test the cognitive complexity and test waits checks
+        env:
+          UV_NO_SYNC: "1"
+        run: uv run pytest scripts/test_check_complexity.py scripts/test_check_test_waits.py
+
+      - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
+        with:
+          extra_args: --all-files --verbose
+        env:
+          # `complexity` and `test-waits` check only staged changes, and a checkout stages none; the `complexity`
+          # job runs them.
+          SKIP: no-commit-to-branch,complexity,test-waits
+          # pre-commit hooks shell out via `uv run`; without this they would re-sync the venv
+          # down to the root package and drop the `--all-packages` install above.
+          UV_NO_SYNC: "1"
+
+      # The full Pyright check runs here, not in pre-commit. With `CI` set, `make typecheck-changed`
+      # hands the whole project to `make typecheck-pyright`. The check runs whenever the install
+      # succeeded, so a failing pre-commit hook or policy check does not hide type errors.
+      # `pyright-trend.yml` watches how long Pyright takes on `main`.
+      #
+      # A pull request or merge group checks with pyright-rs first: a Rust port of pyright's
+      # command-line check that prints pyright's output and exit code for the same command line and
+      # configuration, in about a fifth of the time (https://github.com/dsfaccini/pyright-rs). The
+      # release is pinned by tag and checksum, and used only when it ports the pyright version
+      # `uv.lock` installs, so a pyright bump is never checked by an older port. When the install or
+      # the pyright-rs check fails, pyright checks, and its result counts, so neither ever fails on a
+      # pyright-rs mistake. A push to `main` or of a tag checks with pyright alone, even when
+      # `classify` reuses the merge group's test results, so an error that pyright-rs missed fails
+      # there.
+      - name: Install pyright-rs
+        id: pyright-rs
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
+        continue-on-error: true
+        # A step that times out fails, so a stalled download hands the check to pyright like any other
+        # failure here. On 2026-12-24 this step took at most 2 s on pull requests.
+        timeout-minutes: 2
+        env:
+          PYRIGHT_RS_RELEASE: v1.1.414-1
+          PYRIGHT_RS_SHA256: 8eacc246abfabff2bfc1d2735b756050047471b1468cb29a7ddcf42c56ae3cdc
+          PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
+          UV_NO_SYNC: "1"
+        run: |
+          trap 'echo "::warning title=pyright-rs::Installing pyright-rs failed, so pyright checks this run."' ERR
+          name="pyright-rs-$PYRIGHT_RS_RELEASE-x86_64-unknown-linux-gnu"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            --output "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/dsfaccini/pyright-rs/releases/download/$PYRIGHT_RS_RELEASE/$name.tar.gz"
+          echo "$PYRIGHT_RS_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          ported=$("$RUNNER_TEMP/$name/pyright-rs" --version)
+          locked=$(uv run pyright --version)
+          if [ "$ported" != "$locked" ]; then
+            echo "::notice title=pyright-rs::pyright-rs ports $ported but uv.lock installs $locked, so pyright checks this run."
+            exit 0
+          fi
+          echo "path=$RUNNER_TEMP/$name/pyright-rs" >> "$GITHUB_OUTPUT"
+
+      - name: Type-check with pyright-rs
+        id: pyright-rs-check
+        if: ${{ !cancelled() && steps.pyright-rs.outputs.path != '' }}
+        continue-on-error: true
+        # As above: a stall hands the check to pyright instead of failing the job at its
+        # limit. On 2026-12-24 this step took at most 87 s on pull requests.
+        timeout-minutes: 5
+        env:
+          PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
+          UV_NO_SYNC: "1"
+        run: make typecheck-changed
+
+      - name: Type-check with Pyright
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
+        # Fail a pyright run that stalls. A stalled pyright held this step for over 44 minutes
+        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or
+        # push makes two runs here, then one for `.github/scripts`; together they took at most 994 s
+        # on 2026-12-23 and 24, and 20 minutes is 1.2x that.
+        timeout-minutes: 20
+        env:
+          # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
+          # even in the middle of a file, and can then report a used `import a.b` as unused or a
+          # type as unknown (#15632). So merge groups and pushes check the root project as two
+          # single-process runs, one after the other, each over half of pyright's file list, with a
+          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
+          # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
+          #
+          #   layout                              cache flushes  heap                      runner peak      wall
+          #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
+          #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
+          #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
+          #
+          # Three workers in parallel fill the runner's 16 GB. A pull request or merge group gets here only
+          # when pyright-rs did not pass. The pull request keeps the three workers with a 6 GB heap, and with
+          # that the risk of running out of memory and of flushing. The merge group does not take that risk,
+          # because a wrong failure removes a pull request from the queue.
+          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
+          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
+          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
+          UV_NO_SYNC: "1"
+        run: make typecheck-changed
+
+      # Run inside `quality checks`, which finishes several minutes before the test/coverage critical path.
+      - name: Check public API compatibility with the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UV_NO_SYNC: "1"
+        run: |
+          # Exclude the tag being built: once its GitHub release exists, `gh release view`
+          # would otherwise compare the release to itself and make this gate a no-op.
+          # Try the highest versions first, not the newest: a V1 maintenance release can be published last.
+          candidates=$(gh release list --repo pydantic/pydantic-ai --limit 1000 \
+            --exclude-drafts --exclude-pre-releases --json tagName \
+            | jq -r --arg current "$GITHUB_REF_NAME" \
+              'map(select(.tagName != $current and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
+               | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[].tagName')
+          # Compare against the highest release this commit contains. A release tagged at main's head is
+          # not in a branch cut before it, or in an older main commit re-run afterwards, and comparing
+          # those against it reports everything it added as removed. The shallow checkout lacks the
+          # history to answer that, so fetch just the commits (no trees or blobs) into a separate bare
+          # repository. Fetching them into the checkout would make it a partial clone, and the tag's
+          # trees that `check_api_compatibility.py` reads would then arrive one lazy fetch at a time.
+          ancestry="$RUNNER_TEMP/release-ancestry"
+          git init --quiet --bare "$ancestry"
+          git -C "$ancestry" fetch --quiet --filter=tree:0 --no-tags \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          release_tag=
+          for tag in $candidates; do
+            if git -C "$ancestry" merge-base --is-ancestor "$tag" "$GITHUB_SHA"; then
+              release_tag=$tag
+              break
+            fi
+          done
+          if [ -z "$release_tag" ]; then
+            echo '::error::Could not find a prior stable release for the API compatibility baseline.'
+            exit 1
+          fi
+          git fetch --depth=1 origin tag "$release_tag"
+          uv run python .github/scripts/check_api_compatibility.py --against "$release_tag"
+
+      - run: uv build --all-packages --no-sources
+      - run: uv run python .github/scripts/check_http_dependencies.py
+      - run: ls -lh dist/
+      - name: Check the distributions' metadata
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: -r .github/scripts/tool-requirements.txt
+          "$RUNNER_TEMP/tools/bin/twine" check --strict dist/*
+
+  # The tests of `.github/scripts` and the checks of the gh-aw workflows and their engine. They run apart
+  # from `quality` so that neither job is among the last that `check` waits for.
+  workflow-checks:
+    name: workflow checks
+    needs: classify
+    if: needs.classify.outputs.content_only != 'true'
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # Installs the gh-aw engine runtime outside `uv.lock`, so it only restores caches.
+    cache-mode: read
+    timeout-minutes: 20
+    # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
+    # it works today on `contents: read` alone only because this repo is public; declaring
+    # it keeps the step working on a private fork or mirror.
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
+        with:
+          persist-credentials: false
+
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: $/.github/actions/setup-uv
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-suffix: all-extras
+          save-cache: false
+
+      - name: Install dependencies
         run: uv sync --all-extras --all-packages --group lint
 
       - name: Test GitHub agentic workflow policy
@@ -413,21 +578,6 @@ jobs:
       - name: Test threat detector telemetry
         run: node --test .github/scripts/test_detector_telemetry.cjs .github/scripts/test_workflow_telemetry.cjs
 
-      # `make typecheck-changed` narrows Pyright to the files a change reaches, so a wrong
-      # answer here silently stops type errors reaching a developer's terminal.
-      # It lives outside `testpaths`, in the job that installs Pyright, because one of its
-      # tests runs Pyright for real.
-      - name: Test the incremental typecheck script
-        env:
-          UV_NO_SYNC: "1"
-        run: uv run pytest scripts/test_typecheck_changed.py
-
-      # The `complexity` job runs these scripts with only the `lint` group installed, so their tests run here.
-      - name: Test the cognitive complexity and test waits checks
-        env:
-          UV_NO_SYNC: "1"
-        run: uv run pytest scripts/test_check_complexity.py scripts/test_check_test_waits.py
-
       # `uv run --script` in the smoke test below silently re-locks a stale runner lock, so
       # it can't catch one. A change to the runner's dependencies, `pydantic_ai_slim`'s
       # included, must refresh it.
@@ -454,7 +604,7 @@ jobs:
       # Every check except lock freshness reads the tree alone, so run them on `main`
       # too. Two independently-green PRs can still merge into a drifted `main` — the
       # classic case being one that bumps the gh-aw compiler while another adds a lock
-      # at the old version — and without this the drift first surfaces as a red `quality checks`
+      # at the old version — and without this the drift first surfaces as a red `workflow checks`
       # on whichever contributor next opens a PR, about workflows they never touched.
       #
       # The fetch retries every 10 s for 2 minutes, so a runner that cannot resolve the host
@@ -505,148 +655,12 @@ jobs:
           fi
           uv run python .github/scripts/agentic_workflow_guard.py check --changed-file-list /tmp/changed-files.txt
 
-      - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
-        with:
-          extra_args: --all-files --verbose
-        env:
-          # `complexity` and `test-waits` check only staged changes, and a checkout stages none; the `complexity`
-          # job runs them.
-          SKIP: no-commit-to-branch,complexity,test-waits
-          # pre-commit hooks shell out via `uv run`; without this they would re-sync the venv
-          # down to the root package and drop the `--all-packages` install above.
-          UV_NO_SYNC: "1"
-
-      # The full Pyright check runs here, not in pre-commit. With `CI` set, `make typecheck-changed`
-      # hands the whole project to `make typecheck-pyright`. The check runs whenever the install
-      # succeeded, so a failing pre-commit hook or policy check does not hide type errors.
-      # `pyright-trend.yml` watches how long Pyright takes on `main`.
-      #
-      # A pull request checks with pyright-rs first: a Rust port of pyright's command-line check
-      # that prints pyright's output and exit code for the same command line and configuration, in
-      # about a fifth of the time (https://github.com/dsfaccini/pyright-rs). The release is pinned
-      # by tag and checksum, and used only when it ports the pyright version `uv.lock` installs, so a
-      # pyright bump is never checked by an older port. When the install or the pyright-rs check
-      # fails, pyright checks, and its result counts, so a pull request never fails on a pyright-rs
-      # mistake. A merge group checks with pyright alone, so a wrong pyright-rs pass never reaches
-      # `main`; a push to `main` checks with pyright too.
-      - name: Install pyright-rs
-        id: pyright-rs
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' }}
-        continue-on-error: true
-        # A step that times out fails, so a stalled download hands the check to pyright like any other
-        # failure here. From 2026-11-28 to 30 this step took at most 2 s on pull requests.
-        timeout-minutes: 2
-        env:
-          PYRIGHT_RS_RELEASE: v1.1.414-1
-          PYRIGHT_RS_SHA256: 8eacc246abfabff2bfc1d2735b756050047471b1468cb29a7ddcf42c56ae3cdc
-          PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
-          UV_NO_SYNC: "1"
-        run: |
-          trap 'echo "::warning title=pyright-rs::Installing pyright-rs failed, so pyright checks this run."' ERR
-          name="pyright-rs-$PYRIGHT_RS_RELEASE-x86_64-unknown-linux-gnu"
-          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
-            --output "$RUNNER_TEMP/$name.tar.gz" \
-            "https://github.com/dsfaccini/pyright-rs/releases/download/$PYRIGHT_RS_RELEASE/$name.tar.gz"
-          echo "$PYRIGHT_RS_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --strict
-          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
-          ported=$("$RUNNER_TEMP/$name/pyright-rs" --version)
-          locked=$(uv run pyright --version)
-          if [ "$ported" != "$locked" ]; then
-            echo "::notice title=pyright-rs::pyright-rs ports $ported but uv.lock installs $locked, so pyright checks this run."
-            exit 0
-          fi
-          echo "path=$RUNNER_TEMP/$name/pyright-rs" >> "$GITHUB_OUTPUT"
-
-      - name: Type-check with pyright-rs
-        id: pyright-rs-check
-        if: ${{ !cancelled() && steps.pyright-rs.outputs.path != '' }}
-        continue-on-error: true
-        # As above: a stall hands the check to pyright instead of failing the pull request at the job's
-        # limit. From 2026-11-28 to 30 this step took at most 58 s on pull requests.
-        timeout-minutes: 5
-        env:
-          PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
-          UV_NO_SYNC: "1"
-        run: make typecheck-changed
-
-      - name: Type-check with Pyright
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
-        # Fail a pyright run that stalls. A stalled pyright held this step for over 44 minutes
-        # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
-        # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
-        # on #15641, and 20 minutes is about 3x the slowest.
-        timeout-minutes: 20
-        env:
-          # A pyright process empties its type cache once its heap passes about 86% of Node's limit,
-          # even in the middle of a file, and can then report a used `import a.b` as unused or a
-          # type as unknown (#15632). So merge groups and `main` pushes check the root project as two
-          # single-process runs, one after the other, each over half of pyright's file list, with a
-          # 12 GB heap (`PYRIGHT_PARTS`). Two samples of each layout and three of the halves, on
-          # different runners (#15641); wall is the sum of pyright's own times, `.github/scripts` included:
-          #
-          #   layout                              cache flushes  heap                      runner peak      wall
-          #   two workers in parallel, 6 GB heap  11 and 44      5.4 to 5.7 GB at flush    12.8 to 13.1 GB  317 and 327 s
-          #   one process, 12 GB heap             46 and 51      10.7 to 11.2 GB at flush  13.0 GB          319 and 328 s
-          #   two halves in turn, 12 GB heap      0              8.4 and 6.2 GB at most    9.7 GB           294 to 373 s
-          #
-          # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
-          # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
-          # running out of memory and of flushing.
-          PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
-          PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
-          NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
-          UV_NO_SYNC: "1"
-        run: make typecheck-changed
-
-      # Run inside `quality checks`, which finishes several minutes before the test/coverage critical path.
-      - name: Check public API compatibility with the latest release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          UV_NO_SYNC: "1"
-        run: |
-          # Exclude the tag being built: once its GitHub release exists, `gh release view`
-          # would otherwise compare the release to itself and make this gate a no-op.
-          # Try the highest versions first, not the newest: a V1 maintenance release can be published last.
-          candidates=$(gh release list --repo pydantic/pydantic-ai --limit 1000 \
-            --exclude-drafts --exclude-pre-releases --json tagName \
-            | jq -r --arg current "$GITHUB_REF_NAME" \
-              'map(select(.tagName != $current and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
-               | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[].tagName')
-          # Compare against the highest release this commit contains. A release tagged at main's head is
-          # not in a branch cut before it, or in an older main commit re-run afterwards, and comparing
-          # those against it reports everything it added as removed. The shallow checkout lacks the
-          # history to answer that, so fetch just the commits (no trees or blobs) into a separate bare
-          # repository. Fetching them into the checkout would make it a partial clone, and the tag's
-          # trees that `check_api_compatibility.py` reads would then arrive one lazy fetch at a time.
-          ancestry="$RUNNER_TEMP/release-ancestry"
-          git init --quiet --bare "$ancestry"
-          git -C "$ancestry" fetch --quiet --filter=tree:0 --no-tags \
-            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
-          release_tag=
-          for tag in $candidates; do
-            if git -C "$ancestry" merge-base --is-ancestor "$tag" "$GITHUB_SHA"; then
-              release_tag=$tag
-              break
-            fi
-          done
-          if [ -z "$release_tag" ]; then
-            echo '::error::Could not find a prior stable release for the API compatibility baseline.'
-            exit 1
-          fi
-          git fetch --depth=1 origin tag "$release_tag"
-          uv run python .github/scripts/check_api_compatibility.py --against "$release_tag"
-
       # `src/pydantic_ai_harness/gh-aw/pydantic.md` is the engine definition gh-aw consumers compile
       # from the default branch, so nothing downstream re-checks it. `--published` refuses an
       # `engine.version` PyPI does not serve.
       - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py --published
       # The definition installs its runtime from `gh-aw/requirements.txt` at the blob id and sha256 it names.
       - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py check
-
-      - run: uv build --all-packages --no-sources
-      - run: uv run python .github/scripts/check_http_dependencies.py
-      - run: ls -lh dist/
-      - run: uvx twine check --strict dist/*
 
       # The gh-aw workflows run the shim on the published engine runtime `shared/engine-refuseless.md`
       # pins, not on this checkout's packages. A shim that imports a `pydantic_ai` symbol missing
@@ -704,6 +718,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
           # The base is `HEAD^1`: on a pull request, the base branch tip its merge commit was made on;
@@ -734,6 +749,7 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -755,18 +771,19 @@ jobs:
       (needs.classify.outputs.content_only != 'true' || needs.classify.outputs.docs_changed == 'true')
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    cache-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
-      - uses: $/.github/actions/setup-uv
-        with:
-          enable-cache: true
-          cache-suffix: docs-assets
-
       # Check all documentation images are tinified. You will need a Tinify API key to fix failures.
-      - run: uvx tinicly docs --check
+      - name: Check that documentation images are tinified
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: -r .github/scripts/tool-requirements.txt
+          "$RUNNER_TEMP/tools/bin/tinicly" docs --check
 
       # The pinned action's curl download reads this config; keep retries scoped to setup.
       - name: Configure Lychee download retries
@@ -805,6 +822,8 @@ jobs:
       && needs.classify.outputs.docs_changed == 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # `pre-commit` installs its hooks outside `uv.lock`, so this job only restores caches.
+    cache-mode: read
     timeout-minutes: 10
     env:
       CI: true
@@ -813,6 +832,7 @@ jobs:
       BLOCKBUSTER_ENABLED: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -858,9 +878,12 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only == 'true' && needs.classify.outputs.docs_changed != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # `pre-commit` installs its hooks outside `uv.lock`, so this job only restores caches.
+    cache-mode: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -974,6 +997,7 @@ jobs:
       CLAI2_ALL_EXTRAS: ${{ matrix.clai2_only == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1089,6 +1113,7 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
@@ -1130,12 +1155,13 @@ jobs:
           mkdir -p test-durations
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
-            all_extras_shards=8
-            # 3.11 runs 16 shards and 3.14 runs 10; the other versions run 8. `fetch` skips a run that has
+            all_extras_shards=6
+            # 3.11 runs 14 shards, 3.14 runs 8, 3.12 runs 7, and 3.13 and 3.15 run 6. `fetch` skips a run that has
             # not uploaded all of them (falling back to the newest completed successful contiguous run
             # with the largest total duration-artifact bytes during transitions).
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=16; fi
-            if [[ "$python" == 3.14 ]]; then all_extras_shards=10; fi
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=14; fi
+            if [[ "$python" == 3.12 ]]; then all_extras_shards=7; fi
+            if [[ "$python" == 3.14 ]]; then all_extras_shards=8; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1171,9 +1197,12 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
-  # Shard counts are sized so every shard stays under ~5 minutes: 3.11's legacy coverage tracer
-  # gets 16 shards, 3.14's sys.monitoring coverage gets 10 shards (also keeping peak memory well
-  # below the 16 GB runner limit, #19821), and the coverage-free versions get 8 shards.
+  # Each shard spends about 2 minutes on setup and collection before its tests run, so more shards cost
+  # more runner time. The counts aim to keep every shard under 7 minutes, so that the `coverage`
+  # job, which takes longer than that to get its other results, never waits for one: 3.11's legacy
+  # coverage tracer gets 14 shards, 3.14's sys.monitoring coverage gets 8 (also to keep peak memory
+  # below the 16 GB runner limit, #19821), 3.12, whose shards take longer than the other coverage-free
+  # versions', gets 7, and 3.13 and 3.15 get 6.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, using
   # 6 shards on 3.11 and 4 on every other version. Shard 1 also runs the tests in the
   # root of `tests/` that read the Harness source or its bundled skills, which such a change can
@@ -1182,9 +1211,10 @@ jobs:
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 16)
-        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 10)
-        || (needs.classify.outputs.harness_only == 'true' && 4 || 8)
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 14)
+        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 8)
+        || matrix.python-version == '3.12' && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
+        || (needs.classify.outputs.harness_only == 'true' && 4 || 6)
       }})
     needs: [classify, test-durations-baseline]
     if: >-
@@ -1198,7 +1228,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1, 2, 3, 4]' || '[1, 2, 3, 4, 5, 6, 7, 8]') }}
+        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1, 2, 3, 4]' || '[1, 2, 3, 4, 5, 6, 7]') }}
         # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
         # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
         # Python on a pull request, but not for that route, where this leg is the only 3.15
@@ -1207,13 +1237,18 @@ jobs:
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 5}, {"python-version": "3.11", "shard": 6}]' || '[{"python-version": "3.11", "shard": 9}, {"python-version": "3.11", "shard": 10}, {"python-version": "3.11", "shard": 11}, {"python-version": "3.11", "shard": 12}, {"python-version": "3.11", "shard": 13}, {"python-version": "3.11", "shard": 14}, {"python-version": "3.11", "shard": 15}, {"python-version": "3.11", "shard": 16}, {"python-version": "3.14", "shard": 9}, {"python-version": "3.14", "shard": 10}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 5}, {"python-version": "3.11", "shard": 6}]' || '[{"python-version": "3.11", "shard": 8}, {"python-version": "3.11", "shard": 9}, {"python-version": "3.11", "shard": 10}, {"python-version": "3.11", "shard": 11}, {"python-version": "3.11", "shard": 12}, {"python-version": "3.11", "shard": 13}, {"python-version": "3.11", "shard": 14}, {"python-version": "3.14", "shard": 8}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
           - pull_request: "true"
             harness_only: "false"
             python-version: "3.15"
+          # 3.13 and 3.15 run 6 shards on the full route; `harness_only` has no shard 7.
+          - python-version: "3.13"
+            shard: 7
+          - python-version: "3.15"
+            shard: 7
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
@@ -1223,13 +1258,14 @@ jobs:
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
       SPLITS: >-
-        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 16)
-        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 10)
-        || (needs.classify.outputs.harness_only == 'true' && 4 || 8) }}
+        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 14)
+        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 8)
+        || matrix.python-version == '3.12' && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
+        || (needs.classify.outputs.harness_only == 'true' && 4 || 6) }}
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
         tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
-        tests/test_download_guard.py tests/test_skill_references.py'
+        tests/test_egress_guard.py tests/test_skill_references.py'
         || 'tests/harness tests/pax') || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
@@ -1265,6 +1301,7 @@ jobs:
       PGTASK_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1305,12 +1342,11 @@ jobs:
             exit 1
           fi
 
-      # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
-      # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
-      # `quality`, `docs-only`, `test-examples` and `test-harness-browser-use` restore it and never
-      # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
-      # job saves the key, and the cache holds this whole environment. The key includes the runner's
-      # OS, so those jobs run on this job's image: on another, every install downloads the CUDA wheels.
+      # The jobs that install this environment, or all but a few packages of it, share this job's cache at
+      # each Python: `quality`, `workflow-checks`, `docs-only`, `test-examples` and `test-harness-browser-use`
+      # restore it and never save it. The first save fixes a key's contents and an exact hit saves nothing, so
+      # only this job saves the key, and the cache holds this whole environment. The key includes the runner's
+      # OS, so those jobs run on this job's image: on another, every install downloads the whole environment.
       - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
@@ -1339,8 +1375,7 @@ jobs:
       # test model is on disk when the ST tests load it: the pinned revision is then
       # served from cache without revalidating against the Hub (see the
       # `stsb_bert_tiny_model` fixture). On a cache miss, fetch the full pinned
-      # snapshot — this job and `test-lowest-versions` share the cache key, so the
-      # cached snapshot must not depend on which resolution flavor warmed it — then
+      # snapshot — `test-lowest-versions` restores this cache too — then
       # construct the model once to prove it is usable before saving. On a sustained
       # HF outage the real-model smoke tests skip; deterministic adapter tests still
       # preserve coverage. Both shards race to warm/save this key; the loser's save is a
@@ -1585,13 +1620,14 @@ jobs:
       # (temporalio sets the per-activation budget to `None` instead of 2s). That budget is
       # wall-clock, so it measures runner contention as readily as a blocking call, and a
       # descheduled workflow thread trips it as `TMPRL1101`. The cost: a genuine in-workflow
-      # blocking call now hangs to the job timeout instead of failing in 2s. Since `temporalio`
-      # 1.29, debug mode also runs every workflow activation inline on the worker's event loop
-      # instead of in the executor thread a production worker uses, so on the `locked` legs only a
-      # test that unsets this variable runs workflow code on that thread.
+      # blocking call now hangs to the job timeout instead of failing in 2s. Debug mode also runs
+      # every workflow activation inline on the worker's event loop instead of in the executor
+      # thread a production worker uses, so only a test that unsets this variable runs workflow
+      # code on that thread.
       TEMPORAL_DEBUG: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1673,13 +1709,14 @@ jobs:
       # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
       # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
       # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
-      # covers the pinned version and checksums.
+      # covers the pinned version and checksums, and is separate per resolution because the lowest leg
+      # installs outside `uv.lock` and `test-fastmcp-3` restores the locked legs' cache.
       - name: cache the embedded Hatchet engine
         if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.hatchet/embedded
-          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ matrix.resolution }}-${{ hashFiles('tests/hatchet_utils.py') }}
 
       - name: download the embedded Hatchet engine
         if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
@@ -1715,10 +1752,9 @@ jobs:
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
       # synced above, so `--no-sync` there keeps its resolution.
-      # `sentence-transformers` is the exception: it brings torch and the CUDA wheels, about
-      # 2.6 GB of a 3.2 GB install, and no test here imports it. A slow download of them has
-      # run this job past `timeout-minutes` (#12625). Keep every `uv` call in this job on the
-      # same extras, so none of them syncs it back in.
+      # `sentence-transformers` is the exception: it brings torch, a 190 MB wheel, and no
+      # test here imports it. A slow download has run this job past `timeout-minutes` (#12625).
+      # Keep every `uv` call in this job on the same extras, so none of them syncs it back in.
       # A sharded leg runs its share of the `tests/durable_exec` modules, split as in `test-all-extras`.
       - name: run tests
         shell: bash
@@ -1815,6 +1851,7 @@ jobs:
       BLOCKBUSTER_ENABLED: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1891,6 +1928,7 @@ jobs:
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -1902,6 +1940,7 @@ jobs:
 
       - run: mkdir .coverage
 
+      # Restore-only: `test-all-extras` saves this cache, and this job installs outside `uv.lock`.
       - name: restore sentence-transformers test model
         id: sentence-transformers-cache
         if: matrix.python-version != '3.14'
@@ -1917,7 +1956,6 @@ jobs:
       # Warm the HF cache out-of-band: full pinned snapshot, then a validation
       # construct (see the matching step in the `test` job for the full rationale).
       - name: pre-download sentence-transformers test model
-        id: sentence-transformers-download
         if: >-
           matrix.python-version != '3.14'
           && steps.sentence-transformers-cache.outputs.cache-hit != 'true'
@@ -1932,16 +1970,6 @@ jobs:
           done
           echo "sentence-transformers test model unavailable after retries; ST tests will skip"
           exit 1
-
-      - name: save sentence-transformers test model
-        if: >-
-          matrix.python-version != '3.14'
-          && steps.sentence-transformers-cache.outputs.cache-hit != 'true'
-          && steps.sentence-transformers-download.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--sentence-transformers-testing--stsb-bert-tiny-safetensors
-          key: ${{ steps.sentence-transformers-cache.outputs.cache-primary-key }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2026,6 +2054,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2060,27 +2089,19 @@ jobs:
       # requests run every leg.
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
-        # No 3.15: the examples need duckdb and datasets, which are skipped there (see `examples/pyproject.toml`).
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-        # A pull request imports the examples on the oldest and newest versions only (see the
-        # `test` job's matrix).
-        pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
-        exclude:
-          - pull_request: "true"
-            python-version: "3.12"
-          - pull_request: "true"
-            python-version: "3.13"
+        # The two versions that collect coverage. `examples-nightly.yml` imports the `examples/` package.
+        python-version: ["3.11", "3.14"]
     env:
       CI: true
       BLOCKBUSTER_ENABLED: false
       # `tests/test_examples.py` runs here in parallel with `test-all-extras` on both coverage versions
       # (3.11 and 3.14), type-checking the docs examples with pyright on 3.14.
       TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
-      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Match `test-all-extras`: skip the prefix check's per-test overhead on 3.11's legacy tracer.
       FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2092,10 +2113,7 @@ jobs:
           cache-suffix: all-extras
           save-cache: false
 
-      - run: uv run --all-extras python tests/import_examples.py
-
       - name: run the docs examples
-        if: env.COLLECT_COVERAGE == 'true'
         shell: bash
         run: |
           mkdir -p .coverage
@@ -2106,13 +2124,11 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-docs-examples
 
       - name: combine coverage files
-        if: env.COLLECT_COVERAGE == 'true'
         run: uv run --all-packages --all-extras coverage combine
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-docs-examples
 
       - name: store coverage files
-        if: env.COLLECT_COVERAGE == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.python-version }}-docs-examples
@@ -2131,6 +2147,8 @@ jobs:
       && needs.classify.outputs.reuse != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    # Installs `browser-use` outside `uv.lock`, so it only restores caches.
+    cache-mode: read
     # The Temporal replay suite starts a dev server, which may first download its binary.
     timeout-minutes: 15
     env:
@@ -2140,6 +2158,7 @@ jobs:
       COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.harness-browser-use
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2231,6 +2250,7 @@ jobs:
       GIT_CONFIG_VALUE_0: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2274,6 +2294,7 @@ jobs:
       GIT_CONFIG_VALUE_0: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2291,7 +2312,7 @@ jobs:
       - run: uv sync --only-dev
 
       - name: run tests
-        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py tests/pax/test_managed_settings.py::test_the_windows_api_reads_the_owner_and_entries_of_a_real_file tests/pax/test_managed_settings.py::test_a_junction_to_the_managed_folder_is_not_locked_down
+        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py tests/pax/test_windows_speculative_mode.py tests/pax/test_managed_settings.py::test_the_windows_api_reads_the_owner_and_entries_of_a_real_file tests/pax/test_managed_settings.py::test_a_junction_to_the_managed_folder_is_not_locked_down
 
       # The remote-sandbox fakes run commands as POSIX processes on the host, so their suites must skip here.
       - name: run sandbox backend tests
@@ -2367,6 +2388,7 @@ jobs:
       TEMPORAL_DEBUG: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2376,9 +2398,10 @@ jobs:
           enable-cache: true
           cache-suffix: fastmcp-3
 
-      # The same cache `test-durable-exec`'s locked legs use; see that step.
-      - name: cache Temporal dev-server binary
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The cache `test-durable-exec`'s locked legs save; see that step.
+      # Restore-only: this job installs FastMCP 3 outside `uv.lock`, so it never saves the shared cache.
+      - name: restore Temporal dev-server binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/temporal-dev-server
           key: temporal-cli-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('**/uv.lock') }}
@@ -2427,15 +2450,15 @@ jobs:
           sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
 
       # `tests/durable_exec/test_hatchet.py` starts the embedded Hatchet engine from a binary on GitHub
-      # releases. Cache it, and download a missing one here, with a timeout and retries, instead of in
-      # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
-      # covers the pinned version and checksums.
-      - name: cache the embedded Hatchet engine
+      # releases. Restore the one `test-durable-exec`'s locked legs save, and download a missing one here,
+      # with a timeout and retries, instead of in the test fixture, where one failed request fails every
+      # test in the module (#17181, #17182). Restore-only, as in the Temporal step above.
+      - name: restore the embedded Hatchet engine
         if: matrix.tests == 'durable-exec'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.hatchet/embedded
-          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
+          key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-locked-${{ hashFiles('tests/hatchet_utils.py') }}
 
       - name: download the embedded Hatchet engine
         if: matrix.tests == 'durable-exec'
@@ -2475,10 +2498,9 @@ jobs:
       # is the only BlockBuster-on lane that uploads coverage. `tests/test_history_append_only.py`
       # builds the core `MCP` case, whose FastMCP import lives in `tests/capability_cases.py`, where
       # the pattern doesn't look.
-      # `--no-extra sentence-transformers`: no MCP test module imports it, and its torch and CUDA
-      # wheels are about 2.6 GB of the 3.2 GB this step downloads on a uv cache miss. A slow download
-      # of them has run this job past `timeout-minutes` (#13931), as in `test-durable-exec`. The
-      # combine step drops it too, so it doesn't sync it back in.
+      # `--no-extra sentence-transformers`: no MCP test module imports it, and it brings torch,
+      # a 190 MB wheel. A slow download has run this job past `timeout-minutes` (#13931), as in
+      # `test-durable-exec`. The combine step drops it too, so it doesn't sync it back in.
       - name: run tests
         shell: bash
         run: |
@@ -2638,18 +2660,17 @@ jobs:
       LOCALSTACK_IMAGE: localstack/localstack
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
-      # Holds a secret, so it runs no local action from the PR checkout, and restores no cache on a pull
-      # request event. It calls `setup-uv` itself, without the local action's retry.
+      # Holds a secret, so it runs no local action from the PR checkout, and restores no cache. It calls
+      # `setup-uv` itself, without the local action's retry.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.7"
           python-version: "3.14"
-          enable-cache: ${{ github.event_name != 'pull_request' }}
-          cache-suffix: harness-localstack
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          enable-cache: false
           download-from-astral-mirror: false
 
       - uses: LocalStack/setup-localstack@7c8a0cb3405bc58be4c8f763f812aa000bc46303 # v0.3.2
@@ -2690,6 +2711,7 @@ jobs:
       MONGODB_TEST_URL: mongodb://127.0.0.1:27017
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2729,6 +2751,7 @@ jobs:
       POSTGRES_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2767,6 +2790,7 @@ jobs:
       REDIS_CLUSTER_TEST_URL: redis://127.0.0.1:6380
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2812,6 +2836,7 @@ jobs:
       AZURE_DURABLE_TASK_TEST_TASKHUB: default
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2838,6 +2863,7 @@ jobs:
       SANDBOXD_BIN: ${{ github.workspace }}/.bin/sandboxd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2877,6 +2903,7 @@ jobs:
       BWRAP_REQUIRE_LIVE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -2922,6 +2949,7 @@ jobs:
       }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -3006,6 +3034,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
+  cancel-after-workflow-checks:
+    needs: workflow-checks
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.workflow-checks.result == 'failure' || needs.workflow-checks.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
 
   cancel-after-complexity:
     needs: complexity
@@ -3202,6 +3237,7 @@ jobs:
     needs:
       - classify
       - quality
+      - workflow-checks
       - complexity
       - mypy
       - docs-assets
@@ -3247,10 +3283,10 @@ jobs:
             ${{
               needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
+              && 'quality,workflow-checks,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
               || needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed != 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
+              && 'quality,workflow-checks,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
               && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
@@ -3311,6 +3347,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           persist-credentials: false
 
@@ -3333,6 +3370,33 @@ jobs:
 
       - run: uv build --all-packages --no-sources
 
+      # Upload right after the build, so the artifact is exactly what `uv build` wrote. `overwrite` lets a
+      # re-run replace the artifact when a later step failed.
+      - name: Upload distribution artifacts
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          overwrite: true
+
+      - name: Read package versions from the wheels
+        id: inspect_package
+        run: |
+          wheel_version() {
+            local wheels=(dist/"$1"-*-py3-none-any.whl)
+            if [[ ${#wheels[@]} -ne 1 || ! -f "${wheels[0]}" ]]; then
+              echo "::error::Expected one $1 wheel in dist/." >&2
+              return 1
+            fi
+            local version="${wheels[0]#dist/"$1"-}"
+            echo "${version%-py3-none-any.whl}"
+          }
+          version=$(wheel_version pydantic_ai)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          harness_version=$(wheel_version pydantic_ai_harness)
+          echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
+
       - name: Smoke-test release wheels outside the workspace
         run: |
           smoke_dir=$(mktemp -d)
@@ -3343,22 +3407,6 @@ jobs:
           "$smoke_dir/bin/clai" --help
           "$smoke_dir/bin/pax" --help
           "$smoke_dir/bin/python" -I src/pydantic_ai_pax/scripts/check_web_assets.py src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
-
-      - name: Inspect package version
-        id: inspect_package
-        run: |
-          uv tool install --with uv-dynamic-versioning hatchling
-          version=$(uvx hatchling version)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          harness_version=$(cd src/pydantic_ai_harness && uvx hatchling version)
-          echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
-
-      - name: Upload distribution artifacts
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-dist
-          path: dist/
 
   release:
     name: publish to PyPI
@@ -3414,6 +3462,7 @@ jobs:
     steps:
       # Consumers compile the definition from the default branch, which may have moved past the tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *checkout-env
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false

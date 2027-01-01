@@ -672,7 +672,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if (
                 # The socket can't run a background response, or retrieve a suspended one.
                 settings.get('openai_background')
-                or (_is_str_dict(extra_body) and extra_body.get('background'))
+                or (_utils.is_body_mapping(extra_body) and extra_body.get('background'))
                 or self._get_continuation_info(messages, settings) is not None
             ):
                 yield None
@@ -978,6 +978,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # after the run stopped using it. The SDK's `compact` method has no `tools` argument.
         has_computer_call_output = any(item.get('type') == 'computer_call_output' for item in openai_messages)
         computer_tool_body = {'tools': [{'type': 'computer'}]} if has_computer_call_output else None
+        # The run's `extra_body` is left out: it's written for `/responses`, and this endpoint takes fewer parameters.
+        extra_headers, timeout = self._build_request_options(model_settings)
 
         try:
             with map_decode_errors(self.model_name):
@@ -986,7 +988,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     model=self.model_name,
                     instructions=instructions,
                     previous_response_id=previous_response_id or OMIT,
+                    extra_headers=extra_headers,
                     extra_body=computer_tool_body,
+                    timeout=timeout,
                 )
         except APIStatusError as e:  # pragma: lax no cover
             if model_response := check_azure_content_filter(e, self.client, self.system, self.model_name):
@@ -2109,7 +2113,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         if model_settings.get('openai_transport') == 'websocket' and (span := current_model_request_span()) is not None:
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(
+                self.model_name,
+                self._provider.model_id_namespace,
+                tool_defs=model_request_parameters.tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 return await with_max_retries(self.client, model_settings).responses.create(
                     **create_params,
@@ -2170,7 +2182,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> dict[str, object]:
         body: dict[str, object] = dict(create_params)
         if (extra_body := model_settings.get('extra_body')) is not None:
-            if not _is_str_dict(extra_body):
+            if not _utils.is_body_mapping(extra_body):
                 raise UserError('Responses WebSocket `extra_body` must have string keys.')
             body.update(extra_body)
         if any(key in body for key in ('stream', 'stream_id', 'type')):

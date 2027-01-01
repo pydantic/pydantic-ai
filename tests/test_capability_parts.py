@@ -2477,7 +2477,15 @@ def test_otel_role_and_parts() -> None:
     assert _otel_message_role(_lowered_budget(3), version=6) == 'user'
     assert nudge().otel_message_parts(settings) == [{'type': 'text', 'content': 'Be brief.'}]
     page = FetchedPagePart(content=['Page text'], source=OperatorSource(), url='https://example.com')
-    assert page.otel_message_parts(settings) == [{'type': 'text', 'content': 'Page text'}]
+    assert page.otel_message_parts(settings) == [
+        {
+            'type': 'text',
+            'content': 'Page text',
+            'capability_kind': page.kind,
+            'source_kind': 'operator',
+            'source_authority': 'operator',
+        }
+    ]
 
 
 @dataclass
@@ -7963,6 +7971,73 @@ def test_a_wrapper_lowered_with_authority_keeps_a_lower_child_lower() -> None:
     assert _sources_by_capability([wrapper]) == {
         'plain': CapabilitySource('plain', authority='user'),
         'low': CapabilitySource('low', authority='none'),
+    }
+
+
+def _with_a_nudge(messages: list[ModelMessage]) -> None:
+    last = messages[-1]
+    assert isinstance(last, ModelRequest)
+    last.parts = [*last.parts, nudge()]
+
+
+@dataclass
+class _NudgesBeforeTheRequest(AbstractCapability[Any]):
+    """Adds a nudge to the request in `before_model_request`, so it's held when the capability is below `'operator'`."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        _with_a_nudge(request_context.messages)
+        return request_context
+
+
+@dataclass
+class _NudgesInTheHistory(AbstractCapability[Any]):
+    """Adds a nudge to the history `process_history` returns."""
+
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        _with_a_nudge(messages)
+        return messages
+
+
+@dataclass
+class _NudgesAroundTheRequest(AbstractCapability[Any]):
+    """Adds a nudge to the request in `wrap_model_request`, before handing it on."""
+
+    async def wrap_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: ModelRequestContext,
+        handler: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        _with_a_nudge(request_context.messages)
+        return await handler(request_context)
+
+
+@pytest.mark.parametrize(
+    'child',
+    [_NudgesBeforeTheRequest(id='child'), _NudgesInTheHistory(id='child'), _NudgesAroundTheRequest(id='child')],
+    ids=['before_model_request', 'process_history', 'wrap_model_request'],
+)
+@pytest.mark.parametrize('authority', ['none', 'user'])
+def test_a_part_a_lowered_child_adds_inside_a_lowered_wrapper_stays_the_childs(
+    child: AbstractCapability[Any], authority: Authority
+) -> None:
+    """A wrapper's container runs the child's hook on its own, so the child's hold attributes the part to the child.
+
+    The wrapper's hold sees the part too, as one added while its hook ran, and holds it again: the part keeps naming
+    the child, at the child's authority, as the child wrote it. That's `'none'` for a child lowered below the wrapper,
+    and the wrapper's `'user'` for one the wrapper lowers.
+    """
+    lowered = CombinedCapability[Any]([child.with_authority(authority)])
+    wrapper: AbstractCapability[Any] = WrapperCapability[Any](lowered, id='wrapper').with_authority('user')
+    model = FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('Done.')]), profile=INLINE)
+    history = Agent(model, capabilities=[wrapper]).run_sync('Run the tests.').all_messages()
+    held = [part for message in history for part in getattr(message, 'parts', []) if isinstance(part, NudgePart)]
+    assert held
+    assert {(part.capability_id, part.source) for part in held} == {
+        ('child', CapabilitySource('child', authority=authority))
     }
 
 

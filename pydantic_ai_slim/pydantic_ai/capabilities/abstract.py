@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
     UserContent,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.network import Network
 from pydantic_ai.tools import (
     AgentDepsT,
     AgentNativeTool,
@@ -419,6 +420,24 @@ def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Au
     return capability_id, ceiling
 
 
+def _held_inside(cap_ctx: RunContext[Any]) -> frozenset[str]:
+    """The run ids of the capabilities the one `cap_ctx` is attributed to holds, through wrappers and containers.
+
+    A container a wrapper holds runs each child's hooks on its own, so a child below `'operator'` has what its hook adds
+    held, and attributed to it, before the wrapper's hold sees the part: the wrapper's keeps that attribution. Each id
+    is the one the child's own context names it by, as `_calling_capability_id` finds it.
+    """
+    capability = cap_ctx._capability  # pyright: ignore[reportPrivateUsage]
+    # Only read for a held hook, which `_held_to_ceiling` finds only on a context attributed to its capability.
+    assert capability is not None
+    run_ids = {id(registered): run_id for run_id, registered in cap_ctx.capabilities.items()}
+    return frozenset(
+        run_id
+        for held in _held_capabilities(capability)
+        if held is not capability and (run_id := run_ids.get(id(held), held.id)) is not None
+    )
+
+
 async def _process_history_held(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], messages: list[ModelMessage]
 ) -> list[ModelMessage]:
@@ -432,7 +451,7 @@ async def _process_history_held(
         return await capability.process_history(ctx, messages)
     snapshot = snapshot_messages(messages)
     processed = await capability.process_history(ctx, messages)
-    hold_added_messages(processed, snapshot, *held)
+    hold_added_messages(processed, snapshot, *held, inside=_held_inside(ctx))
     return processed
 
 
@@ -457,13 +476,13 @@ async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
     if result is None:
         # Declining commits nothing, but the messages it was given are the run's history objects, and the next
         # capability is given them too: what it changed there in place, or added, is held as if it had compacted.
-        hold_added_messages(request.messages, snapshot, *held)
+        hold_added_messages(request.messages, snapshot, *held, inside=_held_inside(ctx))
     else:
         from pydantic_ai.models import _leading_standing_system_prompt  # pyright: ignore[reportPrivateUsage]
 
         standing = _leading_standing_system_prompt(result.messages)
         allowed = [result.part, *emptied_standing_statements(standing, snapshot)]
-        hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
+        hold_added_messages(result.messages, snapshot, *held, allowed=allowed, inside=_held_inside(ctx))
     return result
 
 
@@ -1510,16 +1529,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         For credentials such as an `Authorization` header in `extra_headers`, derived from `ctx.deps`.
         Return `None` to add nothing.
 
-        It's called once per model request, where the request is sent: in the run's own process, or, under
+        It's called once per model request, including the token-counting request `count_tokens_before_request` sends
+        and native compaction's request, where the request is sent: in the run's own process, or, under
         [durable execution](../durable_execution/overview.md#credentials), inside the durable unit on the worker,
         once the settings the unit records are fixed. The result is merged over the request's settings:
         `extra_headers` header by header, other keys replaced. Capabilities are asked in order, and a later one wins
         a conflict. It's not recorded in a durable unit's input or output, in
         [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], or on spans, and a replayed
         request, whose response is recorded, doesn't call it, except on Prefect, where it's called in the flow before
-        each model request task, cached or not. The token-counting request `count_tokens_before_request` sends and
-        native compaction's request don't get the settings yet
-        ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
+        each model request task, cached or not.
 
         Any agent run started by the run's own steps and hooks, such as a capability's summary or review, or a run a
         history processor or output validator starts, is asked about too, after the capabilities of the runs it was
@@ -1552,6 +1570,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Whether this capability or a wrapped capability overrides `get_workspace`."""
         return type(self).get_workspace is not AbstractCapability.get_workspace
 
+    @property
+    def _has_configure_network(self) -> bool:
+        """Whether this capability or one it holds overrides `_configure_network`."""
+        return type(self)._configure_network is not AbstractCapability._configure_network
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Return the run's workspace backend for `ref`, or `None` to leave it to another capability.
 
@@ -1570,6 +1593,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Private: durability capabilities use it to route workspace calls through durable units.
         """
         return workspace
+
+    def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
+        """Derive the run's [`Network`][pydantic_ai.network.Network] from `network`.
+
+        It may be called more than once for a run, so it must not have side effects.
+
+        Capabilities are applied in dispatch order (declaration order unless ordering constraints reorder them), each receiving the `Network` the previous one returned.
+
+        Private for now: [`Egress`][pydantic_ai.capabilities.Egress] uses it to route the run's fetches through a proxy.
+        """
+        return network
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """Wrap the agent's assembled toolset, or return None to leave it unchanged.
@@ -1746,6 +1780,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         If `handler()` raises and this method catches the exception and returns a result instead,
         the error is suppressed and the recovery result is used directly without `after_run`.
+        Once [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] has yielded its result, an error
+        raised in its `async with` block is still raised to the caller after a recovery, because the block
+        can't receive the recovered result.
 
         Note: if the caller cancels the run (e.g. by breaking out of an
         `iter()` loop, or by raising `GeneratorExit` or `KeyboardInterrupt` in its `async with` block,
@@ -1791,6 +1828,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         For a realtime session, returning a recovery result sets `session.result` and suppresses the
         error at the caller's `async with` boundary, after events may already have been observed.
+        Once [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] has yielded its result, an error
+        raised in its `async with` block is still raised to the caller after a recovery, because the block
+        can't receive the recovered result.
         """
         raise error
 

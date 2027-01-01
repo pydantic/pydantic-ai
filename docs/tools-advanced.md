@@ -187,9 +187,11 @@ print(result.output)
 
 Pydantic AI does not validate tool arguments here; it passes them as keyword arguments.
 
+[`Tool.from_schema`][pydantic_ai.tools.Tool.from_schema] also accepts the tool options available on [`Tool`][pydantic_ai.tools.Tool], such as `strict`, `max_retries`, `prepare`, `requires_approval`, `metadata`, `timeout`, `defer_loading`, `tool_kind`, `annotations`, `durable`, `ui_visibility`, and `include_return_schema`. The options that only make sense when the schema is generated from the function itself — `docstring_format`, `require_parameter_descriptions`, `schema_generator`, and `function_schema` — are not applicable here.
+
 ## Strict Mode {#strict-mode}
 
-Some providers support a *strict* mode for tool calls that constrains the model so its tool-call arguments always conform to the tool's JSON schema. Rather than letting the model generate arguments freely and validating them after the fact, the provider restricts generation so that out-of-schema arguments aren't produced in the first place. This is controlled by the `strict` flag, available on every tool registration mechanism ([`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`FunctionToolset.add_function`][pydantic_ai.toolsets.function.FunctionToolset.add_function], etc.) and on [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]:
+Some providers support a *strict* mode for tool calls that constrains the model so its tool-call arguments always conform to the tool's JSON schema. Rather than letting the model generate arguments freely and validating them after the fact, the provider restricts generation so that out-of-schema arguments aren't produced in the first place. This is controlled by the `strict` flag, available on every tool registration mechanism ([`@agent.tool`][pydantic_ai.agent.Agent.tool], [`@agent.tool_plain`][pydantic_ai.agent.Agent.tool_plain], [`Tool`][pydantic_ai.tools.Tool], [`Tool.from_schema`][pydantic_ai.tools.Tool.from_schema], [`FunctionToolset.add_function`][pydantic_ai.toolsets.function.FunctionToolset.add_function], etc.) and on [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]:
 
 ```python
 from pydantic import BaseModel
@@ -235,6 +237,33 @@ The `strict` flag is a `bool | None`:
 - `None` (**default**) — decide per provider: OpenAI enables strict when the schema is strict-compatible; Google defaults to `VALIDATED` on supported models; Anthropic, Bedrock and Mistral leave it off unless you explicitly opt in with `strict=True`.
 
 To turn strict mode on for many tools at once, use [agent-wide dynamic tools](#prepare-tools) to set `strict=True` on each [`ToolDefinition`][pydantic_ai.tools.ToolDefinition].
+
+### A strict Pydantic model argument
+
+A tool's `strict` flag asks the provider to follow the schema. It is unrelated to Pydantic's own [strict mode](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/), which you enable on a model with `ConfigDict(strict=True)`.
+
+When a tool declares a strict Pydantic model as the only parameter the LLM can fill in, its arguments are validated as Python values rather than as JSON. It then refuses values that JSON can only write as strings, such as a `date` given as `"2026-11-03"`. Unless an [`on_tool_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_validate_error] hook repairs the arguments, the LLM is asked to retry if the tool has retries left. A tool that declares another such parameter, of any type, accepts these values when its arguments arrive as a JSON string. This is a [known limitation](https://github.com/pydantic/pydantic-ai/issues/19575).
+
+```python
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict
+
+
+class Launch(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    when: date
+
+
+def record_launch(launch: Launch) -> str:
+    return f'Launching on {launch.when}.'
+```
+
+Any of these accepts such values:
+
+- Turn strict mode off for the field that needs it, such as `when: date = Field(strict=False)` with `Field` imported from `pydantic`, keeping it on the rest of the model.
+- Use a model without strict mode.
 
 ## Dynamic Tools {#tool-prepare}
 
@@ -571,7 +600,7 @@ All providers support `'auto'` and `'none'`. Key differences for other options:
 With adaptive thinking, Claude answers a forced tool choice with only the tool call and no thinking, so Pydantic AI
 only sends one you asked for explicitly: forcing it inferred itself falls back to `'auto'` while the request thinks.
 
-The model classes built on `OpenAIChatModel` — Cerebras, Crusoe, GitHub Copilot, Ollama, OpenRouter, Snowflake, Z.AI and Bedrock Mantle Chat — follow the OpenAI row unless the model profile restricts forcing. Ollama ignores `tool_choice`, and OpenRouter has [separate rules for Anthropic models and Qwen3.8 Flash](models/openrouter.md#forced-tool-choice).
+The model classes built on `OpenAIChatModel` — Cerebras, Crusoe, GitHub Copilot, Ollama, OpenRouter, Snowflake, Z.AI and Bedrock Mantle Chat — follow the OpenAI row unless the model profile restricts forcing. Ollama ignores `tool_choice`, and OpenRouter has [its own rules](models/openrouter.md#forced-tool-choice).
 
 Whether a model can be forced to call a tool is a property of the model, set on its [profile](models/overview.md) by [`supports_forced_tool_choice`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice] and [`supports_forced_tool_choice_with_thinking`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice_with_thinking], so it applies on every provider that serves the model: Claude Opus 5.5 rejects forcing on OpenRouter just as it does on the Anthropic API. Where forcing isn't available, an explicit `'required'` or list of tools raises a [`UserError`][pydantic_ai.exceptions.UserError], while forcing that Pydantic AI inferred itself, for example from an [output tool](output.md#tool-output), falls back to `'auto'`. On OpenRouter, explicitly requested thinking on an Anthropic model makes forcing unavailable, since OpenRouter would otherwise silently drop the reasoning. Thinking enabled by default alone does not add that restriction; the model's own forcing limits still apply. On OpenRouter routes other than Anthropic's that return a 400 for forcing while the model reasons, such as Qwen3.8 Flash, the error is a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError], which [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] falls back on.
 

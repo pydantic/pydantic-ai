@@ -16,6 +16,7 @@ from pydantic_ai_pax.mcp.command import MCPCommand
 from pydantic_ai_pax.mcp.runtime import ServerEntry, not_owned, sign_in
 from pydantic_ai_pax.mcp.settings import target
 from pydantic_ai_pax.plugins.menus import Action, ActionFieldSource, Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.ui.rendering.tool_output import escape_unprintable
 
 ADD = 'add'
 TRUST = 'trust'
@@ -188,7 +189,9 @@ class ServersSource(ActionFieldSource):
         def review() -> tuple[dict[Path, bytes | str], str]:
             contents = read()
             files = (
-                f'{path} ({store.trust_state(path)})\n{text.decode(errors="replace") if isinstance(text, bytes) else text}'
+                escape_unprintable(
+                    f'{path} ({store.trust_state(path)})\n{text.decode(errors="replace") if isinstance(text, bytes) else text}'
+                )
                 for path, text in contents.items()
             )
             return contents, '\n\n'.join(files)

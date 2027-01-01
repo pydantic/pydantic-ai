@@ -29,7 +29,7 @@ in the same way core's `AbstractCapability` is: every contribution is a method
 with a default that contributes nothing, and a plugin overrides only what it
 needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks`
 capability, or `@on_event` on your own capability); `get_commands` for
-`/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
+`/commands`; `render` and `render_task` for custom output; `background_work` for what Ctrl+X stops after Esc; `get_status_segments`, `get_spinners`,
 `get_model_providers`, `get_logins`, and `get_side_panels` (pages the web UI shows beside the
 chat); `settings_menu` for a settings menu; `on_session_start`,
 `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
@@ -698,6 +698,9 @@ double-click (a word) or triple-click (a line) selects painted cells in `PromptS
 and its release copies them through `text_clipboard.copy_text`. Do not drop the drag modes
 (`?1002h`) or copy-out breaks. Words, lines, and copies join rows only where
 `TranscriptView.joins` says a row wraps on; rows Rich wrapped are separate lines.
+Fenced code in an answer stays unwrapped in its `MarkdownBlock`, each line marked `CODE`. On the alternate screen
+a block wider than the panel pans under a scrollbar (`ui/prompt/code_pan.py`); inline, where Pax gets no mouse
+reports, it wraps. Only painting clips a line, so never store or copy the clipped cells.
 
 Resize rebuilds from `TranscriptBuffer`, not guessed row coordinates or cursor
 reports. Never send erase-scrollback (CSI 3 J). Preserve the draft and scroll

@@ -184,6 +184,13 @@ class Evaluator(BaseEvaluator, Generic[InputsT, OutputT, MetadataT]):
         """
         return self.get_serialization_name()
 
+    def _reported_evaluation_names(self) -> tuple[str, ...]:
+        """The result names this evaluator holds in a case's `_2`, `_3` numbering when it fails.
+
+        Built-in evaluators whose results can go by other names than the default override this.
+        """
+        return (self.get_default_evaluation_name(),)
+
     def get_evaluator_version(self) -> str | None:
         """Return the version tag for this evaluator, or `None` if it has no version.
 

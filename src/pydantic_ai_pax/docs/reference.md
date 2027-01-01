@@ -53,6 +53,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/copy [N]` | Copy the last response's Markdown to the clipboard, or the `N`th-latest |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
+| `/rename [TITLE]` | Rename this session, also while a turn runs; no title shows the current one (alias `/name`) |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
@@ -60,7 +61,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/diffs [all\|uncommitted\|since-review]` | Browse Git diffs with persistent review checkpoints (`Ctrl+A`) and line-anchored notes (`Ctrl+N`) that go into the prompt draft |
 | `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
-| `/workspace [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
+| `/workspace [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|agent37\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
 | `/sandbox ...` | Deprecated alias of `/workspace` |
 | `/cd [DIR]` | Under `pax --web`, start a new session in DIR, an absolute path; bare, show where this one works |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
@@ -446,7 +447,8 @@ full authority. Your personal agent folders are yours either way.
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
-session folder up to the repository root. If you haven't
+session folder up to the repository root, or in the session folder alone outside a Git
+repository. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
 and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
@@ -668,7 +670,7 @@ Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
 of version control.
 
-Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to any Git or `gh` command Pax runs itself (behind `/diffs`, `/commit`, `/push`, and `/pr`, the web Changes panel, `--worktree` and `/worktrees`, sandbox seeding, plugin installs, its GitHub sign-in reads, and its session and file listings), with the repository hooks and filters they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. The filter goes by name, so `GOOGLE_APPLICATION_CREDENTIALS` is withheld too. To set `GH_CONFIG_DIR`, or a `GIT_*` variable that Pax doesn't set itself, for these Git and `gh` commands, export it before starting Pax instead of putting it in a `.env`. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
 
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
@@ -772,8 +774,11 @@ A plugin turned off mid-turn finishes its cleanup when the turn ends. While a
 delegated task is running, `/plugins` still refuses changes, as between turns.
 After the first request, Pax appends the instructions from a newly enabled
 plugin's plain instruction-only capabilities. On resume, Pax restores these
-groups from recorded loads or the same settings database. A plugin enabled
-elsewhere while the conversation was closed can change the prefix on resume.
+groups from recorded loads or the same settings database. Each request records
+which plugins its instructions were built with, so a plugin enabled elsewhere
+while the conversation was closed is appended on resume or fork too. A history
+without that record, from an older Pax or compacted to a summary, can move the
+prefix once.
 Startup plugins, capabilities with tools or hooks, and the first group on an
 agent without a loader can also change the cached prefix. See
 [PLUGINS.md](../PLUGINS.md#where-plugins-live) for the details.
@@ -791,7 +796,8 @@ directory and each parent, stopping at the first directory that contains
 `.git`, and uses the nearest file it finds. When both `.pax/settings.json` and
 `.clai/settings.json` exist in the same folder, `.pax/settings.json` wins and
 `.clai/settings.json` is ignored rather than merged. Nothing is loaded from above the
-repository.
+repository. Outside a Git repository, only the launch directory is checked, so a file in a
+parent folder such as your home directory doesn't apply.
 
 ```json
 {
@@ -987,7 +993,7 @@ repository symlinks can select any readable file beneath it. See
 [Repo Context](../../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading, scope, and backend requirements.
 
-Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
+Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/rename` (alias `/name`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
 `/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/copy`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
@@ -1093,7 +1099,8 @@ The currently configured model is kept in the list when upgrading.
 
 A model whose provider quota ran out shows `quota exhausted, resets in ...` in `/model` until
 the reset time the provider reported, or for 15 minutes when it reported none. Pax keeps this
-in the settings database, so a restart remembers it, and clears it once the model answers.
+in the settings database, so a restart remembers it, and clears it once the model answers. A fallback chain shows it once
+every model listed in it does; an account pool in the chain isn't expanded for this.
 
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
@@ -1223,11 +1230,14 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
 does the same, with a file list and the drafts to edit first. Pax's own Git
-calls (the git chip, web Changes and file pickers, `/workspace` seeding, and
-worktree exit checks) pass `-c core.fsmonitor=false`,
+calls (the git chip, web Changes and file pickers, `/workspace` seeding, the project lookup
+for `/resume` and the web sidebar, and worktree exit checks) pass `-c core.fsmonitor=false`,
 `-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
 `/commit`, `/push`, and worktree creation still run repository hooks); clean
-and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
+and smudge `filter.*` drivers remain enabled for Git LFS. These calls also pass
+`-c safe.bareRepository=explicit`, so Git 2.38 or newer uses a bare repository only when
+`--git-dir` or `GIT_DIR` names it (older Git ignores the option); a worktree of a bare
+repository still works. Diffs for `/commit`,
 `/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own
@@ -1914,13 +1924,14 @@ marker in the theme's accent colour, and wrapped or multiline text is indented t
 match. Typing `!` at the start switches the composer into shell mode. The marker
 becomes `!` (`!!` for a command that takes the terminal), and the marker and the
 rules around the draft take the theme's shell colour. The rule below the draft
-says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
-cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
-leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
-for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
-lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
-is still submitted and saved in input history. Move the cursor inside a folded
-paste to reveal it for editing; recalled history shows the full text.
+says where the line runs, or that its workspace is not available and nothing
+runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the cursor keys stop at
+the hidden `!`, so only Backspace at the start of the draft leaves shell mode,
+and Enter on a bare `!` or `!!` still sends it as a prompt. It grows for wrapped
+or pasted text, not to fill the terminal. Text pastes of five or more lines, or
+at least 1,000 characters, display as `[paste N lines]`. The full text is still
+submitted and saved in input history. Move the cursor inside a folded paste to
+reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
@@ -1981,6 +1992,10 @@ wrapped counts as one, and its copy has no line break where it wrapped. Dragging
 double- or triple-click extends the selection by words or lines. Releasing the button
 copies the selection to the clipboard and the footer says so. A click on a URL opens it,
 and a double-click on one selects instead of opening it again.
+A code block in an answer that is wider than the panel keeps its lines whole and gets a scrollbar under it.
+Pan it with a sideways wheel or trackpad swipe, or Shift and the wheel, over the block, or click the
+scrollbar's arrows or track or drag its thumb. `…` at an edge marks hidden code. A drag or triple-click that reaches an edge
+of the block copies the code hidden past it too; a double-click copies the rest of the word the edge cuts. Before the session moves to this panel, code wraps.
 Locally Pax copies with `pbcopy` on macOS, PowerShell on Windows, and `wl-copy`,
 `xclip`, or `xsel` on Linux. Over SSH, or without one of those, it asks the
 terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
@@ -2255,8 +2270,10 @@ you ask, and that it should check the effects of tool calls that were running be
 it retries any. `run.interrupt_note` replaces the wording. When nothing is queued,
 automated wake-ups (timers, background task reports, background shell job
 completions, and peer messages) pause instead of immediately restarting the agent;
-Pax lists any still-running background tasks or shell jobs and shows waiting items
-in the footer (`Waiting while paused: ... Enter continues.`). Press Enter on an empty
+Pax lists what still runs in the background (tasks, tool calls, shell jobs, and timers) and shows waiting items
+in the footer (`Waiting while paused: ... Enter continues.`). To stop all of it, press **Ctrl+X**: the footer
+names what will stop (or only counts it, in a narrow terminal), and a second Ctrl+X stops exactly that. Any other key drops the offer. Your own background
+`!` lines keep running. The model hears of stopped tasks and shell jobs in its next turn, but not of cancelled timers. Press Enter on an empty
 draft to run waiting wake-ups, or type a prompt to resume normally. When Pax reads
 lines (its console is not a terminal), for a session the terminal is not showing, or
 while wake-ups are paused after an error, only a prompt resumes, and the line says
@@ -2436,7 +2453,10 @@ none of a run's hooks. A line never creates an environment: a sandbox that your 
 `!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
 of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
 capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
-another workspace capability is registered after the function.
+another workspace capability is registered after the function. The exception is a conversation that last worked off
+this machine, in a workspace Pax has no plugin or capability to open it with: a sandbox conversation resumed without
+the `workspace` plugin, say, or one whose workspace only a capability function supplies. It refuses `!` lines and
+saves nothing.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
@@ -3027,7 +3047,8 @@ empty sandbox. A state Monty cannot load starts a fresh sandbox, and a state ove
 
 The sandbox's `pathlib` only reaches what the file tools may reach. `pathlib`
 calls on a mount skip the `FileSystem` checks, so Pax mounts the workspace's
-working directory at its real path only when a mount can enforce the same limits.
+working directory only when a mount can enforce the same limits. The mount is at the directory's real
+path, or at `/workspace` on Windows, where the file and shell tools still take Windows paths.
 A plugin that supplies a sandbox workspace gets no mount: the host directory is
 not the filesystem the file tools act on there.
 
@@ -3187,7 +3208,8 @@ before.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
-picker) in full above it. A call held in a session the terminal does not show waits until the terminal
+picker) in full above it. The card shows unprintable characters as escapes, such as `\x1b`, as do the transcript and
+the Monty panel while the call runs or waits; the call itself is unchanged. A call held in a session the terminal does not show waits until the terminal
 shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
 instead: F2 (configurable in `/input`) focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
@@ -3703,7 +3725,8 @@ instructions or permission grants, and the transcript, `/rewind` and the web
 history don't show them as prompts you typed. Instead, each delivered report appears where the
 model receives it (before the model's reply, and on `/resume` and web reload) as a collapsible row
 showing the agent name, short task ID, outcome, and a one-line preview; press Ctrl+O in the
-interactive terminal or click the row in the web UI to expand the full report. In both the
+interactive terminal or click the row in the web UI to expand the full report. In the interactive
+terminal, reports of identical failures that the model reads together share one row. In both the
 interactive stock CLI and served/web sessions, a report that arrives while idle (including after a
 restart or `/resume`) automatically wakes and continues the parent. No extra user prompt
 is needed, and your unfinished draft and queued input are preserved. Reports
@@ -3712,9 +3735,13 @@ Nested children join their descendants and receive their reports before settling
 
 `delegate_task` offers your saved models, their variants on signed-in named profiles
 (`claude-agent@work:...`), and the active model. A model in quota cooldown is listed as
-unavailable until its reset and refused if the model picks it. A failed task's row,
+unavailable until its reset and refused if the model picks it. Each model a fallback chain or account
+pool runs on has its own cooldown: the chain or pool is unavailable only while all of them are in
+cooldown, and otherwise a task skips the exhausted ones and runs on the rest. A failed task's row,
 `/tasks` and `check_task` give the classified reason, such as
-`Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
+`Usage limit reached on MODEL (resets in 3 days)`, with what to do next. In the interactive
+terminal, tasks that were running together and fail for the same reason share the first one's row, as
+`6 sub-agents failed: REASON`, and Ctrl+O lists them.
 
 The model also manages its tasks: `list_tasks` lists them, `check_task` shows what a
 running one is doing, `message_task` steers a running one or resumes a finished one, and `cancel_task` stops
@@ -3893,11 +3920,11 @@ Definition files are read as data and never executed.
   uses `delegate_task` with the same ID and agent name; it remains responsible
   for reviewing the child's result.
 
-The transcript shows a task's start row once the child first streams an event with its model name,
+The transcript shows a task's start row once the child's model answers,
 for example `● Explore [ab12cd34] · claude-sonnet-4-5 inspect files`. The name is the model
 actually used by the child, not a delegation menu key. A child that ends or asks a question before
-reporting a model gets its start row without one, just before that row. Set `/set display.task_models false` to show
-start rows immediately without the model name instead.
+its model answers gets its start row just before that row, unless its failure joins another's row.
+Set `/set display.task_models false` to show start rows immediately without the model name instead.
 
 The editor panel shows the task tree, activity, elapsed time, and descendant
 counts. Task durations in the panel, completion rows, and `/tasks` use at most
@@ -4175,9 +4202,12 @@ Once a tool call's arguments or a reply pass 1,048,576 characters, each long str
 them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
 joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
 each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
-server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
-rejects any longer string, so one left in the history would fail every later turn of the
-session.
+server, has its whole arguments cut that way instead, under a `_clamped` key. A typed call
+that is still too long has each argument cut as a whole, or else becomes such a call.
+OpenAI rejects any longer string, so one left in the history would fail every later turn of
+the session. If OpenAI, or an OpenAI-compatible provider that reports the same error code,
+rejects a call's arguments or a reply as too long anyway, Pax lowers the limit, to 16,384
+characters at the least, and sends the request again.
 
 ```bash
 pax --resume                 # browse saved sessions
@@ -4202,8 +4232,8 @@ a new session; `--session-id` then names it. `--continue` works with `-p` and
 `--web`, and takes `--fork-session` like `--resume SESSION-ID`. Only one of
 `--continue` and the `--resume` flags can be given.
 
-When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, or an error, Pax prints the
-command that resumes the session the terminal showed:
+When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, a termination signal, or an error,
+Pax prints the command that resumes the session the terminal showed:
 
 ```text
 Resume this session with:
@@ -4222,9 +4252,15 @@ only from the session's folder, so Pax names that folder when it is not the one 
 When the folder was removed, for example with its worktree, Pax says so and prints `pax --resume`,
 whose browser can continue the session where you are. The line above the command quotes the folder
 and session ID it names as it would an argument, since pasting both lines runs that line too, and
-nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt was saved
-in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
-killed, such as by closing the terminal, cannot print one.
+nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt or `/rename`
+was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command.
+
+On macOS and Linux, `SIGTERM`, `SIGHUP`, and closing the terminal also end a terminal session cleanly. Pax
+cancels the running turn and saves its partial reply and the output of finished `!` lines, then plugins get
+`on_session_end` with `reason='exit'`. It exits with status 143 for `SIGTERM` and 129 for `SIGHUP`. If this
+takes longer than 8 seconds, Pax exits anyway. A `SIGTERM` after the first signal ends it at once; a repeated
+`SIGHUP` does not, because closing one terminal can send several. A `SIGHUP` that is ignored, as under `nohup`,
+stays ignored. Nothing can save the turn when Pax is killed with `SIGKILL`.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 
@@ -4267,7 +4303,8 @@ The browser follows Code Puppy's project/session design:
   with newer messages first. Left returns to projects.
 - `/` searches across projects, including saved user/assistant text. `s` cycles
   recent, message-count, and token-count sorting. `m` loads another 200 summaries.
-- `r` sets a manual title, which the namer will not overwrite. `d` asks for
+- `r` sets a manual title, which the namer will not overwrite, as `/rename TITLE` does
+  for the current session, saving it if no prompt has yet. `d` asks for
   confirmation before deletion. The active session cannot be deleted.
 - Esc goes back, and from a transcript keeps the search; Ctrl+C closes. The footer drops the
   hints that do not fit but keeps the one that closes. Narrow screens show one focused pane at a time.
@@ -4773,7 +4810,7 @@ The note and search inputs edit like the prompt (see [Word deletion](#word-delet
 <span id="cloud-sandboxes-sandbox"></span>
 
 Run `/workspace PROVIDER` (`local smol`, `local boxlite`, `e2b`, `boxd`, `daytona`, `opensandbox`, `modal`, `render`,
-`sprites`, or `kubernetes`) in a new conversation, before its first prompt. `local smol` and `local boxlite` run a
+`sprites`, `kubernetes`, or `agent37`) in a new conversation, before its first prompt. `local smol` and `local boxlite` run a
 microVM on this machine, with SmolVM or BoxLite; `/workspace local` alone asks which, and says what each still needs.
 The others are cloud sandboxes. Pax copies this checkout (the branch, its unpushed commits, and
 uncommitted files) into a new sandbox, saying which step it is on, and every command and file edit of the
@@ -4816,11 +4853,12 @@ fail once it stops working. Without a `gh` login, the sandbox has no GitHub acce
 | `render` | `pydantic-ai-pax[render]` | `RENDER_API_KEY` and `RENDER_WORKSPACE_ID` | in the sandbox | anything run in the sandbox |
 | `sprites` | `pydantic-ai-pax[sprites]` | `SPRITE_TOKEN` | in the Sprite | anything run in the Sprite |
 | `kubernetes` | `pydantic-ai-pax[kubernetes]` | `PAX_KUBERNETES_WARM_POOL`, and `PAX_KUBERNETES_NAMESPACE` if it is not `default` (falls back to `CLAI_KUBERNETES_*`); `kubectl`'s current context | in the sandbox pod | anything run in the pod, and anyone who can exec into it |
+| `agent37` | `pydantic-ai-pax[agent37]` | `AGENT37_API_KEY` | in the instance | anything run in the instance |
 
 A key the agent asks for with `request_env` reaches every command it starts in the sandbox afterwards,
 on every provider, for as long as this conversation stays open in Pax. After a restart, a `/reload`, or a
 conversation reopened in another session, it asks again and you pick the same saved `/keys` entry.
-It goes to the provider with each command: inside the command for `boxd`, `daytona` and `render`, in its URL for `sprites`.
+It goes to the provider with each command: inside the command for `boxd`, `daytona`, `render` and `agent37`, in its URL for `sprites`.
 
 Install a provider with `uv tool install 'pydantic-ai-pax[PROVIDER]'`, and add its keys in `/keys`.
 `/workspace PROVIDER` says what is missing.
@@ -4849,12 +4887,14 @@ or CLI or by Daytona's auto-delete, run `/workspace delete` in its conversation 
 behind. A sandbox made by an older Pax can't be matched to its secret that way: delete that secret on
 Daytona's Secrets page.
 
-**In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`): these have no proxy that can add it, so
+**In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`, `agent37`): these have no proxy that can add it, so
 Pax saves the token in the sandbox's home folder for `git` and `gh`. Anything run there, the agent
 included, can read it, and it goes when the sandbox does. A `kubernetes` sandbox is a pod Pax claims from
 your [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, on the cluster `kubectl`'s current
 context names, and reaches through `kubectl port-forward`. Its pod runs commands but takes no file
-uploads, so the token travels base64-encoded inside a command to the pod.
+uploads, so the token travels base64-encoded inside a command to the pod. An `agent37` instance's backend likewise
+writes files through commands, so its token travels base64-encoded inside the exec request's body to Agent37's API, never in a
+URL; anyone who can read those requests can read it too.
 On Windows, `/workspace` does not start or reopen a `kubernetes` sandbox while the folder Pax runs in holds a
 `kubectl.exe`: move it out, or start Pax from another folder.
 
@@ -4880,7 +4920,8 @@ does, and starts again when the conversation is reopened. Where Pax drives the `
 stops its VM, so a command another Pax session is running there fails; run it again. An `e2b` sandbox that times out is paused, and Daytona stops an idle
 one; both keep their files, so delete them when you are done. A `modal` or `render` sandbox ends after
 24 hours, with its files and any unpushed work, and a Modal sandbox cannot be paused. A Sprite has no
-time limit and sleeps while idle. An `opensandbox` sandbox or a `kubernetes` claim has no time limit.
+time limit and sleeps while idle. An `opensandbox` sandbox, a `kubernetes` claim or an Agent37 instance has no
+time limit; delete the instance when you are done.
 
 With `boxd`, the real token goes only into request headers to GitHub, which `gh` and `git`
 use, not into a URL or body, so a command can't save it in a GitHub file or issue and read it back
@@ -4954,7 +4995,7 @@ build that predates it ignores it.
   anything. Under another mode the tool stays declared, so the prompt cache holds, but its calls are refused; the
   model is told the desktop needs `/permissions full`, and `/computer-use` says so too.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
-  or Linux), so not on Windows. `opensandbox` has no desktop.
+  or Linux), so not on Windows. `opensandbox` and `agent37` have no desktop.
 
 The setting is saved in the conversation, so `/resume`, `/fork` and compaction keep it.
 
@@ -5355,7 +5396,9 @@ and project trust. A server's `authority` setting lowers how much the model trus
 a project file's servers never get more than their folder's trust allows, see
 [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted). `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
-the servers and runs the same form and subcommands in the page.
+the servers and runs the same form and subcommands in the page. Its review of
+project MCP files shows unprintable characters as escapes, such as `\x1b`; the
+files are unchanged.
 
 ### Desktop notifications
 
@@ -5393,7 +5436,9 @@ session's state to the terminal through three OSC channels:
   when the last running turn finishes (or `idle` when cancelled), and `clear` on exit.
 - **OSC 0 tab title** (`title`, `auto` by default): sets the tab title to the
   active plan step while a turn runs, else the conversation title, saving the
-  shell's title first and restoring it on `/new` or exit. In `auto` mode it is
+  shell's title first and restoring it on `/new` or exit. A title you typed, with
+  `/rename` or `r` in `/resume`, stays on the tab instead of plan steps, and
+  `/rename` says so when Pax isn't setting the tab title. In `auto` mode it is
   sent only to terminals known to honour the `CSI 22;0t`/`23;0t` title stack
   (Ghostty, WezTerm, iTerm2, Kitty, VS Code/xterm.js, Windows Terminal,
   VTE 0.56+, xterm). Sent unwrapped inside tmux (`title='on'`), where tmux
