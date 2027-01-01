@@ -13,6 +13,7 @@ from threading import Barrier, Lock
 from time import sleep
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import MagicMock
 
 import anyio
 import anyio.from_thread
@@ -68,6 +69,7 @@ from pydantic_ai import (
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import AbstractCapability, NativeTool
+from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
@@ -104,7 +106,6 @@ from .conftest import capture_bedrock_request_bodies, stream_bedrock_converse_mo
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
     from botocore.client import BaseClient
-    from botocore.config import Config
     from botocore.credentials import RefreshableCredentials
     from botocore.eventstream import ParserError as EventStreamParserError
     from botocore.exceptions import (
@@ -160,7 +161,7 @@ class _StubBedrockClient:
 
     def __init__(self, error: ClientError | BotoCoreError):
         self._error = error
-        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter(), config=Config())
+        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
 
     def converse(self, **_: Any) -> None:
         raise self._error
@@ -204,12 +205,30 @@ async def test_bedrock_client_property_can_be_reassigned(bedrock_provider: Bedro
     model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=bedrock_provider)
     assert model.client is bedrock_provider.client
 
-    new_client = cast(
-        Any, SimpleNamespace(meta=SimpleNamespace(endpoint_url='https://bedrock-runtime.example.com', config=Config()))
-    )
+    new_client = cast(Any, SimpleNamespace(meta=SimpleNamespace(endpoint_url='https://bedrock-runtime.example.com')))
     model.client = new_client
     assert model.client is new_client
     assert model.base_url == 'https://bedrock-runtime.example.com'
+
+
+async def test_bedrock_stand_in_client_without_config(allow_model_requests: None):
+    """A request goes through a stand-in client whose `meta` has no `config`.
+
+    Not a VCR test: a recording needs a real boto3 client, which always has `meta.config`.
+    """
+    client = MagicMock()
+    client.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+    client.converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
+        'stopReason': 'end_turn',
+        'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        'ResponseMetadata': {},
+    }
+    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=client))
+
+    response = await model_request(model, [ModelRequest.user_text_prompt('hi')])
+
+    assert response.text == 'hi'
 
 
 async def test_bedrock_model_blocks_requests_when_disabled():
@@ -534,9 +553,7 @@ class _RecordingBedrockClient:
         events: HierarchicalEmitter | None = None,
         initial_headers: dict[str, str] | None = None,
     ) -> None:
-        self.meta = SimpleNamespace(
-            endpoint_url='https://bedrock.stub', events=events or HierarchicalEmitter(), config=Config()
-        )
+        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=events or HierarchicalEmitter())
         self.initial_headers = initial_headers or {}
         self.calls: list[tuple[str, dict[str, str]]] = []
 
@@ -10195,7 +10212,7 @@ class _CountTokensCapturingClient:
 
     def __init__(self):
         self.calls: list[dict[str, Any]] = []
-        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter(), config=Config())
+        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
 
     def count_tokens(self, **kwargs: Any) -> dict[str, int]:
         self.calls.append(kwargs)
