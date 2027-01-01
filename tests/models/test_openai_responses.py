@@ -21889,7 +21889,7 @@ async def test_openai_responses_web_search_empty_allowed_domains_on_other_provid
 ) -> None:
     """Providers that reuse the Responses mapping refuse an empty allowlist instead of dropping the filter.
 
-    Not a VCR test: the claim is about what each provider's request would carry.
+    Not a VCR test: cassette matching can ignore the request body, so the payload is asserted directly.
     """
     mock_client = MockOpenAIResponses.create_mock(_text_reply('empty', 'done'))
     model = model_class(model_name, provider=provider_class(openai_client=mock_client))
