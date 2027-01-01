@@ -14,7 +14,7 @@ from pathlib import Path
 import anyio
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 import pydantic_ai_harness.work_log
 from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn
@@ -92,6 +92,11 @@ def _record(
         chars=len(content),
         timestamp='2026-11-13T00:00:00+00:00',
     )
+
+
+class _Upload(BaseModel):
+    data: bytes
+    token: str = Field(exclude=True)
 
 
 def _scripted(*turns: Sequence[ModelResponsePart], usage: RequestUsage | None = None) -> FunctionModel:
@@ -424,9 +429,14 @@ class TestWorkLog:
             pytest.param(b'\x89PNG\xff', '"iVBOR_8="', id='non-utf8-bytes'),
             pytest.param('a\udcff', '"a\\udcff"', id='lone-surrogate'),
             pytest.param(int, '"<class \'int\'>"', id='no-json-form'),
+            pytest.param(
+                _Upload(data=b'\xff', token='hidden'), '"Unable to serialize: _Upload"', id='model-with-excluded-field'
+            ),
         ],
     )
     async def test_arguments_with_no_json_form_are_logged(self, value: object, recorded: str) -> None:
+        """Not a VCR test: no provider sends arguments with no JSON form, so a scripted model has to."""
+
         def take(data: object, city: str) -> str:
             return city
 
@@ -450,6 +460,7 @@ class TestWorkLog:
         ]
 
     async def test_a_native_tool_call_with_non_utf8_bytes_is_logged(self) -> None:
+        """Not a VCR test: no provider sends `bytes` in a native call's arguments, so a scripted model has to."""
         store = InMemoryWorkLogStore()
         agent = Agent(
             _scripted(
@@ -473,6 +484,8 @@ class TestWorkLog:
         ]
 
     async def test_arguments_with_a_json_form_are_logged_as_their_json(self) -> None:
+        """Not a VCR test: a scripted model pins the exact argument values, `NaN` and `bytes` included."""
+
         def take(text: str, raw: bytes, ratio: float, nested: dict[str, list[int]]) -> str:
             return 'ok'
 
