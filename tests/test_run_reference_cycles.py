@@ -24,6 +24,7 @@ from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, EndStr
 from pydantic_ai._utils import ScopedTask
 from pydantic_ai.capabilities import WrapModelRequestHandler, WrapRunHandler
 from pydantic_ai.capabilities.abstract import AbstractCapability, AgentNode, NodeResult, WrapNodeRunHandler
+from pydantic_ai.exceptions import AgentRunError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -1091,5 +1092,48 @@ async def test_run_stream_node_error_hook_releases_dependencies() -> None:
     ref = await execute()
     assert ref() is not None
     assert [str(error) for error in errors] == ['node failed']
+    errors.clear()
+    assert ref() is None
+
+
+class StopIterationNodeHook(AbstractCapability[Deps]):
+    async def before_node_run(self, ctx: RunContext[Deps], *, node: AgentNode[Deps]) -> AgentNode[Deps]:
+        raise StopAsyncIteration
+
+
+class PassThroughRun(AbstractCapability[Deps]):
+    async def wrap_run(self, ctx: RunContext[Deps], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        return await handler()
+
+
+@pytest.mark.usefixtures('no_gc')
+@pytest.mark.parametrize('drive', ['anext', 'async for'])
+@pytest.mark.parametrize('run_hook', [None, PassThroughRun])
+async def test_node_hook_stop_async_iteration_releases_dependencies(
+    run_hook: type[AbstractCapability[Deps]] | None, drive: Literal['anext', 'async for']
+) -> None:
+    capabilities = [StopIterationNodeHook()] if run_hook is None else [StopIterationNodeHook(), run_hook()]
+    agent = Agent(TestModel(), deps_type=Deps, capabilities=capabilities)
+    errors: list[AgentRunError] = []
+
+    async def execute() -> weakref.ReferenceType[Deps]:
+        deps = Deps()
+        ref = weakref.ref(deps)
+        run = None
+        try:
+            async with agent.iter('hi', deps=deps, infer_name=False) as run:
+                if drive == 'anext':
+                    await anext(run)
+                    await anext(run)
+                else:
+                    async for _ in run:
+                        pass
+        except AgentRunError as exc:
+            errors.append(exc)
+        del deps, run
+        return ref
+
+    ref = await execute()
+    assert isinstance(errors[0].__cause__, StopAsyncIteration)
     errors.clear()
     assert ref() is None

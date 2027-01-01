@@ -224,7 +224,7 @@ class AgentRunEvents(
                 result = await self._task
             except StopAsyncIteration as exc:
                 # Raised out of `__anext__`, it would end the stream as if the run had finished.
-                raise exceptions.AgentRunError('A node hook raised `StopAsyncIteration`') from exc
+                raise exceptions.AgentRunError(_utils.STOP_ASYNC_ITERATION_MESSAGE) from exc
             return AgentRunResultEvent(result)
 
     def cancel(self) -> None:

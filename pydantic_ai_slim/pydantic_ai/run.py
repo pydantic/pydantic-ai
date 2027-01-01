@@ -448,12 +448,12 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             else:
                 try:
                     node = await self.next(previous)
-                except StopAsyncIteration as exc:
-                    # Raised out of `__anext__`, it would end the iteration as if the run had finished.
-                    self._node_error = error = exceptions.AgentRunError('A node hook raised `StopAsyncIteration`')
-                    raise error from exc
                 except BaseException as exc:
                     self._node_error = exc
+                    # Raised out of `__anext__`, a `StopAsyncIteration` ends the iteration. That's right once the graph
+                    # holds `End`; before then it would read as a run that finished, with no result.
+                    if isinstance(exc, StopAsyncIteration) and self._graph_run.output is None:
+                        raise exceptions.AgentRunError(_utils.STOP_ASYNC_ITERATION_MESSAGE) from exc
                     raise
 
             self._last_yielded_node = node

@@ -839,6 +839,9 @@ def sanitize_tool_name(name: str) -> str:
 
 TOOL_CALL_ID_PREFIX = 'pyd_ai_'
 
+STOP_ASYNC_ITERATION_MESSAGE = '`StopAsyncIteration` was raised inside the run'
+"""The `AgentRunError` that stands in for a `StopAsyncIteration` which would otherwise read as the end of an iteration."""
+
 
 def generate_tool_call_id() -> str:
     """Generate a tool call id.
