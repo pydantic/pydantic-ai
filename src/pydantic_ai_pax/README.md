@@ -430,7 +430,7 @@ and the session to resume if you want to continue it.
 
 By default Pax works in the directory you started it in, as you. `/workspace` starts a new
 conversation somewhere else instead: a micro-VM on your own machine, with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/) or [BoxLite](https://pydantic.dev/docs/ai/harness/boxlite-sandbox/), or
-a hosted sandbox with [E2B](https://pydantic.dev/docs/ai/harness/e2b-sandbox/), [boxd](https://pydantic.dev/docs/ai/harness/boxd-sandbox/), [Daytona](https://pydantic.dev/docs/ai/harness/daytona-sandbox/), [OpenSandbox](https://pydantic.dev/docs/ai/harness/opensandbox-sandbox/), [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/), [Render](https://pydantic.dev/docs/ai/harness/render-sandboxes/), [Sprites](https://pydantic.dev/docs/ai/harness/sprites-sandbox/) or [Kubernetes](https://pydantic.dev/docs/ai/harness/kubernetes-sandbox/). The file and shell tools are the same either way, and `!`
+a hosted sandbox with [E2B](https://pydantic.dev/docs/ai/harness/e2b-sandbox/), [boxd](https://pydantic.dev/docs/ai/harness/boxd-sandbox/), [Daytona](https://pydantic.dev/docs/ai/harness/daytona-sandbox/), [OpenSandbox](https://pydantic.dev/docs/ai/harness/opensandbox-sandbox/), [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/), [Render](https://pydantic.dev/docs/ai/harness/render-sandboxes/), [Sprites](https://pydantic.dev/docs/ai/harness/sprites-sandbox/), [Kubernetes](https://pydantic.dev/docs/ai/harness/kubernetes-sandbox/) or [Agent37](https://pydantic.dev/docs/ai/harness/agent37-sandbox/). The file and shell tools are the same either way, and `!`
 runs your command inside the sandbox rather than on your machine.
 
 The sandbox stands in for the launch directory for that conversation, and `/workspace delete`
@@ -455,7 +455,7 @@ whole.
 `git` and `gh` inside the sandbox act as your `gh` login, and where that token sits depends on the
 provider. With E2B, boxd, Daytona and OpenSandbox, the provider's proxy adds the token to GitHub
 requests from outside the sandbox, which holds only a stand-in. With local smol and BoxLite, Modal,
-Render, Sprites and Kubernetes, the token is saved in the sandbox, where anything run there can read
+Render, Sprites, Kubernetes and Agent37, the token is saved in the sandbox, where anything run there can read
 it, until the sandbox is deleted. Pax tells you which of the two you have when the sandbox starts.
 If your origin is not on GitHub, pushing from the sandbox needs credentials the sandbox does not
 have. For what a sandboxed workspace can and cannot reach, and for

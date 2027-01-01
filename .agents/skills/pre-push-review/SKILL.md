@@ -21,8 +21,8 @@ allowed-tools:
 # Pre-push Review
 
 Use a fresh designated reviewer to catch problems while they are still cheap to fix. Run this
-when the [canonical pre-push gate](../pushing-commits-to-the-repo/SKILL.md#before-you-push--independent-review-gate) requires review.
-Use that gate's [review scope](../pushing-commits-to-the-repo/SKILL.md#review-scope), exemptions, and budget.
+when the [canonical pre-push gate](../pushing-commits-to-the-repo/before-you-push.md#before-you-push--independent-review-gate) requires review.
+Use that gate's [review scope](../pushing-commits-to-the-repo/before-you-push.md#review-scope), exemptions, and budget.
 
 This is the local counterpart to the repository's high-judgment hosted review, run through the
 developer's model subscription. It is independent of any hosted review.

@@ -119,7 +119,7 @@ class LivePrompt:
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
         selected: Callable[[Callable[[], Sequence[SelectedSpan]]], None] = lambda _: None,
-        shell_workspace: Callable[[], tuple[str, bool]] = lambda: ('this folder', True),
+        shell_workspace: Callable[[], tuple[str, bool | None]] = lambda: ('this folder', True),
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
@@ -135,7 +135,7 @@ class LivePrompt:
         except over a notice when the callback returns `True`.
         `full_screen` takes the whole terminal from the start; otherwise the panel starts compact and grows.
         `shell_workspace` returns `(name, is_local)` for where a `!` line runs, read on every paint of a `!` draft;
-        `is_local` decides whether `!!`, which needs this terminal, reads as available.
+        `is_local` decides whether `!!`, which needs this terminal, reads as available; `None` means nothing runs.
         """
         self.console = console
         self.commands = commands
@@ -1304,7 +1304,15 @@ class LivePrompt:
             return muted + status + '─' * max(0, width - visible_length(status)) + reset
         workspace_raw, is_local = self.shell_workspace()
         workspace = ' '.join(terminal_text(workspace_raw, keep='').split())
-        if interactive and not is_local:
+        if is_local is None:
+            head = '─ shell mode (terminal)' if interactive else '─ shell mode'
+            candidates = [
+                f'{workspace} is not available · Backspace to exit',
+                f'{workspace} is not available',
+                'not available here',
+                '',
+            ]
+        elif interactive and not is_local:
             head = '─ shell mode (terminal)'
             candidates = [
                 f'not available in {workspace} · Backspace to exit',
