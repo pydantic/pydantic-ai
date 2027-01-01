@@ -3085,7 +3085,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 # A closed terminal. Raising here would leave `Interrupts.run` before the cancelled turn is saved.
                 if exc.errno != errno.EIO:
                     raise
-                self.interrupts.terminal_gone = True
+                self.interrupts.terminal_gone.set()
 
     async def _turn(
         self,

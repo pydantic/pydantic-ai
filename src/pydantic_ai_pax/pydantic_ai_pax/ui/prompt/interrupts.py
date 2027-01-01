@@ -33,21 +33,30 @@ operation to clean up.
 """
 
 
-async def _wait_out_cleanup(task: asyncio.Task[None], *, limit: float | None) -> None:
-    """Wait for the cleanup of the cancelled `task`, for at most `limit` seconds if given.
+async def _wait_out_cleanup(task: asyncio.Task[None], *, terminal_gone: asyncio.Event) -> None:
+    """Wait for the cleanup of the cancelled `task`, until `SHUTDOWN_LIMIT` seconds after `terminal_gone` is set.
 
     It does not cancel `task` again, which would pierce a shield it holds. The shield here stops anyio re-cancelling
     this wait on every await; a plain `Task.cancel` still lands and is absorbed.
     """
     loop = asyncio.get_running_loop()
-    deadline = None if limit is None else loop.time() + limit
+    deadline: float | None = None
     with anyio.CancelScope(shield=True):
-        while not task.done() and (deadline is None or loop.time() < deadline):
+        gone = asyncio.create_task(terminal_gone.wait())
+        while not task.done():
+            if deadline is None and terminal_gone.is_set():
+                deadline = loop.time() + SHUTDOWN_LIMIT
+            if deadline is not None and loop.time() >= deadline:
+                break
             with contextlib.suppress(asyncio.CancelledError):
-                if deadline is None:
-                    await asyncio.wait({task})
-                else:
-                    await asyncio.wait({task}, timeout=deadline - loop.time())
+                await asyncio.wait(
+                    {task, gone} if deadline is None else {task},
+                    timeout=None if deadline is None else deadline - loop.time(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+        gone.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await gone
 
 
 class Interrupts:
@@ -66,8 +75,8 @@ class Interrupts:
         """Called when the newest operation's interrupting state or cleanup stage changes."""
         self._last: float | None = None
         self.exit_requested = False
-        self.terminal_gone = False
-        """Whether a repaint found the terminal closed, so no key can cancel a stuck cleanup again."""
+        self.terminal_gone = asyncio.Event()
+        """Set once a repaint finds the terminal closed, so no key can cancel a stuck cleanup again."""
         self.last_hold = True
         """Whether the operation `run` last returned `False` for was cancelled to hold the session's wake-ups.
 
@@ -201,7 +210,7 @@ class Interrupts:
             except asyncio.CancelledError:
                 entry.external = True
                 cancel(False, True)
-                await _wait_out_cleanup(task, limit=SHUTDOWN_LIMIT if self.terminal_gone else None)
+                await _wait_out_cleanup(task, terminal_gone=self.terminal_gone)
                 raise
             if entry.interrupted and task.cancelled():
                 self.last_hold = entry.hold

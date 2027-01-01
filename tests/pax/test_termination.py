@@ -417,7 +417,7 @@ async def test_only_a_closed_terminal_is_ignored_by_the_interrupt_repaint(
     else:
         with pytest.raises(OSError):
             repaint()
-    assert runtime.interrupts.terminal_gone is (code == errno.EIO)
+    assert runtime.interrupts.terminal_gone.is_set() is (code == errno.EIO)
 
 
 async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone(
@@ -429,7 +429,7 @@ async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone
     """
     monkeypatch.setattr(interrupts_module, 'SHUTDOWN_LIMIT', 0.05)
     interrupts = Interrupts(signals=False)
-    interrupts.terminal_gone = True
+    interrupts.terminal_gone.set()
     started, cancelled, release, finished = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
 
     async def operation() -> None:
@@ -447,6 +447,61 @@ async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone
     running.cancel()
     await cancelled.wait()
     running.cancel()
+    # Not `await running`: a timeout there would only cancel it again, which it absorbs.
+    done, _ = await asyncio.wait({running}, timeout=READINESS_WAIT_TIMEOUT)
+    ended_while_stuck = bool(done) and not finished.is_set()
+    release.set()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await finished.wait()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert ended_while_stuck
+
+
+async def test_a_terminal_lost_during_the_cleanup_ends_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The terminal closes after the wait has begun, and a later stage repaint finds it gone.
+
+    Not a VCR test: the operation is local, with no provider request.
+    """
+    monkeypatch.setattr(interrupts_module, 'SHUTDOWN_LIMIT', 0.05)
+    runtime, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        editor = LivePrompt(
+            console=Console(file=StringIO()),
+            commands=Commands(),
+            history=InMemoryHistory(),
+            images=ImageInput(),
+            interrupts=runtime.interrupts,
+            toolbar=lambda: [('', 'ready')],
+        )
+    started, cleaning, lose, release, finished = (anyio.Event() for _ in range(5))
+
+    def paint() -> None:
+        if lose.is_set():
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(editor, 'paint', paint)
+    runtime.editor = editor
+
+    async def operation() -> None:
+        try:
+            started.set()
+            await anyio.sleep_forever()
+        finally:
+            with anyio.CancelScope(shield=True):
+                cleaning.set()
+                await lose.wait()
+                runtime.interrupts.set_stage('closing model')
+                await release.wait()
+                finished.set()
+
+    running = asyncio.create_task(runtime.interrupts.run(operation()))
+    await started.wait()
+    running.cancel()
+    await cleaning.wait()
+    lose.set()
     # Not `await running`: a timeout there would only cancel it again, which it absorbs.
     done, _ = await asyncio.wait({running}, timeout=READINESS_WAIT_TIMEOUT)
     ended_while_stuck = bool(done) and not finished.is_set()
