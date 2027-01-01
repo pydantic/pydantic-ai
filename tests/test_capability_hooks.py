@@ -3431,7 +3431,7 @@ class TestNodeHookStopAsyncIteration:
         assert exc_info.value.__cause__ is cap.stop
 
     @pytest.mark.parametrize('surface', ['anext', 'async for'])
-    async def test_on_run_error_recovers_the_original_error(self, surface: str):
+    async def test_on_run_error_recovers_the_agent_run_error(self, surface: str):
         """`on_run_error` gets the `AgentRunError` the iteration raises, and can recover from it.
 
         Not a VCR test: the behavior is independent of the model's response.
