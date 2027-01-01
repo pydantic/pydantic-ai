@@ -800,11 +800,11 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                     ),
                 ],
                 usage=RequestUsage(
-                    details={'thoughts_tokens': 133, 'tool_use_tokens': 0, 'input_text_tokens': 11},
+                    details={'thoughts_tokens': 179, 'tool_use_tokens': 0, 'input_text_tokens': 11},
                     input_tokens=11,
-                    output_tokens=142,
-                    output_reasoning_tokens=133,
-                    cost=Decimal('0.00054075'),
+                    output_tokens=188,
+                    output_reasoning_tokens=179,
+                    cost=Decimal('0.00071325'),
                 ),
                 model_name='gemini-3.8-flash',
                 model_id='google:gemini-3.8-flash',
@@ -823,10 +823,10 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                         'total_cached_tokens': 0,
                         'total_input_tokens': 11,
                         'total_output_tokens': 9,
-                        'total_thought_tokens': 133,
-                        'total_tokens': 153,
+                        'total_thought_tokens': 179,
+                        'total_tokens': 199,
                         'total_tool_use_tokens': 0,
-                        'initial_input_tokens': 75,
+                        'initial_input_tokens': 11,
                     },
                     'service_tier': 'standard',
                 },
@@ -865,11 +865,11 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                     ),
                 ],
                 usage=RequestUsage(
-                    details={'thoughts_tokens': 247, 'tool_use_tokens': 0, 'input_text_tokens': 11},
+                    details={'thoughts_tokens': 230, 'tool_use_tokens': 0, 'input_text_tokens': 11},
                     input_tokens=11,
-                    output_tokens=256,
-                    output_reasoning_tokens=247,
-                    cost=Decimal('0.00096825'),
+                    output_tokens=239,
+                    output_reasoning_tokens=230,
+                    cost=Decimal('0.00090450'),
                 ),
                 model_name='gemini-3.8-flash',
                 model_id='google:gemini-3.8-flash',
@@ -884,13 +884,13 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                         {'content': [{'type': 'text'}], 'type': 'model_output'},
                     ],
                     'usage': {
-                        'initial_input_tokens': 75,
+                        'initial_input_tokens': 11,
                         'input_tokens_by_modality': [{'modality': 'text', 'tokens': 11}],
                         'total_cached_tokens': 0,
                         'total_input_tokens': 11,
                         'total_output_tokens': 9,
-                        'total_thought_tokens': 247,
-                        'total_tokens': 267,
+                        'total_thought_tokens': 230,
+                        'total_tokens': 250,
                         'total_tool_use_tokens': 0,
                     },
                     'service_tier': 'standard',
@@ -1190,13 +1190,54 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
 }
 
 
+STRUCTURED_OUTPUT_RESPONSE_FORMATS: dict[tuple[str, bool], object] = {
+    ('native', False): snapshot(
+        {
+            'mime_type': 'application/json',
+            'schema': {
+                'properties': {'name': {'type': 'string'}, 'country': {'type': 'string'}},
+                'required': ['name', 'country'],
+                'type': 'object',
+                'title': City.__qualname__,
+                'description': 'A city and its country.',
+            },
+            'type': 'text',
+        }
+    ),
+    ('native', True): snapshot(
+        {
+            'mime_type': 'application/json',
+            'schema': {
+                'properties': {'name': {'type': 'string'}, 'country': {'type': 'string'}},
+                'required': ['name', 'country'],
+                'type': 'object',
+                'title': City.__qualname__,
+            },
+            'type': 'text',
+        }
+    ),
+    ('tool', False): snapshot(None),
+    ('tool', True): snapshot(None),
+    ('prompted', False): snapshot({'mime_type': 'application/json', 'type': 'text'}),
+    ('prompted', True): snapshot({'mime_type': 'application/json', 'type': 'text'}),
+}
+
+
 @pytest.mark.parametrize('mode', ['native', 'tool', 'prompted'])
 @pytest.mark.parametrize('stream', [False, True])
 async def test_structured_output(
-    interactions_model: GoogleInteractionsModel, mode: str, stream: bool, allow_model_requests: None
+    interactions_model: GoogleInteractionsModel,
+    request_capture: RequestCapture,
+    mode: str,
+    stream: bool,
+    allow_model_requests: None,
 ):
     output_type = (
-        NativeOutput(City) if mode == 'native' else ToolOutput(City) if mode == 'tool' else PromptedOutput(City)
+        NativeOutput(City, description=None if stream else 'A city and its country.')
+        if mode == 'native'
+        else ToolOutput(City)
+        if mode == 'tool'
+        else PromptedOutput(City)
     )
     agent = Agent(interactions_model, output_type=output_type)
     if stream:
@@ -1208,6 +1249,7 @@ async def test_structured_output(
         output, messages = result.output, result.all_messages()
     assert output == City(name='Paris', country='France')
     assert messages == STRUCTURED_OUTPUT_MESSAGES[mode, stream]
+    assert request_capture.body().get('response_format') == STRUCTURED_OUTPUT_RESPONSE_FORMATS[mode, stream]
 
 
 @pytest.mark.parametrize('stream', [False, True])
