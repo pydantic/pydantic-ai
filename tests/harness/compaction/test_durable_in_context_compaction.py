@@ -323,7 +323,8 @@ async def test_dbos_releases_the_reserved_request_when_the_record_request_warnin
         name='released_in_context_credentials',
         capabilities=[InContextCompaction(), DBOSDurability()],
     )
-    limits = UsageLimits(request_limit=1)
+    # The run holds one request for its own step, which leaves one for the record request.
+    limits = UsageLimits(request_limit=2)
 
     @DBOS.workflow(name='released_in_context_credentials_workflow')
     async def run_workflow() -> None:
