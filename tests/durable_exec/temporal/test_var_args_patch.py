@@ -10,11 +10,9 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from tests.conftest import try_import
-
 from ..var_args_scenarios import MAIN_OUTCOMES, PATCHED_OUTCOMES, SCENARIOS, Outcome
 
-with try_import() as imports_successful:
+try:
     from temporalio.client import Client, WorkflowHistory
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
@@ -23,11 +21,10 @@ with try_import() as imports_successful:
     from tests.temporal_utils import temporal_dev_server_cache_dir
 
     from .main_recorded_var_args import CutOffWorkflow, VarArgsWorkflow, agents, history_path, outcomes, workflow_id
+except ImportError:  # pragma: lax no cover
+    pytest.skip('temporal not installed', allow_module_level=True)
 
-pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='temporalio not installed'),
-    pytest.mark.xdist_group(name='temporal-var-args'),
-]
+pytestmark = [pytest.mark.xdist_group(name='temporal-var-args')]
 
 
 def _records_the_patch(history: WorkflowHistory) -> bool:
