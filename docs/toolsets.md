@@ -125,7 +125,7 @@ A tool that joins the run after its first model request, however it got there, i
 !!! note "Sharing a `Tool` between toolsets and agents"
     A toolset currently writes its defaults onto each [`Tool`][pydantic_ai.tools.Tool] instance it adds, so every other toolset or agent holding the same `Tool` lists it with them too ([#12617](https://github.com/pydantic/pydantic-ai/issues/12617)):
 
-    - `strict`, `include_return_schema`, `max_retries` and `durable`, when the `Tool` leaves them unset.
+    - `strict`, `include_return_schema`, `max_retries`, `durable` and `ui_visibility`, when the `Tool` leaves them unset.
     - `sequential`, `defer_loading` and `requires_approval`, when the toolset sets them to `True`.
     - `metadata`, merged into the `Tool`'s own, whose keys take precedence.
 
