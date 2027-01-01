@@ -474,7 +474,8 @@ def _resolve_hints_one_at_a_time(target: Callable[..., object], cls: type[Any], 
             if sys.version_info >= (3, 14):
                 # Some supported Pydantic versions read `__annotations__`, which evaluates every lazy annotation, so
                 # one that doesn't resolve would fail each name. Hand over a stand-in that has only this one.
-                def stand_in() -> None: ...
+                def stand_in() -> None:
+                    raise AssertionError('Only its annotations are read.')  # pragma: no cover
 
                 stand_in.__annotations__ = {key: value for key, value in annotations.items() if key == name}
                 stand_in.__module__ = target.__module__
