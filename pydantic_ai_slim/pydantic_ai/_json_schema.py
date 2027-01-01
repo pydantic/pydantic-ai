@@ -485,7 +485,7 @@ class JsonSchemaTransformer(ABC):
 
         self.defs: dict[str, _JsonSchemaNode] = deepcopy(self.schema.get('$defs', {}))
         self.refs_stack: list[str] = []
-        self.recursive_refs: set[str] = set()
+        self.recursive_refs: set[str] = set[str]()
         self._walked_defs: dict[str, tuple[JsonSchema, int, int]] = {}
         self._transform_changes = 0
         """How many nodes `transform()` changed, counted during `walk()`'s second pass."""
