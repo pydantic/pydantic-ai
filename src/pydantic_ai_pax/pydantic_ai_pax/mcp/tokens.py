@@ -27,9 +27,8 @@ from pydantic_ai_pax.plugins.sign_in import is_signed_in, not_signed_in
 
 if TYPE_CHECKING:
     from fastmcp import Client
-    from fastmcp.client.transports import SSETransport, StreamableHttpTransport
 
-    from pydantic_ai_pax.mcp.client import SignIn
+    from pydantic_ai_pax.mcp.client import SignIn, SSETransport, StreamableHttpTransport
 
 _CapT = TypeVar('_CapT')
 

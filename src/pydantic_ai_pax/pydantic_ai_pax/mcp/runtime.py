@@ -489,6 +489,8 @@ class MCPServers:
                 transport = StreamableHttpTransport(
                     url=str(server.url), headers=resolve(server.headers), httpx_client_factory=http_client
                 )
+            if entry.source == 'project':
+                transport.check = partial(self._check_accepted, entry)
             timeout = server.timeout
         if timeout is None:
             return MCPToolset(transport, id=capability_id(entry.name))

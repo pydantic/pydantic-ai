@@ -7,7 +7,8 @@ import logging
 import os
 import sys
 import webbrowser
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import TypeVar
@@ -19,7 +20,11 @@ import httpx2
 from anyio import to_thread
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
-from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
+from fastmcp.client.transports import (
+    SSETransport as _SSETransport,
+    StdioTransport,
+    StreamableHttpTransport as _StreamableHttpTransport,
+)
 from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 
@@ -71,6 +76,42 @@ class _HttpxAuth(httpx.Auth):
 # declare for their own `Request` are what Pyright objects to.
 class EitherAuth(_HttpxAuth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
     """An MCP connection's `auth` under FastMCP 3 or 4; subclasses type their flows' requests as `RequestT`."""
+
+
+class SSETransport(_SSETransport):
+    """FastMCP's SSE transport, which calls `check`, when one is set, before it connects.
+
+    An exception `check` raises fails the connection.
+    """
+
+    check: Callable[[], None] | None = None
+
+    # `connect_session` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3, so whatever it
+    # takes is passed on.
+    @asynccontextmanager
+    async def connect_session(self, *args: object, **kwargs: object) -> AsyncGenerator[ClientSession]:
+        """Run `check`, then connect."""
+        if self.check is not None:
+            await anyio.to_thread.run_sync(self.check)
+        async with super().connect_session(*args, **kwargs) as session:
+            yield session
+
+
+class StreamableHttpTransport(_StreamableHttpTransport):
+    """FastMCP's Streamable HTTP transport, which calls `check`, when one is set, before it connects.
+
+    An exception `check` raises fails the connection.
+    """
+
+    check: Callable[[], None] | None = None
+
+    @asynccontextmanager
+    async def connect_session(self, *args: object, **kwargs: object) -> AsyncGenerator[ClientSession]:
+        """Run `check`, then connect."""
+        if self.check is not None:
+            await anyio.to_thread.run_sync(self.check)
+        async with super().connect_session(*args, **kwargs) as session:
+            yield session
 
 
 class PathStdioTransport(StdioTransport):
