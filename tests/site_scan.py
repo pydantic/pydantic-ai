@@ -39,6 +39,29 @@ class SiteVisitor(ast.NodeVisitor):
         self.scope: list[str] = []
         self.sites: dict[Site, int] = {}
         self._seen: Counter[Site] = Counter()
+        self._handlers: dict[type[ast.AST], Callable[[ast.AST], object]] = {}
+
+    # A scan visits every node of the library, so `visit` and `generic_visit` do what `ast.NodeVisitor`'s do with
+    # less work per node: handlers are looked up once per node type, and a node with neither fields nor a handler,
+    # such as `ast.Load`, is not visited.
+    def visit(self, node: ast.AST) -> None:
+        node_type = type(node)
+        handler = self._handlers.get(node_type)
+        if handler is None:
+            handler = self._handlers[node_type] = getattr(self, f'visit_{node_type.__name__}', self.generic_visit)
+        if node._fields or handler != self.generic_visit:
+            handler(node)
+
+    def generic_visit(self, node: ast.AST) -> None:
+        for field in node._fields:
+            value: object = getattr(node, field, None)
+            if isinstance(value, ast.AST):
+                self.visit(value)
+            elif isinstance(value, list):
+                items: list[object] = value  # pyright: ignore[reportUnknownVariableType]
+                for item in items:
+                    if isinstance(item, ast.AST):
+                        self.visit(item)
 
     def add(self, kind: str, node: ast.expr | ast.pattern) -> None:
         function = '.'.join(self.scope) or '<module>'
