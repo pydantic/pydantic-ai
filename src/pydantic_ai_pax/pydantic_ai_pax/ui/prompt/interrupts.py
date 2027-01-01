@@ -28,7 +28,7 @@ SHUTDOWN_LIMIT = 8.0
 More than the five seconds one stuck cleanup step may take, such as closing the model, and less than the ten
 that `docker stop` waits before it kills.
 
-With no signal, once the terminal is gone, it is also how long `Interrupts.run` waits for a cancelled
+With no signal, once a repaint finds the terminal gone, it is also how long `Interrupts.run` waits for a cancelled
 operation to clean up.
 """
 
