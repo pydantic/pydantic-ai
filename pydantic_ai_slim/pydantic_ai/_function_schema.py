@@ -7,6 +7,7 @@ from __future__ import annotations as _annotations
 
 import warnings
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, partial
@@ -40,6 +41,7 @@ from ._utils import (
     takes_run_context,
 )
 from .messages import (
+    INVALID_JSON_KEY,
     ToolReturn,
     _keeps_set_file_fields,  # pyright: ignore[reportPrivateUsage]
     _validating_tool_args,  # pyright: ignore[reportPrivateUsage]
@@ -421,6 +423,7 @@ def function_schema(
         core_config,
         config_wrapper.plugin_settings,
         resets_file_url_force_download=resets_file_url_force_download,
+        name=schema_context.var_positional_field,
     )
     json_schema = schema_generator().generate(schema)
     revalidator = _by_name_revalidator(
@@ -542,7 +545,9 @@ def _default_var_positional(schema: core_schema.CoreSchema, name: str | None) ->
     assert schema['type'] == 'typed-dict'
     var_positional = schema['fields'][name].copy()
     var_positional['required'] = False
-    var_positional['schema'] = core_schema.with_default_schema(var_positional['schema'], default_factory=list)
+    var_positional['schema'] = core_schema.with_default_schema(
+        var_positional['schema'], default_factory=_omitted_var_positional
+    )
     arguments = schema.copy()
     arguments['fields'] = {**schema['fields'], name: var_positional}
     return arguments
@@ -618,6 +623,7 @@ def _arguments_validator(
     core_config: core_schema.CoreConfig,
     plugin_settings: dict[str, object] | None,
     *,
+    name: str | None,
     resets_file_url_force_download: bool,
 ) -> SchemaValidator:
     """A validator of `validator_schema`, falling back to `schema` for partial arguments where the two differ."""
@@ -632,7 +638,8 @@ def _arguments_validator(
     if validator_schema is schema:
         return complete
     # Compatible with `SchemaValidatorProt`, like `_ModelChosenValueValidator`.
-    return cast(SchemaValidator, _VarPositionalValidator(complete, build(schema)))
+    assert name is not None
+    return cast(SchemaValidator, _VarPositionalValidator(complete, build(schema), name))
 
 
 @dataclass(frozen=True)
@@ -645,6 +652,8 @@ class _VarPositionalValidator:
 
     complete: SchemaValidator
     partial: SchemaValidator
+    name: str
+    """The name of the `*args` parameter."""
 
     def validate_python(self, input: Any, **kwargs: Any) -> Any:
         return self._validator(**kwargs).validate_python(input, **kwargs)
@@ -653,7 +662,75 @@ class _VarPositionalValidator:
         return self._validator(**kwargs).validate_json(input, **kwargs)
 
     def _validator(self, *, allow_partial: bool | str = False, **kwargs: Any) -> SchemaValidator:
-        return self.complete if allow_partial in (False, 'off') else self.partial
+        return self.complete if allow_partial in (False, 'off') and not _require_var_positional.get() else self.partial
+
+
+T = TypeVar('T')
+
+
+@dataclass
+class _VarPositionalCheck:
+    omitted: bool = False
+
+
+_var_positional_check: ContextVar[_VarPositionalCheck | None] = ContextVar('_var_positional_check', default=None)
+"""Set around a validation to learn whether it filled in a `*args` that was left out."""
+
+_require_var_positional: ContextVar[bool] = ContextVar('_require_var_positional', default=False)
+"""Set around a validation to reject a left out `*args`, as a durable run recorded before it was accepted did."""
+
+
+def _omitted_var_positional() -> list[Any]:
+    if (check := _var_positional_check.get()) is not None:
+        check.omitted = True
+    return []
+
+
+async def validate_replaying_var_positional(ctx: RunContext[Any], validate: Callable[[], T]) -> T:
+    """Run `validate`, rejecting a left out `*args` in a durable run recorded before it was accepted.
+
+    Such a run recorded a retry where this code would run the function, so it has to get that retry again. The durable
+    engine is asked only when `*args` was left out, so no other run records anything.
+    """
+    check = _VarPositionalCheck()
+
+    async def takes_patch() -> bool:
+        if not check.omitted:
+            return True
+        # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
+        from .durable_exec._patches import ACCEPT_OMITTED_VAR_ARGS_PATCH, replay_patched
+
+        return await replay_patched(ctx, ACCEPT_OMITTED_VAR_ARGS_PATCH)
+
+    token = _var_positional_check.set(check)
+    try:
+        result = validate()
+    except Exception:
+        # The error from before the change also lists the left out `*args`.
+        if await takes_patch():
+            raise
+    else:
+        if await takes_patch():
+            return result
+    finally:
+        _var_positional_check.reset(token)
+
+    require_token = _require_var_positional.set(True)
+    try:
+        return validate()
+    finally:
+        _require_var_positional.reset(require_token)
+
+
+async def ask_var_positional_patch(ctx: RunContext[Any], validator: object, args: dict[str, Any]) -> None:
+    """Ask the replay patch of `validate_replaying_var_positional` ahead of validations that run concurrently.
+
+    A durable engine has to be first asked at a point that doesn't race other durable units.
+    """
+    if isinstance(validator, _VarPositionalValidator) and validator.name not in args and INVALID_JSON_KEY not in args:
+        from .durable_exec._patches import ACCEPT_OMITTED_VAR_ARGS_PATCH, replay_patched
+
+        await replay_patched(ctx, ACCEPT_OMITTED_VAR_ARGS_PATCH)
 
 
 def _by_name_revalidator(

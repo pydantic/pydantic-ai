@@ -2290,6 +2290,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         task_indices = sorted(set(executable_indices) - results.output_results.keys())
         segments = self._segment_calls(task_indices, self.tool_calls, mode=mode)
         _record_supplied_denials(self.tool_manager, self.tool_calls, self.calls_to_run_results)
+        await self._ask_output_replay_patches(task_indices)
 
         try:
             for segment in segments:
@@ -2344,6 +2345,12 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             deferred_validated_args=self.deferred_validated_args,
         )
         self.ctx.state.output_retries_used += self.output_retries_increment
+
+    async def _ask_output_replay_patches(self, task_indices: list[int]) -> None:
+        """Ask for the output calls, which are validated in their tasks alongside other calls' durable units."""
+        for i in task_indices:
+            if self.call_kinds[i] == 'output':
+                await self.tool_manager.ask_replay_patch(self.tool_calls[i])
 
     def _committed_output_results(self) -> dict[int, _OutputCallResult[NodeRunEndT]]:
         """The result of the output tool matching a streamed-in `final_result`: it's committed, so it isn't re-executed."""
