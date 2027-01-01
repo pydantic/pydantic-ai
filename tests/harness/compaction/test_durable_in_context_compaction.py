@@ -6,6 +6,7 @@ the request is recorded like the run's own, and the cancellation of a suspended 
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 import warnings
 from collections.abc import Generator
@@ -33,9 +34,12 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.compaction import InContextCompaction
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.durable_exec._request_settings import CountingCompactingModel, compactable_history
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -241,6 +245,103 @@ async def test_legacy_dbos_agent_warns_before_compact_history_sends_the_record_r
         with pytest.raises(PydanticAIDeprecationWarning, match="The 'Authorization' header"):
             await run_workflow()
     assert _record_requests == []
+
+
+class _RacingModel(CountingCompactingModel):
+    """Returns from both counts together, and answers a record request only once the other run was refused."""
+
+    def __init__(self, sent: list[tuple[str, ModelSettings | None]]) -> None:
+        super().__init__(sent)
+        self.counted = asyncio.Barrier(2)
+        self.refused = asyncio.Event()
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        usage = await super().count_tokens(messages, model_settings, model_request_parameters)
+        await asyncio.wait_for(self.counted.wait(), READINESS_WAIT_TIMEOUT)
+        return usage
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        await asyncio.wait_for(self.refused.wait(), READINESS_WAIT_TIMEOUT)
+        self.sent.append(('request', model_settings))
+        return ModelResponse(parts=[TextPart(f'<summary>{SUMMARY}</summary>')])
+
+
+async def test_dbos_does_not_warn_for_a_record_request_the_limit_refuses_after_its_count(dbos: DBOS) -> None:
+    """Another run sharing the `RunUsage` takes the last request while this one's is counted.
+
+    Not a VCR test: the warning is about what DBOS records, not what a provider is sent.
+    """
+    sent: list[tuple[str, ModelSettings | None]] = []
+    model = _RacingModel(sent)
+    agent = Agent(model, name='racing_in_context_credentials', capabilities=[InContextCompaction(), DBOSDurability()])
+    limits = UsageLimits(request_limit=3, input_tokens_limit=1000, count_tokens_before_request=True)
+
+    @DBOS.workflow(name='racing_in_context_credentials_workflow')
+    async def run_workflow() -> None:
+        usage = RunUsage()
+
+        async def compact() -> None:
+            try:
+                await agent.compact_history(
+                    compactable_history(),
+                    model_settings={'extra_headers': {'Authorization': 'x'}},
+                    usage=usage,
+                    usage_limits=limits,
+                )
+            except UsageLimitExceeded:
+                model.refused.set()
+
+        await asyncio.gather(compact(), compact())
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter('always', PydanticAIDeprecationWarning)
+        await run_workflow()
+    assert model.refused.is_set()
+    assert [kind for kind, _ in sent] == ['count_tokens', 'count_tokens', 'request']
+    # One warning for each request sent.
+    assert len([w for w in recorded if issubclass(w.category, PydanticAIDeprecationWarning)]) == 3
+
+
+async def test_dbos_releases_the_reserved_request_when_the_record_request_warning_raises(dbos: DBOS) -> None:
+    """With the warning turned into an error, the `RunUsage` has room for the next record request.
+
+    Not a VCR test: the subject is the request limit of a request that is never sent.
+    """
+    _record_requests.clear()
+    agent = Agent(
+        FunctionModel(_respond),
+        name='released_in_context_credentials',
+        capabilities=[InContextCompaction(), DBOSDurability()],
+    )
+    limits = UsageLimits(request_limit=1)
+
+    @DBOS.workflow(name='released_in_context_credentials_workflow')
+    async def run_workflow() -> None:
+        usage = RunUsage()
+        with pytest.raises(PydanticAIDeprecationWarning, match="The 'Authorization' header"):
+            await agent.compact_history(
+                _history('explore'),
+                model_settings={'extra_headers': {'Authorization': 'x'}},
+                usage=usage,
+                usage_limits=limits,
+            )
+        assert _record_requests == []
+        await agent.compact_history(_history('explore'), usage=usage, usage_limits=limits)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', PydanticAIDeprecationWarning)
+        await run_workflow()
+    assert _record_requests == ['explore']
 
 
 async def test_dbos_records_the_cancellation_of_a_suspended_record(dbos: DBOS) -> None:

@@ -394,12 +394,12 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             limits.check_before_request(nested_usage(ctx).usage)
         if await self._declines_counted_tokens(ctx, request, limits, sent, settings, parameters):
             return None
-        if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
-            warn_recorded_credential_headers(settings)
         reservation = RequestReservation(ctx.usage)
         if ctx.usage_limits is not None:  # pragma: no branch
             reservation.reserve(ctx.usage_limits)
         try:
+            if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
+                warn_recorded_credential_headers(settings)
             response = await model_request(
                 model,
                 sent,
