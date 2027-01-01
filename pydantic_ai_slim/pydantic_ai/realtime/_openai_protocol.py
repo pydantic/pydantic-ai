@@ -240,6 +240,10 @@ OpenAIProtocolEventType = Literal[
     'response.done',
     'error',
 ]
+# OpenAI's realtime API documents PNG and JPEG (`realtime_conversation_item_user_message.py` in its SDK). The other
+# providers that speak this protocol share the list.
+_SEED_IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg')
+
 _KNOWN_EVENT_TYPES: frozenset[OpenAIProtocolEventType] = frozenset(get_args(OpenAIProtocolEventType))
 
 # `loads_obj`'s contract in one pydantic-core pass: parse the JSON text and require a JSON object.
@@ -645,7 +649,12 @@ async def _seed_user_prompt_items(
     part: UserPromptPart, *, provider_name: str, supports_images: bool
 ) -> list[dict[str, Any]]:
     if content := _user_content_items(
-        await seed_user_content(part=part, provider_name=provider_name, supports_images=supports_images)
+        await seed_user_content(
+            part=part,
+            provider_name=provider_name,
+            supports_images=supports_images,
+            image_media_types=_SEED_IMAGE_MEDIA_TYPES,
+        )
     ):
         return [_message_item('user', content)]
     return []
@@ -792,7 +801,10 @@ async def user_message_item(
 ) -> dict[str, Any] | None:
     """Build a live follow-up user item through the same normalization used for seeded history."""
     normalized = await seed_user_content(
-        part=UserPromptPart(content=content), provider_name=provider_name, supports_images=supports_images
+        part=UserPromptPart(content=content),
+        provider_name=provider_name,
+        supports_images=supports_images,
+        image_media_types=_SEED_IMAGE_MEDIA_TYPES,
     )
     return _message_item('user', items) if (items := _user_content_items(normalized)) else None
 

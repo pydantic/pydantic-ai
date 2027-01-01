@@ -458,6 +458,10 @@ _MIN_WEBSOCKET_CLOSE_CODE = 1000
 INPUT_SAMPLE_RATE = 16000
 """Sample rate (Hz) Gemini expects for PCM16 input audio."""
 
+# The types a seeded `ImageUrl` is relabelled with from its bytes; any other keeps the server's or URL's label. Only
+# JPEG is recorded in `clientContent` (`test_image_then_typed_question`); PNG is assumed to be read there too.
+_SEED_IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg')
+
 # How recently an image must have been sent for a typed turn to carry it again, on a model whose typed
 # turns don't see video frames. Long enough for someone to type a short question about an image they
 # just shared, short enough that a question well after it doesn't re-send a stale one. A camera stream
@@ -730,7 +734,12 @@ async def _seed_request_parts(
             case UserPromptPart():
                 parts.extend(
                     _genai_user_parts(
-                        await seed_user_content(part=part, provider_name=provider_name, supports_images=supports_images)
+                        await seed_user_content(
+                            part=part,
+                            provider_name=provider_name,
+                            supports_images=supports_images,
+                            image_media_types=_SEED_IMAGE_MEDIA_TYPES,
+                        )
                     )
                 )
             case SpeechPart():
@@ -789,6 +798,7 @@ async def _seed_tool_return_parts(
                     part=UserPromptPart(content=user_content),
                     provider_name=provider_name,
                     supports_images=supports_images,
+                    image_media_types=_SEED_IMAGE_MEDIA_TYPES,
                 )
             )
         )
@@ -2041,7 +2051,7 @@ class GoogleRealtimeConnection(RealtimeConnection):
         if isinstance(item, BinaryContent):
             data, media_type = item.data, item.media_type
         elif isinstance(item, ImageUrl) and any(mime_type.startswith('image/') for mime_type in supported):
-            downloaded = await _download_item(item, data_format='bytes')
+            downloaded = await _download_item(item, data_format='bytes', sends=supported)
             data, media_type = downloaded['data'], downloaded['data_type']
         if data is None or media_type not in supported:
             carries = f'{", ".join(supported)} content, inline or from an `ImageUrl`' if supported else 'only text'

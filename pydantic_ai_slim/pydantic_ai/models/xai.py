@@ -13,6 +13,7 @@ from functools import cached_property
 from typing import Any, Literal, assert_never, cast
 
 from .. import _model_errors, _utils
+from .._file_input import KNOWN_IMAGE_MEDIA_TYPES
 from .._run_context import RunContext
 from ..capabilities.x_search import XSearch as XSearch  # re-export for backward compat
 from ..exceptions import (
@@ -904,15 +905,19 @@ class XaiModel(Model[AsyncClient]):
             case _:
                 assert_never(item)
 
-    @staticmethod
-    async def _map_image_url(item: ImageUrl) -> chat_types.Content:
+    async def _map_image_url(self, item: ImageUrl) -> chat_types.Content:
         # Get detail from vendor_metadata if available
         detail: chat_types.ImageDetail = 'auto'
         if item.vendor_metadata and 'detail' in item.vendor_metadata:
             detail = item.vendor_metadata['detail']
         image_url = item.url
         if item.force_download:
-            downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded = await _download_item(
+                item,
+                data_format='base64_uri',
+                type_format='extension',
+                sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
+            )
             image_url = downloaded['data']
         return image(image_url, detail=detail)
 

@@ -13,7 +13,7 @@ import pydantic_core
 from typing_extensions import deprecated
 
 from .. import _model_errors, _utils
-from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES, file_input_feature
+from .._file_input import KNOWN_IMAGE_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES, file_input_feature
 from .._http import (
     HTTPTimeout,
     LegacyHTTPStatusError as _LegacyHTTPStatusError,
@@ -298,6 +298,10 @@ class MistralModelSettings(ModelSettings, total=False):
     See the [Mistral prompt caching documentation](https://docs.mistral.ai/studio-api/conversations/advanced/prompt-caching)
     for more information.
     """
+
+
+# The image types Mistral read live (`tests/models/file_format_support.json`).
+_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/avif', 'image/bmp', 'image/tiff'}
 
 
 @dataclass(init=False)
@@ -903,7 +907,7 @@ class MistralModel(Model[Mistral]):
     @staticmethod
     async def _map_image_url(item: ImageUrl) -> MistralImageURLChunk:
         if item.force_download:
-            downloaded = await _download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(item, data_format='base64_uri', sends=_IMAGE_MEDIA_TYPES)
             image_url = MistralImageURL(url=downloaded['data'])
         else:
             image_url = MistralImageURL(url=item.url)

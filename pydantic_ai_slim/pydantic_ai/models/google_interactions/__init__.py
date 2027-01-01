@@ -15,7 +15,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
-from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
+from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, KNOWN_IMAGE_MEDIA_TYPES, files_outside_media_types
 from ..._http import DEFAULT_HTTP_TIMEOUT, LegacyHTTPStatusError as _LegacyHTTPStatusError
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -870,7 +870,11 @@ class GoogleInteractionsModel(Model[Client]):
             value = {'data': base64.b64encode(item.data).decode(), 'mime_type': item.media_type}
         else:
             if item.force_download:
-                downloaded = await _download_item(item, data_format='bytes')
+                downloaded = await _download_item(
+                    item,
+                    data_format='bytes',
+                    sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
+                )
                 value = {'data': base64.b64encode(downloaded['data']).decode(), 'mime_type': downloaded['data_type']}
             else:
                 value = {'uri': item.url, 'mime_type': item.media_type}

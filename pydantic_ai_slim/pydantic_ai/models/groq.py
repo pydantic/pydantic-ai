@@ -12,7 +12,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
 
 from .. import ModelHTTPError, _model_errors, _utils, usage
-from .._file_input import file_input_feature
+from .._file_input import KNOWN_IMAGE_MEDIA_TYPES, file_input_feature
 from .._gateway_cost import gateway_reported_cost
 from .._run_context import RunContext
 from .._thinking_part import split_content_into_text_and_thinking
@@ -880,11 +880,14 @@ class GroqModel(Model[AsyncGroq]):
         text = item if isinstance(item, str) else item.content
         return chat.ChatCompletionContentPartTextParam(text=text, type='text')
 
-    @staticmethod
-    async def _map_image_url(item: ImageUrl) -> chat.ChatCompletionContentPartImageParam:
+    async def _map_image_url(self, item: ImageUrl) -> chat.ChatCompletionContentPartImageParam:
         image_url_str = item.url
         if item.force_download:
-            downloaded = await _download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(
+                item,
+                data_format='base64_uri',
+                sends=self.profile.get('supported_image_media_types', KNOWN_IMAGE_MEDIA_TYPES),
+            )
             image_url_str = downloaded['data']
         image_url: ImageURL = {'url': image_url_str}
         if metadata := item.vendor_metadata:

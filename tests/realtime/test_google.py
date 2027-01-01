@@ -1624,8 +1624,8 @@ async def test_send_tool_result_media_goes_in_function_response_parts(monkeypatc
     the bytes, so this also pins the JSON the SDK would have sent.
     """
 
-    async def download_image(item: ImageUrl, data_format: str) -> Any:
-        assert (item.url, data_format) == ('https://example.com/chart.webp', 'bytes')
+    async def download_image(item: ImageUrl, data_format: str, sends: tuple[str, ...]) -> Any:
+        assert (item.url, data_format, 'image/webp' in sends) == ('https://example.com/chart.webp', 'bytes', True)
         return {'data': b'webp', 'data_type': 'image/webp'}
 
     monkeypatch.setattr(rt_google, '_download_item', download_image)

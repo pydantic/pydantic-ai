@@ -82,6 +82,7 @@ from .conftest import (
     google_user_agents,
     try_import,
 )
+from .models.conftest import mock_downloads
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -1294,7 +1295,7 @@ async def test_google_image_generation_downloads_image_url(monkeypatch: pytest.M
 
         await model.generate('edit this image', images=[image_url])
 
-    download_mock.assert_awaited_once_with(image_url, data_format='bytes')
+    download_mock.assert_awaited_once_with(image_url, data_format='bytes', sends=google_images._INPUT_MEDIA_TYPES)  # pyright: ignore[reportPrivateUsage]
     body = json.loads(requests[0].content)
     assert body['contents'][0]['parts'][1] == {'inlineData': {'data': 'ZG93bmxvYWRlZA==', 'mime_type': 'image/webp'}}
 
@@ -1350,7 +1351,7 @@ async def test_google_cloud_image_generation_downloads_files_api_url(monkeypatch
 
         await model.generate('edit this image', images=[image_url])
 
-    download_mock.assert_awaited_once_with(image_url, data_format='bytes')
+    download_mock.assert_awaited_once_with(image_url, data_format='bytes', sends=google_images._INPUT_MEDIA_TYPES)  # pyright: ignore[reportPrivateUsage]
     body = json.loads(requests[0].content)
     assert body['contents'][0]['parts'][1] == {'inlineData': {'data': 'ZG93bmxvYWRlZA==', 'mime_type': 'image/webp'}}
 
@@ -1395,7 +1396,7 @@ async def test_google_image_generation_force_download_beats_files_api_shortcut(m
 
         await model.generate('edit this image', images=[image_url])
 
-    download_mock.assert_awaited_once_with(image_url, data_format='bytes')
+    download_mock.assert_awaited_once_with(image_url, data_format='bytes', sends=google_images._INPUT_MEDIA_TYPES)  # pyright: ignore[reportPrivateUsage]
     body = json.loads(requests[0].content)
     assert body['contents'][0]['parts'][1] == snapshot(
         {'inlineData': {'data': 'ZG93bmxvYWRlZA==', 'mime_type': 'image/webp'}}
@@ -1740,7 +1741,7 @@ async def test_google_image_generation_gcs_url_is_not_forwarded_on_the_gemini_ap
     with pytest.raises(ValueError, match='Unsupported URL scheme'):
         await model.generate('edit this', images=[image_url])
 
-    download_mock.assert_awaited_once_with(image_url, data_format='bytes')
+    download_mock.assert_awaited_once_with(image_url, data_format='bytes', sends=google_images._INPUT_MEDIA_TYPES)  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
@@ -3297,7 +3298,7 @@ async def test_xai_image_generation_downloads_forced_image_url(monkeypatch: pyte
 
     await model.generate('edit this image', images=[image_url])
 
-    download_mock.assert_awaited_once_with(image_url, data_format='base64_uri')
+    download_mock.assert_awaited_once_with(image_url, data_format='base64_uri', sends=xai_images._INPUT_MEDIA_TYPES)  # pyright: ignore[reportPrivateUsage]
     assert mock_client.image.sample.await_args.kwargs['image_url'] == (
         'data:image/webp;base64,ZG93bmxvYWRlZC1pbWFnZQ=='
     )
@@ -4388,6 +4389,12 @@ async def test_openai_response_without_image_data(openai_mock_client: AsyncMock)
     assert exc_info.value.body is not None
     assert unrecognized_b64 not in exc_info.value.body
 
+    openai_mock_client.images.generate.return_value = ImagesResponse.model_construct(
+        created=123, data=[Image.model_construct(b64_json=base64.b64encode(b'GIF89a').decode())]
+    )
+    with pytest.raises(UnexpectedModelBehavior, match='recognized image format'):
+        await model.generate('tiny robot')
+
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
 async def test_openai_image_edit_request(openai_mock_client: AsyncMock):
@@ -4634,8 +4641,30 @@ async def test_openai_image_edit_downloads_image_url(monkeypatch: pytest.MonkeyP
 
     await model.generate('edit this image', images=[image_url])
 
-    download_mock.assert_awaited_once_with(image_url, data_format='bytes')
+    sends = openai_images._INPUT_EXTENSIONS  # pyright: ignore[reportPrivateUsage]
+    download_mock.assert_awaited_once_with(image_url, data_format='bytes', sends=sends)
     assert openai_mock_client.images.edit.await_args.kwargs['image'] == [('image-0.webp', b'downloaded', 'image/webp')]
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
+async def test_openai_image_edit_keeps_the_label_for_an_unsupported_type(
+    monkeypatch: pytest.MonkeyPatch, openai_mock_client: AsyncMock
+):
+    """A GIF served as PNG still goes out as PNG: no live result shows the endpoint can't read it that way.
+
+    A mock transport serves the bytes, since a recording can't pair a GIF with a PNG header.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=b'GIF89a', headers={'content-type': 'image/png'}, request=request),
+    )
+    openai_mock_client.images.edit.return_value = _openai_png_response()
+    provider = OpenAIProvider(openai_client=cast(AsyncOpenAI, openai_mock_client))
+    model = OpenAIImageGenerationModel('gpt-image-1', provider=provider)
+
+    await model.generate('edit this image', images=[ImageUrl('https://93.184.215.14/reference.png')])
+
+    assert openai_mock_client.images.edit.await_args.kwargs['image'] == [('image-0.png', b'GIF89a', 'image/png')]
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
@@ -5704,6 +5733,7 @@ async def test_cloudflare_invalid_image_overrides(extra_body: object):
         {'result': {'image': 'not base64'}},
         {'result': {'image': ''}},
         {'result': {'image': base64.b64encode(b'not an image').decode()}},
+        {'result': {'image': base64.b64encode(b'GIF89a').decode()}},
     ],
 )
 async def test_cloudflare_malformed_image_response(body: dict[str, object]):
