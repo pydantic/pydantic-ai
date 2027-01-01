@@ -26,7 +26,7 @@ def test_pytest_loads_a_prepared_file_without_rewriting_it(pytester: pytest.Pyte
     path = pytester.makepyfile(FAILING_TEST)
     # Left unprepared so the inner run always rewrites a file: without one, whether `refuse_prepared`
     # runs at all depends on which plugin modules the runner has already cached.
-    unprepared = pytester.makepyfile(test_unprepared=FAILING_TEST)
+    unprepared = pytester.makepyfile(test_unprepared='def test_it():\n    assert True\n')
 
     assert assert_prewarm.rewrite_files([path]) == 1
     assert assert_prewarm.rewrite_files([path]) == 0
@@ -43,7 +43,7 @@ def test_pytest_loads_a_prepared_file_without_rewriting_it(pytester: pytest.Pyte
     monkeypatch.setattr(rewrite, '_rewrite_test', refuse_prepared)
     result = pytester.runpytest_inprocess('-p', 'no:pretty')
 
-    result.assert_outcomes(failed=2)
+    result.assert_outcomes(failed=1, passed=1)
     result.stdout.fnmatch_lines(['*assert 1 == 2'])
     assert unprepared in rewritten
 
