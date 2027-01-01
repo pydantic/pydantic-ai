@@ -563,6 +563,7 @@ async def _recorded_final_result(value: object) -> object:
     ],
 )
 async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type(value: object) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
     assert await _recorded_run_metadata(value) == 'Unable to serialize: dict'
 
 
@@ -604,6 +605,7 @@ async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type
     ],
 )
 async def test_unserializable_value_without_excluded_fields_is_recorded_as_its_str(value: object) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
     recorded = await _recorded_run_metadata(value)
 
     assert recorded == str({'value': value})
@@ -620,6 +622,7 @@ async def test_unserializable_value_without_excluded_fields_is_recorded_as_its_s
     ],
 )
 async def test_unserializable_value_keeps_exclusions_the_fallback_does_not_read(value: object) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
     assert await _recorded_run_metadata(value) == str({'value': value})
 
 
@@ -632,18 +635,21 @@ async def test_unserializable_value_that_cannot_be_checked_is_recorded_as_its_ty
 
 
 async def test_recording_an_unserializable_value_does_not_evaluate_annotations() -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
     await _recorded_run_metadata([_EvaluatesAnnotation(), int])
 
     assert _annotation_evaluations == []
 
 
 async def test_unserializable_value_itself_is_recorded_as_its_str() -> None:
+    """Not a VCR test: the value is an output function's return, which no provider sees."""
     assert await _recorded_final_result(ValueError('boom')) == snapshot('boom')
     assert await _recorded_final_result([ValueError('boom')]) == snapshot("[ValueError('boom')]")
     assert await _recorded_final_result(_StrRaises()) == snapshot('Unable to serialize: no text')
 
 
 async def test_recording_an_unserializable_value_does_not_run_its_serializers() -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
     items = iter([1, 2])
 
     await _recorded_run_metadata(_ReadsInSerializer(items=items))
@@ -703,6 +709,7 @@ async def _run_with_metadata(value: list[object]) -> None:
 async def test_recording_an_unserializable_value_does_not_consume_its_iterator(
     run: Callable[[list[object]], Awaitable[None]],
 ) -> None:
+    """Not a VCR test: the claim is about what recording a value does locally, against test doubles."""
     items = iter([1, 2])
 
     await run([int, items])
@@ -719,11 +726,13 @@ async def _recorded_embedding_settings(value: object) -> object:
 
 
 async def test_embedding_settings_are_recorded_without_excluded_fields() -> None:
+    """Not a VCR test: the claim is about the recorded span, against a test embedding model."""
     assert await _recorded_embedding_settings(_HidesField(data=int)) == snapshot('Unable to serialize: dict')
 
 
 @pytest.mark.parametrize('first', [int, b'\xff'], ids=['type', 'non-utf8-bytes'])
 async def test_recording_embedding_settings_does_not_consume_their_iterator(first: object) -> None:
+    """Not a VCR test: the claim is about what recording settings does locally, against a test embedding model."""
     items = iter([1, 2])
 
     await _recorded_embedding_settings([first, items])
