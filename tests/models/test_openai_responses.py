@@ -76,7 +76,6 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     NativeTool,
     ProcessHistory,
-    WebSearch,
 )
 from pydantic_ai.direct import (
     model_request as direct_model_request,
@@ -180,7 +179,6 @@ with try_import() as imports_successful:
     from openai.types.responses.tool_param import Mcp
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-    from pydantic_ai.models.deepseek import DeepSeekResponsesModel
     from pydantic_ai.models.openai import (
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
@@ -190,12 +188,10 @@ with try_import() as imports_successful:
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
-    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
-    from pydantic_ai.providers.together import TogetherProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
@@ -21848,50 +21844,3 @@ async def test_openai_responses_image_generation_partial_image_output_format_nul
                 pass
 
     assert [part.content.media_type for part in streamed.get().parts if isinstance(part, FilePart)] == ['image/jpeg']
-
-
-async def test_openai_responses_web_search_empty_allowed_domains(allow_model_requests: None) -> None:
-    """An empty allowlist, which the API rejects, never becomes an unrestricted search.
-
-    Not a VCR test: no request may go out with the tool.
-    """
-    mock_client = MockOpenAIResponses.create_mock(_text_reply('empty', 'done'))
-    model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(openai_client=mock_client))
-
-    def search(query: str) -> str:
-        raise NotImplementedError
-
-    for capability in (
-        NativeTool(WebSearchTool(allowed_domains=[])),
-        WebSearch(allowed_domains=[], local=search),
-    ):
-        with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
-            await Agent(model, capabilities=[capability]).run('hello')
-    assert get_mock_responses_kwargs(mock_client) == []
-
-    await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))]).run('hello')
-    assert not get_mock_responses_kwargs(mock_client)[0].get('tools')
-
-
-@pytest.mark.parametrize('provider_name', ['openrouter', 'deepseek', 'together'])
-async def test_openai_responses_web_search_empty_allowed_domains_on_other_providers(
-    allow_model_requests: None, provider_name: Literal['openrouter', 'deepseek', 'together']
-) -> None:
-    """Providers that reuse the Responses mapping refuse an empty allowlist instead of dropping the filter.
-
-    Not a VCR test: cassette matching can ignore the request body, so the payload is asserted directly.
-    """
-    mock_client = MockOpenAIResponses.create_mock(_text_reply('empty', 'done'))
-    if provider_name == 'openrouter':
-        model = OpenAIResponsesModel('openai/gpt-6-luna', provider=OpenRouterProvider(openai_client=mock_client))
-    elif provider_name == 'deepseek':
-        model = DeepSeekResponsesModel('deepseek-v4-pro', provider=DeepSeekProvider(openai_client=mock_client))
-    else:
-        model = OpenAIResponsesModel('openai/gpt-oss-120b', provider=TogetherProvider(openai_client=mock_client))
-
-    with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
-        await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))]).run('hello')
-    assert get_mock_responses_kwargs(mock_client) == []
-
-    await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))]).run('hello')
-    assert not get_mock_responses_kwargs(mock_client)[0].get('tools')

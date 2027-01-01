@@ -18,12 +18,9 @@ from pydantic_ai import (
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
-    UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -366,19 +363,3 @@ async def test_codex_persistence_error_from_aws_store_not_wrapped(allow_model_re
             await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
 
     assert exc_info.value.__cause__ is error
-
-
-async def test_codex_empty_allowed_domains_rejected(
-    allow_model_requests: None, request_capture: RequestCapture, codex_credentials: OpenAICodexCredentials
-) -> None:
-    """Codex shares the Responses `web_search` mapping, so an empty allowlist must not become an unrestricted search.
-
-    Not a VCR test: the run is refused before any request is sent.
-    """
-    provider = OpenAICodexProvider(credentials=codex_credentials, http_client=request_capture.client)
-    model = OpenAICodexModel('gpt-6-astra', provider=provider)
-    agent = Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))])
-
-    with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
-        await agent.run('hello')
-    assert request_capture.paths == []

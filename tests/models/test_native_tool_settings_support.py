@@ -23,7 +23,7 @@ from typing_extensions import get_type_hints
 
 from pydantic_ai import Agent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import ImageGeneration, NativeTool
+from pydantic_ai.capabilities import ImageGeneration, NativeTool, WebSearch
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelRequestParameters, resolve_request_tools
 from pydantic_ai.native_tools import (
@@ -44,16 +44,21 @@ from pydantic_ai.native_tools import (
 from pydantic_ai.tools import ToolDefinition
 
 from .._inline_snapshot import snapshot
-from ..conftest import try_import
+from ..conftest import RequestCapture, try_import
 
 with try_import() as openai_available:
     from openai.types.chat import ChatCompletionMessage
-    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+    from openai.types.responses import Response, ResponseOutputMessage, ResponseOutputText
 
+    from pydantic_ai.models.deepseek import DeepSeekResponsesModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
+    from pydantic_ai.providers.together import TogetherProvider
 
     from .mock_openai import (
         MockOpenAI,
@@ -361,6 +366,84 @@ def test_openrouter_web_search_without_external_web_access_raises():
     params = ModelRequestParameters(native_tools=[WebSearchTool(external_web_access=False)])
     with pytest.raises(UserError, match=r'`WebSearchTool.external_web_access` not supported'):
         model.prepare_request(None, params)
+
+
+def _responses_reply() -> Response:
+    text = ResponseOutputText(text='done', type='output_text', annotations=[])
+    message = ResponseOutputMessage(id='msg', content=[text], role='assistant', status='completed', type='message')
+    return response_message([message])
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_openai_responses_web_search_empty_allowed_domains(allow_model_requests: None) -> None:
+    """An empty allowlist, which the API rejects, never becomes an unrestricted search.
+
+    Not a VCR test: no request may go out with the tool.
+    """
+    mock_client = MockOpenAIResponses.create_mock(_responses_reply())
+    model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(openai_client=mock_client))
+
+    def search(query: str) -> str:
+        raise NotImplementedError
+
+    for capability in (
+        NativeTool(WebSearchTool(allowed_domains=[])),
+        WebSearch(allowed_domains=[], local=search),
+    ):
+        with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
+            await Agent(model, capabilities=[capability]).run('hello')
+    assert get_mock_responses_kwargs(mock_client) == []
+
+    await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))]).run('hello')
+    assert not get_mock_responses_kwargs(mock_client)[0].get('tools')
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+@pytest.mark.parametrize('provider_name', ['openrouter', 'deepseek', 'together'])
+async def test_openai_responses_web_search_empty_allowed_domains_on_other_providers(
+    allow_model_requests: None, provider_name: str
+) -> None:
+    """Providers that reuse the Responses mapping refuse an empty allowlist instead of dropping the filter.
+
+    Not a VCR test: cassette matching can ignore the request body, so the payload is asserted directly.
+    """
+    mock_client = MockOpenAIResponses.create_mock(_responses_reply())
+    if provider_name == 'openrouter':
+        model = OpenAIResponsesModel('openai/gpt-6-luna', provider=OpenRouterProvider(openai_client=mock_client))
+    elif provider_name == 'deepseek':
+        model = DeepSeekResponsesModel('deepseek-v4-pro', provider=DeepSeekProvider(openai_client=mock_client))
+    else:
+        model = OpenAIResponsesModel('openai/gpt-oss-120b', provider=TogetherProvider(openai_client=mock_client))
+
+    with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
+        await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))]).run('hello')
+    assert get_mock_responses_kwargs(mock_client) == []
+
+    await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))]).run('hello')
+    assert not get_mock_responses_kwargs(mock_client)[0].get('tools')
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_codex_empty_allowed_domains_rejected(
+    allow_model_requests: None, request_capture: RequestCapture
+) -> None:
+    """Codex shares the Responses `web_search` mapping, so an empty allowlist must not become an unrestricted search.
+
+    Not a VCR test: the run is refused before any request is sent.
+    """
+    credentials = OpenAICodexCredentials(
+        access_token='codex-test-access', refresh_token='codex-test-refresh', account_id='codex-test-account'
+    )
+    provider = OpenAICodexProvider(credentials=credentials, http_client=request_capture.client)
+    model = OpenAICodexModel('gpt-6-astra', provider=provider)
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))])
+
+    with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
+        await agent.run('hello')
+    assert request_capture.paths == []
 
 
 # `provider_settings`: each option reaches its own model's request, unknown ones are ignored, and the fields that
