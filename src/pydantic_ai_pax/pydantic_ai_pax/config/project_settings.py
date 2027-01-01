@@ -119,28 +119,26 @@ def _present(path: Path) -> bool:
 
 
 def find_project_file(workspace: Path, name: Path | Sequence[Path] = PROJECT_FILES) -> Path | None:
-    """The nearest `name` at or above `workspace`. The search stops at the first `.git`.
+    """The nearest `name` at or above `workspace` up to the git root, or in `workspace` alone outside a repository.
 
-    When `name` is a sequence of paths, they are checked in precedence order in each directory.
-    An unreadable project file is still returned, so loading it fails loudly rather than silently
+    Outside a repository no parent folder belongs to the project, so a file in one, such as the home directory, is not
+    this project's (#14979). When `name` is a sequence of paths, they are checked in precedence order in each
+    directory. An unreadable project file is still returned, so loading it fails loudly rather than silently
     dropping the repository's settings; an unreadable `.git` still ends the walk.
     """
     names = (name,) if isinstance(name, Path) else name
-    start = workspace.resolve()
-    for directory in (start, *start.parents):
+    for directory in repository_directories(workspace):
         for candidate_name in names:
             candidate = directory / candidate_name
             if _present(candidate):
                 return candidate
-        if _present(directory / '.git'):
-            return None
     return None
 
 
 def repository_directories(workspace: Path) -> list[Path]:
     """`workspace` and its parents up to the nearest git root, nearest first; only `workspace` outside a repository.
 
-    Like `find_project_file`, the walk stops at the first `.git`, and an unreadable one still ends it.
+    The walk stops at the first `.git`, and an unreadable one still ends it.
     """
     start = workspace.resolve()
     walked: list[Path] = []

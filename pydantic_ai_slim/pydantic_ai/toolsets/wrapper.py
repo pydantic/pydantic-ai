@@ -59,6 +59,9 @@ class WrapperToolset(AbstractToolset[AgentDepsT]):
     def _authors_own_instructions(self) -> bool:
         return type(self).get_instructions is not WrapperToolset.get_instructions
 
+    def _lists_without_user_functions(self) -> bool:
+        return type(self) is WrapperToolset and self.wrapped._lists_without_user_functions()
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         return await self.wrapped.get_tools(ctx)
 

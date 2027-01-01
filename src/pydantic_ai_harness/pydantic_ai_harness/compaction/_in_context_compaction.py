@@ -13,8 +13,9 @@ from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
-from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._request_settings import sent_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from pydantic_ai._usage_attribution import record_usage
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import has_yaml_structured_suffix, is_text_like_media_type
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
@@ -311,7 +312,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
                 ctx, strategy=self.strategy_id, skipped='no_record', error=error, messages=messages
             )
             return None
-        part = CompactionPart(content=record.render())
+        part = CompactionPart(content=record.render(), own_model=True)
         tail = messages[kept_from:]
         compacted = [with_part(current_standing(standing, messages, tail), part), *tail]
         compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))
@@ -400,7 +401,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             response = await model_request(
                 model,
                 sent,
-                model_settings=await _sent_settings(ctx, model, settings),
+                model_settings=await sent_request_settings(model, settings, ctx),
                 model_request_parameters=parameters,
                 instrument=False,
             )
@@ -442,9 +443,10 @@ async def _counted_over_limit(
     parameters: ModelRequestParameters,
 ) -> UsageLimitExceeded | None:
     """The limit *sent*'s counted input tokens exceed, for this request or added to the run's usage, or `None`."""
+    sent_settings = await sent_request_settings(model, settings, ctx)
     # The request sent afterwards warns about settings the model ignores, so counting doesn't warn again, as in core.
     with suppress_unsupported_setting_warnings():
-        counted = await model.count_tokens(sent, settings, parameters)
+        counted = await model.count_tokens(sent, sent_settings, parameters)
     # Priced as core prices a request it counts: output tokens don't exist yet, so this is a lower bound, which only
     # catches a request whose input alone puts the run over its cost limit.
     price = best_effort_price(
@@ -466,20 +468,6 @@ async def _counted_over_limit(
     return None
 
 
-async def _sent_settings(
-    ctx: RunContext[AgentDepsT], model: Model, settings: ModelSettings | None
-) -> ModelSettings | None:
-    """*settings*, plus what the run's capabilities add with `resolve_model_settings`, as core adds them to its requests.
-
-    The record request goes through `pydantic_ai.direct.model_request`, which has no run to ask. A model that hands its
-    requests to a durable unit is sent *settings* alone: the unit adds the capabilities' settings where it sends the
-    request, so they're never recorded with its input.
-    """
-    if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
-        return settings
-    return merge_request_settings(settings, await resolve_request_settings(ctx, model))
-
-
 def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
     """Count the tokens of a record request whose record isn't used in the run, priced if the response wasn't.
 
@@ -489,7 +477,7 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
     if usage.cost is None:
         with suppress(LookupError):
             usage.cost = response.cost().total_price
-    ctx.usage.incr(usage)
+    record_usage(ctx.usage, usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)
@@ -506,7 +494,7 @@ def _count_attempts(ctx: RunContext[AgentDepsT], attempts: Sequence[ModelRequest
     if not billed:
         return
     for usage in billed:
-        ctx.usage.incr(usage)
+        record_usage(ctx.usage, usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)

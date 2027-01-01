@@ -40,8 +40,8 @@ from ._regex_steps import Method, Shape, StepCounter, linearity_failure, shape
 
 PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
     '_docstring_style_patterns': {
-        f'{style}:{replacement}': (pattern.format(replacement), re.IGNORECASE | re.MULTILINE)
-        for pattern, replacements, style in _docstring_style_patterns
+        f'{index}:{style}:{replacement}': (pattern.format(replacement), re.IGNORECASE | re.MULTILINE)
+        for index, (pattern, replacements, style) in enumerate(_docstring_style_patterns)
         for replacement in replacements
     },
     '_framing': {
@@ -411,3 +411,16 @@ def test_the_step_counter_refuses_a_construct_it_does_not_model(pattern: str, fl
 )
 def test_the_pump_units(pattern: str, expected: Shape):
     assert shape(pattern, 0) == expected
+
+
+@pytest.mark.parametrize(
+    ('pattern', 'text', 'steps'),
+    [
+        pytest.param(r'(?:ab|cd|ef)', 'ef', 9, id='alternatives-skipped-before-a-match'),
+        pytest.param(r'(?:ab|cd|ab+)x', 'abbx', 15, id='a-later-alternative-after-backtracking'),
+        pytest.param(r'(?:ab|cd)x', 'zz', 9, id='every-alternative-skipped'),
+        pytest.param(r'(?:ab|cd)', '', 3, id='alternatives-at-the-end-of-text'),
+    ],
+)
+def test_an_alternative_that_fails_on_its_first_character_counts_one_step(pattern: str, text: str, steps: int):
+    assert StepCounter(pattern).scan(text, 100).steps == steps

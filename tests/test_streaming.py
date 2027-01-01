@@ -8591,6 +8591,30 @@ async def test_leaving_run_stream_early_closes_the_model_stream(
     assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
 
 
+@pytest.mark.parametrize('request_timeout', [None, 60.0])
+async def test_leaving_model_request_stream_early_closes_the_model_stream(request_timeout: float | None) -> None:
+    """Breaking out of `model_request_stream()` closes every generator of the model's stream when the block is left.
+
+    An `async for` the consumer broke out of doesn't close them, so they'd otherwise be left for the garbage collector
+    to close on whatever event loop runs next (#20150). Not a VCR test: what it checks is whether in-process generators
+    still have a frame, which no recorded provider exchange shows.
+    """
+    settings: models.ModelSettings = {'request_timeout': request_timeout} if request_timeout else {}
+    modules = (models.__file__, _request_timeout.__file__, test_model_module.__file__)
+    with _tracked_async_generators(*modules) as started:
+        async with model_request_stream(
+            TestModel(custom_output_text='one two three'),
+            [ModelRequest.user_text_prompt('Hello')],
+            model_settings=settings,
+        ) as stream:
+            async for _ in stream:  # pragma: no branch
+                break
+    names = {agen.ag_code.co_qualname for agen in started}
+    assert {'StreamedResponse._timed_provider_events', 'TestStreamedResponse._get_event_iterator'} <= names
+    assert ('RequestDeadline.iterate' in names) == (request_timeout is not None)
+    assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
+
+
 async def test_run_stream_events_break_cleanup():
     agent = Agent(TestModel())
 

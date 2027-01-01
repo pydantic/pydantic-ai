@@ -73,5 +73,5 @@ class NativeCompaction(AbstractCapability[Any]):
         if not profile.get('supports_compaction_on_demand', False):
             return None
         return await compact_with_model(
-            request, profile.get('compaction_instructions'), focus_as_system_prompt=self.focus_as_system_prompt
+            ctx, request, profile.get('compaction_instructions'), focus_as_system_prompt=self.focus_as_system_prompt
         )

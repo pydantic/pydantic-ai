@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterable, Callable, Hashable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from inspect import isawaitable
@@ -508,7 +509,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             # store if a prior save failed or was cancelled); rebuild config safely first and clear
             # workspace-relative remembered approvals.
             config = await self._build_config(session_id, cwd, mcp_servers)
-            # Another resume may have replaced the state meanwhile, and a close discarded it.
+            # Meanwhile, another resume may have replaced the state, or a close discarded it.
             resident = self._sessions.get(session_id)
             if resident is None:
                 raise session_not_found(session_id)
@@ -590,8 +591,15 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
     def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
         """Called with the task of each turn `prompt` starts, before it runs; a replayed prompt starts none.
 
-        Override it to tie per-session resources to the turns that use them. Does nothing by default.
+        Override it to track a session's queued turns. Does nothing by default.
         """
+
+    def turn_context(self, session_id: str) -> AbstractContextManager[None]:
+        """Entered in a turn's task around its run, once the turns queued before it have ended.
+
+        Override it to tie per-session resources to the turn that uses them. Does nothing by default.
+        """
+        return contextlib.nullcontext()
 
     async def cancel_session(self, session_id: str, **kwargs: object) -> None:
         """Cancel the in-flight and queued turns for a session, if any."""
@@ -708,7 +716,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             if self._sessions.get(state.session_id) is not state:
                 await self._send_cancelled_idle(state.session_id)
                 return
-            await self._run_turn(state, message_id, prompt, user_content)
+            with self.turn_context(state.session_id):
+                await self._run_turn(state, message_id, prompt, user_content)
 
     async def _run_turn(
         self,

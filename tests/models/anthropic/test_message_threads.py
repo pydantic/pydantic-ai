@@ -577,6 +577,27 @@ async def test_schema_enforcement_failed_starts_a_new_thread(allow_model_request
     assert api.bodies[2]['thread'] == {'type': 'continue', 'previous_message_id': 'msg_valid'}
 
 
+async def test_server_timeout_starts_a_new_thread(allow_model_requests: None):
+    """A turn the server timeout ended isn't continued: the next request sends the full history, partial text included."""
+    timed_out = {
+        'id': 'msg_timed_out',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-4-5',
+        'content': [{'type': 'text', 'text': 'The first half'}],
+        'stop_reason': 'server_timeout',
+        'usage': {'input_tokens': 5, 'output_tokens': 3},
+    }
+    api = _Api(replies=[httpx2.Response(200, json=timed_out)])
+    async with _model(api) as model:
+        agent = Agent(model, model_settings=_SETTINGS)
+        first = await agent.run('Hi')
+        await agent.run('Go on', message_history=first.all_messages())
+
+    assert api.bodies[1]['thread'] == {'type': 'create'}
+    assert _user_texts(api.bodies[1]) == ['Hi', 'The first half', 'Go on']
+
+
 async def test_paused_turn_is_resumed_in_a_full_history_create(allow_model_requests: None):
     """A resume after `pause_turn` sends the paused turn back with the full history, in a new thread."""
     paused = {

@@ -35,6 +35,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import anyio
 
+from pydantic_ai import RunContext
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     CompactionPart,
@@ -145,6 +146,36 @@ class SearchableHistorySource(Protocol):
             limit: The most matches to return.
             context_lines: How many messages to include before and after each matching message.
         """
+        ...  # pragma: no cover
+
+
+@dataclass(frozen=True)
+class RunScope:
+    """What a `RunScopedHistorySource` returns for one search: the source to search, and a note for the model."""
+
+    source: HistorySource | SearchableHistorySource
+    """The source narrowed to the searching run, such as to its agent's own history.
+
+    It must be the same kind of source as the one `for_run` is called on: searchable if that one is, a plain
+    `HistorySource` if not. The tool's description and its scan options are chosen from the outer source when the
+    toolset is built.
+    """
+
+    notice: str | None = None
+    """Shown at the top of the search result, such as that this run's history is not being recorded."""
+
+
+@runtime_checkable
+class RunScopedHistorySource(Protocol):
+    """A history source that narrows itself to the run that searches it.
+
+    Conversation search awaits `for_run` before each search and searches the source it returns, so a source can
+    scope by what the run context knows (its agent, its tracing settings, a lookup by its deps) without the
+    application passing it. `for_run` must be an `async def`.
+    """
+
+    async def for_run(self, ctx: RunContext[Any]) -> RunScope:
+        """Return the source to search for this run, and an optional notice for the model."""
         ...  # pragma: no cover
 
 

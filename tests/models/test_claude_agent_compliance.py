@@ -149,6 +149,7 @@ async def test_claude_code_runs_with_exactly_these_options():
             'skills': [],
             'client_app': f'pydantic-ai/{__version__}',
             'stderr': '_log_stderr',
+            'max_buffer_size': 268435456,
         }
     )
     # The agent's instructions replace Claude Code's own system prompt, read from a file the user alone can read.

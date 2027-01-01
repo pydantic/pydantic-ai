@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     durable_operation,
 )
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart
@@ -344,7 +345,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         retrying the operation.
         """
         with second_model_prompt():
-            inherited = inherited_run_settings(ctx.model_settings) if self.model is None else None
+            inherited = inherited_run_settings(ctx) if self.model is None else None
             settings = merge_model_settings(inherited, self.model_settings)
             return await run_within(
                 self.timeout,
@@ -354,5 +355,6 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                     model_settings=settings,
                     usage=ctx.usage,
                     usage_limits=claim_offset_limits(ctx.usage_limits),
+                    capabilities=parent_egress(ctx),
                 ),
             )

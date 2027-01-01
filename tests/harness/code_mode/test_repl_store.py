@@ -432,7 +432,7 @@ class TestCodeModeReplStore:
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             # A run closes its registry before its toolsets exit, which cancels the pump. Releasing the tool only once
             # teardown gave up on it needs a hand-built run, so close the registry the way the run does.
-            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+            await ctx.in_flight._aclose(run_error=None)  # pyright: ignore[reportPrivateUsage]
 
         await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
         assert store.loads == ['c1']

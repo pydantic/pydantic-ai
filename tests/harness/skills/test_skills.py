@@ -699,15 +699,16 @@ class TestUntrustedWorkspaces:
 
         assert _tool_results(requests) == [{'skills': {'review': 'Review code. Use when asked to review.'}}]
 
-    async def test_a_tool_call_without_the_runs_copy_reads_every_library(self, tmp_path: Path) -> None:
-        # As in a durable engine's activity in another process, which doesn't hold the run's copy: every library is
-        # read, only the lowered skills are listed, and a listed skill's files can be read without loading it.
+    async def test_a_tool_call_without_the_runs_names_reads_every_library(self, tmp_path: Path) -> None:
+        # As in a durable unit a workflow dispatched before the run's copy carried its names into units: every library
+        # is read, only the lowered skills are listed, and a listed skill's files can be read without loading it.
         _write_skill(tmp_path / 'own', 'mine', description='Mine help.', files={'notes.md': 'Own notes.'})
         _write_skill(tmp_path / 'vendor', 'alpha', description='Alpha help.', files={'notes.md': 'Vendor notes.'})
         workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'vendor': 'none'})
         toolset = Skills[None](['own', 'vendor'], read_files=True).get_toolset()
         assert _is_toolset(toolset)
-        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace, run_id='elsewhere')
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
+        ctx = ctx.with_capability_state()
         tools = await toolset.get_tools(ctx)
 
         assert await toolset.call_tool('list_skills', {}, ctx, tools['list_skills']) == {
@@ -720,8 +721,8 @@ class TestUntrustedWorkspaces:
         with pytest.raises(ModelRetry, match="Load the skill 'mine'"):
             await toolset.call_tool('read_skill_file', {'skill': 'mine', 'path': 'notes.md'}, ctx, read)
 
-    async def test_a_run_without_an_id_still_offers_its_lowered_skills(self, tmp_path: Path) -> None:
-        # A `for_run` called outside an agent run has no run ID to remember the run's skills by.
+    async def test_a_for_run_outside_a_run_still_offers_its_lowered_skills(self, tmp_path: Path) -> None:
+        # A `for_run` called outside an agent run has no capability state: the run's copy only uses it in `before_run`.
         _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=untrusted(tmp_path))
 

@@ -1449,7 +1449,9 @@ def test_a_bare_repository_is_not_a_worktree(tmp_path: Path) -> None:
     repository(source, linked=tmp_path / 'unused', branch='unused')
     git('clone', '--bare', str(source), str(bare))
     git('-C', str(bare), 'worktree', 'add', '-b', 'feature', str(feature))
-    assert worktree_roots(project_identity(str(feature.resolve()))) == [str(feature.resolve())]
+    identity = project_identity(str(feature.resolve()))
+    assert identity.key == str(bare.resolve())
+    assert worktree_roots(identity) == [str(feature.resolve())]
 
 
 def test_sidebar_notices_a_folder_removed_or_recreated_while_it_runs(make_web: 'MakeWeb', tmp_path: Path) -> None:
