@@ -1024,9 +1024,10 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
 - `searchable`, whether the terminal list can be filtered (default `True`): `/`
   starts search when the list offers Space cycling; otherwise, typing filters.
 
-In the terminal, the titles, labels, descriptions, and notes you give a menu are plain text: control
-characters other than line breaks and tabs, colour codes included, are shown escaped. A `FieldRow`'s
-`preview` keeps its colours.
+In the terminal, the titles, labels, descriptions, and notes you give a menu, and the titles, labels,
+placeholders, descriptions, `check` reasons, and `wait` and `view` text you pass to `Dialogs`, are
+plain text: control characters other than line breaks and tabs, colour codes included, are shown
+escaped. A `FieldRow`'s `preview` keeps its colours.
 
 `Dialogs` asks the user wherever the menu was opened, and every method waits for the
 answer. Backing out returns `None` or `False`, never raises:

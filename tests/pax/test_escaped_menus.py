@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import os
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
+import anyio
 import pytest
 from rich.console import Console
 from rich.text import Text
@@ -30,6 +31,7 @@ from pydantic_ai_pax.ui.menus import accounts_menu, dialogs
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, choose_account
 from pydantic_ai_pax.ui.menus.background_picker import build_background_menu
 from pydantic_ai_pax.ui.menus.chain_menu import edit_chain
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.key_menu import build_keys_menu
@@ -40,8 +42,10 @@ from pydantic_ai_pax.ui.menus.spinner_picker import SpinnerPicker
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import make_context, preview
 from tests.pax.test_escaped_notices import shell_for
+from tests.pax.test_worktree_cleanup import git
 
 RAW = 'a\x1bc\x9b'
 SHOWN = 'a\\x1bc\\x9b'
@@ -228,19 +232,17 @@ def test_worktree_cleanup_lines(
     assert worktrees.kept_checkout(worktree.path, store=make_context(tmp_path)[0].store) is None
     assert SHOWN in capsys.readouterr().err
 
-    def common_directory(*, path: Path) -> Path:
-        return tmp_path / 'repo' / '.git'
-
-    def git(*args: str) -> str:
-        return ''
-
-    def chdir(path: str) -> None:
-        pass
-
-    monkeypatch.setattr(worktrees, '_common_directory', common_directory)
-    monkeypatch.setattr(worktrees, '_git', git)
-    monkeypatch.setattr(os, 'chdir', chdir)
-    worktrees._remove(worktree, keep_branch=True)  # pyright: ignore[reportPrivateUsage]
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    git(repo, 'commit', '--allow-empty', '-m', 'Initial')
+    git(repo, 'worktree', 'add', '-b', 'feature', str(worktree.path))
+    git(repo, 'update-ref', 'refs/remotes/origin/feature', 'HEAD')  # Nothing is left to push.
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    worktrees.offer_worktree_cleanup(worktree=replace(worktree, remove_if_pushed=True))
     assert f'{SHOWN}. Branch kept.' in capsys.readouterr().out
 
 
@@ -252,11 +254,25 @@ def test_managed_settings_warning(tmp_path: Path) -> None:
     assert f'ignoring defaults.{SHOWN}: ' in str(caught[0].message)
 
 
-def test_linked_lines_fold_at_their_shown_width() -> None:
-    linked = dialogs._linked('\x9b' * 10 + ' https://example.com/abc', width=20)  # pyright: ignore[reportPrivateUsage]
+async def test_linked_lines_fold_at_their_shown_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dialogs, 'terminal_size', lambda: (81, 24))  # A 37-column preview.
+    previews: list[str] = []
+
+    def run_choice(menu: Menu) -> MenuResult:
+        previews.append(preview(menu, menu._items[0]))  # pyright: ignore[reportPrivateUsage]
+        return MenuResult(cancelled=True)
+
+    async def forever(show: Callable[[str], None]) -> None:
+        await anyio.sleep_forever()
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert not await TerminalDialogs(Runners(run_choice=run_choice)).wait(
+            title='Signing in', description='\x9b' * 10 + ' https://example.com/abc', task=forever
+        )
+    (linked,) = previews
     rows_shown = linked.split('\n')
     assert '\x9b' not in linked
-    assert all(Text.from_ansi(row).cell_len <= 20 for row in rows_shown)
+    assert all(Text.from_ansi(row).cell_len <= 37 for row in rows_shown)
 
 
 def test_accounts_notice_wraps_at_its_shown_width(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -16,7 +16,9 @@ import plugin types and helpers (including `Plugin`, `PluginHost`, `Command`,
 `OAuthSignIn`, `PKCESignIn`, and sign-in helpers) from `pydantic_ai_pax.plugins`.
 `Command` also remains importable from `pydantic_ai_pax.commands`.
 The terminal shows command results and errors as plain text, escaping control characters
-except newlines and tabs. `CommandEnd.output` and `CommandEnd.error` retain the original values.
+except newlines and tabs. The same holds for `host.warn`, `host.info`, and the titles, labels, and
+descriptions of menus and `Dialogs`. `CommandEnd.output` and `CommandEnd.error` retain the original
+values.
 
 ## Startup
 
