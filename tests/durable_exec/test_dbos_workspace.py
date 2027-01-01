@@ -1033,6 +1033,7 @@ async def _recovered_copy_state(
     """
     copy_state.ended.clear()
     copy_state.seen.clear()
+    copy_state.prompts.clear()
     copy_state.finished.clear()
     copy_state.crashes.at = crash_at
     workflow_id = f'copy-state-{uuid.uuid4()}'
@@ -1112,6 +1113,23 @@ async def test_dbos_recovery_of_a_parallel_call_that_raised_model_retry(
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
     state, _ = await _recovered_copy_state(kind, prompt, 'model')
     assert state == expected
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_keeps_what_a_call_changed_before_after_tool_execute_raised_model_retry(
+    dbos: DBOS, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, 'after a', 'model')
+    assert state == (['a', 'b'], [])
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_keeps_what_a_parallel_call_changed_and_enqueued(dbos: DBOS, kind: copy_state.Kind) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, 'enqueue a', 'model')
+    assert state == (['a', 'b'], [])
+    assert copy_state.prompts[-1] == ['enqueue a', 'note a']
 
 
 async def test_dbos_recovery_of_a_result_recorded_without_the_state_writes(
@@ -1358,6 +1376,18 @@ async def test_dbos_recovered_run_that_fails_at_its_end_keeps_its_own_error(
     assert await handle.get_result() == repr(error)
 
 
+def _run_copy_state_process(directory: Path, phase: str, kind: str, case: str) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
+    return subprocess.run(
+        [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(directory), phase, kind, case],
+        cwd=Path(__file__).parents[2],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=READINESS_WAIT_TIMEOUT,
+    )
+
+
 @pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')
 @pytest.mark.parametrize('case', ['same', 'end'])
 @pytest.mark.parametrize('kind', ['plain', 'step'])
@@ -1365,19 +1395,25 @@ def test_dbos_recovery_of_a_killed_process_keeps_what_parallel_calls_changed(
     tmp_path: Path, kind: str, case: str
 ) -> None:
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
 
     def run(phase: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(tmp_path), phase, kind, case],
-            cwd=Path(__file__).parents[2],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=READINESS_WAIT_TIMEOUT,
-        )
+        return _run_copy_state_process(tmp_path, phase, kind, case)
 
     killed = run('first')
     assert killed.returncode == 9, killed.stderr
     recovered = run('recover')
     assert "SEEN ['a', 'b']" in recovered.stdout, recovered.stderr
+
+
+@pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+def test_dbos_second_recovery_of_a_killed_process_keeps_the_later_change(tmp_path: Path, kind: str) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    The process is killed while the second call runs, and again at the model request after the recovery.
+    """
+    for phase in ('first', 'recover-and-kill'):
+        killed = _run_copy_state_process(tmp_path, phase, kind, 'twice')
+        assert killed.returncode == 9, killed.stderr
+    recovered = _run_copy_state_process(tmp_path, 'recover', kind, 'twice')
+    assert "SEEN ['b']" in recovered.stdout, recovered.stderr

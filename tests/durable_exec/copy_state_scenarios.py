@@ -1,8 +1,9 @@
 """Parallel tool calls that change `tool_access='copy'` state under `DBOSDurability`, in a run with a workspace.
 
 `test_dbos_workspace.py` runs these in-process. Run as a module, it kills its own process partway through a run, and
-a second process recovers the workflow:
+another process recovers the workflow:
 `python -m tests.durable_exec.copy_state_scenarios <dir> first|recover <kind> same|end`.
+For `twice`, the recovery is killed too: run `first`, `recover-and-kill`, then `recover`.
 """
 
 from __future__ import annotations
@@ -92,6 +93,8 @@ class Crashes:
 crashes = Crashes()
 seen: list[tuple[list[str], list[str]]] = []
 """The two states at each model request that follows tool calls."""
+prompts: list[list[str]] = []
+"""The user prompts of each model request that follows tool calls."""
 ended: list[list[str]] = []
 """The state `after_run` sees at each run's end."""
 finished: dict[str, asyncio.Event] = {}
@@ -138,6 +141,20 @@ class _WriteFirst(AbstractCapability[None]):
         finally:
             done.set()
 
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
+        case, _ = _scenario(ctx.prompt)
+        if case == 'after' and call.tool_call_id == 'a':
+            raise ModelRetry('again')
+        return result
+
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -161,6 +178,8 @@ def finish(response: int) -> int:
 async def a(ctx: RunContext[None]) -> str:
     notes(ctx, 'notes').append('a')
     case, _ = _scenario(ctx.prompt)
+    if case == 'enqueue':
+        ctx.enqueue('note a')
     if case == 'nested':
         assert ctx.tool_manager is not None
         await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='inner'))
@@ -192,6 +211,9 @@ async def alone(ctx: RunContext[None]) -> list[str]:
 def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if len(messages) > 1:
         crashes.reached('model')
+        prompts.append(
+            [str(part.content) for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+        )
         return ModelResponse(parts=[TextPart('done')])
     prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
     case, _ = _scenario(prompt)
@@ -259,12 +281,15 @@ async def _main(directory: Path, phase: str, kind: Kind, case: str) -> None:  # 
         'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}',
         'enable_otlp': False,
     }
+    # Set before the launch, which starts recovering.
+    if phase == 'recover-and-kill':
+        crashes.at, crashes.kill = 'model', True
     launch_dbos(config)
     try:
         if phase == 'first':
-            crashes.at, crashes.kill = 'end' if case == 'end' else 'model', True
+            crashes.at, crashes.kill = 'end' if case == 'end' else 'b' if case == 'twice' else 'model', True
             with SetWorkflowID('killed'):
-                await copy_state_workflow(kind, f'{case} a')
+                await copy_state_workflow(kind, f'{"same" if case == "twice" else case} a')
             print(f'UNREACHED {ended}')
         else:
             await (await DBOS.retrieve_workflow_async('killed')).get_result()
