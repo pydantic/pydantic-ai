@@ -8767,12 +8767,10 @@ async def test_llm_reminder_generates_in_a_run_wholly_inside_a_prefect_task() ->
 
 
 async def test_run_side_is_refused_in_an_event_stream_handler_inside_a_model_task() -> None:
-    """Not a VCR test: local models, to count the sends the refused side run makes."""
-    sends: list[str] = []
+    """Not a VCR test: local models, so a send from the refused side run would fail the test."""
 
     def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sends.append('child')
-        return ModelResponse(parts=[TextPart('ok')])
+        raise AssertionError('the refusal comes before any request')  # pragma: no cover
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'done'
@@ -8780,8 +8778,7 @@ async def test_run_side_is_refused_in_an_event_stream_handler_inside_a_model_tas
     child = Agent(FunctionModel(child_model))
 
     async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
-        async for _ in events:
-            await child.run_side(ctx, 'question')
+        await child.run_side(ctx, 'question')
 
     agent = Agent(
         FunctionModel(stream_function=stream),
@@ -8796,16 +8793,13 @@ async def test_run_side_is_refused_in_an_event_stream_handler_inside_a_model_tas
 
     with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
         await run_flow()
-    assert sends == []
 
 
 async def test_run_side_is_refused_in_a_tool_task_with_durability_passed_to_the_run() -> None:
-    """Not a VCR test: local models, to count the sends the refused side run makes."""
-    sends: list[str] = []
+    """Not a VCR test: local models, so a send from the refused side run would fail the test."""
 
     def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sends.append('child')
-        return ModelResponse(parts=[TextPart('ok')])
+        raise AssertionError('the refusal comes before any request')  # pragma: no cover
 
     def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('ask', {})] if len(messages) == 1 else [TextPart('done')])
@@ -8823,4 +8817,3 @@ async def test_run_side_is_refused_in_a_tool_task_with_durability_passed_to_the_
 
     with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
         await run_flow()
-    assert sends == []

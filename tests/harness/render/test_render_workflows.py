@@ -907,12 +907,10 @@ def test_unbound_backend_has_an_actionable_error() -> None:
 
 
 async def test_run_side_is_refused_in_a_tool_task_before_any_request() -> None:
-    """Not a VCR test: local models and task context, to count the sends the refused side run makes."""
-    sends: list[str] = []
+    """Not a VCR test: local models and task context, so a send from the refused side run would fail the test."""
 
     def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sends.append('child')
-        return ModelResponse(parts=[TextPart('ok')])
+        raise AssertionError('the refusal comes before any request')  # pragma: no cover
 
     child = Agent(FunctionModel(child_model))
 
@@ -925,4 +923,3 @@ async def test_run_side_is_refused_in_a_tool_task_before_any_request() -> None:
     with runtime.activate(RecordingTaskContext()):
         with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
             await agent.run('go')
-    assert sends == []

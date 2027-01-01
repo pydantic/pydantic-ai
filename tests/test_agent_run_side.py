@@ -193,3 +193,31 @@ async def test_a_side_run_over_the_parents_history_starts_its_own_conversation()
     [(history_ids, side_id)] = ids
     assert history_ids == ['parent']
     assert side_id != 'parent'
+
+
+class _ThirdPartyAgent(WrapperAgent[None, str]):
+    """An agent that, like any `AbstractAgent` outside this package, says whether it has a model through `model`."""
+
+    def _has_own_model(self) -> bool:
+        return super(WrapperAgent, self)._has_own_model()
+
+
+@pytest.mark.parametrize(
+    ('child', 'expected'),
+    [
+        (Agent(TestModel(custom_output_text='child')), 'child'),
+        (Agent(), 'parent'),
+    ],
+    ids=['its_own_model', 'the_parents_model'],
+)
+async def test_which_model_a_third_party_agents_side_run_uses(child: Agent[None, str], expected: str) -> None:
+    parent = Agent(TestModel(custom_output_text='parent'), deps_type=type(None))
+    outputs: list[str] = []
+
+    @parent.output_validator
+    async def side_run(ctx: RunContext[None], output: str) -> str:
+        outputs.append((await _ThirdPartyAgent(child).run_side(ctx, 'question')).output)
+        return output
+
+    await parent.run('go')
+    assert outputs == [expected]

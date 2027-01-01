@@ -5137,11 +5137,9 @@ class _SideRunFromToolHook(AbstractCapability[None]):
 
 async def test_run_side_is_refused_in_a_tool_unit_before_any_request() -> None:
     """Not a VCR test: a local fake engine records the units."""
-    sends: list[str] = []
 
     def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sends.append('child')
-        return ModelResponse(parts=[TextPart('ok')])
+        raise AssertionError('the refusal comes before any request')  # pragma: no cover
 
     child = Agent(FunctionModel(child_model))
     agent = Agent(TestModel(), name='refused', deps_type=type(None), capabilities=[RecordingDurability()])
@@ -5152,7 +5150,6 @@ async def test_run_side_is_refused_in_a_tool_unit_before_any_request() -> None:
 
     with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
         await agent.run('go')
-    assert sends == []
 
 
 async def test_run_side_is_refused_in_a_capability_operation_around_a_tool() -> None:
@@ -5216,6 +5213,25 @@ async def test_run_side_is_allowed_in_a_durable_run_nested_inside_a_unit() -> No
     with durable_unit_scope():
         assert (await agent.run('go')).usage.requests == 2
     assert hook.outputs == ['side']
+
+
+async def test_run_side_is_refused_in_a_unit_entered_deeper_than_the_one_the_run_started_in() -> None:
+    """Not a VCR test: the units are entered by hand, around the run and then around the side run."""
+
+    class SideRunInADeeperUnit(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            with durable_unit_scope():
+                await Agent(TestModel()).run_side(ctx, 'question')
+            raise AssertionError('the side run is refused')  # pragma: no cover
+
+    agent = Agent(
+        TestModel(), name='deeper', deps_type=type(None), capabilities=[SideRunInADeeperUnit(), TransparentDurability()]
+    )
+
+    with durable_unit_scope(), pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
+        await agent.run('go')
 
 
 async def test_run_side_is_refused_with_a_context_rebuilt_inside_a_unit() -> None:
