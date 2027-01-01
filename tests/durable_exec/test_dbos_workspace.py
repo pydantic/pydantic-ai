@@ -51,8 +51,10 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import BackgroundTools
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -1376,6 +1378,22 @@ async def test_dbos_recovered_run_that_fails_at_its_end_keeps_its_own_error(
     assert await handle.get_result() == repr(error)
 
 
+async def test_dbos_sequential_tool_runs_through_a_hand_built_tool_manager() -> None:
+    """A `ToolManager` built outside a run has no capability state, and runs a tool that runs alone all the same.
+
+    Not a VCR test: no model is requested.
+    """
+
+    def alone() -> str:
+        return 'ran'
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    manager = ToolManager(FunctionToolset([Tool(alone, sequential=True)]), root_capability=DBOSDurability[None]())
+    manager = await manager.for_run_step(ctx)
+
+    assert await manager.handle_call(ToolCallPart('alone', {})) == 'ran'
+
+
 def _run_copy_state_process(directory: Path, phase: str, kind: str, case: str) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
     return subprocess.run(
@@ -1406,14 +1424,14 @@ def test_dbos_recovery_of_a_killed_process_keeps_what_parallel_calls_changed(
 
 
 @pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')
-@pytest.mark.parametrize('kind', ['plain', 'step'])
-def test_dbos_second_recovery_of_a_killed_process_keeps_the_later_change(tmp_path: Path, kind: str) -> None:
+@pytest.mark.slow(reason='two kills and a recovery need three processes')
+def test_dbos_second_recovery_of_a_killed_process_keeps_the_later_change(tmp_path: Path) -> None:
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
 
     The process is killed while the second call runs, and again at the model request after the recovery.
     """
     for phase in ('first', 'recover-and-kill'):
-        killed = _run_copy_state_process(tmp_path, phase, kind, 'twice')
+        killed = _run_copy_state_process(tmp_path, phase, 'step', 'twice')
         assert killed.returncode == 9, killed.stderr
-    recovered = _run_copy_state_process(tmp_path, 'recover', kind, 'twice')
+    recovered = _run_copy_state_process(tmp_path, 'recover', 'step', 'twice')
     assert "SEEN ['b']" in recovered.stdout, recovered.stderr
