@@ -139,8 +139,9 @@ server's **Manage** offers the subcommands that apply to it: start or connect, s
 restart, its tools, its recent logs, sign in or out, edit, and remove (after a
 confirmation). Each runs as typing it would, and the terminal prints the result. When the
 repository has project MCP files, a banner shows whether they are trusted, and **Review**
-shows each file's contents before you trust or revoke them. The section is `/mcp`'s
-declared menu, `pydantic_ai_pax.mcp.servers_menu`, asking through `Dialogs`.
+shows each file's contents before you trust or revoke them, with unprintable characters as
+escapes; the files are unchanged. The section is `/mcp`'s declared menu,
+`pydantic_ai_pax.mcp.servers_menu`, asking through `Dialogs`.
 
 Only install servers you trust. Stdio servers run programs with your user
 permissions, launched as an executable plus arguments without a shell. Remote

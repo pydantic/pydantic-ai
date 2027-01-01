@@ -1,0 +1,70 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://gateway.pydantic.info/proxy/anthropic/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "314"
+      content-type:
+      - application/json
+      host:
+      - gateway.pydantic.info
+    body:
+      type: json
+      content:
+        max_tokens: 64000
+        messages:
+        - role: user
+          content:
+          - text: Call the tool.
+            type: text
+        model: claude-haiku-4-5-20251001
+        stream: true
+        tool_choice:
+          type: auto
+        tools:
+        - name: admin.tools.list
+          description: ""
+          input_schema:
+            additionalProperties: false
+            properties: {}
+            type: object
+  response:
+    status: 400
+    headers:
+      accept-encoding:
+      - gzip, identity
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      pydantic-ai-gateway-active-provider:
+      - anthropic
+      server-timing:
+      - x-originResponse;dur=20
+      strict-transport-security:
+      - max-age=63072000
+      traceresponse:
+      - 00-91305886456a95ea01c83533dcdf44fb-5aa26e91815d71ab-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: json
+      content:
+        type: error
+        error:
+          type: invalid_request_error
+          message: "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'"
+        request_id: req_011CiFW1WefpfJqoXg5A5n2y
+  recorded_at: 2026-12-21T20:27:32.319261+00:00

@@ -870,7 +870,7 @@ async def test_a_bare_host_asks_as_its_session_and_has_no_default_once_empty(mon
             await anyio.wait_all_tasks_blocked()
             asked = json.loads(client.queue.get_nowait())
             assert (asked['type'], asked['session']) == ('question', host.conversation.conversation_id)
-            service.answerer.reply(REQUEST.id, None)
+            service.answerer.reply(asked['questions']['id'], None)
     monkeypatch.setattr(service.live, 'listing', list)
     with pytest.raises(LookupError, match='No session is open'):
         service.default()
