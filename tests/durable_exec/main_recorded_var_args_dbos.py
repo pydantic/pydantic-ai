@@ -19,11 +19,14 @@ import pydantic_ai
 from pydantic_ai.durable_exec.dbos import DBOSDurability
 from tests.dbos_utils import launch_dbos
 
-from .var_args_scenarios import SCENARIOS, Outcome, outcome, scenario_agent
+from .var_args_scenarios import INVALID_LABEL, SCENARIOS, Outcome, outcome, scenario_agent
 
 DUMP = Path(__file__).parent / 'histories' / 'main_recorded_var_args_dbos.sql'
 
-agents = {scenario: scenario_agent(scenario, f'dbos_var_args_{scenario}', DBOSDurability()) for scenario in SCENARIOS}
+DBOS_SCENARIOS = (*SCENARIOS, INVALID_LABEL)
+agents = {
+    scenario: scenario_agent(scenario, f'dbos_var_args_{scenario}', DBOSDurability()) for scenario in DBOS_SCENARIOS
+}
 
 
 @DBOS.workflow()
@@ -51,7 +54,7 @@ async def _record() -> None:  # pragma: no cover
         database = Path(directory) / 'dbos.sqlite'
         launch_dbos(config(database))
         try:
-            for scenario in SCENARIOS:
+            for scenario in DBOS_SCENARIOS:
                 with SetWorkflowID(workflow_id(scenario)):
                     print(scenario, await var_args_workflow(scenario))
         finally:

@@ -18,22 +18,15 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from ..conftest import try_import
-from .var_args_scenarios import MAIN_OUTCOMES, PATCHED_OUTCOMES, SCENARIOS, Outcome, outcome, record
-
-with try_import() as imports_successful:
-    from dbos import DBOS, SetWorkflowID
-
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
-    from tests.dbos_utils import launch_dbos
-
-    from .main_recorded_var_args_dbos import DUMP, config, var_args_workflow, workflow_id
-
-pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='dbos not installed'),
-    pytest.mark.xdist_group(name='dbos'),
-]
-
-PATCH_STEP = 'DBOS.patch-pydantic_ai:accept_omitted_var_args'
+from .var_args_scenarios import (
+    INVALID_LABEL,
+    MAIN_OUTCOMES,
+    PATCHED_OUTCOMES,
+    SCENARIOS,
+    Outcome,
+    outcome,
+    record,
+)
 
 
 def _record_beside_a_step(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -60,7 +53,14 @@ def _record_fenced_beside_a_step(messages: list[ModelMessage], info: AgentInfo) 
     )
 
 
-if imports_successful():
+with try_import() as imports_successful:
+    from dbos import DBOS, SetWorkflowID
+
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
+
+    from .main_recorded_var_args_dbos import DUMP, config, var_args_workflow, workflow_id
+
     sends_agent = Agent(
         FunctionModel(_record_with_values),
         name='dbos_var_args_sent',
@@ -103,6 +103,14 @@ if imports_successful():
         return outcome(await fenced_agent.run('go'))
 
 
+pytestmark = [
+    pytest.mark.skipif(not imports_successful(), reason='dbos not installed'),
+    pytest.mark.xdist_group(name='dbos'),
+]
+
+PATCH_STEP = 'DBOS.patch-pydantic_ai:accept_omitted_var_args'
+
+
 @pytest.fixture(scope='module')
 async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[None]:
     """DBOS on a system database holding the workflows `main` at e5c3389986 recorded."""
@@ -121,7 +129,7 @@ async def _steps(recorded_id: str) -> list[str]:
     return [step['function_name'] for step in await DBOS.list_workflow_steps_async(recorded_id)]
 
 
-@pytest.mark.parametrize('scenario', ['function_tool', 'tool_output', 'prompted_output'])
+@pytest.mark.parametrize('scenario', ['function_tool', 'tool_output', 'prompted_output', INVALID_LABEL])
 async def test_a_run_recorded_with_a_retry_for_omitted_var_args_replays(dbos: None, scenario: str) -> None:
     """Not a VCR test: a fork past the last step re-executes the workflow on the results `main` recorded."""
     recorded = await _steps(workflow_id(scenario))

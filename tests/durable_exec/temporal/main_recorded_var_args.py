@@ -16,10 +16,13 @@ from temporalio.common import RetryPolicy
 from temporalio.workflow import ActivityConfig
 
 import pydantic_ai
+from pydantic_ai import Agent
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
 from pydantic_ai.exceptions import IncompleteToolCall
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from ..var_args_scenarios import SCENARIOS, Outcome, cut_off_agent, outcome, scenario_agent
+from ..var_args_scenarios import SCENARIOS, Outcome, outcome, record, scenario_agent
 
 HISTORIES = Path(__file__).parent / 'histories'
 IDENTITY = 'var-args-recorder'
@@ -34,9 +37,35 @@ def _durability() -> TemporalDurability[None]:
 
 
 agents = {scenario: scenario_agent(scenario, f'temporal_var_args_{scenario}', _durability()) for scenario in SCENARIOS}
-cut_off = cut_off_agent('temporal_var_args_cut_off', _durability())
 outcomes: list[Outcome] = []
 """What each workflow run ended with, which a replay doesn't otherwise report. Needs an unsandboxed runner."""
+
+
+# The model and the tool of the cut-off run only run while recording.
+def _cut_off_beside_output(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+    return ModelResponse(
+        parts=[
+            ToolCallPart('lookup', {}, tool_call_id='call-1'),
+            ToolCallPart(info.output_tools[0].name, {'label': 'a'}, tool_call_id='call-2'),
+            ToolCallPart('lookup', '{"a":', tool_call_id='call-3'),
+        ],
+        finish_reason='length',
+    )
+
+
+cut_off = Agent(
+    FunctionModel(_cut_off_beside_output),
+    name='temporal_var_args_cut_off',
+    deps_type=type(None),
+    output_type=record,
+    end_strategy='exhaustive',
+    capabilities=[_durability()],
+)
+
+
+@cut_off.tool_plain
+def lookup() -> str:  # pragma: no cover
+    return 'found'
 
 
 @workflow.defn

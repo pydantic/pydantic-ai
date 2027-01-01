@@ -18,19 +18,24 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 
 SCENARIOS = ('function_tool', 'tool_output', 'prompted_output')
+INVALID_LABEL = 'function_tool_invalid_label'
+"""A call that also has an invalid argument, so it is retried with and without the patch."""
 
 
 def record(label: str, *values: int) -> str:
     return f'{label}: {values}'
 
 
-def _function_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    if len(messages) == 1:
-        return ModelResponse(parts=[ToolCallPart('record', {'label': 'a'}, tool_call_id='call-1')])
-    return ModelResponse(parts=[TextPart('done')])
+def _calls_record(label: str | int) -> FunctionDef:
+    def _function_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('record', {'label': label}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return _function_tool
 
 
 def _tool_output(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -44,8 +49,9 @@ def _prompted_output(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 
 def scenario_agent(scenario: str, name: str, durability: AbstractCapability[None]) -> Agent[None, str]:
-    if scenario == 'function_tool':
-        agent = Agent(FunctionModel(_function_tool), name=name, deps_type=type(None), capabilities=[durability])
+    if scenario in ('function_tool', INVALID_LABEL):
+        model = FunctionModel(_calls_record(1 if scenario == INVALID_LABEL else 'a'))
+        agent = Agent(model, name=name, deps_type=type(None), capabilities=[durability])
         agent.tool_plain(record)
         return agent
     if scenario == 'tool_output':
@@ -98,6 +104,13 @@ MAIN_OUTCOMES = {
             "retry-feedback: [{'type': 'missing', 'loc': ('values',), 'msg': 'Field required', 'input': {'label': 'a'}}]"
         ],
     ),
+    INVALID_LABEL: Outcome(
+        output='done',
+        returns=[
+            "tool-return: [{'type': 'string_type', 'loc': ['label'], 'msg': 'Input should be a valid string', 'input': 1}, "
+            "{'type': 'missing', 'loc': ['values'], 'msg': 'Field required', 'input': {'label': 1}}]"
+        ],
+    ),
 }
 """What each run ended with on `main` at e5c3389986, which retried the call."""
 
@@ -107,31 +120,3 @@ PATCHED_OUTCOMES = {
     'prompted_output': Outcome(output='a: ()', returns=[]),
 }
 """What each run ends with when it calls the function without `*args`."""
-
-
-def lookup() -> str:
-    return 'found'
-
-
-def _cut_off_beside_output(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(
-        parts=[
-            ToolCallPart('lookup', {}, tool_call_id='call-1'),
-            ToolCallPart(info.output_tools[0].name, {'label': 'a'}, tool_call_id='call-2'),
-            ToolCallPart('lookup', '{"a":', tool_call_id='call-3'),
-        ],
-        finish_reason='length',
-    )
-
-
-def cut_off_agent(name: str, durability: AbstractCapability[None]) -> Agent[None, str]:
-    agent = Agent(
-        FunctionModel(_cut_off_beside_output),
-        name=name,
-        deps_type=type(None),
-        output_type=record,
-        end_strategy='exhaustive',
-        capabilities=[durability],
-    )
-    agent.tool_plain(lookup)
-    return agent
