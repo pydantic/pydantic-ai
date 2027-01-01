@@ -4,12 +4,12 @@ from __future__ import annotations as _annotations
 
 import re
 import sys
-from collections.abc import Iterator, Mapping
-from typing import Protocol, cast
+from collections.abc import Iterator, Mapping, Set as AbstractSet
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pydantic_core
 
-from ._utils import is_str_dict
+from ._utils import TOOL_NAME_SANITIZER, is_str_dict
 from .exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
@@ -26,6 +26,9 @@ from .exceptions import (
     ModelUnavailableError,
     TransportPhase,
 )
+
+if TYPE_CHECKING:
+    from .tools import ToolDefinition
 
 HTTPErrorCategory = type[
     ModelRateLimitError
@@ -459,6 +462,58 @@ def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategor
             return ModelNotFoundError
         case _:
             return None
+
+
+_TOOL_DEFINITION_NAME_FIELD = re.compile(r'\btools[\[.]\d+\]?(?:\.(?:function|custom|member|toolSpec))*\.name\b')
+"""A provider message field path that names a tool definition's `name`.
+
+OpenAI Chat sends `tools[0].function.name`, OpenAI Responses `tools[0].name`, Anthropic `tools.0.custom.name`, and
+Bedrock Converse `toolConfig.tools.1.member.toolSpec.name`, each pinned by a recorded 400 in the provider tests.
+Only those recorded wrapper segments are allowed between the tool index and `name`, so a name in message history
+(`messages[1].tool_calls[0].function.name`), a tool schema property (`tools[0].function.parameters.properties.name`,
+Anthropic's `tools.0.input_schema.properties.name`), or a `tool_choice` never matches.
+"""
+
+
+def invalid_tool_name_hint(
+    status_code: int,
+    message: object,
+    tool_defs: Mapping[str, ToolDefinition] | None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
+) -> str | None:
+    """A hint naming a request's tools whose names a provider rejected as outside `[a-zA-Z0-9_-]`, if it did.
+
+    `message` is the provider's error message and `tool_defs` the request's tool definitions. The hint names each
+    offending tool, its `toolset_id` when set, and how to rename it. It's `None` unless the status is 400, the
+    message points at a tool definition's name field, and a tool in the request has such a name. Toolset ids
+    derived from an MCP server's URL are never named: they identify a private endpoint, like everywhere else the
+    library masks them.
+    """
+    if status_code != 400 or not isinstance(message, str) or not _TOOL_DEFINITION_NAME_FIELD.search(message):
+        return None
+    url_derived_ids = url_derived_toolset_ids or frozenset()
+    invalid = [tool_def for tool_def in (tool_defs or {}).values() if TOOL_NAME_SANITIZER.search(tool_def.name)]
+    if not invalid:
+        return None
+    # A `toolset_id` is user-chosen, except the framework's own role ids (`<agent>`, `<output>`), which name no
+    # toolset the user registered, and ids derived from an MCP server's URL, which name a private endpoint.
+    shown = ', '.join(
+        f'{tool_def.name!r}'
+        + (
+            f' (toolset {toolset_id!r})'
+            if (toolset_id := tool_def.toolset_id)
+            and not toolset_id.startswith('<')
+            and toolset_id not in url_derived_ids
+            else ''
+        )
+        for tool_def in invalid[:5]
+    )
+    more = f' and {len(invalid) - 5} more' if len(invalid) > 5 else ''
+    return (
+        f'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out {shown}{more}. '
+        'Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, or change the prefix '
+        'that adds the characters'
+    )
 
 
 BEDROCK_STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {

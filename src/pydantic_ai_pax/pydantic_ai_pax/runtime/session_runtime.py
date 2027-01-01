@@ -91,7 +91,7 @@ from pydantic_ai_pax.config import (
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations
 from pydantic_ai_pax.errors import error_message
-from pydantic_ai_pax.models import login_names
+from pydantic_ai_pax.models import claude_code, login_names
 from pydantic_ai_pax.models.chains import settings_model as chain_settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
@@ -163,6 +163,7 @@ from pydantic_ai_pax.runtime.session import (
     shell_line_workspace,
     shell_line_workspace_name,
     supplies_workspace,
+    unavailable_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
     wrapped_shell_line_workspace,
@@ -230,6 +231,7 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
 )
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
+from pydantic_ai_pax.ui.terminal_osc import osc_title, terminal_writable
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -436,7 +438,7 @@ async def _delete_conversation_files(event: ConversationDeleted, *, settings_dat
     await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
     for folder in {event.directory, event.repository, workspace}:
         if folder is not None:
-            await delete_checkpoint(folder, event.conversation_id)
+            await delete_checkpoint(folder, event.conversation_id, is_git_dir=folder == event.repository)
 
 
 def create_shell(
@@ -1023,6 +1025,16 @@ def _register_session_commands(commands: Commands, shell: 'SessionRuntime[DepsT,
             args_during_turn=True,
         )
     )
+    rename = Command(
+        name='rename',
+        description='Rename this session: /rename TITLE; no title shows the current one',
+        handler=shell.rename_command,
+        raw=True,
+        during_turn=True,
+        args_during_turn=True,
+    )
+    commands.register(rename)
+    commands.register(replace(rename, name='name', description='Alias of /rename'))
     commands.register(
         Command(name='reload', description='Reload Pax code without restarting', handler=shell.request_reload)
     )
@@ -1624,10 +1636,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             spawn=self.fork_session,
             fire=self.loader.fire,
             models=self.context.store.models,
-            branch=lambda: fork_conversation(self.session),
+            branch=lambda: fork_conversation(self.session, before_fork=self._save_shell_parts),
             model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
+        self.sessions.before_switch = self._save_shell_parts
         self.session.on_unread_steering = self._report_unread_steering
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
@@ -1996,6 +2009,25 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         copy_text(text, output=output)
         return True
 
+    async def rename_command(self, args: list[str]) -> str:
+        """`/rename TITLE` retitles this session, saying so if its terminal tab won't show it; bare, it shows the title."""
+        if not args:
+            title = self.session.title
+            shown = 'This session has no title yet.' if title is None else f'Session title: {title}'
+            return f'{shown}\nUsage: /rename TITLE'
+        await self.sessions.rename(self.session.conversation_id, args[0])
+        return f'Renamed this session to: {self.session.title}{self._tab_title_note()}'
+
+    def _tab_title_note(self) -> str:
+        """How to have Pax title the terminal's tab, when one shows this session under another title."""
+        if self.terminal is None or not terminal_writable(self.console):
+            return ''
+        if self.terminal.title_state.last == osc_title(self.session.title or ''):
+            return ''
+        if self.loader.loaded('terminal_status') is None:
+            return "\nPax isn't setting the tab title: turn that on with /plugins enable terminal_status."
+        return "\nPax isn't setting the tab title here: set Tab title to on in /plugins configure terminal_status."
+
     def request_reload(self, args: list[str]) -> str:
         if args:
             raise ValueError('Usage: /reload')
@@ -2079,8 +2111,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     self.tasks.wake_if_waiting()
                     # The first window lookup imports the model's provider SDK, a fifth of a second for OpenAI's.
                     # Done here on a worker thread, keys typed at the new prompt echo meanwhile.
-                    if (profiled := self._window_model()) is not None:
-                        await to_thread.run_sync(infer_model_profile, profiled)
+                    if (profiled := self._window_model()) is not None and (
+                        missing := await to_thread.run_sync(_missing_sdk, profiled)
+                    ):
+                        self.console.print(
+                            terminal_text(missing, keep=''), style=theme.color(theme.WARNING), markup=False
+                        )
                     reason = await self._read_loop()
                     return reason
         finally:
@@ -2472,7 +2508,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.status.model_window = None
         elif (profiled := self._window_model()) is not None:
             saved = saved_context_window(self.context.store, chain_settings_model(self.context.chains(), model))
-            self.status.model_window = saved or infer_model_profile(profiled).get('context_window')
+            self.status.model_window = saved or _profile_window(profiled)
         else:
             assert isinstance(agent_model, Model), "only the agent's own `Model` gives no model to profile"
             self.status.model_window = agent_model.context_window
@@ -2667,10 +2703,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text, batch=batch)
 
-    def shell_workspace_label(self) -> tuple[str, bool]:
-        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing."""
+    def shell_workspace_label(self) -> tuple[str, bool | None]:
+        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing.
+
+        `is_local` is `None` when `_shell_line` would refuse the line.
+        """
         run_level = (*self.plugins, *self.loader.run_capabilities())
         configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        if (ref := unavailable_workspace(configured, self.session.messages)) is not None:
+            return f'the {ref.provider!r} workspace', None
         folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
         if name := shell_line_workspace_name(
             configured,
@@ -2734,7 +2775,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await line.done.wait()
 
     async def _save_shell_parts(self) -> None:
-        """Save finished `!` lines' parts for the next prompt; only the read loop does, between runs."""
+        """Save finished `!` lines' parts for the next prompt, between runs.
+
+        The read loop does, and so do the `/resume` browser and `/fork` before they switch, as a line can end while they are open.
+        """
         if not self._shell_parts or self.session.running:
             return
         finished, self._shell_parts = self._shell_parts, []
@@ -2766,6 +2810,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
+            if (ref := unavailable_workspace(configured, session.messages)) is not None:
+                raise UserError(
+                    f"This conversation's commands run in its {ref.provider!r} workspace, which isn't available here. "
+                    'Nothing ran.'
+                )
             if place is None:
                 place = await to_thread.run_sync(
                     partial(
@@ -3412,6 +3461,32 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return ended
 
 
+def _missing_sdk(model: str) -> str | None:
+    """Import `model`'s provider SDK, as its profile lookup does; what to install when it is missing."""
+    if provider_of(model) == claude_code.ACCOUNT:
+        claude_code.add_sdk_path()
+    try:
+        infer_model_profile(model)
+    except ImportError as exc:
+        from pydantic_ai_pax.models.model_catalog import check_installed
+
+        missing = str(exc)
+        try:
+            check_installed(model)
+        except ValueError as checked:
+            missing = str(checked)
+        return missing
+    return None
+
+
+def _profile_window(model: str) -> int | None:
+    """`model`'s window from its profile; none while its provider's SDK is missing, which a turn reports."""
+    try:
+        return infer_model_profile(model).get('context_window')
+    except ImportError:
+        return None
+
+
 def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:
     """The context a conversation's last response left, as a resumed one reads before its next turn.
 
@@ -3710,7 +3785,8 @@ async def _run_prompt(
                     status.context_estimated = False
                     break
             if not renderer.rendered_text or not isinstance(result.output, str):
-                console.print(str(result.output), markup=False)
+                output = str(result.output).replace('\r\n', '\n')
+                console.print(terminal_plain_text(output), markup=False)
                 console.print()
             return TurnEnd(
                 text=turn_text if turn_text is not None else (text or ''), outcome='completed', result=result
@@ -3734,7 +3810,8 @@ async def _run_prompt(
                 )
                 console.print()
                 return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
-            console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            message = terminal_plain_text(error_message(exc).replace('\r\n', '\n'))
+            console.print(f'{type(exc).__name__}: {message}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
                 style=theme.color(theme.MUTED),

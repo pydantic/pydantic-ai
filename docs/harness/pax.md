@@ -428,7 +428,7 @@ and the session to resume if you want to continue it.
 
 By default Pax works in the directory you started it in, as you. `/workspace` starts a new
 conversation somewhere else instead: a micro-VM on your own machine, with [smol](smol-sandbox.md) or [BoxLite](boxlite-sandbox.md), or
-a hosted sandbox with [E2B](e2b-sandbox.md), [boxd](boxd-sandbox.md), [Daytona](daytona-sandbox.md), [OpenSandbox](opensandbox-sandbox.md), [Modal](modal-sandbox.md), [Render](render-sandboxes.md), [Sprites](sprites-sandbox.md) or [Kubernetes](kubernetes-sandbox.md). The file and shell tools are the same either way, and `!`
+a hosted sandbox with [E2B](e2b-sandbox.md), [boxd](boxd-sandbox.md), [Daytona](daytona-sandbox.md), [OpenSandbox](opensandbox-sandbox.md), [Modal](modal-sandbox.md), [Render](render-sandboxes.md), [Sprites](sprites-sandbox.md), [Kubernetes](kubernetes-sandbox.md) or [Agent37](agent37-sandbox.md). The file and shell tools are the same either way, and `!`
 runs your command inside the sandbox rather than on your machine.
 
 The sandbox stands in for the launch directory for that conversation, and `/workspace delete`
@@ -453,7 +453,7 @@ whole.
 `git` and `gh` inside the sandbox act as your `gh` login, and where that token sits depends on the
 provider. With E2B, boxd, Daytona and OpenSandbox, the provider's proxy adds the token to GitHub
 requests from outside the sandbox, which holds only a stand-in. With local smol and BoxLite, Modal,
-Render, Sprites and Kubernetes, the token is saved in the sandbox, where anything run there can read
+Render, Sprites, Kubernetes and Agent37, the token is saved in the sandbox, where anything run there can read
 it, until the sandbox is deleted. Pax tells you which of the two you have when the sandbox starts.
 If your origin is not on GitHub, pushing from the sandbox needs credentials the sandbox does not
 have. For what a sandboxed workspace can and cannot reach, and for

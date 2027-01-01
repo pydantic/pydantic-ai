@@ -57,6 +57,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -592,7 +593,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
                     case str() | TextContent():
                         content.append(HuggingFaceModel._map_text_content(item))
                     case ImageUrl():
-                        content.append(HuggingFaceModel._map_image_url(item))
+                        content.append(await HuggingFaceModel._map_image_url(item))
                     case BinaryContent():
                         content.append(HuggingFaceModel._map_binary_content(item))
                     case AudioUrl():
@@ -624,8 +625,12 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
         return ChatCompletionInputMessageChunk(type='text', text=text)
 
     @staticmethod
-    def _map_image_url(item: ImageUrl) -> ChatCompletionInputMessageChunk:
-        url = ChatCompletionInputURL(url=item.url)
+    async def _map_image_url(item: ImageUrl) -> ChatCompletionInputMessageChunk:
+        if item.force_download:
+            downloaded = await _download_item(item, data_format='base64_uri')
+            url = ChatCompletionInputURL(url=downloaded['data'])
+        else:
+            url = ChatCompletionInputURL(url=item.url)
         return ChatCompletionInputMessageChunk(type='image_url', image_url=url)
 
     @staticmethod

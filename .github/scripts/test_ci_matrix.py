@@ -320,8 +320,8 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
 def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
     """setup-uv keys the cache by the runner's OS: a restoring job on another image misses it every time.
 
-    Then it downloads the whole environment, torch's CUDA wheels included, which outlasts `test-examples`'s
-    10-minute limit and, in a merge group, cancels the run.
+    Then it downloads the whole environment, which can outlast `test-examples`'s 10-minute limit and, in a
+    merge group, cancel the run.
     """
     jobs = {
         name: _mapping(job)
@@ -383,10 +383,12 @@ def test_pull_requests_test_the_oldest_and_newest_python():
 def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
-        return 6 if route == 'harness_only' else 16
+        return 6 if route == 'harness_only' else 14
     if version == '3.14':
-        return 4 if route == 'harness_only' else 10
-    return 4 if route == 'harness_only' else 8
+        return 4 if route == 'harness_only' else 8
+    if version == '3.12':
+        return 4 if route == 'harness_only' else 7
+    return 4 if route == 'harness_only' else 6
 
 
 def _all_extras_test_paths(route: str, shard: object) -> str:
@@ -397,7 +399,7 @@ def _all_extras_test_paths(route: str, shard: object) -> str:
     # The root tests that read the Harness source or skills, which no other job on this route runs (#18929).
     return (
         'tests/harness tests/pax tests/test_role_sites.py tests/test_no_direct_model_calls.py '
-        'tests/test_capability_decides_from_the_record.py tests/test_download_guard.py '
+        'tests/test_capability_decides_from_the_record.py tests/test_egress_guard.py '
         'tests/test_skill_references.py'
     )
 
@@ -572,4 +574,4 @@ def test_check_allows_the_reuse_skips_only_when_reusing():
     assert not {'quality', 'workflow-checks'} & allowed_skips('true')
     # These feed later runs, or check against a file that changes outside this repository, so they run on every
     # `main` push.
-    assert not {'warm-douwebot-tools', 'classify', 'quality', 'workflow-checks', 'test-durations-baseline'} & gated
+    assert not {'classify', 'quality', 'workflow-checks', 'test-durations-baseline'} & gated
