@@ -10,6 +10,7 @@ import copy
 from collections.abc import AsyncIterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -38,6 +39,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     Instrumentation,
+    LocalWorkspace,
     ModelFallback,
     NativeCompaction,
     ProcessHistory,
@@ -59,6 +61,8 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.result import FinalResult
 from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai.workspaces.local import LocalWorkspaceBackend
 from pydantic_graph import End
 
 from ._inline_snapshot import snapshot
@@ -317,6 +321,56 @@ class CancelStart(AbstractCapability[Any]):
     @on_event(CompactionStartEvent)
     async def _cancel(self, ctx: RunContext[Any], event: CompactionStartEvent) -> None:
         event.cancel()
+
+
+async def test_a_native_compaction_keeps_the_conversations_workspace(tmp_path: Path):
+    """A native compaction names the workspace of the history it replaces."""
+
+    class Compacts(FunctionModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            return ModelResponse(parts=[CompactionPart(content='summary', provider_name=self.system)])
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        Compacts(answer, profile=ModelProfile(supports_compaction_on_demand=True)),
+        capabilities=[LocalWorkspace(tmp_path), NativeCompaction()],
+    )
+    before = (await agent.run('Hello')).all_messages()
+    after = (await agent.compact_history(before)).all_messages()
+
+    [response] = [message for message in after if isinstance(message, ModelResponse)]
+    assert [type(part) for part in response.parts] == [CompactionPart]
+    assert response.workspace_ref == WorkspaceRef(provider='local', id=str(tmp_path.resolve()))
+
+
+async def test_a_compaction_keeps_the_workspace_of_the_history_it_replaces(tmp_path: Path):
+    """A compaction names the workspace of the history it replaces."""
+
+    class Compacts(FunctionModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            return ModelResponse(parts=[CompactionPart(content='summary', provider_name=self.system)])
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        Compacts(answer, profile=ModelProfile(supports_compaction_on_demand=True)),
+        capabilities=[LocalWorkspace(tmp_path), NativeCompaction()],
+    )
+    before = (await agent.run('Hello')).all_messages()
+    other = tmp_path / 'other'
+    other.mkdir()
+    with agent.override(workspace=LocalWorkspaceBackend(other)):
+        after = (await agent.compact_history(before)).all_messages()
+
+    [response] = [message for message in after if isinstance(message, ModelResponse)]
+    assert response.workspace_ref == WorkspaceRef(provider='local', id=str(tmp_path.resolve()))
 
 
 @pytest.mark.parametrize(

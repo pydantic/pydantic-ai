@@ -93,6 +93,7 @@ from pydantic_graph.paths import (
     MapMarker,
     Path,
     PathBuilder,
+    TransformFunction,
     TransformMarker,
 )
 from pydantic_graph.step import NodeStep, Step, StepContext, StepFunction, StepNode, StreamFunction
@@ -550,6 +551,10 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
                     self._iterator_instance.iter_stream_receiver.close()
                     await self._iterator.aclose()
                     # `aclose()` does nothing once the iterator has raised, and the task group would wait on its tasks.
+                    # That wait is deliberate after a cancellation left the iterator: `iter_graph` does not count
+                    # the backend's cancellation exception as a failure, and leaves stopping the steps to the scope that
+                    # raised it. A `CancelledError` from a reducer, or from a step that a further `next()` raised again,
+                    # is that type too.
                     if self._iterator_instance.failed:
                         self._iterator_instance.cancel_remaining_tasks()
 
@@ -1568,7 +1573,8 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 `'closest'` ancestors of this join.
             takes_ctx: Whether the reducer is called with a [`ReducerContext`][pydantic_graph.join.ReducerContext]
                 first. `None` infers it from the reducer's signature: exactly two parameters is a plain reducer, any
-                other count a context reducer.
+                other count a context reducer. A reducer whose signature can't be read, such as the built-ins `max` and
+                `min`, is called as a plain reducer, so one that wants the context needs `takes_ctx=True`.
 
         Returns:
             A [`Join`][pydantic_graph.join.Join] node to connect into the graph
@@ -1939,6 +1945,9 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         edge = self.edge_from(node)
         if len(destinations) == 1:
+            # A `NodeStep` routes by the node it returns, so only other steps send their output along the edge.
+            if not isinstance(node, NodeStep):
+                edge = edge.transform(self._unwrap_returned(destinations[0]))
             return edge.to(destinations[0])
         else:
             return edge.to(self._union_decision(node, destinations))
@@ -1950,18 +1959,25 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
         decision = self.decision()
         node_types = {d.node_type for d in destinations if isinstance(d, NodeStep)}
         for destination in destinations:
+            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
+            if isinstance(node, NodeStep):
+                decision = decision.branch(self.match(NoneType).to(destination))
+                continue
+            # Any other step's output goes through the decision, which has to match it.
             source: TypeOrTypeExpression[object] = NoneType
             matches: Callable[[object], bool] | None = None
-            # A `NodeStep` routes by the node it returns, so its decision only exists for parent-fork finding.
-            # Any other step's output goes through the decision, which has to match it.
-            if not isinstance(node, NodeStep):
-                if isinstance(destination, NodeStep):
-                    source = destination.node_type
-                    matches = self._nearest_type_is(destination.node_type, node_types)
-                elif destination is self.end_node:
-                    # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
-                    source = TypeExpression[End | None] if destination is destinations[0] else End
-            decision = decision.branch(self.match(source, matches=matches).to(destination))
+            if isinstance(destination, NodeStep):
+                source = destination.node_type
+                matches = self._nearest_type_is(destination.node_type, node_types)
+            elif destination is self.end_node:
+                # A step that returns a bare `None`, against its hint, ends the run when `End` is listed first.
+                source = TypeExpression[End | None] if destination is destinations[0] else End
+            else:
+                # The `StepNode` or `JoinNode` for this destination, or a bare `None` returned against the hint.
+                # The default binds this iteration's destination, as the branch matches after the loop ends.
+                matches = lambda value, bound=destination: value is None or GraphBuilder._wraps(value, bound)  # noqa: E731
+            branch = self.match(source, matches=matches).transform(self._unwrap_returned(destination))
+            decision = decision.branch(branch.to(destination))
         return decision
 
     @staticmethod
@@ -1972,6 +1988,27 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             return next((cls for cls in type(value).__mro__ if cls in node_types), None) is node_type
 
         return matches
+
+    @staticmethod
+    def _wraps(value: object, destination: AnyDestinationNode) -> TypeGuard[StepNode[Any, Any] | JoinNode[Any, Any]]:
+        """Whether `value` is the `StepNode` or `JoinNode` that binds inputs for `destination`."""
+        match value:
+            case StepNode(step=Step(id=node_id)) | JoinNode(join=Join(id=node_id)):
+                return node_id == destination.id
+            case _:
+                return False
+
+    def _unwrap_returned(self, destination: AnyDestinationNode) -> TransformFunction[StateT, DepsT, Any, object]:
+        """The transform that turns a step's returned `StepNode`, `JoinNode` or `End` into what `destination` takes."""
+
+        def unwrap(ctx: StepContext[StateT, DepsT, Any]) -> object:
+            value = ctx.inputs
+            if destination is self.end_node and isinstance(value, End):
+                # `isinstance` on `object` leaves the generic parameter of `End` unknown.
+                return cast(End[object], value).data
+            return value.inputs if self._wraps(value, destination) else value
+
+        return unwrap
 
     def _destination_from_return_type(
         self, node: SourceNode[StateT, DepsT, Any], return_type: Any
@@ -2488,6 +2525,9 @@ _YAML_QUOTED_TITLE = re.compile(
 )
 """Matches a title that is already a quoted YAML scalar, written as it is so that its quotes aren't displayed."""
 
+_LINE_BREAK = re.compile(r'\r\n?|\n')
+"""Matches the line breaks Mermaid recognizes, which would split a statement."""
+
 _YAML_RAW_FORBIDDEN_CHARS = re.compile(r'[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')
 """Matches the characters a JSON string may hold raw but a double-quoted YAML scalar may not."""
 
@@ -2604,10 +2644,15 @@ class MermaidGraph:
             render_end_id = '[*]' if edge.end_id == EndNode.id else edge.end_id
             edge_line = f'  {render_start_id} --> {render_end_id}'
             if edge.label and edge_labels:
-                edge_line += f': {edge.label}'
+                edge_line += f': {_escape_label_newlines(edge.label)}'
             lines.append(edge_line)
 
         return '\n'.join(lines)
+
+
+def _escape_label_newlines(label: str) -> str:
+    """Write newlines in a label as Mermaid line breaks, so they don't split the statement."""
+    return _LINE_BREAK.sub('<br/>', label)
 
 
 def _mermaid_node_lines(node: MermaidNode) -> list[str]:
@@ -2617,7 +2662,7 @@ def _mermaid_node_lines(node: MermaidNode) -> list[str]:
         case 'step':
             line = f'  {node.id}'
             if node.label:
-                line += f': {node.label}'
+                line += f': {_escape_label_newlines(node.label)}'
             return [line]
         case 'join':
             return [f'  state {node.id} <<join>>']
