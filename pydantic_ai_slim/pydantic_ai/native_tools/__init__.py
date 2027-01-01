@@ -364,8 +364,8 @@ class WebSearchTool(AbstractNativeTool):
     """If provided, only these domains will be included in results.
 
     With Anthropic, you can only use one of `blocked_domains` or `allowed_domains`, not both.
-    Models built on OpenAI Responses (OpenAI, Azure, OpenRouter and the others), plus GPT-Live, can't
-    apply an empty list; use `None` for an unrestricted search.
+    `OpenAIResponsesModel` (with any provider, and subclasses such as `OpenAICodexModel`), plus GPT-Live,
+    can't apply an empty list; use `None` for an unrestricted search.
 
     Supported by:
 
