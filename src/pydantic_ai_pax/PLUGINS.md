@@ -251,6 +251,8 @@ that names a file there, such as the script in `python scripts/server.py` or
 includes a file the server writes, such as `./data.db` in
 `--db-path ./data.db`: keep such a file outside the repository, or pass it in
 one word, as in `--db-path=./data.db`, which names no file and is not checked.
+Each time Pax starts one of these servers, it also checks the project file and
+the files trust covers.
 A file accepted before Pax checked the files its servers run shows as untrusted
 until you accept it again. In the `/mcp` menu, trust covers the bytes you
 reviewed, not the file as it is when you accept.

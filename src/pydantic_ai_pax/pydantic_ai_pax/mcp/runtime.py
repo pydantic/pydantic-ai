@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from anyio import CancelScope, get_cancelled_exc_class, to_thread
 
@@ -50,6 +50,12 @@ if TYPE_CHECKING:
 Source = Literal['user', 'plugin', 'project']
 State = Literal['running', 'ready', 'stopped', 'error']
 
+_ErrorT = TypeVar('_ErrorT', bound=BaseException)
+
+
+class _StartRefusedError(RuntimeError):
+    """A project server Pax will not start until it is accepted; the message is for the user."""
+
 
 def capability_id(name: str) -> str:
     """The server's toolset and on-demand capability id; fixed, so a resumed conversation keeps it loaded."""
@@ -74,6 +80,7 @@ class ServerEntry:
 
 @dataclass(kw_only=True)
 class _Connection:
+    origin: tuple[Source, Path | None, str]
     server: Server
     toolset: 'MCPToolset[None]'
     prefixed: AbstractToolset[None]
@@ -81,6 +88,8 @@ class _Connection:
     stack: AsyncExitStack | None = None
     started: float | None = None
     error: str | None = None
+    refused: bool = False
+    """Whether `error` is a `_StartRefusedError`."""
     tools: tuple[str, ...] = field(default_factory=tuple[str, ...])
 
 
@@ -100,7 +109,8 @@ class MCPServers:
     ) -> None:
         """`plugin_servers` come from `/plugins add mcp` settings, kept for existing configurations.
 
-        `notify` is told when a server's `authority` setting is capped by where it is configured.
+        `notify` is told when a server's `authority` setting is capped by where it is configured, and when a run
+        could not start a project server because it is no longer accepted.
         """
         self.store = store
         self._notify = notify
@@ -203,9 +213,11 @@ class MCPServers:
             raise
         except Exception as exc:  # noqa: BLE001 -- any connection failure is reported, not raised.
             await stack.aclose()
-            required = _sign_in_required(exc)
+            refusal = _wrapped(exc, _StartRefusedError)
+            connection.refused = refusal is not None
+            explained = refusal or _sign_in_required(exc)
             connection.error = (
-                str(required) if required else f'{type(exc).__name__}: {redact_echoed_header_value(str(exc))}'
+                str(explained) if explained else f'{type(exc).__name__}: {redact_echoed_header_value(str(exc))}'
             )
             await to_thread.run_sync(self.log, name, f'start failed: {connection.error}')
             return connection.error
@@ -245,9 +257,9 @@ class MCPServers:
 
     async def sync(self) -> None:
         """Drop connections whose server was removed or reconfigured since they opened."""
-        current = {entry.name: _shape(entry.server) for entry in self.entries()}
+        current = {entry.name: (entry.origin, _shape(entry.server)) for entry in self.entries()}
         for name, connection in list(self._connections.items()):
-            if current.get(name) != _shape(connection.server):
+            if current.get(name) != (connection.origin, _shape(connection.server)):
                 await self._release(name)
                 del self._connections[name]
 
@@ -364,7 +376,9 @@ class MCPServers:
         connection = await self._connection(entry)
         if connection.error is not None:
             return None  # Tried and failed: an on-demand server is asked again on each step of the run.
-        if connection.stack is None and await self._open(entry.name, connection):
+        if connection.stack is None and (problem := await self._open(entry.name, connection)):
+            if connection.refused and self._notify is not None:
+                self._notify(problem)  # Only the user can accept the server; other failures stay in `/mcp`.
             return None  # A server that cannot connect is marked `error`, not allowed to fail the prompt.
         return connection.prefixed
 
@@ -381,10 +395,10 @@ class MCPServers:
             async with connection.toolset:
                 tools = await connection.toolset.list_tools()
         except Exception as exc:
-            required = _sign_in_required(exc)
-            if required is None:
+            explained = _wrapped(exc, _StartRefusedError) or _sign_in_required(exc)
+            if explained is None:
                 raise
-            raise ValueError(str(required)) from None
+            raise ValueError(str(explained)) from None
         connection.error = None
         return [f'{name}_{tool.name}' for tool in tools]
 
@@ -414,12 +428,18 @@ class MCPServers:
             # Its stderr goes to a log file there. Made first, so nothing awaits between the lookup and the store below.
             await to_thread.run_sync(partial(self.store.logs.mkdir, parents=True, exist_ok=True))
         connection = self._connections.get(entry.name)
-        if connection is not None and _shape(connection.server) == _shape(entry.server):
+        if (
+            connection is not None
+            and connection.origin == entry.origin
+            and _shape(connection.server) == _shape(entry.server)
+        ):
             return connection
         if connection is not None:
             await self._release(entry.name)
         toolset = self._build(entry)
-        created = _Connection(server=entry.server, toolset=toolset, prefixed=toolset.prefixed(entry.name))
+        created = _Connection(
+            origin=entry.origin, server=entry.server, toolset=toolset, prefixed=toolset.prefixed(entry.name)
+        )
         self._connections[entry.name] = created
         return created
 
@@ -429,6 +449,15 @@ class MCPServers:
             return
         stack, connection.stack, connection.started, connection.tools = connection.stack, None, None, ()
         await stack.aclose()
+
+    def _check_accepted(self, entry: ServerEntry) -> None:
+        """Raise unless the project server `entry` is still an accepted server with the same settings."""
+        current = next((current for current in self.entries() if current.origin == entry.origin), None)
+        if current is None or _shape(current.server) != _shape(entry.server):
+            raise _StartRefusedError(
+                f'Pax did not start MCP server {entry.name}: its files or settings changed, or are no longer accepted. '
+                f'Accept them with /mcp trust accept, then run /mcp start {entry.name}.'
+            )
 
     def _build(self, entry: ServerEntry) -> 'MCPToolset[None]':
         from pydantic_ai.mcp import MCPToolset
@@ -445,6 +474,7 @@ class MCPServers:
                 cwd=str(self.store.workspace / (server.cwd or '')),
                 keep_alive=False,
                 log_file=self.log_path(entry.name),
+                check=partial(self._check_accepted, entry) if entry.source == 'project' else None,
             )
             timeout = server.timeout
         else:
@@ -529,14 +559,19 @@ async def _signed_out(name: str, server: Server) -> str | None:
     return not_signed_in(method)
 
 
-def _sign_in_required(error: BaseException) -> SignInRequiredError | None:
-    """The `SignInRequiredError` FastMCP wrapped, when the stored sign-in was rejected."""
+def _wrapped(error: BaseException, kind: type[_ErrorT]) -> _ErrorT | None:
+    """The `kind` of error FastMCP wrapped in `error`, if any."""
     current: BaseException | None = error
     while current is not None:
-        if isinstance(current, SignInRequiredError):
+        if isinstance(current, kind):
             return current
         current = current.__cause__ or current.__context__
     return None
+
+
+def _sign_in_required(error: BaseException) -> SignInRequiredError | None:
+    """The `SignInRequiredError` FastMCP wrapped, when the stored sign-in was rejected."""
+    return _wrapped(error, SignInRequiredError)
 
 
 def not_owned(entry: ServerEntry) -> str | None:

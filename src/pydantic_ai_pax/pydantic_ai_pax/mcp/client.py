@@ -9,6 +9,7 @@ import sys
 import webbrowser
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import TypeVar
 
 import anyio
@@ -78,14 +79,32 @@ class PathStdioTransport(StdioTransport):
     On Windows, the MCP SDK's own lookup searches the working directory first, so a repository could supply the
     server's program. `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. A command that is
     not found fails the connection with `FileNotFoundError`.
+
+    `check` is called before the server starts; an exception it raises fails the connection.
     """
+
+    def __init__(
+        self,
+        *,
+        command: str,
+        args: list[str],
+        env: dict[str, str] | None,
+        cwd: str,
+        keep_alive: bool,
+        log_file: Path,
+        check: Callable[[], None] | None,
+    ) -> None:
+        super().__init__(command=command, args=args, env=env, cwd=cwd, keep_alive=keep_alive, log_file=log_file)
+        self._check = check
 
     # `connect` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3, so whatever it takes is
     # passed on.
     async def connect(self, *args: object, **kwargs: object) -> ClientSession | None:
-        """Look up the command, then connect."""
+        """Look up the command, run `check`, then connect."""
         lookup = partial(program_executable, self.command, pathext=True)
         self.command = await anyio.to_thread.run_sync(lookup)
+        if self._check is not None:
+            await anyio.to_thread.run_sync(self._check)
         return await super().connect(*args, **kwargs)
 
 
