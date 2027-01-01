@@ -203,6 +203,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
@@ -4496,6 +4497,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # Live contexts of the runs this one was started in, read only for the settings a request is sent with,
         # which are never part of a task's inputs.
         '_enclosing_runs',
+        '_run_start_unit_depth',  # read only by `run_side`'s refusal; where the run started, not an input to a task
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
         '_run_error',  # set only on the context `on_deactivate` gets when the run ends; no input to a task
         # Set only on a run replaying along a path recorded before a replay patch, which Prefect never takes: its
@@ -8729,3 +8731,69 @@ def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowe
 
     assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
     assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)
+
+
+async def test_llm_reminder_generates_in_a_run_wholly_inside_a_prefect_task() -> None:
+    """Not a VCR test: local models, to see that the reminder's run happens and reaches the agent's model."""
+    seen: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(str(messages))
+        return ModelResponse(parts=[TextPart('done')])
+
+    def reminder_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('stay focused on the goal')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='prefect_reminder_in_task',
+        deps_type=type(None),
+        capabilities=[
+            SystemReminders[None](dynamic_reminders=[LLMReminder(interval=1, model=FunctionModel(reminder_model))]),
+            PrefectDurability(),
+        ],
+    )
+
+    @task
+    async def run_agent() -> int:
+        return (await agent.run('go')).usage.requests
+
+    @flow(name='test_llm_reminder_in_task')
+    async def run_flow() -> int:
+        return await run_agent()
+
+    assert await run_flow() == 2
+    assert 'stay focused on the goal' in seen[0]
+
+
+async def test_run_side_is_refused_in_an_event_stream_handler_inside_a_model_task() -> None:
+    """Not a VCR test: local models, to count the sends the refused side run makes."""
+    sends: list[str] = []
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sends.append('child')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    child = Agent(FunctionModel(child_model))
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            await child.run_side(ctx, 'question')
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        name='prefect_run_side_in_handler',
+        deps_type=type(None),
+        capabilities=[PrefectDurability(event_stream_handler=handler)],
+    )
+
+    @flow(name='test_run_side_in_handler')
+    async def run_flow() -> None:
+        await agent.run('go')
+
+    with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
+        await run_flow()
+    assert sends == []

@@ -48,6 +48,7 @@ from .._output import types_from_output_spec
 from .._run_context import (
     ContextValues,
     check_realtime_durability,
+    durable_unit_depth,
     run_step_scope,
     set_current_run_context,
     unit_returns_usage,
@@ -926,8 +927,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         and [usage limits][pydantic_ai.usage.UsageLimits] are shared, so don't add the result's usage to the parent's
         again. Everything else is this agent's own: instructions, capabilities and hooks, output validation and retries.
 
-        The parent's messages, dependencies and `conversation_id` are not passed on.
-        This agent doesn't get the parent run's egress route or instrumentation: configure those on this agent.
+        The parent's messages, dependencies and `conversation_id` are not passed on, and neither are its static model
+        settings, egress route or instrumentation: configure those on this agent. Started from a capability hook, this
+        run's requests also get what the parent's capabilities add with `resolve_model_settings`, as for any
+        `Agent.run` there.
 
         Args:
             parent: The [`RunContext`][pydantic_ai.tools.RunContext] of the run to count this one against.
@@ -942,21 +945,23 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             The result of the run, whose `usage` is the total shared with the parent.
 
         Raises:
-            UserError: Before any request, when called from a tool that a durable execution engine runs as a unit of
-                its own (such as a Temporal activity or a Prefect task), which can't return the usage to the parent,
-                or from a realtime run when neither this call nor this agent has a model.
+            UserError: Before any request, when called inside a durable execution unit that can't return the usage to
+                the parent, such as a tool's or model request's Temporal activity or Prefect task, or from a realtime
+                run when neither this call nor this agent has a model.
         """
         if self.name is None:
             self._infer_name(inspect.currentframe())
+        start_depth = parent._run_start_unit_depth  # pyright: ignore[reportPrivateUsage]
         if (
-            parent.tool_call_id is not None
-            and parent._durability is not None  # pyright: ignore[reportPrivateUsage]
+            parent._durability is not None  # pyright: ignore[reportPrivateUsage]
             and parent._in_durable_unit  # pyright: ignore[reportPrivateUsage]
+            and (start_depth is None or durable_unit_depth() > start_depth)
             and not unit_returns_usage()
         ):
             raise exceptions.UserError(
-                "`run_side` can't be used from a tool that runs as a durable unit: its usage would not reach the "
-                'parent run. Run the tool outside a durable unit, or use `Agent.run`.'
+                "`run_side` can't be used inside a durable unit whose result doesn't carry usage, such as a tool's "
+                "or a model request's: its usage would not reach the parent run. Call it outside the unit, or use "
+                '`Agent.run`.'
             )
         if model is None and not self._has_own_model():
             if not isinstance(parent.model, models.Model):

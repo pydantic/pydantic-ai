@@ -723,6 +723,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     remove it once those runs are gone.
     """
 
+    _run_start_unit_depth: int | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The `durable_unit_depth` the run started at, or `None` if it didn't start inside a durable unit, which is also what
+    a context rebuilt inside a unit has. `run_side` refuses in a unit entered after that, whose usage can be lost.
+    """
+
     _enclosing_runs: tuple[RunContext[Any], ...] = field(default=(), repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -860,6 +867,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         durability = self._durability
         return durability.in_durable_unit if durability is not None else in_durable_unit()
+
+    def _record_run_start_unit_depth(self) -> int | None:
+        """Set and return `_run_start_unit_depth` on the context a run starts with."""
+        self._run_start_unit_depth = durable_unit_depth() if self._in_durable_unit else None
+        return self._run_start_unit_depth
 
     @property
     def _durability(self) -> BaseDurabilityCapability[object] | None:
@@ -2195,7 +2207,7 @@ def check_realtime_durability(capabilities: Sequence[AbstractCapability[Any]]) -
             durability._check_realtime()  # pyright: ignore[reportPrivateUsage]
 
 
-_IN_DURABLE_UNIT: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.in_durable_unit', default=False)
+_DURABLE_UNIT_DEPTH: ContextVar[int] = ContextVar('pydantic_ai.durable_exec.durable_unit_depth', default=0)
 
 
 def in_durable_unit() -> bool:
@@ -2207,7 +2219,12 @@ def in_durable_unit() -> bool:
     `OpenAIResponsesModel` uses HTTP unless it can borrow an explicit outer model or agent scope's
     WebSocket on the same event loop.
     """
-    return _IN_DURABLE_UNIT.get()
+    return _DURABLE_UNIT_DEPTH.get() > 0
+
+
+def durable_unit_depth() -> int:
+    """How many durable units' bodies, as marked by `durable_unit_scope`, the current task is inside."""
+    return _DURABLE_UNIT_DEPTH.get()
 
 
 @contextmanager
@@ -2219,11 +2236,11 @@ def durable_unit_scope() -> Generator[None]:
     `DurableWorkspace` call, a capability's durable operation called from a tool) runs directly
     instead of scheduling a second unit.
     """
-    token = _IN_DURABLE_UNIT.set(True)
+    token = _DURABLE_UNIT_DEPTH.set(_DURABLE_UNIT_DEPTH.get() + 1)
     try:
         yield
     finally:
-        _IN_DURABLE_UNIT.reset(token)
+        _DURABLE_UNIT_DEPTH.reset(token)
 
 
 _UNIT_RETURNS_USAGE: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.unit_returns_usage', default=False)

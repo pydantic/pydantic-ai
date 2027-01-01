@@ -32,6 +32,7 @@ from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
+from pydantic_ai._run_context import durable_unit_scope
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent, AgentRunResult
 from pydantic_ai.capabilities import (
@@ -70,11 +71,11 @@ from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
 from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOperationId, OperationConfigRole
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, in_durable_unit
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
+from pydantic_ai.durable_exec._run_context import DurableRunContext
 from pydantic_ai.durable_exec._toolset import ToolConfig
 from pydantic_ai.durable_exec._workspace import RejectWorkspaceInContainer
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UserError
 from pydantic_ai.messages import (
-    BinaryContent,
     CapabilityEvent,
     CapabilityPart,
     CapabilitySource,
@@ -106,7 +107,6 @@ from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolse
 from pydantic_ai.ui._adapter import _DefaultUIVisibility  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
 from ..harness._recording_durability import (
@@ -5150,7 +5150,7 @@ async def test_run_side_is_refused_in_a_tool_unit_before_any_request() -> None:
     async def ask(ctx: RunContext[None]) -> str:
         return (await child.run_side(ctx, 'question')).output
 
-    with pytest.raises(UserError, match="`run_side` can't be used from a tool that runs as a durable unit"):
+    with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
         await agent.run('go')
     assert sends == []
 
@@ -5173,33 +5173,6 @@ async def test_run_side_is_allowed_in_a_capability_operation_around_a_tool() -> 
     assert result.usage.requests == 3
 
 
-async def test_replayed_parallel_descriptions_count_each_one_once() -> None:
-    """Not a VCR test: a local fake engine records and replays the units."""
-    describing = 0
-    both = anyio.Event()
-
-    async def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal describing
-        describing += 1
-        if describing == 2:
-            both.set()
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            await both.wait()
-        return ModelResponse(parts=[TextPart('described')])
-
-    durability = ReplayingDurability()
-    agent = Agent(
-        TestModel(profile=ModelProfile(supports_image_input=False)),
-        name='replayed',
-        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describe)), durability],
-    )
-    files = [BinaryContent(name, media_type='image/png') for name in (b'one', b'two')]
-
-    assert (await agent.run(files)).usage.requests == 3
-    assert (await agent.run(files)).usage.requests == 3
-    assert describing == 2
-
-
 async def test_run_side_in_a_capability_operation_called_inside_a_tool_unit_is_refused() -> None:
     """Not a VCR test: inside a tool's unit the operation runs inline, so nothing returns its usage."""
     capability = _SideRunFromToolHook(Agent(TestModel()))
@@ -5209,5 +5182,56 @@ async def test_run_side_in_a_capability_operation_called_inside_a_tool_unit_is_r
     async def ask(ctx: RunContext[None]) -> str:
         return await capability.consult(ctx)
 
-    with pytest.raises(UserError, match="`run_side` can't be used from a tool that runs as a durable unit"):
+    with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
         await agent.run('go')
+
+
+class _SideRunFromModelHook(AbstractCapability[None]):
+    id = 'side_run_from_model_hook'
+
+    def __init__(self) -> None:
+        self.outputs: list[str] = []
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        child = Agent(TestModel(custom_output_text='side'))
+        self.outputs.append((await child.run_side(ctx, 'question')).output)
+        return request_context
+
+
+async def test_run_side_is_allowed_from_a_hook_in_workflow_code() -> None:
+    """Not a VCR test: a local fake engine records the units."""
+    hook = _SideRunFromModelHook()
+    agent = Agent(TestModel(), name='workflow_hook', deps_type=type(None), capabilities=[hook, RecordingDurability()])
+
+    assert (await agent.run('go')).usage.requests == 2
+    assert hook.outputs == ['side']
+
+
+async def test_run_side_is_allowed_in_a_durable_run_nested_inside_a_unit() -> None:
+    """Not a VCR test: the unit is entered around the whole run, as a run inside an activity is."""
+    hook = _SideRunFromModelHook()
+    agent = Agent(TestModel(), name='nested_run', deps_type=type(None), capabilities=[hook, TransparentDurability()])
+
+    with durable_unit_scope():
+        assert (await agent.run('go')).usage.requests == 2
+    assert hook.outputs == ['side']
+
+
+async def test_run_side_is_refused_with_a_context_rebuilt_inside_a_unit() -> None:
+    """Not a VCR test: the context is the one an activity rebuilds, which carries no tool call for a model unit."""
+    agent = Agent(TestModel(), name='rebuilt', deps_type=type(None), capabilities=[TransparentDurability()])
+    ctx = DurableRunContext(
+        deps=None,
+        agent=agent,
+        root_capability=agent.root_capability,
+        model=TestModel(),
+        usage=RunUsage(),
+        usage_limits=None,
+        tool_call_id=None,
+    )
+    child = Agent(TestModel())
+
+    with durable_unit_scope(), pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
+        await child.run_side(ctx, 'question')

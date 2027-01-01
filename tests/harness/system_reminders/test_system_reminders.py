@@ -106,7 +106,7 @@ def _ctx(
     ctx._run_state = (run or _run())._run_state  # pyright: ignore[reportPrivateUsage]
     # A generated reminder's run carries it onto its messages, which must not reach back into this mock and its state.
     ctx.conversation_id = None
-    ctx.tool_call_id = None
+    ctx._durability = None
     ctx.run_step = run_step
     ctx.messages = messages if messages is not None else []
     ctx.usage = usage if usage is not None else RunUsage()

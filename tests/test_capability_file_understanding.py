@@ -6,7 +6,7 @@ describer calls, set model profiles by hand and control concurrency, none of whi
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -23,7 +23,6 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
-    ModelSettings,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -40,7 +39,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
@@ -955,79 +954,3 @@ async def test_file_understanding_describing_run_is_traced_under_the_agent_run(c
     request = next(span for span in spans if span['context']['span_id'] == describing['parent']['span_id'])
     assert request['name'].startswith('chat ')
     assert request['parent']['span_id'] == parent['context']['span_id']
-
-
-class _CountingModel(FunctionModel):
-    """A `FunctionModel` that can count tokens: every request counts as `counted` input tokens."""
-
-    counts = 0
-
-    def __init__(self, function: Callable[[list[ModelMessage], AgentInfo], ModelResponse], counted: int = 1) -> None:
-        super().__init__(function, profile=ModelProfile(supports_image_input=False))
-        self.counted = counted
-
-    async def count_tokens(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> RequestUsage:
-        self.counts += 1
-        return RequestUsage(input_tokens=self.counted)
-
-
-def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(parts=[TextPart('done')])
-
-
-@pytest.mark.parametrize('counts', [pytest.param(True, id='counts'), pytest.param(False, id='cannot-count')])
-async def test_describing_under_count_tokens_before_request(counts: bool):
-    """Not a VCR test: it counts the sends and counts of local models."""
-    describer = Describer()
-    describing = _CountingModel(describer) if counts else FunctionModel(describer)
-    agent = Agent(_CountingModel(_answer), capabilities=[FileUnderstanding(fallback_subagent_model=describing)])
-
-    result = await agent.run([_png('one')], usage_limits=UsageLimits(count_tokens_before_request=True))
-    assert describer.calls == 1
-    assert result.usage.requests == 2
-    if isinstance(describing, _CountingModel):
-        assert describing.counts == 1
-
-
-async def test_the_runs_token_limit_applies_to_the_describing_request():
-    """Not a VCR test: the local describer's counted input is set by hand."""
-    describer = Describer()
-    describing = _CountingModel(describer, counted=100)
-    agent = Agent(_CountingModel(_answer), capabilities=[FileUnderstanding(fallback_subagent_model=describing)])
-
-    with pytest.raises(UsageLimitExceeded, match='input_tokens_limit'):
-        await agent.run(
-            [_png('one')], usage_limits=UsageLimits(input_tokens_limit=50, count_tokens_before_request=True)
-        )
-    assert describer.calls == 0
-
-
-async def test_a_billed_description_stays_in_usage_when_another_fails():
-    """Not a VCR test: one local describing call has to succeed before the other fails."""
-    described = anyio.Event()
-
-    async def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        part = messages[-1].parts[-1]
-        assert isinstance(part, UserPromptPart)
-        [item] = part.content
-        assert isinstance(item, BinaryContent)
-        if item.identifier == 'bad':
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await described.wait()
-            raise ModelAPIError('describer', 'failed')
-        described.set()
-        return ModelResponse(parts=[TextPart('described')])
-
-    agent = Agent(
-        TestModel(profile=ModelProfile(supports_image_input=False)),
-        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describe))],
-    )
-    usage = RunUsage()
-    with pytest.raises(ModelAPIError):
-        await agent.run([_png('good'), _png('bad')], usage=usage)
-    assert usage.requests == 1

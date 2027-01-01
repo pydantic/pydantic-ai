@@ -135,6 +135,7 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # unit's context, and the unit's own requests are asked about by the run's capabilities alone.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_enclosing_runs', ()),
+    ('_run_start_unit_depth', None),
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),

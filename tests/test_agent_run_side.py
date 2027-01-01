@@ -12,6 +12,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSettings,
     RunContext,
     TextPart,
     ToolCallPart,
@@ -21,10 +22,12 @@ from pydantic_ai import (
 from pydantic_ai.agent import AgentRunResult, WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage, UsageLimits
 
+from ._inline_snapshot import snapshot
 from .conftest import try_import
 
 with try_import() as imports_successful:
@@ -147,3 +150,26 @@ async def test_side_run_from_a_realtime_run_needs_a_model() -> None:
 
     with pytest.raises(UserError, match='needs a `model`'):
         await child.run_side(ctx, 'question')
+
+
+async def test_a_side_run_from_a_hook_gets_the_parents_resolved_request_settings() -> None:
+    """The parent's static settings stay on the parent; what its capabilities resolve per request is added."""
+    seen: list[ModelSettings | None] = []
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    child = Agent(FunctionModel(child_model))
+
+    class SideRun(AbstractCapability[None]):
+        async def resolve_model_settings(self, ctx: ModelResolutionContext[None], *, model: Model) -> ModelSettings:
+            return {'extra_headers': {'x-route': 'parent'}}
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await child.run_side(ctx, 'question')
+
+    parent = Agent(TestModel(), deps_type=type(None), model_settings={'temperature': 0.5}, capabilities=[SideRun()])
+    await parent.run('go')
+
+    assert seen == snapshot([{'extra_headers': {'x-route': 'parent'}}])
