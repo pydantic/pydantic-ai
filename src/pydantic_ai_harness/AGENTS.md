@@ -6,7 +6,7 @@ Rules for the `pydantic-ai-harness` package in `src/pydantic_ai_harness/`. They 
 
 ## Package purpose
 
-`pydantic-ai-harness` is the first-party capability library for Pydantic AI.
+`pydantic-ai-harness` is the first-party capability SDK for Pydantic AI.
 
 Pydantic AI core owns the primitive runtime: agent loop semantics, normalized
 messages, model/provider/profile behavior, tool execution semantics, durable

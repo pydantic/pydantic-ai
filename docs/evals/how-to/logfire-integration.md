@@ -254,6 +254,7 @@ Name `evaluate {name}`. Set when the span starts:
 | `name` | The `name` argument, defaulting to `task_name` |
 | `task_name` | The `task_name` argument, defaulting to the task function's name |
 | `dataset_name` | The dataset's `name` |
+| `test.suite.name` | The dataset's `name`, following the OpenTelemetry test semantic conventions |
 | `n_cases` | The number of cases in the dataset, not multiplied by `repeat` |
 | `gen_ai.operation.name` | Always `'experiment'` |
 | `metadata` | The `metadata` argument; only set when given |
@@ -276,6 +277,7 @@ Name `case: {case_name}`. Set when the span starts:
 |---|---|
 | `task_name` | The task function's name |
 | `case_name` | The case name; with `repeat`, the run-indexed name such as `my_case [1/3]` |
+| `test.case.name` | The original case name, shared by every repeat of that case |
 | `inputs` | The case's `inputs` |
 | `metadata` | The case's `metadata` |
 | `expected_output` | The case's `expected_output` |
