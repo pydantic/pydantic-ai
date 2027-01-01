@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.models import ModelRequestContext
@@ -14,8 +16,14 @@ TOOL_CHOICE_SITES: list[tuple[str, object]] = [('hook', TOOL_CHOICE), ('request'
 
 
 def tool_choice_agent(
-    name: str, durability: AbstractCapability[None], seen: list[tuple[str, object]]
+    name: str,
+    durability: AbstractCapability[None],
+    seen: list[tuple[str, object]],
+    *,
+    after_hook: Sequence[AbstractCapability[None]] = (),
 ) -> Agent[None, str]:
+    """`after_hook` capabilities run their hooks after the durable hook's."""
+
     class Hook(AbstractCapability[None]):
         id = 'tool_choice_hook'
 
@@ -36,5 +44,5 @@ def tool_choice_agent(
         deps_type=type(None),
         name=name,
         model_settings=settings,
-        capabilities=[Hook(), durability],
+        capabilities=[Hook(), *after_hook, durability],
     )

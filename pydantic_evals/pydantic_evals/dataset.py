@@ -30,7 +30,6 @@ from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapH
 from rich.progress import Progress
 from typing_extensions import TypeVar
 
-from pydantic_ai._request_settings import restore_tool_choice
 from pydantic_ai._spec import build_registry, build_schema_types, load_from_registry
 from pydantic_ai._utils import await_maybe, is_async_callable
 from pydantic_evals._utils import run_until_complete
@@ -41,7 +40,7 @@ from ._utils import get_function_serialization_name, get_unwrapped_task_name, lo
 from .evaluators import EvaluationResult, Evaluator
 from .evaluators._base import BaseEvaluator
 from .evaluators._run_evaluator import as_evaluator, run_evaluator
-from .evaluators.common import DEFAULT_EVALUATORS, GEval, LLMJudge, StructuredJudge
+from .evaluators.common import DEFAULT_EVALUATORS
 from .evaluators.context import EvaluatorContext
 from .evaluators.evaluator import EvaluatorFailure, EvaluatorFunc, FunctionEvaluator
 from .evaluators.report_common import DEFAULT_REPORT_EVALUATORS
@@ -1535,21 +1534,12 @@ def _load_evaluator_from_registry(
     context: str | None = None,
 ) -> BaseEvalT:
     """Load an evaluator from the registry based on a specification."""
-
-    def instantiate(cls: type[BaseEvalT], args: tuple[object, ...], kwargs: dict[str, object]) -> BaseEvalT:
-        evaluator = cls(*args, **kwargs)
-        # A judge's settings are written in the file, which holds a `ToolOrOutput` as a mapping.
-        if isinstance(evaluator, LLMJudge | StructuredJudge | GEval):
-            evaluator.model_settings = restore_tool_choice(evaluator.model_settings)
-        return evaluator
-
     return load_from_registry(
         registry,
         spec,
         label=label,
         custom_types_param=custom_types_param,
         context=context,
-        instantiate=instantiate,
     )
 
 

@@ -29,6 +29,7 @@ from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import GenerateToolJsonSchema, RunContext
 from pydantic_ai.usage import RunUsage
 
@@ -182,7 +183,7 @@ class ModelRequestContextProjection:
         if model is not None:
             context.model = model
         context.messages = self.messages
-        context.model_settings = restore_tool_choice(self.model_settings)
+        context.model_settings = cast(ModelSettings | None, self.model_settings)
         context.model_request_parameters = self.model_request_parameters
         context.model_id = self.model_id
         context.streaming = self.streaming

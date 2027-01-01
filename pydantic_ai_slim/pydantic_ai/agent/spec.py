@@ -26,7 +26,6 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     create_model,
-    field_validator,
     model_serializer,
     with_config,
 )
@@ -35,7 +34,6 @@ from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapH
 from typing_extensions import TypedDict
 
 from pydantic_ai._agent_graph import EndStrategy
-from pydantic_ai._request_settings import restore_tool_choice
 from pydantic_ai._spec import (
     CapabilitySpec,
     ProviderSpec,
@@ -103,11 +101,6 @@ class AgentSpec(BaseModel):
     tool_timeout: float | None = None
     metadata: dict[str, Any] | None = None
     capabilities: list[CapabilitySpec] = []
-
-    @field_validator('model_settings')
-    @classmethod
-    def _read_tool_choice(cls, value: Mapping[str, object] | None) -> Mapping[str, object] | None:
-        return restore_tool_choice(value)
 
     @classmethod
     def from_file(

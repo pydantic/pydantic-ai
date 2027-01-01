@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.settings import ToolOrOutput
 
 from .conftest import try_import
 
@@ -39,26 +37,26 @@ def _agent() -> Agent[None, str]:
     return Agent(FunctionModel(_reply), tools=[_lookup])
 
 
-def _from_spec(spec: dict[str, Any]) -> None:
+def _from_spec(spec: dict[str, object] | AgentSpec) -> None:
     Agent.from_spec(spec, model=FunctionModel(_reply)).run_sync('go')
 
 
-def _from_agent_spec(spec: dict[str, Any]) -> None:
+def _from_agent_spec(spec: dict[str, object]) -> None:
     Agent.from_spec(AgentSpec.model_validate(spec), model=FunctionModel(_reply)).run_sync('go')
 
 
-def _run(spec: dict[str, Any]) -> None:
+def _run(spec: dict[str, object] | AgentSpec) -> None:
     _agent().run_sync('go', spec=spec)
 
 
-def _override(spec: dict[str, Any]) -> None:
+def _override(spec: dict[str, object] | AgentSpec) -> None:
     agent = _agent()
     with agent.override(spec=spec):
         agent.run_sync('go')
 
 
 @pytest.mark.parametrize('load', [_from_spec, _from_agent_spec, _run, _override])
-def test_spec_tool_choice_reaches_model_as_tool_or_output(load: Callable[[dict[str, Any]], None]):
+def test_spec_tool_choice_reaches_model_as_tool_or_output(load: Callable[[dict[str, object]], None]):
     """Not a VCR test: what is under test is how a spec is loaded, which no provider sees."""
     _seen.clear()
     settings = {'tool_choice': dict(_MAPPING)}
@@ -82,67 +80,28 @@ def test_spec_file_round_trips_tool_choice(tmp_path: Path, suffix: str):
     assert _seen == [_READ]
 
 
-@dataclass
-class _Judge(AbstractCapability[None]):
-    model_settings: ModelSettings | None = None
-
-
-class _ExtendedSettings(ModelSettings, total=False):
-    extended_flag: bool
-
-
-@dataclass
-class _ProviderJudge(AbstractCapability[None]):
-    settings: _ExtendedSettings | None = None
-
-
-@dataclass
-class _FromSpecJudge(_Judge):
-    @classmethod
-    def from_spec(cls, model_settings: ModelSettings) -> _FromSpecJudge:
-        return cls(model_settings)
-
-
-@dataclass
-class _Unrelated(AbstractCapability[None]):
-    model_settings: dict[str, Any] | None = None
-
-
-def _load_capability(
-    capability_type: type[AbstractCapability[None]], arguments: dict[str, Any]
-) -> AbstractCapability[None]:
-    agent = Agent.from_spec(
-        {'capabilities': [{capability_type.__name__: arguments}]},
-        model=FunctionModel(_reply),
-        custom_capability_types=[capability_type],
-    )
-    (loaded,) = [c for c in agent.root_capability.capabilities if isinstance(c, capability_type)]
-    return loaded
-
-
-@pytest.mark.parametrize(
-    ('capability_type', 'parameter'),
-    [(_Judge, 'model_settings'), (_ProviderJudge, 'settings'), (_FromSpecJudge, 'model_settings')],
-)
-def test_capability_settings_argument_is_read(capability_type: type[AbstractCapability[None]], parameter: str):
+@pytest.mark.parametrize('load', [_from_spec, _run, _override])
+def test_spec_edited_after_loading_is_read(load: Callable[[AgentSpec], None]):
     """Not a VCR test: what is under test is how a spec is loaded, which no provider sees."""
-    settings = {'tool_choice': dict(_MAPPING)}
+    _seen.clear()
+    spec = AgentSpec(model_settings={})
+    spec.model_settings = {'tool_choice': dict(_MAPPING)}
 
-    loaded = _load_capability(capability_type, {parameter: settings})
+    load(spec)
 
-    assert getattr(loaded, parameter) == {'tool_choice': _READ}
-    assert settings == {'tool_choice': _MAPPING}
+    assert _seen == [_READ]
 
 
-def test_capability_argument_of_another_type_is_passed_as_given():
-    """A parameter's name alone doesn't make it model settings.
+def test_parsed_spec_settings_stay_json_serializable():
+    """A spec keeps what was written in it, also after an agent is built from it.
 
     Not a VCR test: what is under test is how a spec is loaded, which no provider sees.
     """
-    loaded = _load_capability(_Unrelated, {'model_settings': {'tool_choice': dict(_MAPPING)}})
+    spec = AgentSpec.model_validate({'model_settings': {'tool_choice': dict(_MAPPING)}})
 
-    assert isinstance(loaded, _Unrelated)
-    assert loaded.model_settings == {'tool_choice': _MAPPING}
+    Agent.from_spec(spec, model=FunctionModel(_reply))
+
+    assert json.dumps(spec.model_settings) == '{"tool_choice": {"function_tools": ["lookup"]}}'
 
 
 def test_spec_value_a_keyword_overrides_is_never_judged():
@@ -157,20 +116,6 @@ def test_spec_value_a_keyword_overrides_is_never_judged():
     assert _seen == ['auto']
 
 
-@dataclass
-class _EitherShape(AbstractCapability[None]):
-    model_settings: ModelSettings | dict[str, dict[str, list[str]]] | None = None
-
-
-@pytest.mark.parametrize('tool_choice', [{'allowed': ['lookup']}, _MAPPING], ids=['other-shape', 'exact-form'])
-def test_capability_argument_that_may_be_a_plain_dict_is_passed_as_given(tool_choice: dict[str, list[str]]):
-    """Not a VCR test: what is under test is how a spec is loaded, which no provider sees."""
-    loaded = _load_capability(_EitherShape, {'model_settings': {'tool_choice': tool_choice}})
-
-    assert isinstance(loaded, _EitherShape)
-    assert loaded.model_settings == {'tool_choice': tool_choice}
-
-
 @pytest.mark.parametrize(
     'tool_choice',
     [
@@ -181,12 +126,13 @@ def test_capability_argument_that_may_be_a_plain_dict_is_passed_as_given(tool_ch
         {'function_tools': [1]},
         'bogus',
         3,
-        ['lookup'],
         None,
     ],
 )
 def test_tool_choice_that_is_not_the_exact_form_is_left_as_given(tool_choice: object):
     """Not a VCR test: what is under test is how a spec is loaded, which no provider sees."""
-    spec = AgentSpec.model_validate({'model_settings': {'tool_choice': tool_choice}})
+    _seen.clear()
 
-    assert spec.model_settings == {'tool_choice': tool_choice}
+    _run({'model_settings': {'tool_choice': tool_choice}})
+
+    assert _seen == [tool_choice]

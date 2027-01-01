@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
-from typing import Any
 
 import pytest
 
@@ -28,7 +27,7 @@ pytestmark = [
 _seen: list[tuple[str, object]] = []
 
 
-def _build_app(hatchet: Hatchet) -> tuple[Standalone[Prompt, dict[str, str]], list[Any]]:
+def _build_app(hatchet: Hatchet) -> tuple[Standalone[Prompt, dict[str, str]], list[object]]:
     durability = HatchetDurability(hatchet)
     agent = tool_choice_agent('hatchet_tool_choice', durability, _seen)
 

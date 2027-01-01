@@ -92,6 +92,7 @@ from .._compaction_requests import RequestedCompaction, claim_compaction_only_ru
 from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
+from .._request_settings import restore_tool_choice
 from .._run_context import (
     CALLER_BLOCK_RUN_VAR,
     CURRENT_RUN_CONTEXT_VAR,
@@ -1672,7 +1673,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             name=name or validated_spec.name,
             description=description or validated_spec.description,
             model_settings=merge_model_settings(
-                cast(ModelSettings, validated_spec.model_settings) if validated_spec.model_settings else None,
+                restore_tool_choice(validated_spec.model_settings or None),
                 model_settings,
             ),
             retries=_merge_retries_with_spec(retries, validated_spec),
@@ -3088,9 +3089,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             if validated_spec.instructions
             else [],
             model=validated_spec.model,
-            model_settings=cast(ModelSettings, validated_spec.model_settings)
-            if validated_spec.model_settings
-            else None,
+            model_settings=restore_tool_choice(validated_spec.model_settings or None),
             metadata=validated_spec.metadata,
             name=validated_spec.name,
             output_retries=retry_overrides.get('output'),

@@ -21,10 +21,7 @@ from pydantic import (
 )
 from typing_extensions import is_typeddict
 
-from pydantic_ai._request_settings import restore_tool_choice
 from pydantic_ai._spec import _spec_annotation_hints  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai._utils import is_str_dict
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.template import TemplateStr
 
 _VALIDATED_LEAVES: tuple[type, ...] = (bool, int, float, str, type(None))
@@ -116,9 +113,6 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     """`value` checked against the parameter `name`'s `hint`, and validated where `_passes_validated` allows."""
     if hint is None:
         return value
-    # Beside another type, such as a plain `dict`, a mapping may be meant for that one.
-    if is_str_dict(value) and all(member is type(None) or _is_model_settings(member) for member in _members(hint)):
-        value = restore_tool_choice(value)
     try:
         adapter = _adapter(_strict_scalars(hint))
     except Exception:
@@ -139,11 +133,6 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
         # The capability converts such data itself, and its `from_spec` explains a bad value in its own terms.
         return value
     raise ValueError(f'invalid value for `{name}`: {mismatch}')
-
-
-def _is_model_settings(hint: object) -> bool:
-    """Whether `hint` is `ModelSettings` or a `TypedDict` that extends it, which `issubclass` can't tell."""
-    return hint is ModelSettings or any(_is_model_settings(base) for base in getattr(hint, '__orig_bases__', ()))
 
 
 def _contains_template(value: Any) -> bool:
