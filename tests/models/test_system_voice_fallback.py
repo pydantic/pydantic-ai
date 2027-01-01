@@ -513,6 +513,7 @@ def test_only_notes_the_framework_added_count_as_its_own(
         pytest.param(
             ['<system>both', BinaryContent(b'<system>', media_type='text/plain')], ['user', 'file'], id='text-and-file'
         ),
+        pytest.param([BinaryContent(b'<system>', media_type='application/JSON')], ['file'], id='capitalized-text-file'),
         pytest.param([BinaryContent(b'<system>', media_type='image/png')], [], id='image-bytes-are-not-text'),
         pytest.param(
             [BinaryContent(b'plain', media_type='text/plain', identifier='<system>x</system>')],

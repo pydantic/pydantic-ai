@@ -1,7 +1,8 @@
 """Tests for `FileUnderstanding`.
 
-All but the last test are unit tests on `FunctionModel` and `TestModel` rather than VCR recordings: they count
-describer calls, set model profiles by hand and control concurrency, none of which a recording can do.
+All but `test_a_real_adapter_that_cannot_read_a_video_gets_a_real_description` are unit tests on `FunctionModel`
+and `TestModel` rather than VCR recordings: they count describer calls, set model profiles by hand and control
+concurrency, none of which a recording can do.
 """
 
 from __future__ import annotations
@@ -954,3 +955,28 @@ async def test_file_understanding_describing_run_is_traced_under_the_agent_run(c
     request = next(span for span in spans if span['context']['span_id'] == describing['parent']['span_id'])
     assert request['name'].startswith('chat ')
     assert request['parent']['span_id'] == parent['context']['span_id']
+
+
+async def test_capitalized_media_type_document_is_described():
+    """`FileUnderstanding` compares the media type as written.
+
+    Describing a file is a recorded durable step, so inlining one that was described before needs a replay guard.
+
+    Not a VCR test: it counts describer calls and reads the main model's prompt, both from `FunctionModel`s.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    text_only = FunctionModel(capture, profile=ModelProfile(supports_document_input=False))
+    describer = Describer()
+    agent = Agent(text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describer))])
+
+    await agent.run([BinaryContent(b'{"a": 1}', media_type='application/JSON', identifier='f')])
+
+    assert describer.calls == 1
+    assert last_prompt(seen) == [
+        '-----BEGIN FILE id="f" type="text/plain"-----\nA description of f.\n-----END FILE id="f"-----'
+    ]

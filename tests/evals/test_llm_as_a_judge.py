@@ -2,7 +2,7 @@ from __future__ import annotations as _annotations
 
 import re
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 import pytest
@@ -20,6 +20,7 @@ with try_import() as imports_successful:
         ModelResponse,
         SystemPromptPart,
         ToolCallPart,
+        UserContent,
         UserPromptPart,
     )
     from pydantic_ai.models.decision import (
@@ -517,9 +518,9 @@ def test_build_prompt_section_order_matches_few_shot_examples(
         assert example_tags[start : start + len(expected_tags)] == expected_tags
 
 
-def _prompt_capture() -> tuple[FunctionModel, list[object]]:
+def _prompt_capture() -> tuple[FunctionModel, list[str | Sequence[UserContent]]]:
     """A judge model that passes everything, and the user prompts it has been sent."""
-    prompts: list[object] = []
+    prompts: list[str | Sequence[UserContent]] = []
 
     async def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         prompts.extend(part.content for part in iter_message_parts(messages, ModelRequest, UserPromptPart))
@@ -1414,3 +1415,16 @@ async def test_judge_g_eval_rejects_out_of_range_score(mocker: MockerFixture):
 
     with pytest.raises(ValueError, match='outside the requested `score_range`'):
         await judge_g_eval('out', 'coherence', ['Check.'], score_range=(1, 5))
+
+
+async def test_capitalized_json_file_numbers_section_tags_like_lowercase():
+    """Not a VCR test: it compares the text a `FunctionModel` judge is sent, which no provider response changes."""
+
+    async def prompt_text(media_type: str) -> list[str]:
+        model, prompts = _prompt_capture()
+        await judge_output(BinaryContent(b'<Output>', media_type=media_type), 'R', model)
+        [prompt] = prompts
+        assert isinstance(prompt, list)
+        return [item for item in prompt if isinstance(item, str)]
+
+    assert await prompt_text('application/JSON') == await prompt_text('application/json')

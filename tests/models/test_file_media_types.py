@@ -3,7 +3,9 @@
 The request tests are recorded, and assert the request the SDK sent through `request_capture`. The refusal tests
 use a mocked client: they assert a `UserError` raised before any request, so a recording would add nothing. The
 tool-return note test does too, as it needs the model to call a tool on cue, and so does the `+yaml` document test,
-which adds the type to Pydantic AI's media type table so the type is a document on every platform.
+which adds the type to Pydantic AI's media type table so the type is a document on every platform. The tests of
+what adapters send for media types with capital letters are unit tests: they check only the outgoing request, so a
+recorded response would add nothing.
 """
 
 from __future__ import annotations as _annotations
@@ -11,6 +13,7 @@ from __future__ import annotations as _annotations
 import io
 import json
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired
@@ -21,8 +24,16 @@ import pytest
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, AudioUrl, BinaryContent, messages as _messages
+from pydantic_ai import Agent, AudioUrl, BinaryContent, DocumentUrl, messages as _messages
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 
 from .._inline_snapshot import snapshot
@@ -34,11 +45,22 @@ with try_import() as openai_available:
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
     from openai.types.chat.chat_completion_message_function_tool_call import ChatCompletionMessageFunctionToolCall
     from openai.types.chat.chat_completion_message_tool_call import Function
+    from openai.types.responses.response_output_message import ResponseOutputMessage, ResponseOutputText
 
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
 
-    from .mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
+    from .mock_openai import (
+        MockOpenAI,
+        MockOpenAIResponses,
+        completion_message,
+        get_mock_chat_completion_kwargs,
+        get_mock_responses_kwargs,
+        response_message,
+    )
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -46,6 +68,18 @@ with try_import() as anthropic_available:
 with try_import() as mistral_available:
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.providers.mistral import MistralProvider
+
+with try_import() as cohere_available:
+    import httpx
+
+    from pydantic_ai.models.cohere import CohereModel
+    from pydantic_ai.providers.cohere import CohereProvider
+
+with try_import() as xai_available:
+    from pydantic_ai.models.xai import XaiModel
+    from pydantic_ai.providers.xai import XaiProvider
+
+    from .mock_xai import MockXai, create_response, get_mock_chat_create_kwargs
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
@@ -315,3 +349,237 @@ async def test_openai_chat_sends_a_yaml_structured_suffix_document_as_a_file(
             }
         ]
     )
+
+
+def _openai_chat(client: httpx2.AsyncClient) -> Model:
+    return OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(api_key='test', http_client=client))
+
+
+def _openrouter(client: httpx2.AsyncClient) -> Model:
+    return OpenRouterModel('openai/gpt-5.2', provider=OpenRouterProvider(api_key='test', http_client=client))
+
+
+def _deepseek(client: httpx2.AsyncClient) -> Model:
+    return OpenAIChatModel('deepseek-chat', provider=DeepSeekProvider(api_key='test', http_client=client))
+
+
+def _mistral(client: httpx2.AsyncClient) -> Model:
+    return MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test', http_client=client))
+
+
+_OPENAI = pytest.mark.skipif(not openai_available(), reason='openai not installed')
+_MISTRAL = pytest.mark.skipif(not mistral_available(), reason='mistral not installed')
+
+
+async def _sent_parts(
+    build: Callable[[httpx2.AsyncClient], Model],
+    file: BinaryContent | DocumentUrl,
+    request_capture: RequestCapture,
+) -> list[_ChatPart]:
+    """The content parts of the user message the adapter sends for `file`."""
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        message = {'role': 'assistant', 'content': 'ok'}
+        choice = {'index': 0, 'finish_reason': 'stop', 'native_finish_reason': 'stop', 'message': message}
+        usage = {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}
+        body = {'id': 'x', 'object': 'chat.completion', 'created': 0, 'model': 'm', 'provider': 'p'}
+        return httpx2.Response(200, json={**body, 'choices': [choice], 'usage': usage})
+
+    client = request_capture.http_client(transport=httpx2.MockTransport(respond))
+    await Agent(build(client)).run([file])
+
+    [message] = _ChatBody.validate_python(request_capture.body('/chat/completions'))['messages']
+    return message['content']
+
+
+@pytest.mark.parametrize(
+    'build',
+    [
+        pytest.param(_openai_chat, marks=_OPENAI, id='openai-chat'),
+        pytest.param(_openrouter, marks=_OPENAI, id='openrouter'),
+        pytest.param(_deepseek, marks=_OPENAI, id='deepseek'),
+        pytest.param(_mistral, marks=_MISTRAL, id='mistral'),
+    ],
+)
+@pytest.mark.parametrize(
+    ('media_type', 'expected'),
+    [
+        (
+            'TEXT/PLAIN',
+            snapshot(
+                [
+                    {
+                        'type': 'text',
+                        'text': """-----BEGIN FILE id="f" type="TEXT/PLAIN"-----\nhello\n-----END FILE id="f"-----""",
+                    }
+                ]
+            ),
+        ),
+        (
+            'application/JSON',
+            snapshot(
+                [
+                    {
+                        'type': 'text',
+                        'text': """-----BEGIN FILE id="f" type="application/JSON"-----\nhello\n-----END FILE id="f"-----""",
+                    }
+                ]
+            ),
+        ),
+    ],
+)
+async def test_capitalized_text_type_is_inlined(
+    build: Callable[[httpx2.AsyncClient], Model],
+    media_type: str,
+    expected: list[_ChatPart],
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+):
+    """Media types are case-insensitive (RFC 2045).
+
+    Not a VCR test: it checks only the parts the adapter sends, which a recorded response would not change.
+    """
+    file = BinaryContent(b'hello', media_type=media_type, identifier='f')
+
+    assert await _sent_parts(build, file, request_capture) == expected
+
+
+@_MISTRAL
+async def test_mistral_inlines_capitalized_yaml_suffix(allow_model_requests: None, request_capture: RequestCapture):
+    """Not a VCR test: it checks only the parts Mistral is sent, which a recorded response would not change."""
+    file = BinaryContent(b'hello', media_type='application/openapi+YAML', identifier='f')
+
+    assert await _sent_parts(_mistral, file, request_capture) == snapshot(
+        [
+            {
+                'type': 'text',
+                'text': """-----BEGIN FILE id="f" type="application/openapi+YAML"-----\nhello\n-----END FILE id="f"-----""",
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ('build', 'module'),
+    [
+        pytest.param(_openai_chat, 'pydantic_ai.models.openai._chat_model', marks=_OPENAI, id='openai-chat'),
+        pytest.param(_mistral, 'pydantic_ai.models.mistral', marks=_MISTRAL, id='mistral'),
+    ],
+)
+async def test_capitalized_text_type_document_url_is_downloaded_and_inlined(
+    build: Callable[[httpx2.AsyncClient], Model],
+    module: str,
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+):
+    """Not a VCR test: the download is patched, and it checks only the parts the adapter sends."""
+    url = DocumentUrl('https://example.com/notes', media_type='TEXT/PLAIN', identifier='f')
+
+    with patch(f'{module}._download_item', return_value={'data': 'hello', 'data_type': 'txt'}):
+        assert await _sent_parts(build, url, request_capture) == snapshot(
+            [
+                {
+                    'type': 'text',
+                    'text': """-----BEGIN FILE id="f" type="TEXT/PLAIN"-----\nhello\n-----END FILE id="f"-----""",
+                }
+            ]
+        )
+
+
+@_OPENAI
+async def test_openai_responses_sends_capitalized_type_as_a_file(allow_model_requests: None):
+    """The Responses adapter goes by `BinaryContent.is_document`, which compares the type as written.
+
+    Not a VCR test: it checks only the input sent to a mocked client, which a recorded response would not change.
+    """
+    output = ResponseOutputMessage(
+        id='msg',
+        content=[ResponseOutputText(text='ok', type='output_text', annotations=[])],
+        role='assistant',
+        status='completed',
+        type='message',
+    )
+    mock_client = MockOpenAIResponses.create_mock(response_message([output]))
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=mock_client))
+
+    await Agent(model).run([BinaryContent(b'hello', media_type='application/JSON', identifier='f')])
+
+    assert get_mock_responses_kwargs(mock_client)[0]['input'] == snapshot(
+        [
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'file_data': 'data:application/JSON;base64,aGVsbG8=',
+                        'filename': 'filename.bin',
+                        'type': 'input_file',
+                    }
+                ],
+            }
+        ]
+    )
+
+
+@pytest.mark.skipif(not cohere_available(), reason='cohere not installed')
+async def test_cohere_notes_capitalized_type_tool_document(allow_model_requests: None):
+    """Not a VCR test: it checks only the tool message sent for a scripted tool call, to a mocked transport."""
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        message = {'role': 'assistant', 'content': [{'type': 'text', 'text': 'ok'}]}
+        return httpx.Response(200, json={'id': 'x', 'finish_reason': 'COMPLETE', 'message': message})
+
+    file = BinaryContent(b'hello', media_type='application/JSON', identifier='f')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Get the file.')]),
+        ModelResponse(parts=[ToolCallPart('get_file', {}, tool_call_id='call_1')]),
+        ModelRequest(parts=[ToolReturnPart('get_file', file, tool_call_id='call_1')]),
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        model = CohereModel('command-r-plus', provider=CohereProvider(api_key='test', http_client=client))
+        await Agent(model).run(message_history=history)
+
+    messages = json.loads(requests[0].content)['messages']
+    assert [m for m in messages if m['role'] == 'tool'] == snapshot(
+        [
+            {
+                'role': 'tool',
+                'tool_call_id': 'call_1',
+                'content': 'File f (application/JSON, 5 bytes) was not sent: this model cannot read documents.',
+            }
+        ]
+    )
+
+
+@pytest.mark.skipif(not xai_available(), reason='xai-sdk not installed')
+async def test_xai_uploads_capitalized_type_document(allow_model_requests: None):
+    """Not a VCR test: it checks only that a mocked xAI client is sent a file."""
+    client = MockXai.create_mock([create_response(content='ok')])
+    model = XaiModel('grok-4', provider=XaiProvider(xai_client=client))
+
+    await Agent(model).run([BinaryContent(b'hello', media_type='application/JSON', identifier='f')])
+
+    content = get_mock_chat_create_kwargs(client)[0]['messages'][0]['content']
+    assert ['file' in item for item in content] == [True]
+
+
+@pytest.mark.parametrize(
+    ('media_type', 'is_document', 'file_format'),
+    [
+        ('application/JSON', True, 'bin'),
+        ('application/openapi+YAML', True, 'bin'),
+        ('TEXT/PLAIN', False, None),
+        ('APPLICATION/XML', False, None),
+    ],
+)
+def test_document_properties_match_case(media_type: str, is_document: bool, file_format: str | None):
+    """Not a VCR test: it reads `BinaryContent` properties and sends no request."""
+    file = BinaryContent(b'hello', media_type=media_type)
+
+    assert file.is_document is is_document
+    if file_format is None:
+        with pytest.raises(ValueError, match='Unknown media type'):
+            file.format
+    else:
+        assert file.format == file_format
