@@ -663,7 +663,7 @@ When it compacts, it emits a `compact_messages` span with `compaction.strategy='
 
 ### Settings for the record request
 
-`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. On Anthropic, a `tool_choice` or thinking setting that differs from the conversation's leaves the cached message history unread. A reply cut off before its `<summary>` closes counts as one without a record, and the error says it was cut off. `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises a `ValueError`, since the record is a text reply. With a durable engine, a credential header in the `extra_headers` of `model_settings` warns, as one in the run's settings does.
+`InContextCompaction(model_settings=...)` changes settings, such as `max_tokens`, `timeout` or `tool_choice`, for the record request alone. Settings you don't name in `model_settings` stay those of the conversation. On Anthropic, a `tool_choice` or thinking setting that differs from the conversation's leaves the cached message history unread. `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises a `ValueError`, since the record is a text reply. With a durable engine, a credential header in the `extra_headers` of `model_settings` warns, as one in the run's settings does.
 
 ```python
 from pydantic_ai import Agent

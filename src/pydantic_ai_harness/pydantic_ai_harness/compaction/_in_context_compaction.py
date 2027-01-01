@@ -12,8 +12,6 @@ from dataclasses import KW_ONLY, dataclass, replace
 from itertools import groupby, islice
 from typing import Literal, cast
 
-from typing_extensions import TypeIs
-
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import (
@@ -48,6 +46,7 @@ from pydantic_ai.messages import (
     tool_return_ta,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models._tool_choice import is_explicit_forcing
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, UsageLimits
@@ -299,9 +298,8 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
             raise ValueError('`max_quotes` must be non-negative.')
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
             raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
-        choice = self.model_settings.get('tool_choice') if self.model_settings else None
-        # An empty list is relaxed with the others, yet forces no call: it disables function tools, like `'none'`.
-        if _is_relaxed(choice) and choice != []:
+        if self.model_settings is not None and is_explicit_forcing(self.model_settings):
+            choice = self.model_settings.get('tool_choice')
             raise ValueError(
                 f"`InContextCompaction(model_settings=...)` can't set `tool_choice={choice!r}`: it forces a tool call, "
                 "and the record is a text reply. Leave `tool_choice` out, or use `'auto'` or `'none'`."
@@ -339,14 +337,7 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         if record is None:
             _count_unused(ctx, response)
             model_name = request.conversation_request.model.model_name
-            message = f'{model_name!r} returned no compaction record with a `<summary>`.'
-            if response.finish_reason == 'length':
-                # Not only the output token limit: OpenAI Responses reports a reasoning deadline this way too.
-                message += (
-                    " The reply was cut off (finish reason 'length'). If it reached the output token limit, raise "
-                    '`max_tokens` in `InContextCompaction(model_settings=...)`.'
-                )
-            error = UnexpectedModelBehavior(message)
+            error = UnexpectedModelBehavior(f'{model_name!r} returned no compaction record with a `<summary>`.')
             if is_manual(request.reason):
                 raise error
             record_failed_compaction(
@@ -763,20 +754,16 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 
 
-def _is_relaxed(choice: ToolChoice) -> TypeIs[Literal['required'] | list[str]]:
-    """Whether `choice` is `'required'` or a list: a request is relaxed from it, so it can be answered in text."""
-    return choice == 'required' or isinstance(choice, list)
-
-
 def _text_settings(settings: ModelSettings | None, parameters: ModelRequestParameters) -> ModelSettings | None:
     """*settings* with a `tool_choice` that forces a tool call relaxed to allow text, keeping its tools."""
     choice = settings.get('tool_choice') if settings else None
-    if not _is_relaxed(choice):
-        return settings
-    relaxed: ToolChoice = 'auto'
-    if isinstance(choice, list):
+    if choice == 'required':
+        relaxed: ToolChoice = 'auto'
+    elif isinstance(choice, list):
         names = {tool.name for tool in parameters.function_tools}
         relaxed = ToolOrOutput(function_tools=[name for name in choice if name in names])
+    else:
+        return settings
     return {**(settings or {}), 'tool_choice': relaxed}
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
@@ -10,11 +11,12 @@ from decimal import Decimal
 from functools import partial
 
 import anyio
+import httpx2
 import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, NativeTool
 from pydantic_ai.exceptions import (
     ModelAPIError,
     UnexpectedModelBehavior,
@@ -50,6 +52,7 @@ from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionCon
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import FramingAnnouncement, ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
@@ -64,6 +67,10 @@ from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
+
+with try_import() as openai_installed:
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 
@@ -1450,20 +1457,42 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         [(_, info)] = recorder.compactions
         assert info.model_settings == {'tool_choice': sent_choice}
 
-    async def test_a_record_cut_off_at_the_output_limit_names_it(self):
-        """Not a VCR test: a function model cuts the record off at an exact point, inside its `<summary>`."""
-        cut_off = ModelResponse(parts=[TextPart('<summary>The user asked')], finish_reason='length')
-        summarize = Summarize()
-        agent = Agent(FunctionModel(Recorder(record=cut_off)), capabilities=[InContextCompaction(), summarize])
+    @pytest.mark.skipif(not openai_installed(), reason='openai not installed')
+    async def test_tool_choice_none_with_tool_output_reaches_openai_responses_as_an_allowlist(
+        self, allow_model_requests: None
+    ):
+        """Web search is on, and the allowlist names the output tool alone.
 
-        await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
-        assert summarize.calls == 1
+        Not a VCR test: it reads the request the adapter builds, which a mock transport captures and rejects.
+        """
+        bodies: list[dict[str, object]] = []
 
-        with pytest.raises(
-            UnexpectedModelBehavior,
-            match=r"no compaction record with a `<summary>`.*cut off \(finish reason 'length'\).*`max_tokens`",
-        ):
-            await agent.run('next', message_history=history(), compact=True)
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            bodies.append(json.loads(request.content))
+            return httpx2.Response(400, json={'error': {'message': 'captured'}})
+
+        class Booking(BaseModel):
+            flight: str
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
+            agent = Agent(
+                OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key='test', http_client=client)),
+                output_type=Booking,
+                capabilities=[
+                    NativeTool(WebSearchTool()),
+                    InContextCompaction(model_settings={'tool_choice': 'none'}),
+                ],
+            )
+
+            with pytest.raises(ModelAPIError, match='captured'):
+                await agent.compact_history(history())
+
+        [body] = bodies
+        assert body['tool_choice'] == {
+            'type': 'allowed_tools',
+            'mode': 'auto',
+            'tools': [{'type': 'function', 'name': 'final_result'}],
+        }
 
     @pytest.mark.parametrize(
         ('entry', 'expected'),
