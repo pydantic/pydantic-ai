@@ -165,7 +165,8 @@ class FunctionSchema:
             # by name would change arguments the alias reading accepts.
             if self.revalidator is None:
                 raise
-            return self.revalidator.validate_python(args_dict, context=context)
+        # Outside the `except` block, so an error raised here doesn't chain the one that holds the alias reading's inputs.
+        return self.revalidator.validate_python(args_dict, context=context)
 
     def without_rejected_computed_fields(
         self, args_dict: dict[str, Any], error: ValidationError

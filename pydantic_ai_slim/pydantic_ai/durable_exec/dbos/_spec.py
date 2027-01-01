@@ -32,4 +32,6 @@ DBOS_ENGINE_SPEC = DurabilityEngineSpec(
     nondeterminism_error_types=(DBOSUnexpectedStepError,),
     # A failed step records its error, which recovery raises again.
     _records_unit_failures=True,
+    # A concurrent unit is a workflow of its own, started by a step of the run's workflow.
+    _records_concurrent_units=True,
 )
