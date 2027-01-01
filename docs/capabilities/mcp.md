@@ -163,7 +163,7 @@ agent = Agent(
 )
 ```
 
-A dynamic skill is offered and loaded like any other, with one difference: its files can't be checked. The model reads any path inside the skill's folder, and the file it gets is whatever the server sends at that moment. `read_mcp_skill_file` refuses a path that leads outside the skill's folder or contains a backslash, as written or percent-decoded, and one with more than 4 levels of percent-encoding. Only the frontmatter of `SKILL.md` is still compared with the listing. Turn this on only for a server you trust to send the files you expect.
+A dynamic skill is offered and loaded like any other, with one difference: its files can't be checked. The model reads any path inside the skill's folder, and the file it gets is whatever the server sends at that moment. For a dynamic skill, `read_mcp_skill_file` normalizes `path`, then refuses it if, as normalized or after up to 4 rounds of percent-decoding, it contains a backslash or a `.`, `..` or empty segment. A path that is still percent-encoded after 4 rounds is refused too. Only the frontmatter of `SKILL.md` is still compared with the listing. Turn this on only for a server you trust to send the files you expect.
 
 Give each server with skills a [`tool_prefix`](#tool-names) when an agent uses more than one, so their `read_mcp_skill_file` tools get different names. Server skills don't run under [durable execution](../durable_execution/overview.md) yet: an agent with them raises a `UserError` there.
 
