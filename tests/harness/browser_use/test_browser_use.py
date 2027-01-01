@@ -37,7 +37,7 @@ from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Egress, Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
@@ -2242,6 +2242,77 @@ class TestLocalFileNavigation:
         assert session.browser_profile.allowed_domains == ['http://trusted.example/*', 'https://trusted.example/*']
         assert await self._navigation_allowed(session, 'https://trusted.example/page') is True
         assert await self._navigation_allowed(session, 'https://trusted.example.attacker.test/') is False
+
+
+# `BrowserUse` refuses a run under `Egress`: its browser does not go through the egress proxy, so it would connect
+# directly.
+BROWSER_USE_EGRESS_REFUSAL = '`BrowserUse` cannot run under `Egress`'
+
+
+async def test_browser_use_refuses_a_run_under_egress() -> None:
+    capabilities: list[AbstractCapability[None]] = [Egress('http://127.0.0.1:4750'), BrowserUse()]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_deferred_browser_use_refuses_under_egress() -> None:
+    """`before_run` does not run for a deferred capability, so the toolset itself refuses when its tools are listed."""
+    capabilities: list[AbstractCapability[None]] = [
+        Egress('http://127.0.0.1:4750'),
+        BrowserUse(defer_loading=True, id='browser_use'),
+    ]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_browser_use_toolset_passed_as_toolsets_refuses_under_egress() -> None:
+    """A toolset handed to the agent directly has no capability, so no `before_run`, and the toolset refuses."""
+    toolset = BrowserUse().get_toolset()
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset])
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_browser_use_with_callables_refuses_under_egress_before_resolving() -> None:
+    """Per-run callable resolvers do not run under `Egress`, whether eager, deferred, or passed as a toolset."""
+    called: list[str] = []
+
+    def resolve_domains(ctx: RunContext[None]) -> list[str]:  # pragma: no cover
+        called.append('resolved')
+        return ['example.com']
+
+    def load_browser_use(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser_use'})])
+
+    eager_agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Egress('http://127.0.0.1:4750'), BrowserUse(allowed_domains=resolve_domains)],
+    )
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await eager_agent.run('hi')
+
+    deferred_agent = Agent(
+        FunctionModel(load_browser_use),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            BrowserUse(allowed_domains=resolve_domains, defer_loading=True, id='browser_use'),
+        ],
+    )
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await deferred_agent.run('hi')
+
+    toolset = BrowserUse(allowed_domains=resolve_domains).get_toolset()
+    toolset_agent = Agent(
+        TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset]
+    )
+    with pytest.raises(UserError, match=BROWSER_USE_EGRESS_REFUSAL):
+        await toolset_agent.run('hi')
+
+    assert called == []
 
 
 @dataclass

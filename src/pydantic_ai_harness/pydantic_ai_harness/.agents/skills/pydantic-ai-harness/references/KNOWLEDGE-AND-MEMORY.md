@@ -255,9 +255,15 @@ For history saved in a `ConversationStore`, pass
 `def user_scope(ctx: RunContext[str]) -> str: return ctx.deps`, or an async equivalent) to resolve the owner per
 run on a shared `Agent`, or pass a fixed string for a single-owner store. `conversation_scope` is required: it
 limits every search to conversations saved with that `scope`, and `None` means every owner. A callable resolver
-fails closed with `UserError` if it returns `None`, a blank string, or a non-string. Under `scope='all'`, it stops
-loading once it has `max_scanned_messages` messages. It searches each conversation's current history (not left
-branches), returns a forked history once, and takes its own `max_scanned_messages`.
+fails closed with `UserError` if it returns `None`, a blank string, or a non-string. Pass `search_index=True` to
+`SqliteConversationStore` (FTS5) or `PostgresConversationStore` (`GIN (tsv)`) so each search queries the database
+index and loads only the winning conversations. Call `await store.reindex_search()` to backfill an existing
+database and again after upgrading (a release that changes rendering or tokenization marks existing rows stale, and
+every process sharing the database must run the same release); every store writing to that database must set
+`search_index=True`, otherwise searches fall back to the scan path with a `UserWarning`. Without `search_index=True`,
+under `scope='all'` it stops loading once it has `max_scanned_messages`
+messages. Either way it searches each conversation's current history (not left branches) and returns a forked
+history once.
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your

@@ -14,6 +14,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset
+from pydantic_ai_harness._browser_egress import refuse_under_egress
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
 from pydantic_ai_harness.browser_use._model import ChatModelInput, resolve_chat_model
@@ -483,6 +484,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         return _copy_sensitive_data(self.sensitive_data)
 
     async def _build_for_run(self, ctx: RunContext[AgentDepsT]) -> BrowserUseToolset[AgentDepsT]:
+        refuse_under_egress(ctx, 'BrowserUse')
         browser_profile, profile_from_callable = await self._resolve_profile(ctx)
         allowed_domains = self._resolve_allowed_domains(ctx)
         sensitive_data = self._resolve_sensitive_data(ctx)
@@ -541,6 +543,10 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         if self.llm is None and spec.toolset_lifecycles.get('function') == 'enter-outside-durable':
             return f"without `llm`, `browse_web` needs the run's model, which the tool's {spec.durable_unit_noun} doesn't carry"
         return None
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Refuse a run under `Egress`, which this browser does not go through."""
+        refuse_under_egress(ctx, 'BrowserUse')
 
     def get_toolset(self) -> AbstractToolset[AgentDepsT]:
         """The toolset providing the `browse_web` tool (per-run `DynamicToolset` when config fields are callable)."""
