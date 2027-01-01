@@ -23,7 +23,8 @@ build it in the PR and raise it with the maintainer in the PR comment that step 
 approval first. A change to an existing default stays Stage 2.
 
 Handle these without asking: every blocking finding; test placement within an existing file;
-commit, lint and push after agreed fixes; tearing down closed work; posting GitHub text other than
+commit, lint and push after agreed fixes; the wording of docs pages and docstrings, once you
+checked it against the code; tearing down closed work; posting GitHub text other than
 the text Stage 2 lists; closing, with a reply that links the evidence, an issue that main already
 fixes (link the commit or PR) or one whose reported repro you ran on main without the reported
 failure (step 4 of `pushing-commits-to-the-repo` → "After you push — the loop" says what a repro you
@@ -48,8 +49,8 @@ Stage 2 lists, Stage 2 wins.
   the bot's claim and your evidence.
 - Provisioning you cannot do yourself, such as credentials or a live recording. Park only the
   blocked step.
-- Wording of instruction text (docs, tracked skills, `AGENTS.md`): get the maintainer's sign-off
-  before the PR opens.
+- Wording of agent instruction text (tracked skills, `AGENTS.md`, `agent_docs/`): get the
+  maintainer's sign-off before the PR opens.
 - A constraint that blocks a deliverable the maintainer asked for. Raise it; do not decline on your
   own.
 
