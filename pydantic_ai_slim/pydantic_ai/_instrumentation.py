@@ -650,7 +650,8 @@ def _declares_excluded_field(cls: type[object]) -> bool:
     elif is_pydantic_dataclass(cls):
         declared += cls.__pydantic_fields__.items()
     return any(
-        _is_excluded(info) and _declaring_class(cls, name).__module__.split('.', 1)[0] != 'pydantic_ai'
+        (getattr(info, 'exclude', None) is True or getattr(info, 'exclude_if', None) is not None)
+        and _declaring_class(cls, name).__module__.split('.', 1)[0] != 'pydantic_ai'
         for name, info in declared
     )
 
@@ -661,10 +662,6 @@ def _declaring_class(cls: type, name: str) -> type:
         # A computed field is a method, which no class annotates.
         next((base for base in cls.__mro__ if name in base.__dict__), cls),
     )
-
-
-def _is_excluded(field: object) -> bool:
-    return getattr(field, 'exclude', None) is True or getattr(field, 'exclude_if', None) is not None
 
 
 def serialize_tool_args(args: Mapping[str, object]) -> dict[str, JsonValue]:

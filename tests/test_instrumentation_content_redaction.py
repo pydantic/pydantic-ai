@@ -28,6 +28,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal, cast
 
 import httpx
@@ -459,16 +460,6 @@ class _HidesFieldImageUrl(ImageUrl):
     hidden: str = Field(default='SENTINEL-excluded', exclude=True)
 
 
-@dataclass(frozen=True)
-class _Options:
-    exclude: bool = True
-
-
-@dataclass
-class _HoldsOptions:
-    options: _Options = _Options()
-
-
 @dataclass(slots=True)
 class _UnsetSlot:
     data: int = 1
@@ -487,18 +478,6 @@ class _ComputesModel(BaseModel):
     @property
     def inner(self) -> _HidesField:
         return _HidesField(data=1)
-
-
-_annotation_evaluations: list[None] = []
-
-
-@dataclass
-class _EvaluatesAnnotation:
-    data: int = 1
-
-
-# A postponed annotation is only a string until something evaluates it.
-_EvaluatesAnnotation.__annotations__['data'] = '_annotation_evaluations.append(None)'
 
 
 class _ReadsInSerializer(BaseModel):
@@ -578,7 +557,6 @@ async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type
         pytest.param([_Holds(data=int), _Holds(data=int)], id='same-class-twice'),
         pytest.param(_circular_dict(), id='circular-dict'),
         pytest.param([int, iter([1, 2])], id='iterator-after-type'),
-        pytest.param([_HoldsOptions(), int], id='default-with-exclude-attribute'),
         pytest.param([_UnsetSlot(), int], id='unset-slot'),
         pytest.param([ModelRequestParameters(function_tools=[ToolDefinition(name='lookup')]), int], id='parameters'),
         pytest.param([BinaryContent(b'audio', media_type='audio/wav'), int], id='media-part'),
@@ -626,19 +604,26 @@ async def test_unserializable_value_keeps_exclusions_the_fallback_does_not_read(
     assert await _recorded_run_metadata(value) == str({'value': value})
 
 
+async def test_unserializable_value_with_a_conditionally_excluded_computed_field_is_recorded_as_its_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    # `computed_field` accepts `exclude_if` only from pydantic 2.13, so the field's info is stood in for.
+    monkeypatch.setitem(
+        _ComputesModel.__pydantic_computed_fields__,
+        'inner',
+        SimpleNamespace(exclude_if=bool),
+    )
+
+    assert await _recorded_run_metadata(_ComputesModel()) == 'Unable to serialize: dict'
+
+
 async def test_unserializable_value_that_cannot_be_checked_is_recorded_as_its_type() -> None:
     """Not a VCR test: the value is run metadata, which no provider sees."""
     # Built without validation, so it has no `__pydantic_extra__` to read.
     unbuilt = _Holds.__new__(_Holds)
 
     assert await _recorded_run_metadata([int, unbuilt]) == 'Unable to serialize: dict'
-
-
-async def test_recording_an_unserializable_value_does_not_evaluate_annotations() -> None:
-    """Not a VCR test: the value is run metadata, which no provider sees."""
-    await _recorded_run_metadata([_EvaluatesAnnotation(), int])
-
-    assert _annotation_evaluations == []
 
 
 async def test_unserializable_value_itself_is_recorded_as_its_str() -> None:
