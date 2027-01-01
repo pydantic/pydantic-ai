@@ -10819,12 +10819,13 @@ async def test_realtime_sync_tool_timeout_does_not_wait_for_its_worker() -> None
     assert result.part.content == 'Timed out after 0.01 seconds.'
 
 
-async def test_ordinary_run_inside_a_realtime_tool_waits_for_its_own_sync_tools(
+async def test_ordinary_run_inside_a_realtime_tool_does_not_abandon_its_sync_tool_threads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Not a VCR test: it reads how worker threads are awaited, which no recording can show.
 
-    Only anyio 4.17 and later waits for a thread on a native cancellation, so this asserts what anyio is asked to do.
+    Only anyio 4.17 and later waits for a thread on a native cancellation, and `uv.lock` pins an older one, so this
+    asserts what anyio is asked to do.
     """
     abandoned_on_cancel: list[bool] = []
 
