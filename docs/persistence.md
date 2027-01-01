@@ -67,13 +67,13 @@ history = VercelAIAdapter.load_messages(sent_by_the_browser)  # (1)!
 for_the_browser = VercelAIAdapter.dump_messages(history)  # (2)!
 ```
 
-1. What the browser sent, as a history an agent can run against — and the shape to store.
+1. What the browser sent, as a history an agent can run against, and the shape to store. `load_messages` doesn't sanitize it, so [sanitize](message-history.md#loading-untrusted-history) it before you store it.
 2. What the browser gets back, converted at the edge rather than on the way into the database.
 
 Store the Pydantic AI side and convert at the edge, rather than storing the protocol's shape. The wire formats have no place for everything a history carries — what each one keeps and drops is spelled out under [Vercel AI message metadata](ui/vercel-ai.md#message-metadata) and [AG-UI preserving files across round-trips](ui/ag-ui.md#preserving-files-across-round-trips) — and the fields they drop are the ones the next model request needs.
 
 !!! note "Client-supplied history is not trusted state"
-    If the history you load came from a browser, sanitize it before passing it to an agent. See [Loading untrusted history](message-history.md#loading-untrusted-history) and the [trust boundary](message-history.md#trust-boundary-for-client-supplied-history).
+    If the history you load came from a browser, sanitize it before passing it to an agent. See [Loading untrusted history](message-history.md#loading-untrusted-history) and the [trust boundary](message-history.md#trust-boundary-for-client-supplied-history). `load_messages` doesn't sanitize, so sanitize what a client sent when it arrives, before you store it: saving it in your own database doesn't make it trusted, since what matters is who wrote it. Don't sanitize history your own agent runs produced and you kept on the server: pass it as it is. [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops every [capability part](capabilities/custom.md#capability-parts), [state](capabilities/custom.md#state) included, at any `max_authority`, even `'operator'`.
 
 ### Why a conversation rather than its messages
 

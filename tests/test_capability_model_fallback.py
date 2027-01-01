@@ -41,6 +41,7 @@ from pydantic_ai import (
     InstructionId,
     InstructionPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     ModelResponseRejectedEvent,
@@ -2736,6 +2737,26 @@ async def test_a_fallback_from_an_explicit_run_model_is_sticky_for_later_runs():
     first = await agent.run('x', model=_candidate('explicit', calls, fails=True))
     await agent.run('y', message_history=first.all_messages())
     assert calls == ['explicit', 'backup', 'backup']
+
+
+async def test_a_retry_of_an_explicit_run_model_does_not_make_it_sticky():
+    """Only a fallback pins the conversation, so a run model that answered on a retry of its own isn't stuck to."""
+    calls: list[str] = []
+    backup = _fails_then_answers('backup', 1, calls)
+    agent = Agent(
+        _candidate('primary', calls),
+        capabilities=[RetryOnModelErrors(max_attempts=2, initial_delay=0), ModelFallback(backup, sticky=True)],
+    )
+    first = await agent.run('x', model=backup)
+    # The request never moved on to another model, so the attempt it moved on from is a retry rather than a fallback.
+    assert [(attempt.model_name, attempt.kind) for attempt in first.response.failed_attempts or []] == [
+        ('backup', 'retry')
+    ]
+    # The sticky rule reads `kind` off stored history too, so it must survive a round trip.
+    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+    assert history == first.all_messages()
+    await agent.run('y', message_history=history)
+    assert calls == ['backup', 'backup', 'primary']
 
 
 async def test_sticky_resumes_a_suspended_response_on_its_pinned_model_and_stays_there():

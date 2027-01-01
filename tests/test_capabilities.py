@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import math
 import re
 import threading
 import time
@@ -47,9 +48,14 @@ from pydantic_ai.capabilities.abstract import (
     ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapNodeRunHandler,
+    WrapRunHandler,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.capabilities.hooks import Hooks, HookTimeoutError
+from pydantic_ai.capabilities.hooks import (
+    Hooks,
+    HookTimeoutError,
+    _HookDeadline,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import (
     AgentRunError,
     CallDeferred,
@@ -119,6 +125,7 @@ from .capability_models import (
     simple_stream_function,
     tool_calling_model,
 )
+from .clock_utils import LONG_TIMEOUT, Clock
 from .conftest import IsDatetime, IsStr, iter_message_parts, message
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
@@ -1405,6 +1412,153 @@ class TestHooksCapability:
         assert exc_info.value.hook_name == 'before_model_request'
         assert exc_info.value.func_name == 'slow_sync_hook'
 
+    async def test_wrap_hook_timeout_excludes_handler(self, monkeypatch: pytest.MonkeyPatch):
+        """A wrap hook's timeout bounds only its own work, not the model request its handler runs.
+
+        Not a VCR test: a recorded response replays at once, so it can't outlast the hook's timeout. The model moves
+        the clock past the hook's deadline instead of waiting, so a loaded runner can't spend the hook's own budget.
+        """
+        hooks = Hooks()
+        clock = Clock()
+        clock.install(monkeypatch)
+
+        async def slow_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            # The model request outlasts the wrap hook's timeout, which would cancel it if it counted.
+            clock.advance(2 * LONG_TIMEOUT)
+            # A deadline that has passed fires on the next loop iteration and cancels the checkpoint after that. One
+            # checkpoint isn't enough: the task resumes before the expired timer fires, so the second is cancelled.
+            await anyio.lowlevel.checkpoint()
+            await anyio.lowlevel.checkpoint()
+            return make_text_response('slow response')
+
+        @hooks.on.model_request(timeout=LONG_TIMEOUT)
+        async def wrap(
+            ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            return await handler(request_context)
+
+        agent = Agent(FunctionModel(slow_model), capabilities=[hooks])
+        result = await agent.run('hello')
+        assert result.output == 'slow response'
+
+    async def test_wrap_hook_timeout_bounds_work_after_handler(self):
+        """The deadline resumes once the handler returns, so slow work after it still times out.
+
+        Not a VCR test: the timeout is enforced in-process, after the model request.
+        """
+        hooks = Hooks()
+
+        @hooks.on.model_request(timeout=0.01)
+        async def slow_after(
+            ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            response = await handler(request_context)
+            await anyio.sleep_forever()
+            return response  # pragma: no cover
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.hook_name == 'wrap_model_request'
+        assert exc_info.value.func_name == 'slow_after'
+
+    async def test_wrap_hook_timeout_already_passed_cancels_handler(self):
+        """A deadline that passed before the hook calls its handler isn't paused, so the handler is cancelled.
+
+        Not a VCR test: the model request has to be cancelled before it returns, which a recording can't show.
+        """
+        hooks = Hooks()
+        model_finished: list[bool] = []
+
+        async def hanging_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            await anyio.sleep_forever()
+            model_finished.append(True)  # pragma: no cover
+            return make_text_response('unreachable')  # pragma: no cover
+
+        @hooks.on.model_request(timeout=0)
+        async def wrap(
+            ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            return await handler(request_context)
+
+        agent = Agent(FunctionModel(hanging_model), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.func_name == 'wrap'
+        assert model_finished == []
+
+    async def test_wrap_hook_timeout_keeps_inner_hook_timeout(self):
+        """A `HookTimeoutError` from an inner wrap hook passes through an outer one with a timeout unchanged.
+
+        Not a VCR test: the inner hook times out before any model request.
+        """
+        hooks = Hooks()
+
+        @hooks.on.model_request(timeout=10)
+        async def outer(
+            ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            return await handler(request_context)
+
+        @hooks.on.model_request(timeout=0.01)
+        async def inner(
+            ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            await anyio.sleep_forever()
+            return await handler(request_context)  # pragma: no cover
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.func_name == 'inner'
+        assert exc_info.value.timeout == 0.01
+
+    async def test_timeout_error_raised_by_hook(self):
+        """A `TimeoutError` a hook with a timeout raises itself is reported as its `HookTimeoutError`.
+
+        Not a VCR test: the hook raises before any model request.
+        """
+        hooks = Hooks()
+
+        @hooks.on.before_model_request(timeout=10)
+        async def raising_hook(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+            raise TimeoutError('own')
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.func_name == 'raising_hook'
+
+    async def test_hook_deadline_resumes_after_the_last_concurrent_handler(self):
+        """The deadline stays paused until the last of several concurrent handler calls returns.
+
+        Not a VCR test, and not through `Agent.run`: calling one stage's handler concurrently isn't something a
+        wrap hook does with the stages an agent runs, so the deadline is driven directly.
+        """
+        deadline = _HookDeadline(0.01)
+        slow_started = anyio.Event()
+        release_slow = anyio.Event()
+
+        async def slow_handler() -> None:
+            slow_started.set()
+            await release_slow.wait()
+
+        async def fast_handler() -> None:
+            pass
+
+        with deadline.scope:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(deadline.paused_during(slow_handler))
+                await slow_started.wait()
+                assert deadline.scope.deadline == math.inf
+                await deadline.paused_during(fast_handler)()
+                # The slow handler is still running, so the deadline stays paused.
+                assert deadline.scope.deadline == math.inf
+                release_slow.set()
+            assert deadline.scope.deadline != math.inf
+            await anyio.sleep_forever()
+        assert deadline.scope.cancelled_caught
+
     async def test_has_wrap_node_run(self):
         hooks = Hooks()
         with pytest.warns(PydanticAIDeprecationWarning, match=r'`has_wrap_node_run`.*`wrap_node_run`'):
@@ -1559,6 +1713,52 @@ class TestHooksCapability:
         with pytest.raises(RuntimeError, match='model exploded'):
             async with agent.run_stream('hello'):
                 pass  # pragma: no cover
+
+    @pytest.mark.parametrize('recovery', ['on_run_error', 'wrap_run'])
+    async def test_run_error_recovery_does_not_swallow_an_error_raised_after_run_stream_yields(self, recovery: str):
+        """Once `run_stream` has yielded its result, a recovery can't hand the block a recovered result, so an error
+        raised in the block, by the stream failing mid-response or by the caller's own code, still reaches the caller
+        (#11573), as it does from `run_stream_sync`. The recovering hook still sees it.
+
+        Not a VCR test: the mid-stream failure and the caller's exception are raised in-process by the test's
+        `FunctionModel` and `async with` block, so there is no provider exchange to record."""
+        seen: list[str] = []
+        hooks = Hooks()
+        if recovery == 'on_run_error':
+
+            @hooks.on.run_error
+            async def recover(ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+                seen.append(str(error))
+                return AgentRunResult(output='recovered')
+
+        else:
+
+            @hooks.on.run
+            async def recover_around(ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+                try:
+                    return await handler()
+                except RuntimeError as exc:
+                    seen.append(str(exc))
+                    return AgentRunResult(output='recovered')
+
+        async def breaks_mid_response(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+            raise RuntimeError('stream broke mid-response')
+
+        agent = Agent(FunctionModel(stream_function=breaks_mid_response), capabilities=[hooks])
+        with pytest.raises(RuntimeError, match='stream broke mid-response'):
+            async with agent.run_stream('hello') as stream:
+                await stream.get_output()
+
+        async def streams(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+
+        agent = Agent(FunctionModel(stream_function=streams), capabilities=[hooks])
+        with pytest.raises(RuntimeError, match='caller bug'):
+            async with agent.run_stream('hello') as stream:
+                assert await stream.get_output() == 'hello'
+                raise RuntimeError('caller bug')
+        assert seen == ['stream broke mid-response', 'caller bug']
 
     async def test_on_run_error_chaining(self):
         hooks = Hooks()
@@ -3254,6 +3454,17 @@ def test_ordering_innermost():
     """Capability declaring 'innermost' ends up last."""
     combined = CombinedCapability([InnermostCap(), PlainCapA(), PlainCapB()])
     assert _cap_names(combined) == ['PlainCapA', 'PlainCapB', 'InnermostCap']
+
+
+def test_ordering_keeps_an_order_that_already_satisfies_the_constraints():
+    """A constrained capability isn't moved behind unconstrained ones listed after it when its order is already valid.
+
+    Releasing every ready capability as a batch would put `PlainCapB` between `WrapsACap` and the `PlainCapA` it wraps
+    (#19642). The order is computed when the capabilities are combined, before any model request, so it's pinned
+    directly rather than through a recorded run.
+    """
+    combined = CombinedCapability([WrapsACap(), PlainCapA(), PlainCapB()])
+    assert _cap_names(combined) == ['WrapsACap', 'PlainCapA', 'PlainCapB']
 
 
 def test_ordering_both_outermost_and_innermost():

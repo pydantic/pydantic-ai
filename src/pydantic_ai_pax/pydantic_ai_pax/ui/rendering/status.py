@@ -13,10 +13,8 @@ from typing import ClassVar, Literal, Self, cast
 import anyio
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console
-from typing_extensions import deprecated
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, PartDeltaEvent, PartStartEvent
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     CompactionEndEvent,
     CompactionStartEvent,
@@ -196,18 +194,6 @@ class Status:
             self.last_text_at = float(saved)
         else:
             self.last_text_at = response.timestamp.timestamp()
-
-    # TODO(1.0): remove.
-    @property
-    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
-    def subagent(self) -> 'Callable[[], Status | None]':
-        """Deprecated alias of `sub_agent`."""
-        return self.sub_agent
-
-    @subagent.setter
-    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
-    def subagent(self, value: 'Callable[[], Status | None]') -> None:
-        self.sub_agent = value
 
     @property
     def agent_activity(self) -> str:

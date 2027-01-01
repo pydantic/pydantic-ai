@@ -11,7 +11,7 @@ Harness capabilities are real code (they write files, run commands, call answere
 model with a `FunctionModel` and let the capabilities execute against temp directories and in-memory
 stores. `Agent.override(model=..., workspace=...)` swaps both without touching the production agent;
 `workspace=` takes a backend such as `LocalWorkspaceBackend(tmp_dir)`. This also works on an agent
-with `ModalSandbox`/`E2BSandbox`/`RenderSandbox`/`SpritesSandbox`/`DaytonaSandbox`/`BoxdSandbox`/`BedrockAgentCoreSandbox`/`KubernetesSandbox`/`OpenSandbox` attached: no sandbox is created, no factory needed.
+with `ModalSandbox`/`E2BSandbox`/`RenderSandbox`/`SpritesSandbox`/`DaytonaSandbox`/`BoxdSandbox`/`BedrockAgentCoreSandbox`/`AzureContainerAppsSandbox`/`KubernetesSandbox`/`OpenSandbox` attached: no sandbox is created, no factory needed.
 
 - `FunctionModel`: return a `ToolCallPart` on the first request and a `TextPart` once results are in.
 - `TestModel(call_tools=[])`: smoke test that the agent builds and runs. Plain `TestModel()` calls every
@@ -172,9 +172,10 @@ print(asked[0].questions[0].header)
 
 `Memory()` defaults to `InMemoryMemoryStore`. Seed it with `InMemoryMemoryStore({'<scope>/<file>': text})`, where
 scope is `agent_name` (default `'main'`), prefixed by `namespace/` when one is set, and read `store.files`
-afterwards. The snapshot is a `MemorySnapshotPart` kept in message history, which the model gets
-as data in a `<pyai:data kind="memory.snapshot">` frame on the user channel, before the prompt. It's added on a run's first request only when
-memory changed since the last one.
+afterwards. The snapshot is a `MemoryState` statement kept in message history, which the model gets
+as data in a `<pyai:data kind="memory.state" key="memory">` frame on the user channel, before the prompt. It's stated on
+a run's first request only when memory changed since the last one; read it with
+`MemoryState.current(messages, 'memory')`.
 
 ```python
 from pydantic_ai import Agent

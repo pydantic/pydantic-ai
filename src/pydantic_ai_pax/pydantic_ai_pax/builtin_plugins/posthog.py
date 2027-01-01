@@ -165,6 +165,7 @@ def _bearer() -> str:
 class PostHogPlugin(Plugin[PostHogSettings]):
     """`PostHog` from the saved settings, with a settings menu and `/posthog`."""
 
+    _mcp_server = 'PostHog'
     credentials = (_KEY_SLOT, _BROWSER)
 
     def __init__(self, host: PluginHost[None], settings: PostHogSettings) -> None:

@@ -204,7 +204,10 @@ with no handler, the model is told the tool cannot complete during a realtime se
 never runs.
 
 The handler resolves each call inline: approve it (the tool then runs and returns normally), deny it
-(recorded with `outcome='denied'`), substitute a result, or request a retry. This handler approves
+(recorded with `outcome='denied'`), substitute a result, or request a retry. As in a standard run, an
+approved call counts toward a [`tool_calls_limit`](../agent.md#usage-limits) and a denied one doesn't.
+A call approved past the limit doesn't run: it's recorded with `outcome='interrupted'` and the session
+raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded]. This handler approves
 small refunds from policy and denies the rest:
 
 ```python

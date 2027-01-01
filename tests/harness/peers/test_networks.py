@@ -31,11 +31,10 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import RetryModelRequest, UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai_harness.peers import (
     PEER_TOOL_NAMES,
     InMemoryPeerNetwork,
-    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -610,6 +609,96 @@ class TestPeerNetworkConformance:
         assert 'sender_id="org1:alice-1"' in seen_frames[0]
         assert 'reply_to="m-root"' in seen_frames[0]
 
+    async def test_when_idle_messages_wait_until_the_run_would_end(self, kind: str, tmp_path: Path) -> None:
+        """Not a VCR test: `FunctionModel` drives the run, and what is pinned is which request reads each message."""
+        net = _make_network(kind, tmp_path)
+
+        async def deliver(text: str, priority: PendingMessagePriority) -> None:
+            await net.deliver(
+                sender=PeerSender(id='s', handle='s'),
+                recipient='bob',
+                text=text,
+                idempotency_key=text,
+                priority=priority,
+            )
+
+        seen: list[list[str]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent = str(messages)
+            seen.append([text for text in ('waiting', 'idle-1', 'idle-2', 'idle-3', 'now') if text in sent])
+            if len(seen) <= 2:
+                return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id=f'tc{len(seen)}')])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+            name='bob',
+            capabilities=[Peers(net, tools=(), max_received_per_request=2)],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            if len(seen) == 1:
+                await deliver('idle-1', 'when_idle')
+                await deliver('idle-2', 'when_idle')
+            else:
+                await deliver('idle-3', 'when_idle')
+                await deliver('now', 'asap')
+            return 'done'
+
+        # Already waiting when the run starts, so its first request reads it.
+        await deliver('waiting', 'when_idle')
+        result = await agent.run('go')
+        assert seen == [
+            ['waiting'],
+            ['waiting'],
+            ['waiting', 'now'],
+            ['waiting', 'idle-1', 'idle-2', 'now'],
+            ['waiting', 'idle-1', 'idle-2', 'idle-3', 'now'],
+        ]
+        assert _peer_texts(result.all_messages()) == ['s:waiting', 's:now', 's:idle-1', 's:idle-2', 's:idle-3']
+        assert await net.list_pending('bob') == []
+
+    async def test_held_when_idle_messages_leave_room_for_asap(self, kind: str, tmp_path: Path) -> None:
+        """Not a VCR test: `FunctionModel` drives the run, and what is pinned is which request reads each message."""
+        net = _make_network(kind, tmp_path)
+        seen: list[list[str]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent = str(messages)
+            seen.append([text for text in ('idle-1', 'idle-2', 'now') if text in sent])
+            if len(seen) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id='tc')])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+            name='bob',
+            capabilities=[Peers(net, tools=(), max_received_per_request=2)],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            messages: list[tuple[str, PendingMessagePriority]] = [
+                ('idle-1', 'when_idle'),
+                ('idle-2', 'when_idle'),
+                ('now', 'asap'),
+            ]
+            for text, priority in messages:
+                await net.deliver(
+                    sender=PeerSender(id='s', handle='s'),
+                    recipient='bob',
+                    text=text,
+                    idempotency_key=text,
+                    priority=priority,
+                )
+            return 'done'
+
+        await agent.run('go')
+        assert seen == [[], ['now'], ['idle-1', 'idle-2', 'now']]
+        assert await net.list_pending('bob') == []
+
     async def test_retry_model_request_does_not_prematurely_ack(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
         await net.deliver(
@@ -838,6 +927,77 @@ class TestPeerNetworkConformance:
         assert await net.list_pending('bob') == []
 
 
+def _report_owner(monkeypatch: pytest.MonkeyPatch, directory: Path, uid: int) -> None:
+    """Make `Path.lstat` report `uid` as the owner of `directory`, which only root could arrange for real."""
+    real_lstat = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        result = real_lstat(path)
+        owner = uid if path == directory else result.st_uid
+        return os.stat_result((*result[:4], owner, *result[5:10]))
+
+    monkeypatch.setattr(Path, 'lstat', lstat)
+
+
+async def test_sqlite_refuses_parent_directory_owned_by_another_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: pure storage, with no model request."""
+    parent = tmp_path / 'theirs'
+    parent.mkdir(mode=0o755)
+    _report_owner(monkeypatch, parent, os.geteuid() + 1)
+    with pytest.raises(UserError, match='directory not owned by current user or root'):
+        await SqlitePeerNetwork(parent / 'peers.sqlite').register('alice')
+    assert not (parent / 'peers.sqlite').exists()
+
+
+async def test_sqlite_accepts_root_owned_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: pure storage, with no model request."""
+    parent = tmp_path / 'system'
+    parent.mkdir(mode=0o755)
+    _report_owner(monkeypatch, parent, 0)
+    await SqlitePeerNetwork(parent / 'peers.sqlite').register('alice')
+    assert (parent / 'peers.sqlite').is_file()
+
+
+@pytest.mark.parametrize('initialized', [False, True])
+async def test_sqlite_refuses_database_replaced_while_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initialized: bool
+) -> None:
+    """Not a VCR test: pure storage, with no model request."""
+    db_path = tmp_path / 'priv' / 'peers.sqlite'
+    net = SqlitePeerNetwork(db_path)
+    if initialized:
+        await net.register('alice')
+    other = tmp_path / 'other.sqlite'
+    other.touch(mode=0o600)
+    real_connect = sqlite3.connect
+    opened: list[sqlite3.Connection] = []
+
+    def swap_then_connect(database: str, *, timeout: float, isolation_level: None) -> sqlite3.Connection:
+        other.replace(db_path)
+        opened.append(real_connect(database, timeout=timeout, isolation_level=isolation_level, check_same_thread=False))
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, 'connect', swap_then_connect)
+    with pytest.raises(UserError, match='replaced while it was being opened'):
+        await net.register('bob')
+    assert db_path.stat().st_size == 0
+    with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
+        opened[0].execute('SELECT 1')
+
+
+async def test_sqlite_refuses_database_that_is_not_a_regular_file(tmp_path: Path) -> None:
+    """Not a VCR test: pure storage, with no model request."""
+    db_path = tmp_path / 'priv' / 'peers.sqlite'
+    net = SqlitePeerNetwork(db_path)
+    await net.register('alice')
+    db_path.unlink()
+    db_path.mkdir(mode=0o700)
+    with pytest.raises(UserError, match='not a regular file'):
+        await net.list_pending('alice')
+
+
 async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -866,15 +1026,42 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     with pytest.raises(UserError, match='Refusing symlink'):
         await SqlitePeerNetwork(parent_link / 'peers.sqlite').register('alice')
 
-    # Refuse an existing group/world-writable non-sticky parent directory
-    writable_dir = tmp_path / 'shared_dir'
-    writable_dir.mkdir()
-    writable_dir.chmod(0o777)
-    try:
-        with pytest.raises(UserError, match='group- or world-writable'):
-            await SqlitePeerNetwork(writable_dir / 'peers.sqlite').register('alice')
-    finally:
-        writable_dir.chmod(0o700)
+    # A symlink further up than the parent directory is allowed: only the database path and its parent are checked.
+    # Ancestors are not walked because macOS resolves `/var` and `/tmp` through symlinks, so refusing a symlinked
+    # ancestor would refuse common paths such as `tempfile` paths there.
+    ancestor_target = tmp_path / 'real_ancestor'
+    ancestor_target.mkdir(mode=0o700)
+    ancestor_link = tmp_path / 'ancestor_link'
+    ancestor_link.symlink_to(ancestor_target)
+    ancestor_db = ancestor_link / 'inner' / 'peers.sqlite'
+    ancestor_net = SqlitePeerNetwork(ancestor_db)
+    await ancestor_net.register('alice')
+    assert await ancestor_net.list_pending('alice') == []
+    assert (ancestor_target / 'inner' / 'peers.sqlite').is_file()
+
+    # Refuse an existing group/world-writable parent directory, sticky (like `/tmp`) or not
+    for mode in (0o777, 0o1777):
+        writable_dir = tmp_path / f'shared_dir_{mode:o}'
+        writable_dir.mkdir()
+        writable_dir.chmod(mode)
+        try:
+            with pytest.raises(UserError, match='group- or world-writable'):
+                await SqlitePeerNetwork(writable_dir / 'peers.sqlite').register('alice')
+        finally:
+            writable_dir.chmod(0o700)
+
+    # Refuse a WAL sidecar another user owns
+    real_lstat = os.lstat
+
+    def lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        result = real_lstat(path)
+        owner = result.st_uid + 1 if os.fspath(path).endswith('-wal') else result.st_uid
+        return os.stat_result((*result[:4], owner, *result[5:10]))
+
+    monkeypatch.setattr(os, 'lstat', lstat)
+    with pytest.raises(UserError, match='file not owned by current user'):
+        await SqlitePeerNetwork(tmp_path / 'sidecar' / 'peers.sqlite').register('alice')
+    monkeypatch.setattr(os, 'lstat', real_lstat)
 
     db_path = tmp_path / 'priv' / 'peers.sqlite'
     net = SqlitePeerNetwork(db_path)
@@ -895,7 +1082,9 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     monkeypatch.setattr(os, 'geteuid', lambda: orig_geteuid() + 1)
     with pytest.raises(UserError, match='not owned by current user'):
         await net.list_pending('alice')
-    with pytest.raises(UserError, match='not owned by current user'):
+    # A root-owned parent directory passes, so the database file's own owner check is what refuses here.
+    _report_owner(monkeypatch, db_path.parent, 0)
+    with pytest.raises(UserError, match='database not owned by current user'):
         await SqlitePeerNetwork(tmp_path / 'priv' / 'foreign.sqlite').register('bob')
     monkeypatch.setattr(os, 'geteuid', orig_geteuid)
 
@@ -907,6 +1096,18 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     replaced_path.symlink_to(target)
     with pytest.raises(UserError, match='Refusing symlink'):
         await replaced_net.list_pending('alice')
+
+    # Reopening also refuses if the parent directory was replaced with a symlink after init
+    priv_dir = db_path.parent
+    priv_moved = tmp_path / 'priv_moved'
+    priv_dir.rename(priv_moved)
+    priv_dir.symlink_to(priv_moved)
+    try:
+        with pytest.raises(UserError, match='Refusing symlink'):
+            await net.list_pending('alice')
+    finally:
+        priv_dir.unlink()
+        priv_moved.rename(priv_dir)
 
     # Verify acknowledged message bodies are scrubbed across BOTH peer_messages AND peer_take_batches BEFORE release
     await net.deliver(
@@ -983,15 +1184,11 @@ async def test_peers_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(UserError, match='`max_received_per_request` must be positive'):
         Peers(sqlite_net, max_received_per_request=0)
     with pytest.raises(UserError, match='`tools` must be a sequence of tool names'):
-        Peers(sqlite_net, tools=False)  # type: ignore[call-overload]
+        Peers(sqlite_net, tools=False)  # pyright: ignore[reportArgumentType]
     with pytest.raises(UserError, match='`tools` must be a sequence of tool names'):
         Peers(sqlite_net, tools='list_peers')
     with pytest.raises(UserError, match='Unknown peer tool'):
         Peers(sqlite_net, tools=['unknown_tool'])
-    with pytest.warns(HarnessDeprecationWarning, match='LocalPeerInbox'):
-        legacy_inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
-    with pytest.raises(UserError, match='`inbox=` cannot be passed with a `PeerNetwork`'):
-        Peers(sqlite_net, inbox=legacy_inbox)  # type: ignore[call-overload]
     assert Peers(sqlite_net, defer_loading=True).defer_loading is True
     with pytest.raises(UserError, match='resolver returned an empty address'):
         agent = Agent(
@@ -1010,47 +1207,10 @@ async def test_peers_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(UserError, match='needs a static `address`'):
         Agent(FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])), capabilities=[Peers(_MinimalNet())])
 
-    # Custom PeerConnection rejects address=, max_received_per_request=, tools=() without inbox
-    class _ConnOnly:
-        async def peers(self) -> list[PeerInfo]:  # pragma: no cover
-            return []
-
-        async def send(
-            self, recipient: str, text: str, *, key: str, reply_to: str | None = None
-        ) -> PeerDelivery:  # pragma: no cover
-            raise AssertionError
-
-    with pytest.raises(UserError, match=r'`Peers\(address=\.\.\.\)` requires a `PeerNetwork`'):
-        Peers(_ConnOnly(), address='a')  # type: ignore[call-overload]
-    with pytest.raises(UserError, match='`max_received_per_request` requires a `PeerNetwork`'):
-        Peers(_ConnOnly(), max_received_per_request=1)  # type: ignore[call-overload]
-    with pytest.raises(UserError, match=r'`Peers\(connection, tools=\(\)\)` requires an `inbox=`'):
-        Peers(_ConnOnly(), tools=())  # type: ignore[call-overload]
-
     # Peers.combine agrees on identical instances
     mem = InMemoryPeerNetwork()
     cap = Peers(mem, address='alice')
     assert Peers.combine([cap, cap]) is cap
-
-    # Dynamic address resolver cannot combine with deprecated inbox=
-    with pytest.warns(HarnessDeprecationWarning), pytest.raises(UserError, match='cannot be combined with a dynamic'):
-        Agent(
-            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-            name='a',
-            capabilities=[
-                Peers(InMemoryPeerNetwork(), address=lambda ctx: 'a', inbox=LocalPeerInbox())  # pyright: ignore[reportDeprecated]
-            ],
-        )
-
-    # Pre-registered InMemoryPeerNetwork member rejects a different deprecated inbox=
-    pre_net = InMemoryPeerNetwork()
-    await pre_net.register('existing')
-    with pytest.warns(HarnessDeprecationWarning), pytest.raises(UserError, match='already in use'):
-        Agent(
-            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-            name='existing',
-            capabilities=[Peers(pre_net, inbox=LocalPeerInbox())],  # pyright: ignore[reportDeprecated]
-        )
 
 
 async def test_ambiguous_handle_triggers_model_retry() -> None:
@@ -1171,7 +1331,22 @@ async def test_tokenless_endpoint_and_unregister_reuse() -> None:
     assert _peer_texts(reuse_res.all_messages()) == ['a:after-unreg']
 
 
-async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_dedup(tmp_path: Path) -> None:
+async def test_sqlite_adds_the_priority_column_to_a_1_0_database(tmp_path: Path) -> None:
+    """Not a VCR test: pure storage, with no model request."""
+    path = tmp_path / 'peers.sqlite'
+    sender = PeerSender(id='s', handle='s')
+    await SqlitePeerNetwork(path).deliver(sender=sender, recipient='bob', text='old', idempotency_key='k1')
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute('ALTER TABLE peer_messages DROP COLUMN priority')
+        conn.commit()
+    net = SqlitePeerNetwork(path)
+    await net.deliver(sender=sender, recipient='bob', text='new', idempotency_key='k2', priority='when_idle')
+    assert [(m.text, m.priority) for m in await net.list_pending('bob')] == [('old', 'asap'), ('new', 'when_idle')]
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone() == (1,), 'a 1.0 process can still open it'
+
+
+async def test_sqlite_explicit_registration_and_bounded_dedup(tmp_path: Path) -> None:
     # SqlitePeerNetwork uses explicit register()/unregister() so departed processes do not stay discoverable
     db = tmp_path / 'explicit.sqlite'
     net = SqlitePeerNetwork(db)
@@ -1208,36 +1383,6 @@ async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_
     await alice.run('find and message bob')
     bob_res = await bob.run('check')
     assert _peer_texts(bob_res.all_messages()) == ['host:early', 'alice:hello-sqlite']
-
-    # Shape-based dispatch: a PeerNetwork that also exposes a host-level `peers()` method is not treated as legacy
-    class _HostNetworkWithPeersMethod:
-        def __init__(self, inner: InMemoryPeerNetwork) -> None:
-            self._inner = inner
-
-        def endpoint(self, address: str) -> PeerEndpoint:
-            return self._inner.endpoint(address)
-
-        async def peers(self) -> list[PeerInfo]:  # pragma: no cover
-            return []
-
-    inner = InMemoryPeerNetwork()
-    await inner.deliver(
-        sender=PeerSender(id='s', handle='s'), recipient='worker', text='ok-dispatch', idempotency_key='k1'
-    )
-    wrapped_agent = Agent(
-        FunctionModel(
-            lambda m, i: ModelResponse(parts=[TextPart('ok')]),
-            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        ),
-        name='worker',
-        capabilities=[Peers(_HostNetworkWithPeersMethod(inner), tools=())],
-    )
-    wrapped_res = await wrapped_agent.run('go')
-    assert _peer_texts(wrapped_res.all_messages()) == ['s:ok-dispatch']
-
-    # Invalid object raises UserError instead of silently falling back to legacy
-    with pytest.raises(UserError, match='`Peers` requires a `PeerNetwork`'):
-        Peers(object())  # type: ignore[call-overload]
 
     # Reusing an unregistered address on InMemoryPeerNetwork with a pending message preserves the message
     pre_mem = InMemoryPeerNetwork()

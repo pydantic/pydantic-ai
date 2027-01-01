@@ -46,6 +46,8 @@ result = agent.run_sync('Greet someone')
 print(result.output)
 ```
 
+Two `RepairToolArguments` on one agent, such as one of your own beside the one `Coder` includes, share the default `id` `'repair_tool_arguments'` and combine into one. A `RepairToolArguments` passed to a run replaces the agent's.
+
 ## Validation and safety
 
 `RepairToolArguments` uses `json-repair` in `before_tool_validate`, before normal Pydantic AI tool

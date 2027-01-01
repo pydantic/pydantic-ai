@@ -76,7 +76,7 @@ class PluginMenu(Generic[DepsT]):
         for entry in entries:
             if entry.included_in is not None:
                 # Greyed out and skipped by the cursor: the plugin that includes it already provides it.
-                label = f'○ {entry.name:<{width}}  {"off":<{_STATUS_WIDTH}} in {entry.included_in}'
+                label = f'○ {entry.name:<{width}}  {"off":<{_STATUS_WIDTH}} {entry.state.removeprefix("included ")}'
                 rows.append(MenuItem(label, value=entry.name, disabled=True))
                 continue
             word, role = _status(entry)

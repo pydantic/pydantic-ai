@@ -28,7 +28,7 @@ from ._drafting_agent import reviews
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-refine-output'),
     skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]

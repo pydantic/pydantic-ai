@@ -109,6 +109,16 @@ path = "pydantic_ai_slim/pydantic_ai/capabilities/model_fallback.py"
 function = "_JudgingSettingsModel.request_stream"
 reason = "`ModelFallback`'s `WrapperModel` that turns setting warnings into errors, then forwards."
 
+[[allow]]
+path = "src/pydantic_ai_pax/pydantic_ai_pax/runtime/model_cooldowns.py"
+function = "CooldownModel.request"
+reason = "Forwards the request to the wrapped model, recording a quota failure."
+
+[[allow]]
+path = "src/pydantic_ai_pax/pydantic_ai_pax/runtime/model_cooldowns.py"
+function = "CooldownModel.request_stream"
+reason = "Forwards the request to the wrapped model, recording a quota failure."
+
 # Models that route a request to another model, or to themselves.
 
 [[allow]]

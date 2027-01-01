@@ -1,3 +1,5 @@
+import type { ToolState } from './protocol'
+
 /** The `code` and `restart` of a `run_code` cell's arguments, readable while they stream as partial JSON. */
 export interface Cell {
   code: string
@@ -39,4 +41,15 @@ export function cell(args: string): Cell {
     const match = /"code"\s*:\s*"/.exec(args)
     return { code: match ? decode(args, match.index + match[0].length) : '', restart: /"restart"\s*:\s*true/.test(args) }
   }
+}
+
+type Call = { name: string; args: string; shown_name?: string; shown_args?: string; state: ToolState; text: string }
+
+/**
+ * A call as its card shows it: the shown copy of its name and arguments while it has no result.
+ * A sandbox call held for approval is reported as an error with no text, which is not a result.
+ */
+export function asShown<T extends Call>(call: T): T {
+  if (call.state === 'done' || (call.state === 'error' && call.text !== '')) return call
+  return { ...call, name: call.shown_name ?? call.name, args: call.shown_args ?? call.args }
 }

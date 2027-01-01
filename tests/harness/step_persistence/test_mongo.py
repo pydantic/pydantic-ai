@@ -45,6 +45,7 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectRecord,
 )
 from tests.harness._mongo_handshake import HARNESS_DRIVER, handshake_server
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     growing_histories,
@@ -369,6 +370,16 @@ class TestMongoStepStoreListSnapshots:
         assert [s.step_index for s in opted] == [2, 0, 1]
         assert [s.state for s in opted] == ['complete', 'interrupted', 'complete']
         assert await store.list_snapshots(run_id='nope') == []
+
+    async def test_checkpoints_between_snapshots(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Decoding yields to the event loop for each snapshot, so a deadline, such as a search's, can end it early."""
+        store = MongoStepStore(client=_mock_client(), database='t', media_store=None)
+        for step_index in range(3):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
+        checkpoints = counting_checkpoints(monkeypatch)
+
+        assert len(await store.list_snapshots(run_id='r1')) == 3
+        assert checkpoints() == 3
 
     async def test_restores_externalized_media(self) -> None:
         store = MongoStepStore(client=_mock_client(), database='t', media_threshold_bytes=1024)

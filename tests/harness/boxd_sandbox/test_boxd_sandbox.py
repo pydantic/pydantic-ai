@@ -25,7 +25,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.shell import Shell
@@ -247,7 +246,6 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     definitions = AgentSpec.model_json_schema_with_capabilities([BoxdSandbox])['$defs']
     assert sorted(definitions['spec_params_BoxdSandbox']['properties']) == [
         'authority',
-        'auto_suspend_timeout',
         'defer_loading',
         'description',
         'desktop',
@@ -277,17 +275,3 @@ def test_from_spec_forwards_the_spec_fields(size: dict[str, Any]) -> None:
         **size,
     }
     assert BoxdSandbox[None].from_spec(**spec_fields) == BoxdSandbox[None](**spec_fields)
-
-
-def test_auto_suspend_timeout_is_a_deprecated_name_for_idle_timeout() -> None:
-    with pytest.warns(
-        HarnessDeprecationWarning,
-        match=r'`BoxdSandbox\(auto_suspend_timeout=\.\.\.\)` has been renamed to `BoxdSandbox\(idle_timeout=\.\.\.\)`',
-    ):
-        assert BoxdSandbox[None](auto_suspend_timeout=30).idle_timeout == 30
-    with pytest.warns(HarnessDeprecationWarning):
-        assert BoxdSandbox[None].from_spec(auto_suspend_timeout=30).idle_timeout == 30
-    with pytest.raises(TypeError, match='Pass `idle_timeout` only'):
-        BoxdSandbox[None](auto_suspend_timeout=30, idle_timeout=60)
-    with pytest.raises(UserError, match='auto_suspend_timeout must be an integer of at least 0'):
-        BoxdSandbox[None](auto_suspend_timeout=-1)

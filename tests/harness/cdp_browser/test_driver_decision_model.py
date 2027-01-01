@@ -3,6 +3,10 @@
 Every other `browser_drive` test fakes the decision model's `provider_details`. This one pins the layout a real
 decision model reports for a `Choices` output, which is what `extract_probabilities` reads, as `jev-latest` answered
 it when it resolved to `jev-1.14.0`. Chrome stays `FakeChrome`.
+
+The cassette plays back on method and URI, and its recorded request predates the choices naming elements by number
+(`Click element 1`) with the page's labels in the state's `elements`; re-recording it is tracked in
+https://github.com/pydantic/pydantic-ai/issues/19577.
 """
 
 from __future__ import annotations

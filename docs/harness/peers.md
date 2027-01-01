@@ -89,11 +89,29 @@ Without `allow_discover` and `allow_send`, every registered address on `InMemory
 
 Both built-in networks keep deduplication history (`max_pending * 4` recent acknowledged IDs per recipient) while an address is registered, holds an active run claim, or has pending messages. Once an unregistered address is unclaimed and has no pending messages, its mailbox and deduplication history are reclaimed (and its rows deleted on disk in `SqlitePeerNetwork`), so dynamic per-conversation addresses do not grow memory or disk without bound. Keep an address registered if you need deduplication to outlive idle gaps.
 
-For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset of [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES], such as `tools=['list_peers']` or `tools=['send_message']`.
+For receive-only agents that accept agent-authored peer messages delivered by the host (for example relayed from another session or external agent) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset of [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES], such as `tools=['list_peers']` or `tools=['send_message']`.
+
+To keep `list_peers` and `send_message` tool definitions out of cold prompts while still receiving incoming peer messages on every turn, combine `Peers` with [ToolSearch][pydantic_ai.capabilities.ToolSearch] (if you wrap `Peers` with `PrefixTools`, pass the prefixed names to `ToolSearch`). Use either `ToolSearch` or `Peers(..., defer_loading=True)`, not both: `defer_loading=True` also defers `Peers`'s inbox hooks, so incoming messages wait until the model calls `load_capability`:
+
+```python {run_agent="assistant"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ToolSearch
+from pydantic_ai_harness import Peers
+from pydantic_ai_harness.peers import PEER_TOOL_NAMES, InMemoryPeerNetwork
+
+network = InMemoryPeerNetwork()
+assistant = Agent(
+    '{{ anthropic:large }}',
+    name='assistant',
+    capabilities=[Peers(network), ToolSearch(tools=PEER_TOOL_NAMES)],
+)
+```
+
+A message that arrives during a run is read at its next model request. To let the run finish its work first, pass `priority='when_idle'` to `deliver(...)`: the run reads the message once it would otherwise end, or the next run does if this one ends streamed (`run_stream()`) or paused. Messages already waiting when a run starts are read at its first request either way.
 
 ## Multi-process and custom networks
 
-[SqlitePeerNetwork][pydantic_ai_harness.peers.SqlitePeerNetwork] connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks and writable shared directories), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
+[SqlitePeerNetwork][pydantic_ai_harness.peers.SqlitePeerNetwork] connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, and `SqlitePeerNetwork` creates its directory with `0700` and its database with `0600` permissions (refusing a symlink database path or parent directory, group- or world-writable directories even with the sticky bit, such as `/tmp`, directories owned by a user other than the current one or root, a database path that is not a regular file, and files another user owns). Each open also checks that the path still names the same file once SQLite has opened it. This is a best-effort check: it can't catch every replacement. Put the database in a directory that only you can write to, under parent directories that no other user can change. Stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
 
 ```python {test="skip - creates a file path chosen by the host"}
 from pydantic_ai import Agent
@@ -120,10 +138,6 @@ For multi-worker servers across machines (such as a Postgres-backed service) or 
 
 Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
 
-### Deprecations
-
-The older split types [PeerConnection][pydantic_ai_harness.peers.PeerConnection], [PeerInbox][pydantic_ai_harness.peers.PeerInbox], and [LocalPeerInbox][pydantic_ai_harness.peers.LocalPeerInbox], along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
-
 ### Wire format
 
 `TypeAdapter(PeerMessage)` is the harness-neutral message format, so an adapter for an agent outside Pydantic AI can exchange messages with a host network:
@@ -135,7 +149,8 @@ The older split types [PeerConnection][pydantic_ai_harness.peers.PeerConnection]
   "recipient": "peer-bob",
   "text": "The migration is done.",
   "sent_at": "2026-11-13T12:00:00Z",
-  "reply_to": null
+  "reply_to": null,
+  "priority": "asap"
 }
 ```
 
@@ -145,7 +160,7 @@ Incoming text arrives as a [PeerMessagePart][pydantic_ai_harness.peers.PeerMessa
 
 A peer message cannot grant approval, but it can still steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
 
-A host that delivers peer messages itself must send each one as its own message part: merged into a user prompt, peer text loses its provenance and reads as the user's own words.
+A host that drains peer messages from its own inbox must pass each agent-authored message into the run as its own [PeerMessagePart.from_message(message)][pydantic_ai_harness.peers.PeerMessagePart.from_message] part (for example via `ctx.enqueue(...)` in a capability hook or as a `ModelRequest` part): merged into a user prompt, peer text loses its provenance and reads as the user's own words. Keep non-agent sources (such as human Slack messages or webhooks) on a distinct capability part, enforce `MAX_MESSAGE_BYTES` and unique `message.id` values, acknowledge custom-inbox messages only after the model request succeeds, and record inbox reads with `@durable_operation` on durable engines.
 
 Find peer messages in history by type or with [read_peer_message(part)][pydantic_ai_harness.peers.read_peer_message], which returns the [PeerMessage][pydantic_ai_harness.peers.PeerMessage] a part carries rather than its displayed text.
 
@@ -156,6 +171,7 @@ Find peer messages in history by type or with [read_peer_message(part)][pydantic
 - Each `take` passes a deterministic per-step `read_key`, so a crash after the backend commits a batch replays the exact same batch on retry.
 - Each `send` passes an `idempotency_key` (`run_id:run_step:tool_call_id`), so a retried send does not deliver a duplicate message.
 - When a durable engine suspends or evicts a run while waiting on an external event or timer, `Peers` leaves the inbox claim held until the run resumes and finishes. Terminal errors release the claim so the next run can read pending messages. On engines that suspend or evict by cancelling the run (`keeps_tasks_across_waits=False`, such as Hatchet, AWS Lambda, Absurd, and pgtask), `Peers` cannot distinguish idle eviction from terminal cancellation, so a `CancelledError` also leaves the claim held until `claim_ttl_seconds` reaps it.
+- A `Peers(..., defer_loading=True)` the model loads mid-run follows the same rules, releasing its claim when the run ends, or earlier if it is unloaded. A durable run recorded before that release existed replays without it, through a replay patch on engines that support one, and leaves the claim for `claim_ttl_seconds` to reap.
 - `claimed_at` is refreshed only on `take()`. On backends with a finite `claim_ttl_seconds` (such as `SqlitePeerNetwork`'s default `300.0` seconds), if a run suspends or a single active step (such as a slow tool call) runs longer than `claim_ttl_seconds` while holding unacknowledged messages, another run can reap the claim and receive those messages (at-least-once delivery), and the first run's late `acknowledge`/`release` is fenced off. Set `claim_ttl_seconds=None` (or higher than your maximum wait or step duration) when runs can stay between `take()` calls longer than 5 minutes. `InMemoryPeerNetwork` defaults to `claim_ttl_seconds=None`; if you use it under an engine whose `keeps_tasks_across_waits` is `False`, pass a finite `claim_ttl_seconds` so a cancelled run does not hold the mailbox claim indefinitely.
 - Use a persistent [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork] (such as [SqlitePeerNetwork][pydantic_ai_harness.peers.SqlitePeerNetwork] on one machine or a database-backed network across workers) when runs can recover in a new process.
 
@@ -185,15 +201,9 @@ Unlike [Sub-agents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does
 
 ::: pydantic_ai_harness.peers.SqlitePeerNetwork
 
-::: pydantic_ai_harness.peers.PeerConnection
-
 ::: pydantic_ai_harness.peers.PeerInfo
 
 ::: pydantic_ai_harness.peers.PeerDelivery
-
-::: pydantic_ai_harness.peers.PeerInbox
-
-::: pydantic_ai_harness.peers.LocalPeerInbox
 
 ::: pydantic_ai_harness.peers.PeerSender
 

@@ -580,7 +580,7 @@ class CompactTranscript:
         render_markdown: RenderMarkdown,
         max_expanded_chars: int = _MAX_EXPANDED_CHARS,
         max_entries: int = _MAX_ENTRIES,
-        is_background_handoff: Callable[[str], bool] | None = None,
+        consume_background_handoff: Callable[[str], bool] | None = None,
     ) -> None:
         """Track compact process entries for `console`, timing thinking only when `measure_thinking` is true."""
         self.console = console
@@ -591,7 +591,7 @@ class CompactTranscript:
         self._render_markdown = render_markdown
         self._max_expanded_chars = max_expanded_chars
         self._max_entries = max_entries
-        self._is_background_handoff = is_background_handoff
+        self._consume_background_handoff = consume_background_handoff
         self._state = _ProcessState()
         self._block: MarkdownBlock | None = None
         self._surface: PromptSurface | None = None
@@ -707,8 +707,8 @@ class CompactTranscript:
         reason = tool_failure_reason(event, change=change)
         if tracked is None:
             if not reason:
-                if self._is_background_handoff is not None:
-                    self._is_background_handoff(call_id)
+                if self._consume_background_handoff is not None:
+                    self._consume_background_handoff(call_id)
                 return
             entry = _ToolEntry(
                 tool_call_id=call_id,
@@ -745,7 +745,7 @@ class CompactTranscript:
     def _apply_tool_result(self, tracked: _TrackedCall, event: FunctionToolResultEvent, *, reason: str) -> None:
         entry = tracked.entry
         entry.rendered_cache = None
-        if self._is_background_handoff is not None and self._is_background_handoff(event.part.tool_call_id):
+        if self._consume_background_handoff is not None and self._consume_background_handoff(event.part.tool_call_id):
             entry.backgrounded = True
             self._touch_block(tracked.state)
             if tracked.state is not self._state:

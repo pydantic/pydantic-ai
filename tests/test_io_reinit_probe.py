@@ -48,7 +48,8 @@ def unowned(monkeypatch: pytest.MonkeyPatch) -> None:
     Restored afterwards, so a test's `pytest_unconfigure` can't uninstall the probe this suite runs with.
     """
     monkeypatch.delenv(io_reinit_probe.RECORDS_ENV, raising=False)
-    monkeypatch.setattr(io_reinit_probe, '_owner', None)
+    monkeypatch.setattr(io_reinit_probe._records_directory, '_owner', None)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(io_reinit_probe._records_directory, '_directory', None)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(io_reinit_probe, '_installed', None)
 
 
@@ -71,37 +72,41 @@ def test_installs_the_wrapper_once_and_the_owner_restores_it(pytester: pytest.Py
 
     assert create_builtin.specs == ['_io']
     # Installed once, so one creation writes one record.
-    assert len(io_reinit_probe.records(config)) == 1
+    assert len(io_reinit_probe._records_directory.records(config)) == 1  # pyright: ignore[reportPrivateUsage]
     io_reinit_probe.pytest_unconfigure(config)
     assert imp.create_builtin is create_builtin
 
 
-def test_records_an_io_creation_with_the_running_test(tmp_path: Path) -> None:
+def test_records_an_io_creation_with_the_running_test() -> None:
     create_builtin = _CreateBuiltin()
+    written: list[str] = []
 
-    module = io_reinit_probe.recording(create_builtin, str(tmp_path))(ModuleSpec('_io', None))
+    module = io_reinit_probe.recording(create_builtin, written.append)(ModuleSpec('_io', None))
 
     assert module.__name__ == '_io'
     assert create_builtin.specs == ['_io']
-    [record] = tmp_path.iterdir()
-    text = record.read_text(encoding='utf-8')
+    [text] = written
     assert text.startswith('`_io` created again during tests/test_io_reinit_probe.py::')
     assert 'test_records_an_io_creation_with_the_running_test' in text
 
 
-def test_does_not_record_other_modules(tmp_path: Path) -> None:
+def test_does_not_record_other_modules() -> None:
     create_builtin = _CreateBuiltin()
+    written: list[str] = []
 
-    io_reinit_probe.recording(create_builtin, str(tmp_path))(ModuleSpec('_json', None))
+    io_reinit_probe.recording(create_builtin, written.append)(ModuleSpec('_json', None))
 
     assert create_builtin.specs == ['_json']
-    assert list(tmp_path.iterdir()) == []
+    assert written == []
 
 
-def test_a_record_it_cannot_write_does_not_fail_the_import(tmp_path: Path) -> None:
+def test_a_record_it_cannot_write_does_not_fail_the_import() -> None:
     create_builtin = _CreateBuiltin()
 
-    module = io_reinit_probe.recording(create_builtin, str(tmp_path / 'missing'))(ModuleSpec('_io', None))
+    def unwritable(text: str) -> None:
+        raise OSError('missing directory')
+
+    module = io_reinit_probe.recording(create_builtin, unwritable)(ModuleSpec('_io', None))
 
     assert module.__name__ == '_io'
     assert create_builtin.specs == ['_io']
@@ -110,13 +115,13 @@ def test_a_record_it_cannot_write_does_not_fail_the_import(tmp_path: Path) -> No
 @pytest.mark.usefixtures('unowned')
 def test_only_the_run_that_created_the_directory_lists_and_removes_it(pytester: pytest.Pytester) -> None:
     owner, nested = pytester.parseconfig(), pytester.parseconfig()
-    directory = Path(io_reinit_probe.claim_records_directory(owner))
+    directory = Path(io_reinit_probe._records_directory.claim(owner))  # pyright: ignore[reportPrivateUsage]
     # A nested run inherits the directory, but doesn't own it.
-    assert io_reinit_probe.claim_records_directory(nested) == str(directory)
+    assert io_reinit_probe._records_directory.claim(nested) == str(directory)  # pyright: ignore[reportPrivateUsage]
     (directory / '1-0.txt').write_text('`_io` created again during a test', encoding='utf-8')
 
-    assert io_reinit_probe.records(owner) == ['`_io` created again during a test']
-    assert io_reinit_probe.records(nested) == []
+    assert io_reinit_probe._records_directory.records(owner) == ['`_io` created again during a test']  # pyright: ignore[reportPrivateUsage]
+    assert io_reinit_probe._records_directory.records(nested) == []  # pyright: ignore[reportPrivateUsage]
 
     output = StringIO()
     io_reinit_probe.pytest_terminal_summary(pytest.TerminalReporter(owner, output), owner)
@@ -133,7 +138,7 @@ def test_only_the_run_that_created_the_directory_lists_and_removes_it(pytester: 
 @pytest.mark.usefixtures('unowned')
 def test_a_run_without_records_lists_nothing(pytester: pytest.Pytester) -> None:
     config = pytester.parseconfig()
-    directory = Path(io_reinit_probe.claim_records_directory(config))
+    directory = Path(io_reinit_probe._records_directory.claim(config))  # pyright: ignore[reportPrivateUsage]
 
     output = StringIO()
     io_reinit_probe.pytest_terminal_summary(pytest.TerminalReporter(config, output), config)
