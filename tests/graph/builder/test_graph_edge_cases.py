@@ -10,7 +10,7 @@ from typing import Annotated, Literal, TypeVar
 import pytest
 from typing_extensions import TypeAliasType
 
-from pydantic_graph import GraphBuilder, StepContext, TypeExpression
+from pydantic_graph import Graph, GraphBuilder, StepContext, TypeExpression
 from pydantic_graph.join import ReduceFirstValue, ReducerContext, reduce_sum
 
 from ..._inline_snapshot import snapshot
@@ -581,8 +581,16 @@ stateDiagram-v2
 """)
 
 
-def _add_one(ctx: StepContext[None, None, int]) -> int:
-    return ctx.inputs + 1
+def _transform_chain(length: int) -> Graph[None, None, int, int]:
+    def add_one(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    g = GraphBuilder(input_type=int, output_type=int)
+    path = g.edge_from(g.start_node)
+    for _ in range(length):
+        path = path.transform(add_one)
+    g.add(path.to(g.end_node))
+    return g.build()
 
 
 async def test_transform_chain_longer_than_recursion_limit():
@@ -590,13 +598,7 @@ async def test_transform_chain_longer_than_recursion_limit():
 
     Not a VCR test: the graph runner makes no provider requests.
     """
-    g = GraphBuilder(input_type=int, output_type=int)
-    path = g.edge_from(g.start_node)
-    for _ in range(1_100):
-        path = path.transform(_add_one)
-    g.add(path.to(g.end_node))
-
-    assert await g.build().run(inputs=0) == 1_100
+    assert await _transform_chain(1_100).run(inputs=0) == 1_100
 
 
 async def test_iter_transform_chain_longer_than_recursion_limit():
@@ -604,13 +606,7 @@ async def test_iter_transform_chain_longer_than_recursion_limit():
 
     Not a VCR test: the graph runner makes no provider requests.
     """
-    g = GraphBuilder(input_type=int, output_type=int)
-    path = g.edge_from(g.start_node)
-    for _ in range(1_100):
-        path = path.transform(_add_one)
-    g.add(path.to(g.end_node))
-
-    async with g.build().iter(inputs=0) as graph_run:
+    async with _transform_chain(1_100).iter(inputs=0) as graph_run:
         async for _event in graph_run:
             pass
 
