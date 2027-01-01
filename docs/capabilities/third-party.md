@@ -14,6 +14,12 @@ Pydantic AI Harness's [`Skills`](../harness/skills.md) turns each `SKILL.md` pac
 
 * [`pydantic-ai-skills`](https://github.com/DougTrajano/pydantic-ai-skills) by [Doug Trajano](https://github.com/DougTrajano) - `SkillsCapability` hands `SKILL.md` discovery, validation, and instruction rendering to `Skills` and adds what it leaves out. `read_skill_resource` and `run_skill_script` tools reach a loaded skill's bundled `references/`, `assets/`, and `scripts/` files, with `${SKILL_DIR}` placeholders substituted for real paths, and scripts run through a pluggable executor with container and virtual-filesystem sandboxes. Remote skill libraries come from `GitSkillsRegistry` and `S3SkillsRegistry`, and skills defined in Python can sit in the same catalog as `SKILL.md` skills.
 
+## Audit Trails {#audit-trails}
+
+Signed records of what an agent did let someone else check them later:
+
+* [`vernot`](https://github.com/cipherandrowhq/vernot-protocol) - `VernotCapability` signs every tool call and tool result with the agent's own ML-DSA-44 key and chains the records into a tamper-evident trail that anyone can verify offline. When the agent is instrumented, each signed record carries the trace and span ids of its tool span. Signing and verifying need no account; stamping records with the hosted VERNOT Cloud is optional and needs an API key. Install with `pip install "vernot[pydantic-ai]"` and see the [guide](https://vernot.dev/blog/pydantic-ai-signed-tool-calls-opentelemetry).
+
 ## Data & Analytics {#data-analytics}
 
 Capabilities for querying and analyzing structured data help agents answer questions over files and databases:
