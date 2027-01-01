@@ -8020,6 +8020,8 @@ async def test_google_non_json_response_body_raises_model_api_error(
     ('model_name', 'sent'),
     [
         ('gemini-3.8-flash', False),
+        # A Gemini 4 model without a `gemini-4` prefix.
+        ('gemini-helium', False),
         ('gemini-3.6-pro', True),
     ],
 )
@@ -8070,6 +8072,8 @@ async def test_google_sampling_params_omitted_on_documented_models(
         ('gemini-3.5-flash', True),
         ('gemini-3.5-flash-lite', True),
         ('gemini-3.6-flash', False),
+        # A Gemini 4 model, so Google Cloud omits them too, unlike the 3.5 models.
+        ('gemini-helium', False),
     ],
 )
 async def test_google_sampling_params_on_google_cloud(allow_model_requests: None, model_name: str, sent: bool):

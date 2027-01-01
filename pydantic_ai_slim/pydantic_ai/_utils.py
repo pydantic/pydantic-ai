@@ -1630,6 +1630,8 @@ def estimate_string_tokens(text: str) -> int:
 
     Shared by the test models, which report a plausible usage count without pulling in a tokenizer.
     Blank text counts as one token, so a caller that wants zero for it guards the call itself.
+    A double quote, period, comma or colon at the start or the end of the text counts as one more token at
+    that end, so `'hello'` is 1, `'hello,'` is 2 and `'"hello"'` is 3.
     """
     return len(_TOKEN_SPLIT_PATTERN.split(text.strip()))
 

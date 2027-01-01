@@ -85,6 +85,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from . import (
+    assert_prewarm,
     cassette_hooks,
     cost_guards,
     gc_isolation,
@@ -222,6 +223,7 @@ def _configure_deprecated_model_warning_filters(config: pytest.Config) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     _configure_shard_ignore(config)
     _configure_deprecated_model_warning_filters(config)
+    config.pluginmanager.register(assert_prewarm, 'pydantic_ai_assert_prewarm')
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
@@ -906,6 +908,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/azure_container_apps_sandbox/fake_azure.py',
     'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
@@ -2226,6 +2229,11 @@ def deepinfra_api_key() -> str:
 @pytest.fixture(scope='session')
 def meta_api_key() -> str:
     return os.getenv('META_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def sarvam_api_key() -> str:
+    return os.getenv('SARVAM_API_KEY', 'mock-api-key')
 
 
 @pytest.fixture(scope='session')

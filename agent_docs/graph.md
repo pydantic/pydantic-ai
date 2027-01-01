@@ -32,6 +32,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 ### Ordering and determinism
 
 - Tasks start in a fixed order: a broadcast starts its branches in `.to()` order, and a map starts one task per item in iteration order. A change to start order can break replay of a durable workflow that was paused across the upgrade. (#11408, [docs/graph/builder/parallel.md](../docs/graph/builder/parallel.md))
+- Steps chained before a callback `.broadcast()` run once, before the fork, as with `.to(a, b)`; the callback's builder starts from an empty path. (#20843, #13232, `tests/graph/builder/test_broadcast_and_spread.py::test_steps_before_callback_broadcast_run_once`)
 - A join reduces outputs in completion order, not input order. This is documented behavior; do not sort inside the runner. (#11405, [docs/graph/builder/parallel.md](../docs/graph/builder/parallel.md#execution-order))
 - Node IDs are stable across rebuilds. A placeholder ID becomes its base name (`map`, `broadcast`, `decision`, or the reducer's name), with `_2`, `_3` suffixes in insertion order of `nodes`, skipping any ID another node already uses, including the `<source>_broadcast_fork` ID of an added broadcast fork (#16028). Mermaid output depends on that. (`id_types.py`, `_build_placeholder_node_id_remapping`, `_normalize_forks`)
 - Task IDs and node run IDs come from two per-run counters, not `uuid4`, so a durable replay gets the same IDs. (#3460)
@@ -70,6 +71,7 @@ A PR in the area says which of these it could touch.
 ## Guardrail tests
 
 - Start order: `tests/graph/builder/test_broadcast_and_spread.py::test_broadcast_starts_branches_in_edge_order`.
+- Callback broadcast: `tests/graph/builder/test_broadcast_and_spread.py::test_steps_before_callback_broadcast_run_once`, `::test_map_then_callback_broadcast`, `tests/graph/builder/test_edge_labels.py::test_label_before_callback_broadcast`.
 - Error delivery and recovery: `tests/graph/builder/test_graph_iteration.py::test_iter_error_recovery_with_override_next`, `::test_iter_error_caught_without_override_re_raises_on_continue`, `::test_stream_node_error_surfaces_in_context`, `::test_iter_exit_cancels_waiting_task_after_run_ending_error`.
 - Cancellation at the end of a run and from outside: `tests/graph/builder/test_graph_execution.py::test_map_to_end_node_cancels_pending`, `::test_end_sent_for_a_join_output_cancels_a_task_started_after_it`, `::test_genuine_cancellation_preserves_cancelled_error`, `tests/graph/builder/test_graph_iteration.py::test_iter_exit_waits_for_running_step_after_caller_timeout`, `::test_iter_exit_waits_for_running_step_after_cancelled_error`, `::test_iter_outer_cancel_stops_step_after_caller_timeout`, `::test_iter_exit_cancels_running_step_after_timeout_in_caller_code`.
 - Sibling cancellation: `tests/graph/builder/test_graph_execution.py::test_reduce_first_value_task_cancellation`, `tests/graph/builder/test_joins_and_reducers.py::test_reduce_first_value_keeps_side_effect_of_cancelled_sibling`, `tests/graph/builder/test_graph_edge_cases.py::test_parallel_reducer_stop_iteration_explicit_fork_ids`, `::test_parallel_reducer_stop_iteration_implicit_fork_ids`.
