@@ -151,7 +151,7 @@ with try_import() as imports_successful:
     from pydantic import TypeAdapter
 
     from pydantic_ai import _mcp_compat
-    from pydantic_ai._mcp_compat import wire_name
+    from pydantic_ai._mcp_compat import mcp_validated_field, wire_name
 
     # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
     if _mcp_compat.MCP_SDK_V2:
@@ -794,6 +794,31 @@ def run_context() -> RunContext:
         messages=[],
         run_step=0,
     )
+
+
+class _ReturnItem(BaseModel):
+    name: str
+
+
+class _ReturnPair(BaseModel):
+    first: _ReturnItem
+    second: _ReturnItem
+
+
+class _ReturnDefaulted(BaseModel):
+    result: int = 0
+
+
+class _ReturnClosed(BaseModel, extra='forbid'):
+    result: int = 0
+
+
+class _ReturnExtra(BaseModel, extra='allow'):
+    result: int
+
+
+class _ReturnNode(BaseModel):
+    children: list[_ReturnNode] = []
 
 
 class TestMCPToolsetIntegration:
@@ -2945,6 +2970,167 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             result = await toolset.call_tool('add', {'a': 2, 'b': 3}, run_context, tools['add'])
         assert result == {'sum': 5}
 
+    @pytest.mark.parametrize('official_sdk', [False, True])
+    async def test_return_schema_describes_unwrapped_result(self, official_sdk: bool, run_context: RunContext):
+        """A `{"result": X}` output schema is unwrapped, as the result of a call is."""
+        # Typed as FastMCP, as the two share the decorator API these tests use.
+        server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
+
+        @server.tool()
+        def text() -> str:
+            return 'hello'
+
+        @server.tool()
+        def numbers() -> list[int]:
+            return [1]
+
+        @server.tool()
+        def pairs() -> list[_ReturnPair]:
+            return [_ReturnPair(first=_ReturnItem(name='a'), second=_ReturnItem(name='b'))]
+
+        @server.tool()
+        def defaulted() -> _ReturnDefaulted:
+            return _ReturnDefaulted()
+
+        @server.tool()
+        def closed() -> _ReturnClosed:
+            return _ReturnClosed()
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            listed = {
+                tool.name: mcp_validated_field(tool, 'output_schema', TypeAdapter(dict[str, Any]))
+                for tool in await toolset.list_tools()
+            }
+            tools = await toolset.get_tools(run_context)
+            results = {name: await toolset.direct_call_tool(name, {}) for name in tools}
+
+        assert results == snapshot(
+            {
+                'text': 'hello',
+                'numbers': [1],
+                'pairs': [{'first': {'name': 'a'}, 'second': {'name': 'b'}}],
+                'defaulted': 0,
+                'closed': 0,
+            }
+        )
+        for name, tool in tools.items():
+            output_schema = listed[name]
+            assert output_schema is not None
+            definitions = {key: value for key, value in output_schema.items() if key == '$defs'}
+            assert tool.tool_def.return_schema == {**output_schema['properties']['result'], **definitions}
+        text_schema = tools['text'].tool_def.return_schema
+        assert text_schema is not None
+        assert text_schema['type'] == 'string'
+
+    @pytest.mark.parametrize('official_sdk', [False, True])
+    async def test_return_schema_of_unwrapped_object_is_untouched(self, official_sdk: bool, run_context: RunContext):
+        """An output schema that isn't a plain wrapper is passed on as the server lists it."""
+        # Typed as FastMCP, as the two share the decorator API these tests use.
+        server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
+
+        @server.tool()
+        def fields() -> _ReturnExtra:
+            return _ReturnExtra(result=1)
+
+        @server.tool()
+        def recursive() -> _ReturnNode:
+            return _ReturnNode()
+
+        @server.tool()
+        def mapping() -> dict[str, int]:
+            return {'sum': 1}
+
+        @server.tool()
+        def unannotated():
+            return 'hello'
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            listed = {
+                tool.name: mcp_validated_field(tool, 'output_schema', TypeAdapter(dict[str, Any]))
+                for tool in await toolset.list_tools()
+            }
+            tools = await toolset.get_tools(run_context)
+            results = {name: await toolset.direct_call_tool(name, {}) for name in tools}
+
+        # A result with only the `result` key is unwrapped, even though this schema also allows other keys.
+        assert results['fields'] == 1
+
+        assert listed['unannotated'] is None
+        for name, tool in tools.items():
+            assert json.dumps(tool.tool_def.return_schema) == json.dumps(listed[name])
+
+    @pytest.mark.parametrize(
+        'result_schema',
+        [
+            {'$ref': '#'},
+            {'type': 'object', 'properties': {'other': {'$ref': '#/properties/result'}}},
+            True,
+        ],
+    )
+    async def test_return_schema_that_cannot_be_unwrapped_is_untouched(
+        self, result_schema: dict[str, Any] | bool, run_context: RunContext
+    ):
+        """A boolean schema is not a `return_schema`, and unwrapping would leave a `$ref` into the wrapper dangling."""
+        # Without this, FastMCP inlines the `$ref` before listing the tool.
+        server: FastMCP[None] = FastMCP('server', dereference_schemas=False)
+        output_schema: dict[str, Any] = {'type': 'object', 'properties': {'result': result_schema}}
+
+        @server.tool(output_schema=output_schema)
+        def lookup() -> None:
+            raise NotImplementedError
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        assert tools['lookup'].tool_def.return_schema == output_schema
+
+    async def test_return_schema_of_wrapped_untyped_result_is_empty(self, run_context: RunContext):
+        """An empty result schema is unwrapped too, and warns as a native tool that returns `Any` does."""
+        server: FastMCP[None] = FastMCP('server')
+
+        @server.tool
+        def anything() -> object:
+            return 1
+
+        toolset = MCPToolset(server, include_return_schema=True)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+            # The call side drops this wrapper too, whatever it holds.
+            assert await toolset.direct_call_tool('anything', {}) == 1
+        assert tools['anything'].tool_def.return_schema == {}
+
+        model = TestModel()
+        with pytest.warns(UserWarning, match='no meaningful return schema'):
+            await Agent(model, toolsets=[toolset]).run('Run anything')
+        assert model.last_model_request_parameters is not None
+        assert model.last_model_request_parameters.function_tools[0].return_schema is None
+
+    async def test_include_return_schema_describes_unwrapped_result(self):
+        server: FastMCP[None] = FastMCP('server')
+
+        @server.tool
+        def wrapped() -> str:
+            """Say hello."""
+            return 'hello'
+
+        model = TestModel()
+        agent = Agent(model, toolsets=[MCPToolset(server, include_return_schema=True)])
+        await agent.run('Say hello')
+
+        assert model.last_model_request_parameters is not None
+        assert model.last_model_request_parameters.function_tools[0].description == snapshot("""\
+Say hello.
+
+Return schema:
+
+{
+  "type": "string"
+}\
+""")
+
     async def test_call_tool_returns_text(self, fastmcp_server: FastMCP[None], run_context: RunContext):
         toolset = MCPToolset(fastmcp_server)
         async with toolset:
@@ -5067,7 +5253,11 @@ class TestLoadMCPToolsets:
     async def test_load_mcp_toolsets_expands_env_vars(self, monkeypatch: pytest.MonkeyPatch):
         """`${VAR_NAME}` references in the config are resolved from `os.environ`; default-syntax
         (`${VAR_NAME:-fallback}`) returns the fallback when unset; missing required vars raise. A reference that's
-        never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding."""
+        never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding.
+        When the variable is set, a default with braces of its own is dropped up to the `}` that balances its
+        reference.
+
+        Not a VCR test: expansion happens while the config file is loaded, and no request is made."""
         monkeypatch.setenv('MCP_TEST_TOKEN', 'secret-value')
         config = {
             'mcpServers': {
@@ -5081,6 +5271,12 @@ class TestLoadMCPToolsets:
                         'X-Empty-Default': '${MCP_TEST_HOST:-}',
                         'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} ${MCP_TEST_TOKEN}',
                         'X-Default-Then-Unclosed': '${MCP_TEST_UNSET:-$5} ${MCP_TEST_TOKEN',
+                        'X-Set-Braces': '${MCP_TEST_TOKEN:-http://localhost/{tenant}}',
+                        'X-Set-Nested': '${MCP_TEST_TOKEN:-${MCP_TEST_UNSET}}',
+                        'X-Set-Ref-After-Braces': '${MCP_TEST_TOKEN:-{x}${MCP_TEST_UNSET}}',
+                        'X-Set-Unbalanced-Brace': '${MCP_TEST_TOKEN:-{x}',
+                        # A known limit: the lone `{` of the default is balanced by the last `}` of the string.
+                        'X-Set-Lone-Brace-In-Json': '{"mode":"${MCP_TEST_TOKEN:-{}","port":"${MCP_TEST_TOKEN}"}',
                     },
                 },
                 # `args` is the list-valued field, so it covers expansion inside a list.
@@ -5103,6 +5299,11 @@ class TestLoadMCPToolsets:
             'X-Empty-Default': '',
             'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} secret-value',
             'X-Default-Then-Unclosed': '$5 ${MCP_TEST_TOKEN',
+            'X-Set-Braces': 'secret-value',
+            'X-Set-Nested': 'secret-value',
+            'X-Set-Ref-After-Braces': 'secret-value',
+            'X-Set-Unbalanced-Brace': 'secret-value',
+            'X-Set-Lone-Brace-In-Json': '{"mode":"secret-value',
         }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
 
@@ -5110,6 +5311,52 @@ class TestLoadMCPToolsets:
         assert isinstance(stdio, MCPToolset)
         assert isinstance(stdio.client.transport, StdioTransport)
         assert stdio.client.transport.args == ['-m', 'secret-value']
+
+    @pytest.mark.parametrize(
+        'value,expected',
+        [
+            ('http://${PORT}/x', 'http://9/x'),
+            ('${U:-h}:${PORT:-80}', 'h:9'),
+            ('${U:-d}', 'd'),
+            ('${U', '${U'),
+            ('${U:-x', '${U:-x'),
+            ('${U:-}', ''),
+            ('${U:-a}b}', 'ab}'),
+            ('${U:-http://localhost/{tenant}}', 'http://localhost/{tenant}'),
+            ('${U:-{"a":{"b":1}}}', '{"a":{"b":1}}'),
+            ('${U:-${PORT}}', '${PORT}'),
+            ('${U:-${U2}}', '${U2}'),
+            ('${U:-${U2:-x}}', '${U2:-x}'),
+            ('${U:-pre ${PORT} post}', 'pre ${PORT post}'),
+            ('${U:-{a}', '{a'),
+            ('${U:-{}', '{'),
+            ('${U:-{} ${PORT}', '{ 9'),
+            ('${U:-{} text }', '{ text }'),
+            ('${U:-{} ${PORT} }', '{ 9 }'),
+            ('${U:-https://host/{tenant}/${PORT}}', 'https://host/{tenant/9}'),
+            ('{"mode":"${U:-{}","port":"${PORT}"}', '{"mode":"{","port":"9"}'),
+        ],
+    )
+    async def test_load_mcp_toolsets_unset_env_var_default_ends_at_first_brace(
+        self, monkeypatch: pytest.MonkeyPatch, value: str, expected: str
+    ):
+        """With the variable unset, a default ends at its first `}` and the rest of the string is expanded as usual,
+        whatever braces the default holds. Configs rely on these results, odd as some are.
+
+        Not a VCR test: expansion happens while the config file is loaded, and no request is made."""
+        monkeypatch.delenv('U', raising=False)
+        monkeypatch.delenv('U2', raising=False)
+        monkeypatch.setenv('PORT', '9')
+        config = {'mcpServers': {'alpha': {'command': 'python', 'args': [value]}}}
+        with TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / 'mcp.json'
+            config_path.write_text(json.dumps(config), encoding='utf-8')
+            toolsets = load_mcp_toolsets(config_path)
+
+        wrapped = toolsets[0].wrapped  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(wrapped, MCPToolset)
+        assert isinstance(wrapped.client.transport, StdioTransport)
+        assert wrapped.client.transport.args == [expected]
 
     async def test_load_mcp_toolsets_undefined_env_var_raises(self):
         """A `${VAR}` reference without a default and not set in the environment raises a clear `ValueError`."""

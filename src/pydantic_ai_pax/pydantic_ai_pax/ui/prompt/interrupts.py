@@ -200,7 +200,7 @@ class Interrupts:
             # Taken before and replaced since: leave that place in the chain before taking the top.
             self._give(handler)
             if not _TAKEN:
-                _stop_waking = _wake(handler.loop)
+                _stop_waking = wake_on_signals(handler.loop)
             handler.previous = signal.getsignal(signal.SIGINT)
             signal.signal(signal.SIGINT, handler.handle)
             _TAKEN.append(handler)
@@ -247,7 +247,7 @@ class _Handler:
     """What Ctrl+C did before `handle` took it."""
 
 
-def _wake(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
+def wake_on_signals(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
     """Make a signal wake `loop` until the returned function is called.
 
     Python runs a signal handler only between bytecodes, so Ctrl+C landing as the loop blocks in its
@@ -294,8 +294,8 @@ _TAKEN: list[_Handler] = []
 
 
 def _no_wakeup() -> None:
-    """Undo nothing: `_wake` set no wakeup fd of its own."""
+    """Undo nothing: `wake_on_signals` set no wakeup fd of its own."""
 
 
 _stop_waking: Callable[[], None] = _no_wakeup
-"""Undoes the `_wake` of the loop of the handlers in `_TAKEN`, which all run on the main thread's loop."""
+"""Undoes the `wake_on_signals` of the loop of the handlers in `_TAKEN`, which all run on the main thread's loop."""
