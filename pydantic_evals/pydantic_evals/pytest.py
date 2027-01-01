@@ -56,6 +56,7 @@ _CONFIG_KWARGS = {
 }
 _MARKER_KWARGS = _EVALUATE_KWARGS | _CONFIG_KWARGS | {'task_factory'}
 _EVAL_REPORT_OPTION = '--pydantic-evals-report'
+_METHOD_WRAPPERS: tuple[type, ...] = (staticmethod, classmethod)
 
 _STAND_INS: weakref.WeakSet[FunctionType] = weakref.WeakSet()
 """The functions pytest collects in place of `pytest.mark.eval` test functions; see `pytest_pycollect_makeitem`."""
@@ -157,12 +158,16 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_pycollect_makeitem(
     collector: pytest.Module | pytest.Class, name: str, obj: object
 ) -> pytest.Collector | pytest.Item | list[pytest.Collector | pytest.Item] | None:
-    if not isinstance(obj, FunctionType) or obj in _STAND_INS:
+    # pytest passes static and class methods here still wrapped. The mark and the parameters are on the function.
+    wrapped_method = isinstance(collector, pytest.Class) and isinstance(obj, _METHOD_WRAPPERS)
+    function: object = getattr(obj, '__func__') if wrapped_method else obj
+    if not isinstance(function, FunctionType) or function in _STAND_INS:
         return None
 
-    eval_mark = _get_eval_mark(obj)
+    eval_mark = _get_eval_mark(function)
     if eval_mark is None:
-        if any(_is_plugin_eval_mark(mark) for mark in collector.iter_markers('eval')):
+        # pytest collects an unmarked static or class method itself.
+        if not wrapped_method and any(_is_plugin_eval_mark(mark) for mark in collector.iter_markers('eval')):
             raise pytest.UsageError(
                 f'`pytest.mark.eval` must be applied to each test function, not to the class or module of {name!r}.'
             )
@@ -171,25 +176,35 @@ def pytest_pycollect_makeitem(
     config = _parse_eval_mark(eval_mark)
     inputs_parameter: str | None = None
     if not config.task_factory:
-        own_marks: list[pytest.Mark] = getattr(obj, 'pytestmark', [])
-        if any(mark.name == 'parametrize' for mark in own_marks) or any(collector.iter_markers('parametrize')):
-            raise pytest.UsageError(
-                '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
-            )
-        inputs_parameter = _direct_task_inputs_parameter(obj)
-        if inputs_parameter is None:
-            raise pytest.UsageError(
-                f'`pytest.mark.eval` test {name!r} must take the case inputs as its one positional parameter, '
-                'with defaults for any others. To use pytest fixtures, pass `task_factory=True` and return the task.'
-            )
+        # Binding drops a class method's `cls`, so a wrapped method is inspected as pytest runs it.
+        task = getattr(collector.obj, name) if wrapped_method else function
+        inputs_parameter = _require_direct_task(collector, name, task, skip_receiver=not wrapped_method)
 
     # pytest requests a fixture for each parameter of a test function without a default, but a direct task's inputs
     # parameter takes each case's inputs, which the plugin passes in. So pytest collects the test from a stand-in
     # without that parameter, which leaves the test function itself unchanged. The items it makes still run the test
     # function.
-    stand_in = _stand_in(obj, inputs_parameter=inputs_parameter)
+    stand_in = _stand_in(function, inputs_parameter=inputs_parameter)
     _STAND_INS.add(stand_in)
     return collector.ihook.pytest_pycollect_makeitem(collector=collector, name=name, obj=stand_in)
+
+
+def _require_direct_task(
+    collector: pytest.Module | pytest.Class, name: str, task: Callable[..., Any], *, skip_receiver: bool
+) -> str:
+    """The inputs parameter of the direct task `name`, raising a usage error if it can't be one."""
+    own_marks: list[pytest.Mark] = getattr(task, 'pytestmark', [])
+    if any(mark.name == 'parametrize' for mark in own_marks) or any(collector.iter_markers('parametrize')):
+        raise pytest.UsageError(
+            '`pytest.mark.eval` can only be combined with `pytest.mark.parametrize` when `task_factory=True`.'
+        )
+    inputs_parameter = _direct_task_inputs_parameter(task, skip_receiver=skip_receiver)
+    if inputs_parameter is None:
+        raise pytest.UsageError(
+            f'`pytest.mark.eval` test {name!r} must take the case inputs as its one positional parameter, '
+            'with defaults for any others. To use pytest fixtures, pass `task_factory=True` and return the task.'
+        )
+    return inputs_parameter
 
 
 @pytest.hookimpl(wrapper=True)
@@ -362,13 +377,14 @@ def _is_plugin_eval_mark(mark: pytest.Mark) -> bool:
     return mark.name == 'eval' and bool(mark.args) and isinstance(mark.args[0], Dataset)
 
 
-def _direct_task_inputs_parameter(function: Callable[..., Any]) -> str | None:
+def _direct_task_inputs_parameter(function: Callable[..., Any], *, skip_receiver: bool) -> str | None:
     """The name of the parameter a direct task takes the case inputs with, if `function` can be one.
 
-    That's its first positional parameter after `self`, when it can be called with only that argument.
+    That's its first positional parameter, after `self` if `skip_receiver`, when it can be called with only that
+    argument.
     """
     parameters = list(inspect.signature(function).parameters.values())
-    if parameters and parameters[0].name in {'self', 'cls'}:
+    if skip_receiver and parameters and parameters[0].name in {'self', 'cls'}:
         parameters = parameters[1:]
     if not parameters:
         return None

@@ -574,7 +574,7 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
-`takes_ctx=True` declares a context reducer the same way. Without `takes_ctx`, the parameter count decides.
+`takes_ctx=True` declares a context reducer the same way. Without `takes_ctx`, the parameter count decides. A reducer whose signature can't be read, such as the built-ins `max` and `min`, is called as a plain reducer, so one that wants the context needs `takes_ctx=True`.
 
 ## Multiple Joins
 
