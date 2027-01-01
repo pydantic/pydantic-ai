@@ -904,3 +904,25 @@ def test_engine_spec_declares_how_workflow_code_runs() -> None:
 def test_unbound_backend_has_an_actionable_error() -> None:
     with pytest.raises(UserError, match='must be bound'):
         RenderWorkflows[None](Workflows()).get_durable_operation_backend()
+
+
+async def test_run_side_is_refused_in_a_tool_task_before_any_request() -> None:
+    """Not a VCR test: local models and task context, to count the sends the refused side run makes."""
+    sends: list[str] = []
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sends.append('child')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    child = Agent(FunctionModel(child_model))
+
+    async def ask(ctx: RunContext[None]) -> str:
+        return (await child.run_side(ctx, 'question')).output
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](TestModel(), name='run_side', deps_type=type(None), tools=[ask], capabilities=[runtime])
+
+    with runtime.activate(RecordingTaskContext()):
+        with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
+            await agent.run('go')
+    assert sends == []

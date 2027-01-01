@@ -1267,3 +1267,62 @@ async def test_child_workflow_usage_history_recorded_before_the_roll_up_replays(
         workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+run_side_helper = Agent(TestModel(custom_output_text='side'), name='run_side_helper')
+
+
+async def side_run_tool(ctx: RunContext[None]) -> str:
+    return (await run_side_helper.run_side(ctx, 'question')).output
+
+
+def _run_side_agent(name: str, metadata: dict[str, object] | None) -> Agent[None, str]:
+    toolset = FunctionToolset[None](id=f'{name}_tools')
+    toolset.add_function(side_run_tool, metadata=metadata)
+    return Agent(
+        TestModel(),
+        name=name,
+        deps_type=type(None),
+        toolsets=[toolset],
+        capabilities=[TemporalDurability()],
+    )
+
+
+run_side_activity_agent = _run_side_agent('run_side_in_activity', None)
+run_side_child_agent = _run_side_agent('run_side_in_child_workflow', {'temporal': {'child_workflow': _CHILD_WORKFLOW}})
+
+
+@workflow.defn
+class RunSideInActivityWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> int:
+        return (await run_side_activity_agent.run(prompt)).usage.requests
+
+
+@workflow.defn
+class RunSideInChildWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> int:
+        return (await run_side_child_agent.run(prompt)).usage.requests
+
+
+async def test_run_side_needs_a_tool_outside_an_activity(client: Client) -> None:
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RunSideInActivityWorkflow, RunSideInChildWorkflow],
+        plugins=[AgentPlugin(run_side_activity_agent), AgentPlugin(run_side_child_agent)],
+    ):
+        requests = await client.execute_workflow(
+            RunSideInChildWorkflow.run, 'go', id=RunSideInChildWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+        assert requests == 3
+
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                RunSideInActivityWorkflow.run, 'go', id=RunSideInActivityWorkflow.__name__, task_queue=TASK_QUEUE
+            )
+
+    cause = _workflow_failure_cause(exc_info.value)
+    assert cause.type == UserError.__name__
+    assert cause.message.startswith("`run_side` can't be used inside a durable unit")

@@ -52,7 +52,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
     durable_operation,
 )
-from pydantic_ai.capabilities.abstract import AgentModel, CapabilityOrdering, leaf_capabilities
+from pydantic_ai.capabilities.abstract import AgentModel, CapabilityOrdering, ValidatedToolArgs, leaf_capabilities
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import (
@@ -5129,8 +5129,8 @@ class _SideRunFromToolHook(AbstractCapability[None]):
         return (await self.child.run_side(ctx, 'consult')).output
 
     async def before_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
         await self.consult(ctx)
         return args
 
@@ -5234,3 +5234,43 @@ async def test_run_side_is_refused_with_a_context_rebuilt_inside_a_unit() -> Non
 
     with durable_unit_scope(), pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
         await child.run_side(ctx, 'question')
+
+
+@requires_temporal
+async def test_run_side_is_refused_in_a_temporal_activity_rebuilt_context() -> None:
+    """Not a VCR test: `ActivityEnvironment` stands for the tool's activity, which opens no durable unit scope."""
+    from temporalio.testing import ActivityEnvironment
+
+    agent = Agent(TestModel(), name='temporal_activity', deps_type=type(None), capabilities=[TemporalDurability()])
+    ctx = DurableRunContext(
+        deps=None,
+        agent=agent,
+        root_capability=agent.root_capability,
+        model=TestModel(),
+        usage=RunUsage(),
+        usage_limits=None,
+        tool_call_id='call',
+    )
+    child = Agent(TestModel())
+
+    async def tool_activity() -> None:
+        await child.run_side(ctx, 'question')
+
+    with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
+        await ActivityEnvironment().run(tool_activity)
+    assert ctx.usage.requests == 0
+
+
+@requires_temporal
+async def test_run_side_is_allowed_in_a_run_that_starts_inside_a_temporal_activity() -> None:
+    """Not a VCR test: `ActivityEnvironment` stands for the user's own activity around the whole run."""
+    from temporalio.testing import ActivityEnvironment
+
+    hook = _SideRunFromModelHook()
+    agent = Agent(TestModel(), name='in_activity', deps_type=type(None), capabilities=[hook, TemporalDurability()])
+
+    async def user_activity() -> int:
+        return (await agent.run('go')).usage.requests
+
+    assert await ActivityEnvironment().run(user_activity) == 2
+    assert hook.outputs == ['side']

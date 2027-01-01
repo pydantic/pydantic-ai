@@ -1770,6 +1770,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         return in_durable_unit()
 
+    @property
+    def _in_unit_with_own_usage(self) -> bool:
+        """Whether the usage a run context holds here may be a copy that doesn't reach the run, for `run_side`.
+
+        Apart from `in_durable_unit`, which also decides where `submit_output` and durable operations are allowed,
+        so an engine can count a unit here without changing those.
+        """
+        return self.in_durable_unit
+
     def _register_toolsets(self, agent: AbstractAgent[AgentDepsT, Any]) -> None:
         """Wrap the agent's leaf toolsets in engine wrappers and index them by toolset `id`."""
         for toolset in agent.toolsets:

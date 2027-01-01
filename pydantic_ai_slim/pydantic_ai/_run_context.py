@@ -871,7 +871,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
     def _record_run_start_unit_depth(self, capabilities: Sequence[AbstractCapability[Any]]) -> int | None:
         """Set and return `_run_start_unit_depth` on the context a run starts with, given the run's capabilities."""
         durability = next(filter(None, map(find_durability, capabilities)), None)
-        in_unit = durability.in_durable_unit if durability is not None else in_durable_unit()
+        in_unit = durability._in_unit_with_own_usage if durability is not None else in_durable_unit()  # pyright: ignore[reportPrivateUsage]
         self._run_start_unit_depth = durable_unit_depth() if in_unit else None
         return self._run_start_unit_depth
 

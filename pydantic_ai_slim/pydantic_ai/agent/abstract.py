@@ -956,7 +956,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         durability = parent._run_durability  # pyright: ignore[reportPrivateUsage]
         if (
             durability is not None
-            and durability.in_durable_unit
+            and durability._in_unit_with_own_usage  # pyright: ignore[reportPrivateUsage]
             and (start_depth is None or durable_unit_depth() > start_depth)
         ):
             raise exceptions.UserError(

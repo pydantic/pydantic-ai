@@ -45,7 +45,7 @@ from ._compat import (
     function_tool_original_name,
 )
 from ._context import activate_task_context, current_task_context
-from ._operation_backend import RenderOperationBackend
+from ._operation_backend import RenderOperationBackend, in_operation_task
 from ._transports import RenderParameterTransports
 
 P = ParamSpec('P')
@@ -167,6 +167,10 @@ class RenderWorkflows(BaseDurabilityCapability[AgentDepsT]):
     @property
     def in_durable_context(self) -> bool:
         return self.current_task_context is not None
+
+    @property
+    def _in_unit_with_own_usage(self) -> bool:
+        return in_operation_task() or super()._in_unit_with_own_usage
 
     def get_default_run_id(self) -> str | None:
         context = self.current_task_context
