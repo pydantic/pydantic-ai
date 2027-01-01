@@ -226,17 +226,7 @@ def render_capability_part(
         assert isinstance(content, str)
         system = system_voice(OperatorText(content), timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
-    # A downgraded instruction part is data like any other: `kind` says what it is.
-    tag = CAPABILITY_DATA_TAG
-    attrs = (
-        _capability_instructions_attributes(part)
-        if isinstance(part, _CapabilityInstructionsPart)
-        else _data_frame_attributes(part)
-    )
-    if isinstance(part, _ConversationSummaryPart):
-        # A local compaction summary keeps core's own frame, which its note names; it's no capability's data.
-        assert part.rendering.tag is not None
-        tag, attrs = part.rendering.tag, {}
+    tag, attrs = _frame_tag(part)
     return _framed(
         part,
         tag,
@@ -246,6 +236,41 @@ def render_capability_part(
         inlines_text_file=inlines_text_file,
         file_texts=file_texts,
     )
+
+
+def _frame_tag(part: CapabilityPart) -> tuple[str, dict[str, str | None]]:
+    """The tag and attributes of the frame a part below `'operator'` goes in on the user channel."""
+    if isinstance(part, _ConversationSummaryPart):
+        # A local compaction summary keeps core's own frame, which its note names; it's no capability's data.
+        assert part.rendering.tag is not None
+        return part.rendering.tag, {}
+    # A downgraded instruction part is data like any other: `kind` says what it is.
+    if isinstance(part, _CapabilityInstructionsPart):
+        return CAPABILITY_DATA_TAG, _capability_instructions_attributes(part)
+    return CAPABILITY_DATA_TAG, _data_frame_attributes(part)
+
+
+def _content_items(content: str | StructuredContent | Sequence[UserContent]) -> list[UserContent]:
+    """A framed part's content as the items of its body."""
+    return [content] if isinstance(content, str | StructuredContent) else list(content)
+
+
+def _body_line_break(items: Sequence[UserContent]) -> str:
+    """What goes between a frame's tags and its body: a multi-line body starts and ends on lines of its own."""
+    multi_line = any(
+        '\n' in (item if isinstance(item, str) else item.content)
+        for item in items
+        if isinstance(item, str | TextContent)
+    )
+    return '\n' if multi_line else ''
+
+
+def data_frame_overhead(part: DataCapabilityPart) -> int:
+    """The characters `part`'s frame adds around its content: `DataCapabilityPart.frame_overhead`."""
+    tag, attrs = _frame_tag(part)
+    open_tag, close_tag = capability_frame_tags(tag, attrs=attrs)
+    line_break = _body_line_break(_content_items(part.model_content()))
+    return len(open_tag) + len(close_tag) + 2 * len(line_break)
 
 
 def _framed(
@@ -262,14 +287,8 @@ def _framed(
     # TODO(#11029): deliver content from a source the operator doesn't control on the tool channel instead, as a
     # framework-inserted read and its result, rebuilding #11837.
     open_tag, close_tag = capability_frame_tags(tag, attrs=attrs)
-    items: list[UserContent] = [content] if isinstance(content, str | StructuredContent) else list(content)
-    # A multi-line body starts and ends on lines of its own, as a block in a document would.
-    multi_line = any(
-        '\n' in (item if isinstance(item, str) else item.content)
-        for item in items
-        if isinstance(item, str | TextContent)
-    )
-    line_break = '\n' if multi_line else ''
+    items = _content_items(content)
+    line_break = _body_line_break(items)
     if is_downgraded_request_scoped(part) and isinstance(content, str):
         # One text, which is how the adapters find a request-scoped tail on the wire to keep their cache breakpoints
         # ahead of it (`_request_scoped_tail_texts`).
@@ -346,15 +365,34 @@ def _operator_state_text(
     part: StatePart, form: Literal['full', 'diff', 'json-patch', 'custom'], *, inline_system: bool
 ) -> str:
     """The text of a statement at `'operator'`: its value, with its description first, its change, or a withdrawal."""
-    element_id = f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
+    element_id = _state_element_id(part)
     if part.withdrawn:
         return _context_element(element_id, _withdrawal_text(inline_system=inline_system))
     if form == 'full':
-        body = part.text or ''
-        if part.description is not None:
-            body = f'{part.description}\n{body}'
-        return f'{_context_element(element_id, body)}\n{_SUPERSESSION_SENTENCE}'
+        return _operator_full_state_text(part, part.text or '')
     return frame(CONTEXT_DIFF_TAG, f'\n{part.change}\n', id=element_id, format=None if form == 'diff' else form)
+
+
+def _state_element_id(part: StatePart) -> str:
+    """The id of the `<pyai:context>` element a statement at `'operator'` goes in."""
+    return f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
+
+
+def _operator_full_state_text(part: StatePart, value: str) -> str:
+    """The text of a full statement of `value` at `'operator'`, with the part's description first."""
+    body = value if part.description is None else f'{part.description}\n{value}'
+    return f'{_context_element(_state_element_id(part), body)}\n{_SUPERSESSION_SENTENCE}'
+
+
+def state_frame_overhead(part: StatePart) -> int:
+    """The characters a full statement of `part` adds around its value: `StatePart.frame_overhead`."""
+    value = part.content if isinstance(part.content, str) else part.content.content
+    if effective_authority(part) == 'operator':
+        return len(_operator_full_state_text(part, value)) - len(value)
+    # As `_render_state_part` frames a full statement: no `change` attribute, whether or not `part` is a withdrawal.
+    open_tag, close_tag = capability_frame_tags(CAPABILITY_DATA_TAG, attrs=_data_frame_attributes(part))
+    line_break = _body_line_break(_content_items(part.content))
+    return len(open_tag) + len(close_tag) + 2 * len(line_break)
 
 
 def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'custom', 'withdrawn']) -> str:

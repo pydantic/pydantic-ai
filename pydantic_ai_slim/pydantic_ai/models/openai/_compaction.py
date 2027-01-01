@@ -205,6 +205,7 @@ class OpenAICompaction(AbstractCapability[AgentDepsT]):
         # sent is dropped rather than declining: a focus merged in from elsewhere mustn't switch off this
         # capability's own trigger and leave the context unbounded.
         return await compact_with_model(
+            ctx,
             request,
             request.conversation_request.model.profile.get('compaction_instructions'),
             focus_as_system_prompt=False,

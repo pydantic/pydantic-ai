@@ -968,9 +968,13 @@ def drop_rewritten_state(
     messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
-    statements = _statement_parts(messages if history is None else history)
-    last, ended = _latest(statements)
-    rewritten = {part.record_id for part in statements if _rewritten(part, last, ended)}
+    records: dict[int, StatementRecord] = {}
+    rewritten = rewritten_record_ids(
+        [
+            records.setdefault(id(part), StatementRecord.of(part))
+            for part in _statement_parts(messages if history is None else history)
+        ]
+    )
     return [
         replace(message, parts=[part for part in message.parts if not _is_statement(part, rewritten)])
         if isinstance(message, ModelRequest)
@@ -1042,6 +1046,55 @@ def _revive_unknown_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     ]
 
 
+@dataclass(frozen=True, eq=False)
+class StatementRecord:
+    """What deciding which statements `drop_rewritten_state` leaves out needs of one statement, without its content.
+
+    Compared by identity, as the statements themselves are: two copies of one statement in a history count as two.
+    """
+
+    key: StateKey
+    on_change: Literal['append', 'rewrite']
+    withdrawn: bool
+    record_id: str
+
+    @classmethod
+    def of(cls, part: StatePart) -> StatementRecord:
+        return cls(key=state_key(part), on_change=part.on_change, withdrawn=part.withdrawn, record_id=part.record_id)
+
+
+def statement_record(part: ModelRequestPart) -> StatementRecord | None:
+    """The record of `part` if it's a statement, of a `StatePart` kind this process imported or not."""
+    revived = _revived(part)
+    return StatementRecord.of(revived) if isinstance(revived, StatePart) else None
+
+
+def rewritten_record_ids(statements: Sequence[StatementRecord]) -> set[str]:
+    """The `record_id`s of the statements in `statements`, in history order, that `drop_rewritten_state` leaves out.
+
+    Those of an `on_change='rewrite'` key that a later statement replaces, and its withdrawals. A rewrite statement
+    replaces everything its key was stated before it, whatever those statements' `on_change`.
+    """
+    last: dict[StateKey, StatementRecord] = {}
+    earlier: dict[StateKey, list[StatementRecord]] = {}
+    ended: set[StatementRecord] = set()
+    for statement in statements:
+        if statement.on_change == 'rewrite':
+            ended.update(earlier.pop(statement.key, ()))
+        earlier.setdefault(statement.key, []).append(statement)
+        last[statement.key] = statement
+    return {statement.record_id for statement in statements if _rewritten(statement, last[statement.key], ended)}
+
+
+def _rewritten(statement: StatementRecord, latest: StatementRecord, ended: set[StatementRecord]) -> bool:
+    """Whether `statement` is one of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
+    if statement in ended:
+        return True
+    if statement.on_change != 'rewrite' and latest.on_change != 'rewrite':
+        return False
+    return statement is not latest or statement.withdrawn
+
+
 def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[int]]:
     """The latest statement of each key in `parts`, and the ids of those a later `on_change='rewrite'` one ended.
 
@@ -1057,16 +1110,6 @@ def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[
         earlier.setdefault(key, []).append(id(part))
         last[key] = part
     return last, ended
-
-
-def _rewritten(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]) -> bool:
-    """Whether `part` is a statement of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
-    if id(part) in ended:
-        return True
-    latest = last[state_key(part)]
-    if part.on_change != 'rewrite' and latest.on_change != 'rewrite':
-        return False
-    return part is not latest or part.withdrawn
 
 
 def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int], fold: StateFold) -> StatePart | None:

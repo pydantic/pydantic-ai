@@ -8,6 +8,7 @@ from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCap
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._workspace import RequireWorkspace
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents._toolset import FrameworkSubAgent
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceOverflowStore
 from pydantic_ai_harness.tool_output_limits._store import OverflowStore
 
@@ -31,7 +32,7 @@ def _researcher(store: OverflowStore | WorkspaceOverflowStore | None = None) -> 
             ToolOutputLimits[AgentDepsT](store=store),
         ],
     )
-    return SubAgent(agent)
+    return FrameworkSubAgent(agent)
 
 
 @dataclass(init=False)

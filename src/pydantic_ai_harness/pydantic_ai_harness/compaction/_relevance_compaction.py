@@ -26,6 +26,7 @@ from pydantic_ai._history_data import drop_replaced_context_prompts
 from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.framing import close_tag, open_tag, register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import (
@@ -101,7 +102,13 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     record_summary_calls,
     write_summary,
 )
-from pydantic_ai_harness.compaction._summary import WrittenSummary, is_legacy_summary, is_summary_part, summary_request
+from pydantic_ai_harness.compaction._summary import (
+    MigratesLegacySummaries,
+    WrittenSummary,
+    is_legacy_summary,
+    is_summary_part,
+    summary_request,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -178,7 +185,7 @@ class _Judged:
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @dataclass
-class RelevanceCompaction(AbstractCapability[AgentDepsT]):
+class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compact by judging each older step of the history: keep it verbatim, reduce it, or drop it.
 
     A *step* is a model response together with the requests that answer it (its tool results, retry
@@ -753,6 +760,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                             usage=own,
                             # The run's own limits are checked around the whole set, not `Agent.run`'s default.
                             usage_limits=UsageLimits(request_limit=None),
+                            capabilities=parent_egress(ctx),
                         )
             except Exception as exc:
                 # Stop the other requests and raise this error itself, not an exception group around it.

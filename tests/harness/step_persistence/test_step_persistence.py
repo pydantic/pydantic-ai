@@ -70,6 +70,7 @@ from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright:
 from pydantic_graph import End
 from tests.conftest import IsStr, legacy_retry_prompt_part
 from tests.harness._tool_calls import call_tools
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     lookup_twice,
@@ -2271,8 +2272,8 @@ class TestCapabilityHookBranches:
         assert events[0].error is not None and 'nope' in events[0].error
         assert await store.latest_snapshot(run_id='r1') is None
 
-    async def test_for_run_creates_fresh_counter_owner_when_resolution_is_no_op(self) -> None:
-        """Each run gets a capability instance whose deterministic sequences start at zero."""
+    async def test_for_run_returns_a_copy_when_resolution_is_no_op(self) -> None:
+        """Each run gets its own capability instance, even when there is nothing to resolve."""
         store = InMemoryStepStore()
         cap: StepPersistence[object] = StepPersistence(store=store, run_id='fixed')
         ctx = build_run_context(deps=None, run_id='ignored')
@@ -2543,6 +2544,16 @@ class TestListSnapshots:
         assert snaps[0].conversation_id == 'conv'
         assert len(snaps[1].messages) == 2
         assert await store.list_snapshots(run_id='missing') == []
+
+    async def test_file_checkpoints_between_snapshots(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Decoding yields to the event loop for each snapshot, so a deadline, such as a search's, can end it early."""
+        store = FileStepStore(tmp_path, media_store=None)
+        for step_index in range(3):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
+        checkpoints = counting_checkpoints(monkeypatch)
+
+        assert len(await store.list_snapshots(run_id='r1')) == 3
+        assert checkpoints() == 3
 
     async def test_file_skips_corrupt_wrong_typed_and_unreadable(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture

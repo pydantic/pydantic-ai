@@ -10,13 +10,17 @@ and source edge cases are exercised through the public
 from __future__ import annotations
 
 import re
+import threading
+from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import cast
 
 import anyio.lowlevel
+import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
@@ -75,6 +79,7 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
+    _source as conversation_search_source,
     _toolset as conversation_search_toolset,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
@@ -91,6 +96,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.system_reminders import ReminderPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
@@ -204,6 +210,32 @@ _work_log = WorkLog[None](InMemoryWorkLogStore())
 
 
 class TestSnapshotHistorySource:
+    async def test_a_cancellation_ends_the_wait_for_a_merge(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The snapshots are merged in a worker thread, so a search deadline doesn't wait for a long run's merge."""
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_merge(snapshots: Sequence[ContinuableSnapshot]) -> list[ModelMessage]:
+            started.set()
+            release.wait(READINESS_WAIT_TIMEOUT)
+            finished.set()
+            return []
+
+        monkeypatch.setattr(conversation_search_source, '_merged_snapshots', slow_merge)
+        store = InMemoryStepStore()
+        await _seed_run(store, 'r1', [_user('hello')])
+        try:
+            with anyio.CancelScope() as scope:
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(partial(SnapshotHistorySource(store).run_history, run_id='r1'))
+                    await anyio.to_thread.run_sync(started.wait, READINESS_WAIT_TIMEOUT)
+                    scope.cancel()
+            assert scope.cancelled_caught
+            assert not finished.is_set()
+        finally:
+            release.set()
+        # The abandoned merge still runs to its end in its thread.
+        assert await anyio.to_thread.run_sync(finished.wait, READINESS_WAIT_TIMEOUT)
+
     async def test_union_recovers_precompaction_originals(self) -> None:
         store = InMemoryStepStore()
         original = _user('the ZEBRA passphrase is 42')
@@ -1028,6 +1060,33 @@ class TestConversationSearch:
         source = SnapshotHistorySource(InMemoryStepStore())
         with pytest.raises(ValueError, match='`search_when` must be'):
             ConversationSearch(source, scope='conversation', search_when='never')  # pyright: ignore[reportArgumentType]
+
+    def test_instructions_keep_events_out_of_memory_only_when_search_finds_everything(self, tmp_path: Path) -> None:
+        """An event the model does not save is lost for good when a search cannot reach it.
+
+        Not a VCR test: the instruction text is chosen from the history source's configuration before any model request,
+        so no provider exchange exercises it.
+        """
+
+        class WindowedSource:
+            async def search(
+                self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+            ) -> list[HistoryMatch]:
+                raise NotImplementedError
+
+        def saves_events(source: HistorySource | SearchableHistorySource, scope: SearchScope = 'all') -> bool:
+            text = ConversationSearch(source, scope=scope).get_instructions()
+            assert isinstance(text, str)
+            return 'no need to save events' not in text
+
+        indexed = SqliteIndexedHistorySource(SqliteStepStore(database=tmp_path / 'all.db'))
+        pruned = SqliteIndexedHistorySource(SqliteStepStore(database=tmp_path / 'pruned.db', max_snapshots_per_run=2))
+        assert not saves_events(indexed)
+        assert saves_events(indexed, 'conversation')
+        assert saves_events(pruned)
+        assert saves_events(SnapshotHistorySource(InMemoryStepStore()))
+        # A source of someone else's may stop at a time window or a retention period.
+        assert saves_events(WindowedSource())
 
 
 class TestSearchTool:
@@ -2502,6 +2561,19 @@ Found 1 match(es) for 'required' in 1 persisted messages:
         rendered = await _search(_StubSource({'r1': [_user(text)]}), 'ENDTERM')
         excerpt = rendered.split('truncated="start">', 1)[1]
         assert excerpt == '[cut] ' + text[-500:] + '</recalled_entry>'
+
+    async def test_a_request_scoped_system_prompt_is_not_searchable(self) -> None:
+        """The excerpt leaves a request-scoped prompt out, so no match ranks on text it would never show."""
+        request = ModelRequest(
+            parts=[
+                SystemPromptPart(content='the QUINCE budget', scope='request'),
+                SystemPromptPart(content='the PLUM budget'),
+                UserPromptPart(content='a question'),
+            ]
+        )
+        source = _StubSource({'r1': [request]})
+        assert await _search(source, 'quince') == snapshot("No matches for 'quince' in 1 persisted messages.")
+        assert 'the PLUM budget' in await _search(source, 'plum')
 
     async def test_a_recalled_approval_cannot_pass_for_the_user(self) -> None:
         """A tool result that recalls a user turn reads as data in its own element, never as a line from the user."""

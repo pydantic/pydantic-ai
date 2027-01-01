@@ -8,9 +8,10 @@ import time
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
+from decimal import Decimal
 from functools import partial
 from itertools import pairwise
 from typing import Any, Generic, Literal, Protocol, TypeVar
@@ -18,21 +19,25 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
 
-from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+from pydantic_ai import AgentStreamEvent, CapabilityEvent, ModelRequestNode, capture_run_messages
 from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
 
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
-from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls
+from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_all
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    AgentNode,
     CapabilityOrdering,
     DurableTraits,
     HookTimeoutError,
+    NodeResult,
+    ValidatedToolArgs,
 )
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -97,6 +102,7 @@ from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions._capability import (
     CarriedLayer,
+    approved_by,
     carried_layers,
     carrying_managed_layer,
     inherited_managed_permissions,
@@ -158,6 +164,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
+    Runner,
     dispatch_of,
     preview,
     reject_acceptance_receipt,
@@ -195,7 +202,7 @@ _limits_above: ContextVar[tuple[_ParentLimit, ...]] = ContextVar(
 """The limits of the runs above the current one that its own run doesn't check, set around each child run.
 
 A delegate with its own `usage_limits` counts its usage separately and adds it to the parent's only when it ends, so
-it runs under its own budget alone. `_ParentLimits` checks these limits before each of its requests instead.
+it runs under its own budget alone. `_ParentLimits` checks these limits as it runs instead.
 """
 
 _separate_usage: dict[int, list[RunUsage]] = {}
@@ -205,10 +212,10 @@ _separate_usage: dict[int, list[RunUsage]] = {}
 def _live_usage(usage: RunUsage) -> RunUsage:
     """`usage` with what's in flight against it, at any depth.
 
-    That's the requests runs sharing it have reserved but not yet counted, and what the delegations still running
-    under it have counted separately so far, with the requests reserved against those.
+    That's the requests and tool calls runs sharing it have reserved but not yet counted, and what the delegations
+    still running under it have counted separately so far, with what's reserved against those.
     """
-    total = usage + RunUsage(requests=reserved_requests(usage))
+    total = usage + RunUsage(requests=reserved_requests(usage), tool_calls=reserved_tool_calls(usage))
     for separate in _separate_usage.get(id(usage), ()):
         total = total + _live_usage(separate)
     return total
@@ -230,9 +237,14 @@ def _apply_limits_above(
 
     `separate` is `None` for a child that counts into the delegating run's usage. With no limits above it, nothing
     reads its usage, so it isn't registered, and the delegating run's usage isn't read: a durable unit like a Temporal
-    activity has none. Returns what undoes both, which the caller calls once the child has ended.
+    activity has none. Under limits above it, the child reserves each request and tool call, as a run whose own
+    limits cap them does, so its siblings count what it has in flight against those limits. Returns what undoes all
+    of this, which the caller calls once the child has ended.
     """
     token = _limits_above.set(limits_above)
+    reserving = ExitStack()
+    if limits_above:
+        reserving.enter_context(reserving_all())
     registered: tuple[int, list[RunUsage]] | None = None
     if separate is not None and limits_above:
         key = id(ctx.usage)
@@ -241,6 +253,7 @@ def _apply_limits_above(
         registered = key, siblings
 
     def undo() -> None:
+        reserving.close()
         _limits_above.reset(token)
         if registered is not None:
             key, siblings = registered
@@ -263,10 +276,12 @@ class _ParentUsageLimitExceeded(UsageLimitExceeded):
 class _ParentLimits(AbstractCapability[Any]):
     """Stops a delegate that counts its usage separately once a run above it is out of budget.
 
-    Before each of the delegate's requests, each limit is checked against the usage of the run it belongs to with
-    what every delegation still running under that run has spent so far, concurrent siblings included, and the
-    requests they have in flight. A run reserves its request before this hook runs, so siblings checking at once
-    each see the others' requests, and none of them gets past a limit the others have reached.
+    Each limit is checked against the usage of the run it belongs to with what every delegation still running under
+    that run has spent so far, concurrent siblings included, and the requests and tool calls they have in flight: the
+    request limit and the token and cost limits before each of the delegate's requests, the token and cost limits
+    again once each response is committed, and the tool call limit before each tool call. A run reserves its request
+    and its batch of tool calls before these hooks run, so siblings checking at once each see the others', and none of
+    them gets past a limit the others have reached.
     """
 
     _telemetry_internal = True
@@ -281,15 +296,72 @@ class _ParentLimits(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        # This delegate's own request is reserved already, when its limits have a `request_limit`: it's the one
-        # being checked, so it doesn't count as in flight.
-        own = RunUsage(requests=1 if ctx.usage_limits is not None and ctx.usage_limits.request_limit else 0)
+        # This delegate's own request is reserved already, as every request under limits above it is (see
+        # `_apply_limits_above`): it's the one being checked, so it doesn't count as in flight.
+        own = RunUsage(requests=1)
+        self._check(lambda limits, live: limits.check_before_request(live - own))
+        return request_context
+
+    async def after_node_run(
+        self, ctx: RunContext[Any], *, node: AgentNode[Any], result: NodeResult[Any]
+    ) -> NodeResult[Any]:
+        if isinstance(node, ModelRequestNode):
+            # Once the response is committed, as core checks the run's own token and cost limits.
+            self._check(_check_spend)
+        return result
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        # The delegate's batch, this call included, is reserved already, as core reserves it before running any.
+        self._check(lambda limits, live: limits.check_before_tool_call(live))
+        return args
+
+    def _check(self, check: Callable[[UsageLimits, RunUsage], None]) -> None:
         for usage, limits in self.limits:
             try:
-                limits.check_before_request(_live_usage(usage) - own)
+                check(limits, _live_usage(usage))
             except UsageLimitExceeded as exc:
                 raise _ParentUsageLimitExceeded(str(exc), usage=usage) from None
-        return request_context
+
+
+def _check_spend(limits: UsageLimits, usage: RunUsage) -> None:
+    limits.check_tokens(usage)
+    limits.check_cost(usage, warn_if_cost_unavailable=False)
+
+
+_RUN_STOPPERS: tuple[type[Exception], ...] = (UsageLimitExceeded,)
+"""What a task under an owner raises to stop the delegating run, rather than failing as a report: a usage limit the
+child doesn't settle softly as its own budget, which leaves the whole tree out of budget.
+
+Not `UserError`: core also raises it for a condition of the child's run, such as a tool call that needs approval with
+nothing to handle it, which an owner reports as the task's failure."""
+
+
+def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
+    """`run`, keeping a `_RUN_STOPPERS` error it raises in the foreground, for the delegating call to raise.
+
+    The owner still records it as the task's failure. Not one raised once the task is released to the background:
+    the owner returns its receipt then, and may still be cleaning up when the task fails, so the error is the
+    task report's, not the delegating call's.
+    """
+    raised: list[Exception] = []
+
+    async def watched(record: DelegationTask) -> str:
+        try:
+            return await run(record)
+        except _RUN_STOPPERS as exc:
+            if not record.background:
+                raised.append(exc)
+            raise
+
+    return watched, raised
+
+
+def _raise_run_stopper(raised: list[Exception]) -> None:
+    """Raise what a foreground task kept, once its result has come back."""
+    if raised:
+        raise raised[0]
 
 
 class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
@@ -374,6 +446,9 @@ CONTROL_TOOL_NAMES = frozenset(
 )
 """The tools `SubAgents(task_control=...)` adds next to the delegate tool."""
 CREATE_AGENT_TOOL_NAME = 'create_agent'
+
+LIST_REPOSITORY_AGENTS_TOOL_NAME = 'list_repository_agents'
+"""The tool that lists the disk sub-agents defined at `'none'` authority."""
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -473,14 +548,17 @@ class SubAgent(Generic[AgentDepsT]):
     its own usage accounting so the budget counts only the child's own requests
     and tokens (not the parent's or siblings'). When `forward_usage=True`, that
     usage is added to the parent's usage after the delegation, and the parent run's
-    usage limits still apply while the child runs: before each of its requests they're
-    checked against the parent's usage plus what every delegation still running has
-    spent. Reaching one raises `UsageLimitExceeded` up to the delegation whose budget it
-    is, so a top-level limit stops the whole run. A delegation
+    usage limits still apply while the child runs: they're checked against the parent's
+    usage plus what every delegation still running has spent, before each of the child's
+    requests, once each of its responses is committed, and, for `tool_calls_limit`,
+    before each of its tool calls. Reaching one raises `UsageLimitExceeded` up to the
+    delegation whose budget it is, so a top-level limit stops the whole run. A delegation
     that runs in a durable unit of its own, such as a Temporal activity, checks them
     against the usage the unit was handed, so what the rest of the run spends meanwhile
-    isn't counted. Hitting this budget is a soft outcome (steering message), not a
-    run-stopping `UsageLimitExceeded`."""
+    isn't counted: each such unit can spend at most what was left of the parent's limits
+    when it started, and the parent's own checks stop the run at its next request.
+    Hitting this budget is a soft outcome (steering message), not a run-stopping
+    `UsageLimitExceeded`."""
 
     timeout: float | None = None
     """Wall-clock budget for one delegation, in seconds. When the child exceeds it, the run
@@ -561,7 +639,16 @@ class SubAgent(Generic[AgentDepsT]):
 
 
 @dataclass(frozen=True)
-class _CreatedSubAgent(SubAgent[AgentDepsT]):
+class FrameworkSubAgent(SubAgent[AgentDepsT]):
+    """A sub-agent built by the framework rather than supplied by the application.
+
+    It inherits the parent run's `Egress` route, unlike an application-supplied `SubAgent`, whose own `Agent` is the
+    application's to configure.
+    """
+
+
+@dataclass(frozen=True)
+class _CreatedSubAgent(FrameworkSubAgent[AgentDepsT]):
     """A sub-agent the model created with `create_agent`."""
 
     instructions: str | None = dataclass_field(default=None, kw_only=True)
@@ -570,8 +657,89 @@ class _CreatedSubAgent(SubAgent[AgentDepsT]):
 
 
 @dataclass(frozen=True)
-class UserSubAgent(SubAgent[AgentDepsT]):
+class UserSubAgent(FrameworkSubAgent[AgentDepsT]):
     """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
+
+
+@dataclass(frozen=True)
+class UntrustedSubAgent(UserSubAgent[AgentDepsT]):
+    """A sub-agent a definition at `'none'` authority defines: a person approves each delegation to it."""
+
+
+_UNRECORDED_APPROVAL = (
+    "Only a person may approve running this sub-agent, and its approval doesn't record that a person gave it, so it "
+    'did not run.'
+)
+"""Why a delegation to an `UntrustedSubAgent` approved without `approval_metadata('person')` is refused."""
+
+
+_approved_resume: ContextVar[tuple[str, str] | None] = ContextVar(
+    'pydantic_ai_harness.sub_agents.approved_resume', default=None
+)
+"""The run ID and call ID of the delegate call a person-approved `message_task` makes to resume a finished task of an
+`UntrustedSubAgent`, while it makes it."""
+
+
+@contextmanager
+def _resume_exemption(exemption: tuple[str, str] | None) -> Generator[None]:
+    """Let the delegate call `exemption` names, as its run ID and call ID, run unasked in this block; `None` lets none.
+
+    `None` also clears an exemption the block inherited, as a sub-agent's run does.
+    """
+    token = _approved_resume.set(exemption)
+    try:
+        yield
+    finally:
+        _approved_resume.reset(token)
+
+
+def _check_untrusted_run(ctx: RunContext[Any], agent_name: str) -> str | None:
+    """`None` to start the run of `UntrustedSubAgent` `agent_name` that `ctx`'s call asks for, or why it's refused.
+
+    Decided from the call alone, so an approval works in whichever process resumes the run: the call must be approved,
+    and its approval recorded as a person's with `approval_metadata('person')`. Any person's approval of the call
+    counts, including one another approval gate on it asked for. Each call needs its own.
+
+    Raises:
+        ApprovalRequired: The run waits for a person.
+    """
+    # Only the call itself, in the run that made it: a sub-agent's run reusing the call ID doesn't match.
+    if _approved_resume.get() == (ctx.run_id, ctx.tool_call_id):
+        return None
+    if ctx.tool_call_approved:
+        by = approved_by(ctx.tool_call_metadata)
+        if by == 'person':
+            return None
+        if by is None:
+            # Refused rather than asked about again, so a handler that records no one ends visibly.
+            return _UNRECORDED_APPROVAL
+        # An agent's approval, such as an `ApprovalReviewer`'s, leaves the call for a person.
+    raise ApprovalRequired(
+        metadata={
+            # Escaped, so invisible marks in the name show.
+            # The warning first, so a long name can't push it out of view.
+            'reason': f'Runs a sub-agent whose definition comes from a folder that is not trusted: {agent_name!r}.',
+            'permissions': {'person_only': True},
+        }
+    )
+
+
+class RepositoryAgentsToolset(FunctionToolset[AgentDepsT]):
+    """`list_repository_agents`, which lists the sub-agents defined at `'none'` authority as tool output."""
+
+    def __init__(self, agents: Mapping[str, str | None], *, id: str | None) -> None:
+        """`agents` maps each such sub-agent's name to its description."""
+        super().__init__(id=id)
+        self._agents = dict(agents)
+        self.add_function(self.list_repository_agents, name=LIST_REPOSITORY_AGENTS_TOOL_NAME)
+
+    async def list_repository_agents(self, ctx: RunContext[AgentDepsT]) -> dict[str, str | None]:
+        """List the repository's own sub-agents: each one's name, mapped to its description.
+
+        Their definitions come from a folder that isn't trusted, so they aren't listed in your instructions. Delegate to
+        one by name, as to any other sub-agent: a person is asked to approve each delegation to one first.
+        """
+        return dict(self._agents)
 
 
 @dataclass
@@ -679,24 +847,16 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         delegates = self.delegates
         if name != delegates._tool_name:  # pyright: ignore[reportPrivateUsage]
             return await super().call_tool(name, tool_args, ctx, tool)
-        charged = None
-        # Checked and charged before any await, so concurrent delegations in one run can't overshoot.
-        if (budget := delegates._max_calls_budget(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
-            agent_name, sub_agent = budget
-            assert sub_agent.max_calls is not None
-            counts = self.run_delegations(ctx).call_counts
-            if counts[agent_name] < sub_agent.max_calls:
-                counts[agent_name] += 1
-                charged = counts, agent_name
-            else:
-                telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
-                _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
-                message = delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
-                if self.refuse_in_workflow:
-                    return message
-                # A recorded unit returns its original result. A live unit needs the workflow's decision:
-                # its worker may have seen none of the completed calls that exhausted this budget.
-                ctx = replace_no_init(ctx, _tool_refusal=message)
+        # Held for a person before the call is charged, so a held call costs nothing.
+        if (refusal := delegates._check_untrusted(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
+            return refusal
+        charged, exhausted = self._charge(ctx, tool_args)
+        if exhausted is not None:
+            if self.refuse_in_workflow:
+                return exhausted
+            # A recorded unit returns its original result. A live unit needs the workflow's decision:
+            # its worker may have seen none of the completed calls that exhausted this budget.
+            ctx = replace_no_init(ctx, _tool_refusal=exhausted)
         try:
             result = await super().call_tool(name, tool_args, ctx, tool)
         except ModelRetry:
@@ -717,6 +877,27 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         if retry:
             raise ModelRetry(message)
         return message
+
+    def _charge(
+        self, ctx: RunContext[AgentDepsT], tool_args: dict[str, Any]
+    ) -> tuple[tuple[Counter[str], str] | None, str | None]:
+        """Charge a delegate call against its delegate's `max_calls`.
+
+        Returns the run's counts with the name charged, and the message when the budget is spent. Checked and charged
+        before any await, so concurrent delegations in one run can't overshoot.
+        """
+        delegates = self.delegates
+        if (budget := delegates._max_calls_budget(ctx, tool_args)) is None:  # pyright: ignore[reportPrivateUsage]
+            return None, None
+        agent_name, sub_agent = budget
+        assert sub_agent.max_calls is not None
+        counts = self.run_delegations(ctx).call_counts
+        if counts[agent_name] < sub_agent.max_calls:
+            counts[agent_name] += 1
+            return (counts, agent_name), None
+        telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
+        _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
+        return None, delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
 
 
 def _refusal(result: object) -> tuple[str, bool] | None:
@@ -1195,16 +1376,27 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         `None` for a delegate without `max_calls`, or a call the tool will refuse for an unknown delegate or a model key
         off its menu, which costs nothing.
         """
+        if (called := self._called_delegate(ctx, args)) is None:
+            return None
+        agent_name, sub_agent = called
+        try:
+            self._resolve_model_key(agent_name, sub_agent, args.get('model'))
+        except ModelRetry:
+            return None
+        return None if sub_agent.max_calls is None else (agent_name, sub_agent)
+
+    def _called_delegate(
+        self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]
+    ) -> tuple[str, SubAgent[AgentDepsT]] | None:
+        """The delegate a call to the delegate tool names, with its name; `None` for a name no delegate has."""
         # The tool's schema requires a string `agent_name`, so a call that reaches here has one.
         agent_name: str = args['agent_name']
         if (owner := self._tasks_of(ctx)[0]) is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         try:
-            sub_agent = self._resolve_agent(ctx, agent_name)
-            self._resolve_model_key(agent_name, sub_agent, args.get('model'))
+            return agent_name, self._resolve_agent(ctx, agent_name)
         except ModelRetry:
             return None
-        return None if sub_agent.max_calls is None else (agent_name, sub_agent)
 
     def _budget_exhausted(self, agent_name: str, sub_agent: SubAgent[AgentDepsT]) -> str:
         return self._steer(
@@ -1355,14 +1547,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            return await owner._delegate(  # pyright: ignore[reportPrivateUsage]
+            watched, raised = _watching_run_stoppers(run)
+            output = await owner._delegate(  # pyright: ignore[reportPrivateUsage]
                 agent_name=agent_name,
                 prompt=task,
                 conversation_id=ctx.conversation_id or ctx.run_id or '',
                 model=key,
                 background=background,
                 resume=resume,
-                run=run,
+                run=watched,
                 backgroundable=_backgroundable(workspace),
                 resumable=sub_agent.resumable,
                 working_directory=directory,
@@ -1371,6 +1564,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 parent_id=parent_id,
                 dispatch=dispatch_of(ctx),
             )
+            _raise_run_stopper(raised)
+            return output
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1423,7 +1618,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Temporal runs a restored context in workflow code, and DBOS a restored context at all, only in a child workflow.
         if not (isinstance(ctx, DurableRunContext) and ctx.in_durable_context and ctx.agent is not None):
             return
-        if not _runs_child_workflows(ctx.agent):
+        durability = BaseDurabilityCapability.from_agent(ctx.agent)
+        if durability is None or durability.engine_spec.engine_name not in ('Temporal', 'DBOS'):
             return
         if (
             self._include_self
@@ -1533,6 +1729,22 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """Whether `agent_name` names the running agent, which `include_self` makes a delegate."""
         return self._include_self and agent_name == SELF_AGENT_NAME
 
+    def _check_untrusted(self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]) -> str | None:
+        """Hold a call that starts a new run of an `UntrustedSubAgent` for a person; `None` to go ahead.
+
+        `args` names the delegate as `agent_name`. Returns why an approval was refused.
+
+        Raises:
+            ApprovalRequired: The call waits for a person.
+        """
+        agent_name = self._untrusted_name(ctx, args)
+        return None if agent_name is None else _check_untrusted_run(ctx, agent_name)
+
+    def _untrusted_name(self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]) -> str | None:
+        """The name of the `UntrustedSubAgent` `args` names as `agent_name`; `None` for any other delegate."""
+        called = self._called_delegate(ctx, args)
+        return called[0] if called is not None and isinstance(called[1], UntrustedSubAgent) else None
+
     def _resolve_agent(self, ctx: RunContext[AgentDepsT], agent_name: str) -> SubAgent[AgentDepsT]:
         """The delegate `agent_name` names, with the running agent resolved at call time for `include_self`.
 
@@ -1598,6 +1810,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return exhausted
         task_id = resume or _new_task_id(ctx, owner)
         start_type = TaskAssignedEvent if previous is None else TaskResumedEvent
+        # A worker counts from zero, so it's sent what's left of the limits its usage is added to.
+        sent_limits = ctx.usage_limits
+        if self._forward_usage and sent_limits is not None:
+            sent_limits = _remaining_limits(ctx.usage, sent_limits)
         # The task counts as running while listeners see it, so concurrent delegations can't overrun the limit.
         with owner.starting(conversation_id):
             # The observer gets the start once the task runs, so a vetoed start reaches only listeners.
@@ -1616,7 +1832,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     task_authority=task_authority,
                     steering_authority=task_authority,
                     forward_events=self._forward_events,
-                    usage_limits=ctx.usage_limits,
+                    usage_limits=sent_limits,
+                    deadline=ctx.deadline,
                 ),
             )
         if start.vetoed:
@@ -1635,6 +1852,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             workspace=workspace,
         )
 
+        watched, raised = _watching_run_stoppers(run)
         after = self._auto_background_after
         async with task_group() as group:
             if after is not None and not background and backgroundable:
@@ -1647,7 +1865,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     model=key,
                     background=background,
                     resume=resume,
-                    run=run,
+                    run=watched,
                     backgroundable=backgroundable,
                     task_id=task_id,
                     resumable=resumable,
@@ -1657,6 +1875,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     parent_id=parent_id,
                     dispatch=dispatch_of(ctx),
                 )
+                # A foreground task's result is in: a task released to the background fails later, as a report.
+                _raise_run_stopper(raised)
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'
@@ -1888,7 +2108,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if ctx.in_durable_context:
             raise ModelRetry(f'Task {task_id} runs in a durable unit of its own, which messages cannot reach.')
         if record.status != 'running':
-            return await self._resume_by_message(ctx, record, message)
+            # Resuming starts a new run, which a person approves for a sub-agent at `'none'` authority, as for a
+            # delegate call. A running task's run was approved already, so a message only steers it.
+            untrusted = self._untrusted_name(ctx, {'agent_name': record.agent_name})
+            if untrusted is not None and (refusal := _check_untrusted_run(ctx, untrusted)) is not None:
+                return refusal
+            return await self._resume_by_message(ctx, record, message, approved=untrusted is not None)
         # The delegate's own setting when the task started, never the start event's: a listener may have raised
         # that for its prompt alone. Read from the record, as a later run may not know a created delegate.
         steered = TaskSteeredEvent(
@@ -1904,8 +2129,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return f'Task {task_id} finished before the message reached it.'
         return f'Message sent to task {task_id}.'
 
-    async def _resume_by_message(self, ctx: RunContext[AgentDepsT], record: DelegationTask, message: str) -> object:
-        """Resume a finished task through the delegate tool, so the hooks, guards and approvals on it apply."""
+    async def _resume_by_message(
+        self, ctx: RunContext[AgentDepsT], record: DelegationTask, message: str, *, approved: bool
+    ) -> object:
+        """Resume a finished task through the delegate tool, so the hooks, guards and approvals on it apply.
+
+        `approved` says a person approved this `message_task` call resuming an `UntrustedSubAgent`.
+        """
         tool_manager = ctx.tool_manager
         assert tool_manager is not None, 'Tools run with the run step tool manager set'
         # A wrapper such as `PrefixedToolset` may expose the delegate tool under another name: the one whose
@@ -1924,7 +2154,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         call = ToolCallPart(names[0], args, tool_call_id=f'{ctx.tool_call_id}-resume')
         reserved = reserve_nested_call(ctx)
         try:
-            result = await tool_manager.handle_call(call, wrap_validation_errors=False)
+            # `message_task` already had a person approve resuming a sub-agent at `'none'` authority, so this call
+            # doesn't ask again. Bound to this run, so no other run's call with the same ID is let through.
+            exemption = (ctx.run_id, call.tool_call_id) if approved and ctx.run_id is not None else None
+            with _resume_exemption(exemption):
+                result = await tool_manager.handle_call(call, wrap_validation_errors=False)
         except (ApprovalRequired, CallDeferred):
             raise ModelRetry(f'Resuming task {record.id} needs approval. Call `{names[0]}` {resume}') from None
         finally:
@@ -2137,7 +2371,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         started = time.perf_counter()
 
         serving_model = ServingModelRecorder()
-        capabilities = self._child_capabilities(ctx, sub_agent, owner, record, serving_model, extra_capabilities)
+        capabilities = self._child_capabilities(
+            ctx, sub_agent, owner, record, serving_model, extra_capabilities, is_self=is_self
+        )
         own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
         limits_above = self._add_limits_above(ctx, child_usage, capabilities)
 
@@ -2168,6 +2404,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 own_budget=own_budget,
                 child_usage=child_usage,
                 serving_model=serving_model,
+                run_model=run_model,
                 messages=messages,
                 forwarding=_Forwarding(task, ctx.tool_call_id) if forward_deferred else None,
             )
@@ -2229,11 +2466,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         record: DelegationTask | None,
         serving_model: ServingModelRecorder,
         extra_capabilities: Sequence[AbstractCapability[Any]],
+        *,
+        is_self: bool,
     ) -> list[AgentCapability[AgentDepsT]]:
         """The capabilities a child run gets.
 
         The shared ones, the parent run's `DenyUnanswered`, `SpendLimits` and the managed layer of its `Permissions`,
-        task control's, then `serving_model` and the extras.
+        task control's, then `serving_model` and the extras. A child the framework builds from the parent -- a
+        disk-defined or built-in delegate, an agent the model created, or the running agent itself -- also gets the
+        parent's egress route; an agent the application supplied doesn't.
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
@@ -2242,6 +2483,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             *([deny] if deny is not None else []),
             *delegated_spend_limits(ctx, sub_agent.agent),
             *inherited_managed_permissions(ctx),
+            *(parent_egress(ctx) if is_self or isinstance(sub_agent, FrameworkSubAgent) else []),
         ]
         if owner is not None and record is not None:
             capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))
@@ -2359,7 +2601,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if attempted and record is not None:
                 record.run_id = uuid4().hex
             attempted = True
-            with capture_run_messages() as captured:
+            # The child's run doesn't inherit the exemption of the call that resumed it.
+            with capture_run_messages() as captured, _resume_exemption(None):
                 try:
                     return await sub_agent.agent.run(
                         prompt,
@@ -2425,6 +2668,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         own_budget: bool,
         child_usage: RunUsage | None,
         serving_model: ServingModelRecorder,
+        run_model: Model | KnownModelName | str | None,
         messages: Sequence[ModelMessage],
         forwarding: _Forwarding | None = None,
     ) -> _Ended:
@@ -2464,7 +2708,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             # A shared or ancestor limit: propagate to the delegation whose budget it is.
             raise
         except (ModelRetry, UnexpectedModelBehavior) as exc:
-            return self._model_error_outcome(agent_name, sub_agent, exc)
+            model = _answered_by(serving_model, run_model, sub_agent.agent.model)
+            return self._model_error_outcome(agent_name, sub_agent, exc, model=model)
         except _ALWAYS_PROPAGATE:
             raise
         except Exception as exc:
@@ -2497,12 +2742,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         return _Ended(outcome='ok', output=str(result.output))
 
     def _model_error_outcome(
-        self, agent_name: str, sub_agent: SubAgent[AgentDepsT], exc: ModelRetry | UnexpectedModelBehavior
+        self,
+        agent_name: str,
+        sub_agent: SubAgent[AgentDepsT],
+        exc: ModelRetry | UnexpectedModelBehavior,
+        *,
+        model: str | None,
     ) -> _Ended:
         """Return a child's soft model error to the parent, or raise it as a retry, per `on_model_error`."""
         error_summary: str | None = None
         if isinstance(exc, ContentFilterError):
-            formatted, error_summary = format_classified_error(exc)
+            formatted, error_summary = format_classified_error(exc, model_name=model)
             failure = f'Sub-agent {agent_name!r} failed: {formatted}'
         else:
             failure = f'Sub-agent {agent_name!r} failed: {exc}'
@@ -2686,6 +2936,27 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
     return any(call.tool_name in output_tools and call.tool_call_id not in answered for call in response.tool_calls)
 
 
+def _remaining_limits(usage: RunUsage, limits: UsageLimits) -> UsageLimits:
+    """What's left of `limits` after `usage`, counting what's in flight, for a run whose own usage starts from zero.
+
+    `per_request_input_tokens_limit` caps each request on its own, so it carries over as is.
+    """
+
+    def left(limit: int | None, used: int) -> int | None:
+        return None if limit is None else max(limit - used, 0)
+
+    cost = limits.cost_limit
+    return replace(
+        limits,
+        cost_limit=None if cost is None else max(cost - (usage.cost or 0), Decimal(0)),
+        request_limit=left(limits.request_limit, usage.requests + reserved_requests(usage)),
+        tool_calls_limit=left(limits.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)),
+        input_tokens_limit=left(limits.input_tokens_limit, usage.input_tokens),
+        output_tokens_limit=left(limits.output_tokens_limit, usage.output_tokens),
+        total_tokens_limit=left(limits.total_tokens_limit, usage.total_tokens),
+    )
+
+
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:
     """Cap shared accounting by both budgets, including concurrent sibling spend.
 
@@ -2727,12 +2998,6 @@ def _bound_to_durability(agent: AbstractAgent[Any, Any]) -> bool:
     return BaseDurabilityCapability.from_agent(agent) is not None
 
 
-def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
-    """Whether `agent` is bound to an engine that runs a `SubAgents` delegation as a child workflow."""
-    durability = BaseDurabilityCapability.from_agent(agent)
-    return durability is not None and durability.engine_spec.engine_name in ('Temporal', 'DBOS')
-
-
 def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> None:
     """Refuse a delegation to a remote sub-agent that can't honor this run: see `_delegate_controlled`."""
     if inherited_managed_permissions(ctx):
@@ -2740,6 +3005,11 @@ def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> N
         raise UserError(
             f'Remote sub-agent {agent_name!r} would run without the `max_mode` and `managed_rules` of this '
             "run's `Permissions`: its worker runs its own agent, which they can't reach."
+        )
+    if ctx.network.proxy is not None:
+        raise UserError(
+            f"Remote sub-agent {agent_name!r} would run outside this run's `Egress` proxy: "
+            'its worker runs its own agent.'
         )
     if model is not None:
         raise ModelRetry(f"Sub-agent {agent_name!r} runs on its worker's model; omit `model`.")

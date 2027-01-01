@@ -96,7 +96,7 @@ Filesystem-only and read-only workspaces use slower, bounded file walks in Pytho
 
 The POSIX fallback honors nested `.gitignore` in repositories and search-root `.ignore` with git available; nested `.ignore` rules are not applied by the POSIX fallback, and rg-specific regex features require `rg`. Without git, the POSIX fallback cannot apply ignore files. With git, it also searches files git tracks even though `.gitignore` lists them, which `rg` skips. The first search that falls back in a workspace logs one debug message saying so.
 
-An explicitly named file is searched even when ignored. Searches report output and result caps rather than presenting partial results as complete. A file a search cannot read (with `rg`, a directory too) is skipped, and a note at the end of the result names it and the reason.
+An explicitly named file is searched even when ignored. Searches report output and result caps rather than presenting partial results as complete. A file a search cannot read (with `rg`, a directory too) is skipped, and a note at the end of the result names it and the reason. `search_files` also skips files over 10 MiB and names them in a note. A Windows workspace runs `rg` without a shell, so there a directory search states the 10 MiB limit instead of naming the files over it.
 
 Recursive file walks visit each real directory once, so aliases to a directory do not duplicate its contents.
 
@@ -373,8 +373,9 @@ calls to other tools. Raise `max_retries` for long runs, or use [Coder](https://
 reports a tool's last error to the model once its retries run out.
 
 When an OS error supplies a filename, `FileSystem` reports it relative to
-`root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
-applies the same rule to absolute symlink targets.
+the working directory, so the model can pass it back to a tool; paths outside
+`root_dir` become `<outside-workspace>`. `file_info` applies the same rule to
+absolute symlink targets.
 
 ## Security model
 

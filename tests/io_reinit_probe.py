@@ -36,10 +36,58 @@ PLUGIN_NAME = 'pydantic_ai_io_reinit_probe'
 RECORDS_ENV = 'PYDANTIC_AI_IO_REINIT_RECORDS'
 """The directory the records go to, set by the controller so the `pytest-xdist` workers it starts inherit it."""
 
-_record_numbers = count()
 
-_owner: tuple[pytest.Config, str] | None = None
-"""The run that created the records directory, and the directory: the controller, or a run without `pytest-xdist`."""
+class RecordsDirectory:
+    """A directory of probe records, created and owned by the run that claims it first.
+
+    `pytest-xdist` workers inherit the directory through the environment variable, so the controller lists
+    every worker's records. Only the owning run lists and removes the directory: a nested pytest run inherits
+    the variable, and removing the directory there would lose records its parent hasn't listed yet.
+    """
+
+    def __init__(self, env_var: str, prefix: str) -> None:
+        self._env_var = env_var
+        self._prefix = prefix
+        self._owner: tuple[pytest.Config, str] | None = None
+        self._directory: str | None = None
+        self._numbers = count()
+
+    def claim(self, config: pytest.Config) -> str:
+        """The records directory for `config`'s run, creating and owning it unless an outer run already set one."""
+        directory = os.environ.get(self._env_var)
+        if directory is None:
+            directory = os.environ[self._env_var] = tempfile.mkdtemp(prefix=self._prefix)
+            self._owner = (config, directory)
+        self._directory = directory
+        return directory
+
+    def write(self, text: str) -> None:
+        """Write one record, numbered so the controller lists records in the order the probe wrote them."""
+        # `claim` runs before any record can happen, so the directory is always set here.
+        assert self._directory is not None
+        # A probe that can't write its record must not fail the test it observes.
+        with suppress(Exception):
+            path = Path(self._directory) / f'{os.getpid()}-{next(self._numbers):06d}.txt'
+            path.write_text(text, encoding='utf-8')
+
+    def records(self, config: pytest.Config) -> list[str]:
+        """The records in the directory `config`'s run owns, or none when it doesn't own one."""
+        if self._owner is None or self._owner[0] is not config:
+            return []
+        return [path.read_text(encoding='utf-8') for path in sorted(Path(self._owner[1]).glob('*.txt'))]
+
+    def release(self, config: pytest.Config) -> bool:
+        """Remove the owned directory and its environment variable, reporting whether `config` owned it."""
+        if self._owner is None or self._owner[0] is not config:
+            return False
+        shutil.rmtree(self._owner[1], ignore_errors=True)
+        os.environ.pop(self._env_var, None)
+        self._owner = None
+        self._directory = None
+        return True
+
+
+_records_directory = RecordsDirectory(RECORDS_ENV, 'pydantic-ai-io-reinit-')
 
 
 class CreatesBuiltins(Protocol):
@@ -52,8 +100,10 @@ _installed: tuple[CreatesBuiltins, Callable[[ModuleSpec], ModuleType]] | None = 
 """Where the wrapper is installed and the `create_builtin` it replaced, while it's installed."""
 
 
-def recording(create_builtin: Callable[[ModuleSpec], ModuleType], directory: str) -> Callable[[ModuleSpec], ModuleType]:
-    """Wrap `_imp.create_builtin` to write a record to `directory` whenever it creates `_io`."""
+def recording(
+    create_builtin: Callable[[ModuleSpec], ModuleType], write: Callable[[str], None]
+) -> Callable[[ModuleSpec], ModuleType]:
+    """Wrap `_imp.create_builtin` to write a record with `write` whenever it creates `_io`."""
 
     def recording_create_builtin(spec: ModuleSpec, /) -> ModuleType:
         if spec.name == '_io':
@@ -61,32 +111,10 @@ def recording(create_builtin: Callable[[ModuleSpec], ModuleType], directory: str
             with suppress(Exception):
                 test = os.environ.get('PYTEST_CURRENT_TEST', 'outside a test')
                 stack = ''.join(traceback.format_stack()[:-1])
-                path = Path(directory) / f'{os.getpid()}-{next(_record_numbers)}.txt'
-                path.write_text(f'`_io` created again during {test} (pid {os.getpid()}):\n{stack}', encoding='utf-8')
+                write(f'`_io` created again during {test} (pid {os.getpid()}):\n{stack}')
         return create_builtin(spec)
 
     return recording_create_builtin
-
-
-def claim_records_directory(config: pytest.Config) -> str:
-    """The records directory, created and owned by `config`'s run unless an outer run already set one.
-
-    Only the run that creates it lists and removes it: a nested pytest run inherits the variable, and removing the
-    directory there would lose records its parent hasn't listed yet.
-    """
-    global _owner
-    directory = os.environ.get(RECORDS_ENV)
-    if directory is None:
-        directory = os.environ[RECORDS_ENV] = tempfile.mkdtemp(prefix='pydantic-ai-io-reinit-')
-        _owner = (config, directory)
-    return directory
-
-
-def records(config: pytest.Config) -> list[str]:
-    """The records in the directory `config`'s run owns, or none when it doesn't own one."""
-    if _owner is None or _owner[0] is not config:
-        return []
-    return [path.read_text(encoding='utf-8') for path in sorted(Path(_owner[1]).glob('*.txt'))]
 
 
 def install(config: pytest.Config, imp: CreatesBuiltins) -> None:
@@ -96,7 +124,8 @@ def install(config: pytest.Config, imp: CreatesBuiltins) -> None:
         return
     original = imp.create_builtin
     _installed = (imp, original)
-    imp.create_builtin = recording(original, claim_records_directory(config))
+    _records_directory.claim(config)
+    imp.create_builtin = recording(original, _records_directory.write)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -108,11 +137,9 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     global _installed
-    if _owner is None or _owner[0] is not config:
+    if not _records_directory.release(config):
         return
-    shutil.rmtree(_owner[1], ignore_errors=True)
     # A later run in this interpreter creates a directory of its own, and installs the wrapper again for it.
-    os.environ.pop(RECORDS_ENV, None)
     if _installed is not None:
         imp, original = _installed
         imp.create_builtin = original
@@ -120,7 +147,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
-    if found := records(config):
+    if found := _records_directory.records(config):
         terminalreporter.section('`_io` was created again (#19269)', yellow=True)
         for record in found:
             terminalreporter.write_line(record)

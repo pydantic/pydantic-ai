@@ -22,6 +22,17 @@ Verify that the PR links an issue.
 - No casts are used to paper over type design.
 - The implementation uses Pydantic AI hooks/toolsets instead of duplicating core
   runtime behavior.
+- Multi-tenancy: one user's run can't see or use another user's data, credentials or state. See "Multi-tenancy and
+  per-run scoping" in `src/pydantic_ai_harness/AGENTS.md` for each rule.
+  - Options that can differ by user, tenant or conversation accept a `RunContext` callable, and a `None`, `""` or
+    unexpected result fails closed.
+  - Tenant identity comes from `ctx.deps`, not from model tool arguments or `ctx.conversation_id` alone.
+  - Handles the model supplies are re-authorized on every call.
+  - Cross-run state sits behind a protocol the user can back with a persistent store, accessed via
+    `@durable_operation`. An in-memory default is fine; a process-local registry the user can't replace is not.
+  - I/O goes through a `@durable_operation`, `ctx.workspace`, or the `get_tools()` and tool calls of an owned
+    `MCPToolset` or `DynamicToolset`. It never happens in `__init__`, `for_run` or a `DynamicToolset` factory, or
+    directly in a hook, an instruction function or a `FunctionToolset` tool.
 - The change states what it emits to OpenTelemetry. A decision point an operator
   needs (a refusal, a budget stop, a rewritten history) carries a span from
   `ctx.instrumentation.record_decision` or `ctx.instrumentation.open_span`, not from
@@ -121,6 +132,8 @@ README, or source code.
   `Agent` durability-composition test for every supported wrapper or an
   explicit, tested incompatibility. Mocked lifecycle tests alone do not
   establish state continuity across activity, process, or replay boundaries.
+- For a capability with options that vary per run, a test runs one shared `Agent`
+  concurrently across tenants (`asyncio.gather`).
 - Relevant protocol-shaped output is snapshotted.
 - **Harness cassettes are re-recorded on composition change.** When a packaged
   harness has a recorded end-to-end integration test that runs it against a real

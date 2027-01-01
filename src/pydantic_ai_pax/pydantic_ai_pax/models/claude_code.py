@@ -192,6 +192,14 @@ def sdk_installed() -> bool:
     return not _sdk_from_pax() or not sdk_requirements()
 
 
+def sdk_hint() -> str:
+    """How to install the Claude Agent SDK; a `uv tool` install has no `pip` of its own."""
+    from pydantic_ai_pax.cli.self_update import running
+
+    pip = '' if running().tool else ', or `pip install "pydantic-ai-slim[claude-agent]"`'
+    return f'Run /login claude-agent to install it{pip}.'
+
+
 def install_command() -> list[str]:
     """How to install what `sdk_dir()` lacks: `uv pip`, else `pip`."""
     from pydantic_ai_pax.cli.self_update import find_uv
@@ -645,10 +653,7 @@ def model(name: str) -> ClaudeAgentModel:
         from pydantic_ai.models.claude_agent import ClaudeAgentModel, ClaudeAgentModelSettings
         from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
     except ImportError as exc:
-        raise UserError(
-            'Claude Code models need the Claude Agent SDK. Run /login claude-agent to install it, '
-            'or `pip install "pydantic-ai-slim[claude-agent]"`.'
-        ) from exc
+        raise UserError(f'Claude Code models need the Claude Agent SDK. {sdk_hint()}') from exc
     settings = (
         ClaudeAgentModelSettings(claude_agent_config_dir=profile_config_dir(ref.profile)) if ref.profile else None
     )

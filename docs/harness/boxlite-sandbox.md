@@ -239,7 +239,7 @@ result = agent.run_sync('Summarize what the code in /project does.')
 Other common ones:
 
 - `ports`, to reach a server the agent starts.
-- `secrets`, for BoxLite to add credentials to the box's HTTPS requests to the hosts you name.
+- `secrets`, for BoxLite to put credentials into the box's HTTPS requests to the hosts you name. From BoxLite 0.13.1 on, each `boxlite.Secret` needs `headers`, such as `headers={'Authorization': 'Bearer {value}'}`, and BoxLite replaces only headers the request already has.
 - `disk_size_gb` and `user`.
 
 `BoxLiteSandbox` sets `image`, `cpus`, `memory_mib`, `network`, `working_dir`, `env`, `auto_delete` and the deprecated `auto_remove` itself. Passing one of those in `box_options` raises `UserError`.

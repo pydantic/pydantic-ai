@@ -22,9 +22,9 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext, capture_run_messages
 from pydantic_ai.capabilities import ReinjectSystemPrompt
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.framing import close_tag, open_tag, register_tag
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -2295,9 +2295,43 @@ async def test_close_drains_many_children_concurrently(caplog: pytest.LogCapture
     assert {record.outcome for record in children} == {'cancelled'}
 
 
-async def test_child_budget_cannot_hide_parent_usage() -> None:
-    from pydantic_ai.exceptions import UsageLimitExceeded
+async def test_a_background_task_past_a_shared_limit_fails_as_its_report() -> None:
+    # Released to the background, the task's delegating call has already returned, so a shared limit the child reaches
+    # later settles the task as failed rather than reaching the delegating run.
+    release, finished = anyio.Event(), anyio.Event()
 
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        await release.wait()
+        yield {0: DeltaToolCall(name='noop', json_args='{}', tool_call_id=f'noop-{len(messages)}')}
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+
+    @child.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    async def observe(update: DelegationTaskEvent) -> None:
+        if update.task.status == 'finished':
+            finished.set()
+
+    owner = DelegationTasks(observer=observe)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with owner.opened():
+            with owner.bind():
+                parent = Agent(
+                    parent_model(background=True),
+                    capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)],
+                )
+                result = await parent.run('go', conversation_id='parent', usage_limits=UsageLimits(request_limit=4))
+                assert result.output == 'parent finished'
+                release.set()
+                await finished.wait()
+            (record,) = owner.records.values()
+            assert record.outcome == 'failed'
+            assert 'request_limit of 4' in record.output
+
+
+async def test_child_budget_cannot_hide_parent_usage() -> None:
     owner = DelegationTasks()
     child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
     usage = RunUsage()
@@ -2475,11 +2509,13 @@ async def test_child_counts_inherited_tokens_before_its_request_when_its_model_c
                 CountingModel(parent_model()),
                 capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)],
             )
-            await parent.run(
-                'go',
-                conversation_id='root',
-                usage_limits=UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000),
-            )
+            # The child shares the parent's limits, so reaching one stops the parent run too, under an owner as without.
+            with pytest.raises(UsageLimitExceeded, match='per_request_input_tokens_limit'):
+                await parent.run(
+                    'go',
+                    conversation_id='root',
+                    usage_limits=UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000),
+                )
             (record,) = owner.records.values()
             assert record.outcome == 'failed'
             assert record.output.startswith('UsageLimitExceeded: ')
@@ -3116,3 +3152,85 @@ async def test_delegating_a_real_instruction_that_quotes_a_receipt_still_runs() 
     ]
     assert any('analyzed' in text for text in returns)
     assert len(owner.records) == 1
+
+
+async def test_report_delivered_into_a_request_whose_model_fails_is_queued_again(tmp_path: Path) -> None:
+    """A report counts as delivered only once the parent's model answers the request that carried it (#19678).
+
+    The parent's model fails after the report entered its request, so the report stays undelivered, and a run
+    started from the history before that run gets it once and settles it.
+    """
+
+    async def failing(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('model crashed')
+        yield  # pragma: no cover
+
+    owner = DelegationTasks(directory=tmp_path)
+    async with owner.opened():
+        await delegate(owner, background=True, conversation_id='parent')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not owner.reports(conversation_id='parent'):
+                await anyio.lowlevel.checkpoint()
+        (record,) = owner.records.values()
+        with owner.bind():
+            agent = Agent(
+                FunctionModel(stream_function=failing),
+                capabilities=[DelegationReports(owner, conversation_id='parent', priority='asap')],
+            )
+            with capture_run_messages() as failed, pytest.raises(RuntimeError, match='model crashed'):
+                await agent.run('next turn', conversation_id='parent')
+            # The report was in the request the model failed on.
+            assert [
+                part
+                for message in failed
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if is_task_report(part)
+            ]
+            assert not record.delivered
+            assert owner.reports(conversation_id='parent')
+
+            followup = Agent(
+                TestModel(custom_output_text='reviewed'),
+                capabilities=[DelegationReports(owner, conversation_id='parent', priority='asap')],
+            )
+            result = await followup.run('next turn', conversation_id='parent')
+        reports = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if is_task_report(part)
+        ]
+        assert len(reports) == 1
+        assert record.delivered
+        assert not owner.reports(conversation_id='parent')
+
+
+async def test_report_the_model_answered_is_delivered_even_if_a_later_step_fails(tmp_path: Path) -> None:
+    """Once the parent's model answers the request carrying a report, it's delivered, though a tool it calls fails."""
+
+    async def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='fail', json_args='{}')}
+
+    owner = DelegationTasks(directory=tmp_path)
+    async with owner.opened():
+        await delegate(owner, background=True, conversation_id='parent')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not owner.reports(conversation_id='parent'):
+                await anyio.lowlevel.checkpoint()
+        (record,) = owner.records.values()
+        with owner.bind():
+            agent = Agent(
+                FunctionModel(stream_function=call_failing_tool),
+                capabilities=[DelegationReports(owner, conversation_id='parent', priority='asap')],
+            )
+
+            @agent.tool_plain
+            def fail() -> str:
+                raise RuntimeError('tool failed')
+
+            with pytest.raises(RuntimeError, match='tool failed'):
+                await agent.run('next turn', conversation_id='parent')
+        assert record.delivered
+        assert not owner.reports(conversation_id='parent')

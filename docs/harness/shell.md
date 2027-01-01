@@ -339,10 +339,11 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pyda
 | `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (`job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path`, and in-process `job`). |
 | `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one (`job_id`). |
 | `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, and `is_alive()`). |
-| `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
+| `StoppableShellJob` | A `BackgroundShellJob` with `kill()`, as every job `Shell` starts is. |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. `running(conversation_id)` lists the jobs it watches, and `stop(job_id)` kills a `StoppableShellJob` and queues its notice. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
-| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. A notice the run's `message_history` already holds, as a failed run's saved request does, is settled rather than queued again. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them once the model answers the request that carries them or the run ends without failing, settles jobs on `CommandCollectedEvent`. A notice the run's `message_history` already holds, as a failed run's saved request does, is settled rather than queued again. |
 
 `wake()` takes no arguments and is called synchronously (including from inside an ending run), so it must schedule a run for the active conversation rather than starting one inline; `can_wake()` reports whether the host may schedule one now, and the watcher only calls `wake()` when it returns `True` for that conversation. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
 
@@ -491,6 +492,10 @@ in the same workspace call, so if the call fails after that (a dropped connectio
 the directory may already have moved, like any file the command wrote. If the recorded directory disappears, the next command reports a retry and resets to the workspace working directory. The record is written out-of-band (not
 to stdout) so command output can't change the tracked directory, and the paths it writes can't be reassigned. A command
 can still write the record itself, which only changes its own run's directory, as `cd` would.
+The record is removed when the run completes and kept when it ends with an error, for a worker that takes the run
+over. This holds for a `Shell` loaded mid-run with `defer_loading=True` too. Unloading it, or a step whose
+`DynamicCapability(per_run_step=True)` leaves it out, keeps the record, so loading it again later in the run carries
+on in the directory it was in; if it isn't loaded again, the record is left behind.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
 many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the

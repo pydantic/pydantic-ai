@@ -230,7 +230,10 @@ two of one name, so an agent built that way now needs a distinct `id` on each.
 ## How it composes
 
 - **Resolves once per run.** A label flip or rollout change that lands in Logfire mid-run is picked up when the
-  next run starts.
+  next run starts. Under [durable execution](../durable_execution/overview.md), the resolution is a durable operation,
+  so a replay or a resume on another worker reuses the recorded prompt version rather than resolving again. The
+  `resolved` it then exposes has no `exception` or `composed_from`. The targeting key and `attributes` are that
+  operation's arguments, so the engine must be able to serialize each `attributes` value.
 - **Runs outermost.** The capability wraps
   [`Instrumentation`][pydantic_ai.capabilities.Instrumentation]
   so the resolved variable's baggage covers the agent run span as well as its children. The label is set as the

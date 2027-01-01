@@ -2,13 +2,14 @@
 
 `/workspace` signs `git` and `gh` in to GitHub as the user in one of two ways. Where the provider's network
 proxy can add the token to requests for GitHub (E2B, boxd, Daytona, OpenSandbox), the token stays outside the
-sandbox, which holds a stand-in. Elsewhere (SmolVM, BoxLite, Modal, Render, Sprites, Kubernetes) the token is written into the
+sandbox, which holds a stand-in. Elsewhere (SmolVM, BoxLite, Modal, Render, Sprites, Kubernetes, Agent37) the token is written into the
 sandbox, where anything run there can read it (`SandboxProvider.token_in_sandbox`). Adding one is a `SandboxProvider` in
 `PROVIDERS`.
 """
 
 from collections.abc import Mapping
 
+from pydantic_ai_pax.builtin_plugins.sandbox.providers.agent37 import Agent37Provider
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import GITHUB_HOSTS, GitHubCredential, SandboxProvider
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.boxd import BoxdProvider
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.daytona import DaytonaProvider
@@ -35,6 +36,7 @@ PROVIDERS: Mapping[str, SandboxProvider] = {
         RenderProvider(),
         SpritesProvider(),
         KubernetesProvider(),
+        Agent37Provider(),
     )
 }
 """The providers `/workspace` offers, by name."""

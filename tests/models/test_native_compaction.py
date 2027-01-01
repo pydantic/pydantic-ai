@@ -58,7 +58,7 @@ with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicCompaction, AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    from .test_anthropic import (
+    from .mock_anthropic import (
         MockAnthropic,
         completion_message as anthropic_message,
         get_mock_chat_completion_kwargs as get_mock_anthropic_kwargs,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,6 +17,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     DurableTraits,
+    Egress,
+    EgressProxy,
     HandleDeferredToolCalls,
     LocalWorkspace,
     PrefixTools,
@@ -44,10 +47,13 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
+from pydantic_ai.models import safe_download
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolDefinition
+from pydantic_ai.network import Network
+from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -62,15 +68,21 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
+from pydantic_ai_harness.permissions import approval_metadata, person_only_request
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationTasks,
+    DynamicAgents,
+    DynamicAgentSpec,
+    InMemoryTransport,
     ModelOption,
+    RemoteSubAgent,
     SubAgent,
     SubAgents,
     SubAgentToolset,
     TaskControl,
 )
+from tests._egress_proxy import proxied_origin
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 
@@ -922,6 +934,225 @@ class TestDelegation:
         assert usage.requests == 3
 
 
+# Which delegated runs carry the delegating run's egress route: the ones the framework builds from it.
+FETCH_TASK = 'Fetch the page.'
+
+
+def _returns(messages: list[ModelMessage]) -> list[str]:
+    return [part.model_response_str() for m in messages for part in m.parts if isinstance(part, ToolReturnPart)]
+
+
+def _is_child(messages: list[ModelMessage]) -> bool:
+    return any(
+        isinstance(part, UserPromptPart) and FETCH_TASK in str(part.content) for m in messages for part in m.parts
+    )
+
+
+def delegating_model(create: bool, agent_name: str) -> FunctionModel:
+    """Drives both sides: the parent creates `agent_name` if asked and delegates to it; the child calls `fetch`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _returns(messages)
+        if _is_child(messages):
+            if not returns:
+                return ModelResponse(parts=[ToolCallPart('fetch', {})])
+            return ModelResponse(parts=[TextPart(returns[-1])])
+        steps: list[tuple[str, dict[str, str]]] = [
+            *(
+                [('create_agent', {'name': agent_name, 'description': 'Fetches.', 'instructions': 'Fetch pages.'})]
+                if create
+                else []
+            ),
+            ('delegate_task', {'agent_name': agent_name, 'task': FETCH_TASK}),
+        ]
+        if len(returns) < len(steps):
+            return ModelResponse(parts=[ToolCallPart(*steps[len(returns)])])
+        return ModelResponse(parts=[TextPart(' | '.join(returns))])
+
+    return FunctionModel(respond)
+
+
+class Fetcher:
+    """A `fetch` tool that downloads the origin's page, and the networks of the runs it ran in."""
+
+    def __init__(self) -> None:
+        self.networks: list[Network] = []
+
+        async def fetch(ctx: RunContext[None]) -> str:
+            self.networks.append(ctx.network)
+            if ctx.network.proxy is None:
+                return 'not fetched'
+            response = await safe_download('http://origin.internal/hello')
+            return response.text
+
+        self.tool = fetch
+
+
+async def test_a_created_sub_agent_fetches_through_the_parent_proxy_on_the_parent_model() -> None:
+    """A sub-agent the model creates runs on the parent's model, and its fetch reaches the parent's proxy."""
+    fetcher = Fetcher()
+
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
+        return Agent(name=spec.name, tools=[fetcher.tool])
+
+    async with proxied_origin() as (proxy, origin):
+        agent = Agent(
+            delegating_model(create=True, agent_name='fetcher'),
+            deps_type=type(None),
+            capabilities=[
+                Egress(proxy.url),
+                SubAgents[None](agent_folders=None, dynamic_agents=DynamicAgents(factory=factory)),
+            ],
+        )
+        result = await agent.run('go')
+
+    assert fetcher.networks == [Network(proxy=EgressProxy(proxy.url))]
+    assert [(r.method, r.target) for r in proxy.requests] == [('GET', 'http://origin.internal/hello')]
+    assert origin.hits == ['/hello']
+    assert 'proxied hello' in result.output
+
+
+async def test_delegating_to_the_running_agent_keeps_a_run_level_route() -> None:
+    """With `include_self`, the child is the running agent, so an `Egress` passed for the run reaches it too."""
+    fetcher = Fetcher()
+    async with proxied_origin() as (proxy, origin):
+        agent = Agent(
+            delegating_model(create=False, agent_name='self'),
+            deps_type=type(None),
+            tools=[fetcher.tool],
+            capabilities=[SubAgents[None](agent_folders=None, include_self=True)],
+        )
+        await agent.run('go', capabilities=[Egress(proxy.url)])
+
+    assert fetcher.networks == [Network(proxy=EgressProxy(proxy.url))]
+    assert origin.hits == ['/hello']
+
+
+async def test_a_supplied_sub_agent_keeps_its_own_network() -> None:
+    """An agent the application supplies is the application's to configure, so it doesn't take the parent's route."""
+    fetcher = Fetcher()
+    helper = Agent(
+        delegating_model(create=False, agent_name='helper'), name='helper', deps_type=type(None), tools=[fetcher.tool]
+    )
+    agent = Agent(
+        delegating_model(create=False, agent_name='helper'),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            SubAgents[None](agents=[SubAgent(helper)], agent_folders=None),
+        ],
+    )
+    await agent.run('go')
+
+    assert fetcher.networks == [Network()]
+
+
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
+async def test_disk_defined_sub_agents_inherit_parent_egress(
+    tmp_path: Path, authority: Literal['operator', 'user', 'none']
+) -> None:
+    """Disk-defined sub-agents built by `SubAgents` inherit the parent run's `Egress` proxy at every authority."""
+    folder = tmp_path / '.agents' / 'agents'
+    folder.mkdir(parents=True)
+    (folder / 'helper.md').write_text('---\nname: helper\n---\nFetch the page.\n', encoding='utf-8')
+
+    seen_networks: list[Network] = []
+
+    class _RecordNetwork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen_networks.append(ctx.network)
+
+    def approve_as_a_person(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        metadata = requests.metadata
+        held = [call for call in requests.approvals if person_only_request(metadata.get(call.tool_call_id))]
+        return DeferredToolResults(
+            approvals={call.tool_call_id: ToolApproved() for call in held},
+            metadata={call.tool_call_id: approval_metadata('person') for call in held},
+        )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages):
+            return ModelResponse(parts=[TextPart('done')])
+        if any(tool.name == 'delegate_task' for tool in info.function_tools):
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'helper', 'task': 'check'})])
+        return ModelResponse(parts=[TextPart('child done')])
+
+    proxy = EgressProxy('http://127.0.0.1:4750')
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[
+            Egress(proxy),
+            LocalWorkspace[None](tmp_path, authority=authority),
+            SubAgents[None](agent_folders='agents', untrusted_agents='ask', shared_capabilities=[_RecordNetwork()]),
+            HandleDeferredToolCalls(handler=approve_as_a_person),
+        ],
+    )
+    await agent.run('go')
+
+    assert seen_networks == [Network(proxy=proxy)]
+
+
+async def test_a_parent_without_a_proxy_passes_no_route() -> None:
+    fetcher = Fetcher()
+
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
+        return Agent(name=spec.name, tools=[fetcher.tool])
+
+    agent = Agent(
+        delegating_model(create=True, agent_name='fetcher'),
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agent_folders=None, dynamic_agents=DynamicAgents(factory=factory))],
+    )
+    await agent.run('go')
+
+    assert fetcher.networks == [Network()]
+
+
+async def test_a_created_sub_agent_on_another_proxy_is_refused() -> None:
+    """A child may name the parent's proxy again, but not a different one, which would route around it."""
+
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
+        return Agent(
+            name=spec.name, deps_type=type(None), tools=[Fetcher().tool], capabilities=[Egress('http://127.0.0.1:4751')]
+        )
+
+    agent = Agent(
+        delegating_model(create=True, agent_name='fetcher'),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            SubAgents[None](agent_folders=None, dynamic_agents=DynamicAgents(factory=factory)),
+        ],
+    )
+    with pytest.raises(UserError, match='name different proxies'):
+        await agent.run('go')
+
+
+async def test_a_remote_sub_agent_is_refused_under_egress() -> None:
+    """Its worker runs its own agent in another process, which the parent's route can't reach."""
+
+    def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'remote', 'task': FETCH_TASK})])
+
+    agent = Agent[None, str](
+        FunctionModel(delegate),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            SubAgents[None](
+                task_control=TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=InMemoryTransport())
+            ),
+        ],
+    )
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == (
+        "Remote sub-agent 'remote' would run outside this run's `Egress` proxy: its worker runs its own agent."
+    )
+
+
 class TestRunControls:
     async def test_usage_limits_isolate_child_accounting_and_aggregate_usage(self) -> None:
         captured: dict[str, Any] = {}
@@ -1049,6 +1280,31 @@ class TestRunControls:
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
         assert usage.requests == 6
 
+    async def test_parallel_children_with_no_request_limit_count_each_others_requests_in_flight(self) -> None:
+        # A child under the parent's limit reserves its request even when its own budget has no `request_limit`, so
+        # its sibling counts it in flight: together they send the five requests the parent's limit leaves, not six.
+        sent: list[str] = []
+        budget = UsageLimits(request_limit=None, total_tokens_limit=1_000_000)
+        parent = Agent(
+            _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(_endless_worker('a', sent=sent), usage_limits=budget),
+                        SubAgent(_endless_worker('b', sent=sent), usage_limits=budget),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        # A request still in flight when the limit stopped the run isn't counted.
+        assert set(sent) == {'a', 'b'}
+        assert len(sent) == 5
+        assert usage.requests <= 6
+
     async def test_child_with_own_budget_stops_at_the_parent_token_limit(self) -> None:
         # The parent's token ceiling counts the child's tokens while it runs, not only once its usage is added.
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1069,8 +1325,104 @@ class TestRunControls:
         usage = RunUsage()
         with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 35'):
             await parent.run('go', usage=usage, usage_limits=UsageLimits(total_tokens_limit=35))
-        # The parent's request and three of the child's: a fourth would start past the ceiling.
+        # The parent's request and three of the child's: the third's response takes the tree past the ceiling.
         assert (usage.requests, usage.total_tokens) == (4, 40)
+
+    @pytest.mark.parametrize(
+        ('limits', 'child_usage', 'match'),
+        [
+            (UsageLimits(total_tokens_limit=25), RequestUsage(input_tokens=30), 'total_tokens_limit of 25'),
+            (UsageLimits(cost_limit=Decimal('0.5')), RequestUsage(input_tokens=1, cost=Decimal(1)), 'cost_limit'),
+        ],
+        ids=['tokens', 'cost'],
+    )
+    async def test_child_with_own_budget_stops_once_a_response_passes_the_parent_spend_limit(
+        self, limits: UsageLimits, child_usage: RequestUsage, match: str
+    ) -> None:
+        # Checked once the child's response is committed, not only before its next request, so the tool call the
+        # response makes doesn't run.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('act', {})], usage=child_usage)
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        # The parent's spend limit, on tokens or cost, stops the child before this runs.
+        @worker.tool_plain
+        def act() -> str:  # pragma: no cover
+            ran.append('act')
+            return 'ok'
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'})],
+                usage=RequestUsage(input_tokens=1),
+            )
+
+        parent = Agent(
+            FunctionModel(parent_fn),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        with pytest.raises(UsageLimitExceeded, match=match):
+            await parent.run('go', usage_limits=limits)
+        assert ran == []
+
+    async def test_child_with_own_budget_stops_at_the_parent_tool_calls_limit(self) -> None:
+        # The parent's `tool_calls_limit` applies before each of the child's tool calls, counting the child's whole
+        # batch and the parent's own `delegate_task` call in flight, not only once the child's usage is added.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = len([message for message in messages if isinstance(message, ModelResponse)])
+            return ModelResponse(parts=[ToolCallPart('act', {}, tool_call_id=f'act-{step}')])
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        @worker.tool_plain
+        def act() -> str:
+            ran.append('act')
+            return 'ok'
+
+        parent = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=2))
+        # The `delegate_task` call, reserved while it runs, and the child's first: its second would pass the limit,
+        # which it would leave room for if the delegating call didn't count.
+        assert ran == ['act']
+
+    async def test_child_batch_that_does_not_fit_under_the_parent_tool_calls_limit_runs_no_call(self) -> None:
+        # The child's batch is reserved before any of its calls runs, so a batch that doesn't fit under the parent's
+        # `tool_calls_limit` runs none of its calls, as core does for a run's own limit.
+        ran: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('act', {}, tool_call_id='a'), ToolCallPart('act', {}, tool_call_id='b')]
+            )
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+
+        @worker.tool_plain
+        def act() -> str:  # pragma: no cover
+            ran.append('act')
+            return 'ok'
+
+        parent = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=type(None),
+            capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await parent.run('go', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=2))
+        # The `delegate_task` call leaves room for one of the batch's two calls, not both.
+        assert ran == []
 
     async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
         # The limit of every run above a child applies to it, not only its parent's own budget.

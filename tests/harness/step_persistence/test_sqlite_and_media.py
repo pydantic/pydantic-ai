@@ -48,6 +48,7 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectRecord,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
 
 
@@ -836,6 +837,16 @@ class TestSqliteListSnapshots:
         assert snaps[0].conversation_id == 'conv'
         assert len(snaps[1].messages) == 2
         assert await store.list_snapshots(run_id='missing') == []
+
+    async def test_checkpoints_between_rows(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Decoding yields to the event loop for each row, so a deadline, such as a search's, can end it early."""
+        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+        for step_index in range(3):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
+        checkpoints = counting_checkpoints(monkeypatch)
+
+        assert len(await store.list_snapshots(run_id='r1')) == 3
+        assert checkpoints() == 3
 
     async def test_skips_corrupt_rows(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         db = tmp_path / 'runs.db'

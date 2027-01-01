@@ -246,6 +246,7 @@ Support for file URLs varies depending on type and provider:
 | [`MistralModel`][pydantic_ai.models.mistral.MistralModel] | `ImageUrl`, `DocumentUrl` (PDF) | `DocumentUrl` (text formats) | `AudioUrl`, `VideoUrl`, `DocumentUrl` (non-PDF, non-text) |
 | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] | S3 URLs (`s3://`) | `ImageUrl`, `DocumentUrl`, `VideoUrl` (Nova only) | `AudioUrl`, and `VideoUrl` outside Nova |
 | [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] | `ImageUrl`, `DocumentUrl`, `VideoUrl` | `AudioUrl` | — |
+| [`HuggingFaceModel`][pydantic_ai.models.huggingface.HuggingFaceModel] | `ImageUrl` | — | `AudioUrl`, `DocumentUrl`, `VideoUrl` |
 
 When Pydantic AI downloads files itself, it downloads at most 50 MiB per file and 500 MiB in total for the files of one model or image generation request, or of one realtime session's seeded history or tool result, and raises a `ValueError` past either limit. The files [File Understanding](capabilities/file-understanding.md) downloads for a request, including those its `fallback_subagent_model` downloads while describing them, share another total of the same size. Under a durable engine that runs each operation from its serialized inputs, such as [Temporal](harness/temporal.md), [Render Workflows](harness/render-workflows.md) or [Azure Durable Task](harness/azure-durable-task.md), only the per-file limit applies to them ([#14950](https://github.com/pydantic/pydantic-ai/issues/14950)). To send larger files, pass them as [`BinaryContent`][pydantic_ai.BinaryContent], or send the URL to a provider that fetches it itself.
 
@@ -287,6 +288,8 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 
 When Pydantic AI downloads a file, it refuses a URL whose host is, or resolves to, a private address. `force_download='allow-local'` allows private addresses, but cloud metadata addresses stay blocked.
 
+Under [`Egress`](egress.md), a download goes to the configured egress proxy with the hostname the URL named, and nothing is resolved here: private addresses are the proxy's to refuse, so `force_download='allow-local'` has no effect, literal cloud metadata IPs stay blocked here, and an unreachable or refusing proxy fails the download without a direct fallback.
+
 The private-address block covers the special-purpose ranges that IANA's [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml) registries list as not globally reachable, such as the loopback, private-use and link-local ranges, plus the multicast ranges. The IPv6 forms that embed an IPv4 address are decoded instead, and an address in one is blocked when the IPv4 address it embeds is. The forms are IPv4-mapped, IPv4-compatible, 6to4, ISATAP, and NAT64 under the well-known prefix `64:ff9b::/96` or the local-use prefix `64:ff9b:1::/48`.
 
 A network-specific NAT64 prefix that a network operator chooses from its own global address space is outside these ranges. If your network translates such a prefix, restrict the private destinations it can reach with an egress control at the network level, such as a firewall rule on the translator.
@@ -294,6 +297,8 @@ A network-specific NAT64 prefix that a network operator chooses from its own glo
 ### Downloading a URL in your own code {#safe-download}
 
 [`safe_download`][pydantic_ai.models.safe_download] is the function Pydantic AI downloads file URLs with. Use it when your own code fetches a URL your application doesn't control, such as one a user entered or a model passed to a tool. It accepts `http://` and `https://` URLs, applies the checks under [Blocked addresses](#blocked-addresses) to the URL and to every redirect, and returns an `httpx2.Response` with the body already read.
+
+Called inside a run under [`Egress`](egress.md), it sends the request through the run's proxy, and `allow_local` has no effect, as [Blocked addresses](#blocked-addresses) describes.
 
 ```py {title="safe_download.py"}
 from pydantic_ai.models import safe_download
@@ -429,7 +434,7 @@ asyncio.run(main())
 ```
 
 !!! note "Referencing uploaded images"
-    [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] can only reference uploaded *documents* by `file_id`. Referencing an uploaded image (an `image/*` media type) raises a [`UserError`][pydantic_ai.exceptions.UserError], because the Chat Completions API doesn't accept a `file_id` for image parts. Use [`ImageUrl`][pydantic_ai.messages.ImageUrl] or [`BinaryContent`][pydantic_ai.messages.BinaryContent] for images, or use [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel], which does support uploaded images.
+    [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] can only reference uploaded *documents* by `file_id`. Referencing an uploaded image (an `image/*` media type) raises a [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError], because the Chat Completions API doesn't accept a `file_id` for image parts. Use [`ImageUrl`][pydantic_ai.messages.ImageUrl] or [`BinaryContent`][pydantic_ai.messages.BinaryContent] for images, or use [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel], which does support uploaded images.
 
     With `OpenAIResponsesModel`, control the image [detail level](https://platform.openai.com/docs/guides/images-vision) by passing `vendor_metadata={'detail': 'high'}` (or `'low'`) to the `UploadedFile`; it defaults to `'auto'`.
     With `OpenAIChatModel`, `GroqModel`, `MistralModel`, and `XaiModel`, control the image detail level by passing `vendor_metadata={'detail': 'high'}` (or `'low'`) to the [`ImageUrl`][pydantic_ai.messages.ImageUrl] or [`BinaryContent`][pydantic_ai.messages.BinaryContent]; it defaults to `'auto'`.
