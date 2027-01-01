@@ -194,8 +194,7 @@ class _Server:
         if not isinstance(self.skills[skill].resources, list):
             decoded = path
             for _ in range(5):
-                normalized = posixpath.normpath(decoded)
-                if '\\' in normalized or normalized.startswith(('/', '../')) or normalized in ('.', '..'):
+                if '\\' in decoded or not {'', '.', '..'}.isdisjoint(decoded.split('/')):
                     raise exceptions.ModelRetry(refusal)
                 previous, decoded = decoded, unquote(decoded)
                 if decoded == previous:
