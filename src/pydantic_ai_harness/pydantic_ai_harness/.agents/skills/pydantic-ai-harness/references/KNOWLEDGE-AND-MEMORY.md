@@ -241,9 +241,9 @@ agent = Agent(
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'`, `'all'`, or a dynamic `@asynccontextmanager` hook `(ctx) -> AbstractAsyncContextManager[HistoryAccess]` yielding `'all'`, `'conversation'`, or `'none'` with optional per-call `source` and `notice`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
-`tool_id='conversation-search'`, `max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last three keyword-only).
+`tool_id='conversation-search'`, `max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last three keyword-only). Pass an `@asynccontextmanager` hook (not an `async def`) that yields a `HistoryAccess(scope='all' | 'conversation' | 'none', source=..., notice=...)`. `'none'` returns a uniform denial without touching the source; under `'all'`, yield a tenant-scoped `source` or use a per-tenant `conversation_scope`.
 
 `search_when` picks the instruction: `'when_needed'` searches when the task depends on earlier work; `'always'` searches
 before acting and costs more, and only it takes `domain=` (what the past runs are about). For models your evals show

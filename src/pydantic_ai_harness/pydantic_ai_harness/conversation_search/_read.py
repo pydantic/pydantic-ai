@@ -502,6 +502,7 @@ def _format_part_page(
     shown: PartFilter,
     format_header: HeaderFormatter,
     section_label: str,
+    budget: int = READ_MAX_CHARS,
 ) -> str:
     """Render one character-offset page of `located.messages[target_index]` at original part index `part_index`."""
     entry = located.messages[located.target_index]
@@ -534,7 +535,7 @@ def _format_part_page(
     )
     jump_pad = len(' (further offsets: )') + _MAX_JUMP_HINTS * (len(str(full_len)) + 2)
     overhead = len(header) + sum(len(line) + 1 for line in worst_nav) + jump_pad + len(str(full_len)) * 2 + 2
-    body_budget = max(1, READ_MAX_CHARS - overhead)
+    body_budget = max(1, budget - overhead)
     rendered, emitted_end = _fit_part_slice(entry.kept, kept_idx, offset, full_len, body_budget, tag=tag, shown=shown)
     nav_lines = _part_nav_lines(
         part_index=part_index,
@@ -746,15 +747,16 @@ def _try_add_neighbor(
     format_header: HeaderFormatter,
     section_label: str,
     mint_ref: Callable[[int, ReadDirection], str | None],
+    budget: int = READ_MAX_CHARS,
 ) -> bool:
-    """Try to add message `idx` (or its omitted stub) within `READ_MAX_CHARS`; return `False` if neither fits."""
+    """Try to add message `idx` (or its omitted stub) within `budget`; return `False` if neither fits."""
     entry = located.messages[idx]
     visible = _visible_part_lengths(entry, tag=tag, shown=shown)
     if not visible:
         return True
     raw_total = sum(length for _, _, length in visible)
     candidates: list[ModelMessage | str] = []
-    if raw_total <= READ_MAX_CHARS:
+    if raw_total <= budget:
         candidates.append(entry.kept)
     candidates.append(_neighbor_stub(located.index_offset + idx, raw_total, mint_ref(idx, 'around'), read_tool))
     for candidate in candidates:
@@ -770,7 +772,7 @@ def _try_add_neighbor(
             section_label=section_label,
             mint_ref=mint_ref,
         )
-        if len(page) <= READ_MAX_CHARS:
+        if len(page) <= budget:
             return True
     del items_by_idx[idx]
     return False
@@ -787,8 +789,9 @@ def _expand_neighbors(
     format_header: HeaderFormatter,
     section_label: str,
     mint_ref: Callable[[int, ReadDirection], str | None],
+    budget: int = READ_MAX_CHARS,
 ) -> None:
-    """Expand outward from `target_index` while the full rendered page stays within `READ_MAX_CHARS`."""
+    """Expand outward from `target_index` while the full rendered page stays within `budget`."""
     stopped: dict[int, bool] = {-1: False, 1: False}
     for delta in _candidate_offsets(located.direction):
         side = -1 if delta < 0 else 1
@@ -806,6 +809,7 @@ def _expand_neighbors(
             format_header=format_header,
             section_label=section_label,
             mint_ref=mint_ref,
+            budget=budget,
         ):
             stopped[side] = True
 
@@ -818,8 +822,9 @@ def _format_window_page(
     shown: PartFilter,
     format_header: HeaderFormatter,
     section_label: str,
+    budget: int = READ_MAX_CHARS,
 ) -> str:
-    """Render a message window around `located.target_index` within `READ_MAX_CHARS`."""
+    """Render a message window around `located.target_index` within `budget`."""
     ref_cache: dict[tuple[int, ReadDirection], str | None] = {}
 
     def _cached_mint(idx: int, direction: ReadDirection) -> str | None:
@@ -840,7 +845,7 @@ def _format_window_page(
     ).rstrip('\n')
     base_nav = _window_navigation(located, target_idx, target_idx, read_tool, _cached_mint)
     base_overhead = len(base_header) + sum(len(line) + 1 for line in base_nav) + 2
-    target_budget = max(1, READ_MAX_CHARS - base_overhead)
+    target_budget = max(1, budget - base_overhead)
 
     target_item, part_hints = _render_target_within_budget(
         target_entry,
@@ -861,6 +866,7 @@ def _format_window_page(
         format_header=format_header,
         section_label=section_label,
         mint_ref=_cached_mint,
+        budget=budget,
     )
     return _assemble_window_page(
         located,
@@ -885,8 +891,9 @@ def render_read_page(
     shown: PartFilter,
     format_header: HeaderFormatter,
     section_label: str,
+    budget: int = READ_MAX_CHARS,
 ) -> str:
-    """Render either a single-part offset page or a directional message window within `READ_MAX_CHARS`."""
+    """Render either a single-part offset page or a directional message window within `budget`."""
     bounded_label = _clip_section_label(section_label)
     if part is not None:
         return _format_part_page(
@@ -898,6 +905,7 @@ def render_read_page(
             shown=shown,
             format_header=format_header,
             section_label=bounded_label,
+            budget=budget,
         )
     return _format_window_page(
         located,
@@ -906,4 +914,5 @@ def render_read_page(
         shown=shown,
         format_header=format_header,
         section_label=bounded_label,
+        budget=budget,
     )

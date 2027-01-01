@@ -1778,6 +1778,11 @@ CASES: dict[str, CapabilityCase] = {
             'the hookless stand-in a directly registered `SmartSearchToolset` records its span for; never configured'
         )
     ),
+    '_StandaloneConversationSearch': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `ConversationSearchToolset` records its scope annotation for; never configured'
+        )
+    ),
     '_CompleteSummary': CapabilityCase(
         Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),

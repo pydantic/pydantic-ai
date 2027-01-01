@@ -16,7 +16,7 @@ import math
 import unicodedata
 import warnings
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from functools import partial
@@ -107,6 +107,14 @@ from pydantic_ai_harness.conversation_search._read import (
     message_fingerprint,
     read_backend_of,
     render_read_page,
+)
+from pydantic_ai_harness.conversation_search._scope import (
+    HistoryAccess,
+    ScopeHook,
+    combine_notices,
+    format_denied_message,
+    format_dynamic_scope_prefix,
+    run_with_scope_hook,
 )
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatches,
@@ -232,6 +240,13 @@ _CONVERSATION_BROWSE_SCOPE_NOTE = (
     'conversations in the same store are not reachable.'
 )
 
+_DYNAMIC_SCOPE_NOTE = (
+    '\n\nCoverage (this conversation, all in-scope conversations, or none) is decided per call '
+    'and stated in each result.'
+)
+
+_DYNAMIC_READ_SCOPE_NOTE = '\n\nAccess is checked per call and may be limited to this conversation or unavailable.'
+
 SearchScope = Literal['all', 'conversation']
 """How much of the store one search may reach.
 
@@ -328,8 +343,47 @@ def resolve_timezone(timezone: tzinfo | TimezoneResolver[AgentDepsT], ctx: RunCo
     return _validate_tzinfo(resolved)
 
 
-def check_scope(scope: SearchScope) -> None:
-    """Reject an unknown `scope`: only `conversation` filters, so any other value would search every run."""
+def _is_async_callable(obj: object) -> bool:
+    """Whether `obj` is a coroutine or async-generator function (or callable object with one as `__call__`)."""
+    call_attr = getattr(obj, '__call__', None)
+    return (
+        inspect.iscoroutinefunction(obj)
+        or inspect.isasyncgenfunction(obj)
+        or inspect.iscoroutinefunction(call_attr)
+        or inspect.isasyncgenfunction(call_attr)
+    )
+
+
+def _check_same_source_kind(
+    outer: HistorySource | SearchableHistorySource,
+    candidate: HistorySource | SearchableHistorySource,
+    origin: str,
+) -> None:
+    """Verify `candidate` matches `outer`'s `SearchableHistorySource` vs plain `HistorySource` kind."""
+    searchable = isinstance(outer, SearchableHistorySource)
+    if isinstance(candidate, SearchableHistorySource) != searchable:
+        expected = 'support `SearchableHistorySource`' if searchable else 'be a plain `HistorySource`'
+        raise UserError(f'{origin}, a {type(candidate).__name__}, must {expected} like {type(outer).__name__}.')
+
+
+def _check_for_run_is_async(source: HistorySource | SearchableHistorySource) -> None:
+    """Reject a `RunScopedHistorySource` whose `for_run` is not `async def` rather than silently bypassing it."""
+    if isinstance(source, RunScopedHistorySource) and not inspect.iscoroutinefunction(source.for_run):
+        raise UserError(
+            f'{type(source).__name__}.for_run must be an `async def` returning a `RunScope`, '
+            'as `RunScopedHistorySource` requires.'
+        )
+
+
+def check_scope(scope: SearchScope | ScopeHook[AgentDepsT]) -> None:
+    """Reject an unknown `scope` or an `async def` hook: only `'all'`, `'conversation'`, or a CM hook is valid."""
+    if callable(scope):
+        if _is_async_callable(scope):
+            raise UserError(
+                'Dynamic `scope` must be a callable returning an async context manager '
+                '(e.g. decorated with `@asynccontextmanager`), not an `async def` function.'
+            )
+        return
     if scope not in get_args(SearchScope):
         raise ValueError(f"`scope` must be 'all' or 'conversation', got {scope!r}.")
 
@@ -1267,11 +1321,32 @@ async def without_rewritten_state(
     return {run.run_id: kept[run.run_id] for run in runs if run.run_id in histories}
 
 
+def _scope_note(scope: SearchScope | ScopeHook[AgentDepsT], *, conversation_note: str, dynamic_note: str) -> str:
+    if scope == 'conversation':
+        return conversation_note
+    if callable(scope):
+        return dynamic_note
+    return ''
+
+
+def _with_prefix(prefix: str | None, text: str) -> str:
+    return f'{prefix}\n\n{text}' if prefix else text
+
+
+def _missing_conversation_id_message(noun: str, verb_phrase: str, prefix: str | None) -> str:
+    missing = (
+        f'Conversation-scoped {noun} needs a conversation id, and this run has none. '
+        f'Pass `conversation_id=` to `Agent.run(...)` so {verb_phrase} can tell this '
+        "conversation's history from other conversations in the same store."
+    )
+    return _with_prefix(prefix, missing)
+
+
 def _search_description(
     *,
     searchable: bool,
     search_when: SearchWhen,
-    scope: SearchScope,
+    scope: SearchScope | ScopeHook[AgentDepsT],
     readable: bool,
     browsable: bool,
     utc_default: bool = True,
@@ -1279,8 +1354,7 @@ def _search_description(
     description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
     if search_when == 'always':
         description = description.replace(_IN_CONTEXT_BULLET, '')
-    if scope == 'conversation':
-        description += _CONVERSATION_SCOPE_NOTE
+    description += _scope_note(scope, conversation_note=_CONVERSATION_SCOPE_NOTE, dynamic_note=_DYNAMIC_SCOPE_NOTE)
     description += _RESULTS_NOTE if utc_default else _TZ_RESULTS_NOTE
     if readable:
         description += _READ_HINT_NOTE
@@ -1301,7 +1375,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         context_lines: int,
         bm25_k1: float = DEFAULT_BM25_K1,
         bm25_b: float = DEFAULT_BM25_B,
-        scope: SearchScope = 'conversation',
+        scope: SearchScope | ScopeHook[AgentDepsT] = 'conversation',
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
         search_when: SearchWhen = 'when_needed',
         allow_read: bool = False,
@@ -1328,13 +1402,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         searchable = isinstance(source, SearchableHistorySource)
         if searchable:
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
-        if isinstance(source, RunScopedHistorySource) and not inspect.iscoroutinefunction(source.for_run):
-            # The protocol check only sees that a `for_run` attribute exists. Searching without the scope it would
-            # set could widen the search, so a source whose `for_run` isn't async is refused, not ignored.
-            raise UserError(
-                f'{type(source).__name__}.for_run must be an `async def` returning a `RunScope`, '
-                'as `RunScopedHistorySource` requires.'
-            )
+        _check_for_run_is_async(source)
         check_allow_read(source, allow_read=allow_read)
         check_allow_browse(source, allow_browse=allow_browse)
         check_timezone(timezone)
@@ -1350,10 +1418,12 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         self._max_matches = max_matches
         self._context_lines = context_lines
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
-        self._scope: SearchScope = scope
+        self._scope: SearchScope | ScopeHook[AgentDepsT] = scope
         self._register_tools(searchable=searchable, search_when=search_when, scope=scope)
 
-    def _register_tools(self, *, searchable: bool, search_when: SearchWhen, scope: SearchScope) -> None:
+    def _register_tools(
+        self, *, searchable: bool, search_when: SearchWhen, scope: SearchScope | ScopeHook[AgentDepsT]
+    ) -> None:
         description = _search_description(
             searchable=searchable,
             search_when=search_when,
@@ -1373,21 +1443,23 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             tool_kind=CONVERSATION_SEARCH_KIND,
         )
         if self._readable:
-            read_description = _READ_DESCRIPTION + (_CONVERSATION_READ_SCOPE_NOTE if scope == 'conversation' else '')
+            read_scope_note = _scope_note(
+                scope, conversation_note=_CONVERSATION_READ_SCOPE_NOTE, dynamic_note=_DYNAMIC_READ_SCOPE_NOTE
+            )
             self.add_function(
                 self.read_conversation_history,
                 name=READ_TOOL_NAME,
-                description=read_description,
+                description=_READ_DESCRIPTION + read_scope_note,
                 tool_kind=CONVERSATION_READ_KIND,
             )
         if self._browsable:
-            browse_description = _BROWSE_DESCRIPTION + (
-                _CONVERSATION_BROWSE_SCOPE_NOTE if scope == 'conversation' else ''
+            browse_scope_note = _scope_note(
+                scope, conversation_note=_CONVERSATION_BROWSE_SCOPE_NOTE, dynamic_note=_DYNAMIC_SCOPE_NOTE
             )
             self.add_function(
                 self.browse_conversation_history,
                 name=BROWSE_TOOL_NAME,
-                description=browse_description,
+                description=_BROWSE_DESCRIPTION + browse_scope_note,
                 tool_kind=CONVERSATION_BROWSE_KIND,
             )
 
@@ -1484,19 +1556,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             result = await self._search(ctx, query, run_id)
         return with_searched_at(ctx, result, tz=tz)
 
-    async def _search(
-        self,
-        ctx: RunContext[AgentDepsT],
-        query: str,
-        run_id: str | None,
-        since: str | None = None,
-        until: str | None = None,
-    ) -> str:
-        # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
-        # operation, so it runs inside that operation and the engine journals the stopped result. Around the
-        # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
-        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
-            return await self._search_within_deadline(ctx, query, run_id, since=since, until=until)
+    def _search_timeout_message(self, run_id: str | None) -> str:
         # Not an error: the model gets a result it can act on, and the next turn is unaffected.
         stopped = (
             f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
@@ -1509,6 +1569,42 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             return f"{stopped} This run's history is too large to search in full."
         return (
             f"{stopped} The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+
+    async def _run_scoped_operation(
+        self,
+        ctx: RunContext[AgentDepsT],
+        operate: Callable[[HistoryAccess], Awaitable[str]],
+        *,
+        on_timeout: Callable[[], str],
+    ) -> str:
+        if callable(self._scope):
+            return await run_with_scope_hook(
+                self._scope,
+                ctx,
+                operate,
+                query_deadline=SEARCH_DEADLINE_SECONDS,
+                on_timeout=on_timeout,
+            )
+        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
+            return await operate(HistoryAccess(scope=self._scope))
+        return on_timeout()
+
+    async def _search(
+        self,
+        ctx: RunContext[AgentDepsT],
+        query: str,
+        run_id: str | None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
+        # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
+        # operation, so it runs inside that operation and the engine journals the stopped result. Around the
+        # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
+        return await self._run_scoped_operation(
+            ctx,
+            lambda access: self._search_within_deadline(ctx, access, query, run_id, since=since, until=until),
+            on_timeout=lambda: self._search_timeout_message(run_id),
         )
 
     async def browse_conversation_history(
@@ -1547,9 +1643,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         until: str | None,
         cursor: str | None,
     ) -> str:
-        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
-            return await self._browse_within_deadline(ctx, since, until, cursor)
-        return f'The history browse stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing.'
+        return await self._run_scoped_operation(
+            ctx,
+            lambda access: self._browse_within_deadline(ctx, access, since, until, cursor),
+            on_timeout=lambda: (
+                f'The history browse stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing.'
+            ),
+        )
 
     async def read_conversation_history(
         self,
@@ -1577,48 +1677,70 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         part: int | None,
         offset: int,
     ) -> str:
-        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
-            return await self._read_within_deadline(ctx, ref, part, offset)
-        return f'The history read stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing.'
+        if offset < 0:
+            return '`offset` must be non-negative.'
+        if part is None and offset > 0:
+            return 'Pass `part` alongside `offset` to read a specific part from a character offset.'
+        try:
+            decoded = decode_ref(ref)
+        except MalformedRefError:
+            return MALFORMED_REF_MESSAGE
+        return await self._run_scoped_operation(
+            ctx,
+            lambda access: self._read_within_deadline(ctx, access, decoded, part, offset),
+            on_timeout=lambda: f'The history read stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing.',
+        )
 
-    async def _resolve_run_source(
-        self, ctx: RunContext[AgentDepsT]
+    async def _resolve_access_source(
+        self, ctx: RunContext[AgentDepsT], access: HistoryAccess
     ) -> tuple[HistorySource | SearchableHistorySource, str | None]:
-        source = self._source
-        if not isinstance(source, RunScopedHistorySource):
-            return source, None
-        scope = await source.for_run(ctx)
+        base = self._source
+        if access.source is not None:
+            _check_same_source_kind(
+                self._source, access.source, 'Dynamic `scope` returned a `HistoryAccess` whose source'
+            )
+            _check_for_run_is_async(access.source)
+            base = access.source
+        if not isinstance(base, RunScopedHistorySource):
+            if access.source is not None:
+                check_allow_read(base, allow_read=self._readable)
+                check_allow_browse(base, allow_browse=self._browsable)
+            return base, access.notice
+        scope = await base.for_run(ctx)
         # The toolset was configured for the outer source's kind (ranked by the source, or
         # scanned and ranked here), so a scope of the other kind would silently change both.
-        searchable = isinstance(source, SearchableHistorySource)
-        if isinstance(scope.source, SearchableHistorySource) != searchable:
-            outer = type(source).__name__
-            expected = 'support `SearchableHistorySource`' if searchable else 'be a plain `HistorySource`'
-            raise UserError(
-                f'{outer}.for_run returned a `RunScope` whose source, a {type(scope.source).__name__}, '
-                f'must {expected} like {outer}.'
-            )
-        return scope.source, scope.notice
+        _check_same_source_kind(base, scope.source, f'{type(base).__name__}.for_run returned a `RunScope` whose source')
+        if access.source is not None:
+            check_allow_read(scope.source, allow_read=self._readable)
+            check_allow_browse(scope.source, allow_browse=self._browsable)
+        return scope.source, combine_notices(access.notice, scope.notice)
+
+    def _scope_prefix(self, effective_scope: SearchScope, notice: str | None) -> str | None:
+        if callable(self._scope):
+            return format_dynamic_scope_prefix(effective_scope, notice)
+        return notice
 
     async def _browse_within_deadline(
         self,
         ctx: RunContext[AgentDepsT],
+        access: HistoryAccess,
         since: str | None,
         until: str | None,
         cursor: str | None,
     ) -> str:
+        if access.scope == 'none':
+            return format_denied_message(access.notice)
         tz = resolve_timezone(self._timezone, ctx)
         window, before = resolve_browse_request(since, until, cursor, tz=tz)
         conversation_id: str | None = None
-        if self._scope == 'conversation':
+        if access.scope == 'conversation':
             if ctx.conversation_id is None:
-                return (
-                    'Conversation-scoped browse needs a conversation id, and this run has none. '
-                    'Pass `conversation_id=` to `Agent.run(...)` so browsing can tell this '
-                    "conversation's history from other conversations in the same store."
+                return _missing_conversation_id_message(
+                    'browse', 'browsing', self._scope_prefix('conversation', access.notice)
                 )
             conversation_id = ctx.conversation_id
-        resolved, scope_notice = await self._resolve_run_source(ctx)
+        resolved, notice = await self._resolve_access_source(ctx, access)
+        prefix = self._scope_prefix(access.scope, notice)
         mint_refs = _read_tool_name(ctx, registered=self._readable) is not None
         browse_result = await _browse_in(
             resolved,
@@ -1629,10 +1751,11 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             mint_refs=mint_refs,
         )
         if browse_result is None:
-            return 'Chronological browsing is not supported by this history source.'
+            unsupported = 'Chronological browsing is not supported by this history source.'
+            return _with_prefix(prefix, unsupported) if callable(self._scope) else unsupported
         browse_tool = _browse_tool_name(ctx, registered=True) or BROWSE_TOOL_NAME
-        # Reserve room for `Browsed at: ...` (up to ~64 chars) and any `scope_notice` so the final output stays <= 8,000 chars.
-        overhead = 64 + (len(scope_notice) + 2 if scope_notice else 0)
+        # Reserve room for `Browsed at: ...` (up to ~64 chars) and any prefix so the final output stays <= 8,000 chars.
+        overhead = 64 + (len(prefix) + 2 if prefix else 0)
         page_budget = max(200, BROWSE_MAX_CHARS - overhead)
         page = await anyio.to_thread.run_sync(
             partial(
@@ -1646,39 +1769,37 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 budget=page_budget,
             )
         )
-        return f'{scope_notice}\n\n{page}' if scope_notice else page
+        return _with_prefix(prefix, page)
+
+    def _read_prefix(self, effective_scope: SearchScope, notice: str | None) -> str | None:
+        return format_dynamic_scope_prefix(effective_scope, notice) if callable(self._scope) else None
 
     async def _read_within_deadline(
         self,
         ctx: RunContext[AgentDepsT],
-        ref: str,
+        access: HistoryAccess,
+        decoded: StoreRef | RunRef,
         part: int | None,
         offset: int,
     ) -> str:
-        if offset < 0:
-            return '`offset` must be non-negative.'
-        if part is None and offset > 0:
-            return 'Pass `part` alongside `offset` to read a specific part from a character offset.'
-        try:
-            decoded = decode_ref(ref)
-        except MalformedRefError:
-            return MALFORMED_REF_MESSAGE
+        if access.scope == 'none':
+            return format_denied_message(access.notice)
         tz = resolve_timezone(self._timezone, ctx)
         conversation_id: str | None = None
-        if self._scope == 'conversation':
+        if access.scope == 'conversation':
             if ctx.conversation_id is None:
-                return (
-                    'Conversation-scoped read needs a conversation id, and this run has none. '
-                    'Pass `conversation_id=` to `Agent.run(...)` so the read can tell this '
-                    "conversation's history from other conversations in the same store."
+                return _missing_conversation_id_message(
+                    'read', 'the read', self._read_prefix('conversation', access.notice)
                 )
             conversation_id = ctx.conversation_id
-        resolved, _ = await self._resolve_run_source(ctx)
+        resolved, notice = await self._resolve_access_source(ctx, access)
+        prefix = self._read_prefix(access.scope, notice)
         located = await _locate_in(resolved, decoded, conversation_id=conversation_id)
         if located is None:
-            return NOT_FOUND_MESSAGE
+            return _with_prefix(prefix, NOT_FOUND_MESSAGE)
         read_tool = _read_tool_name(ctx, registered=True)
-        return await anyio.to_thread.run_sync(
+        page_budget = max(200, READ_MAX_CHARS - (len(prefix) + 2)) if prefix else READ_MAX_CHARS
+        page = await anyio.to_thread.run_sync(
             partial(
                 render_read_page,
                 located,
@@ -1689,34 +1810,38 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 shown=_shown,
                 format_header=partial(_excerpt_header, tz=tz),
                 section_label=_section_label(located.run_id, located.conversation_id),
+                budget=page_budget,
             )
         )
+        return _with_prefix(prefix, page)
 
     async def _search_within_deadline(
         self,
         ctx: RunContext[AgentDepsT],
+        access: HistoryAccess,
         query: str,
         run_id: str | None,
         *,
         since: str | None = None,
         until: str | None = None,
     ) -> str:
+        if access.scope == 'none':
+            return format_denied_message(access.notice)
         tz = resolve_timezone(self._timezone, ctx)
         window = resolve_time_window(since, until, tz=tz) if since is not None or until is not None else None
         conversation_id: str | None = None
-        if self._scope == 'conversation':
+        if access.scope == 'conversation':
             # Fail closed. Filtering on `conversation_id is None` would match every
             # unlabelled run in the store, which is the exposure the scope exists to
             # prevent, so an unlabelled run searches nothing rather than everything.
             if ctx.conversation_id is None:
-                return (
-                    'Conversation-scoped search needs a conversation id, and this run has none. '
-                    'Pass `conversation_id=` to `Agent.run(...)` so the search can tell this '
-                    "conversation's history from other conversations in the same store."
+                return _missing_conversation_id_message(
+                    'search', 'the search', self._scope_prefix('conversation', access.notice)
                 )
             conversation_id = ctx.conversation_id
 
-        resolved, notice = await self._resolve_run_source(ctx)
+        resolved, notice = await self._resolve_access_source(ctx, access)
+        prefix = self._scope_prefix(access.scope, notice)
         active_read_tool = _read_tool_name(ctx, registered=self._readable)
         active_browse_tool = _browse_tool_name(ctx, registered=self._browsable)
         result = await self._search_in(
@@ -1731,7 +1856,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             until_raw=until,
             tz=tz,
         )
-        return f'{notice}\n\n{result}' if notice else result
+        return _with_prefix(prefix, result)
 
     async def _empty_window_hint(
         self,

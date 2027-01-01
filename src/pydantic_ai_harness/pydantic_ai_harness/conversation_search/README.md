@@ -397,6 +397,57 @@ async def ask(question: str, user_id: str, chat_id: str) -> str:
 
 Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a custom source must populate `conversation_id` on them. A [searchable source](#indexed-search) filters its own search and sets `HistoryMatch.conversation_id`. `scope='all'` searches everything the source holds and returns verbatim excerpts from any of them; use it only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`.
 
+### Dynamic per-call scope
+
+When access depends on runtime state that can change between runs or even between tool calls (such as a private thread that later becomes shared, a Slack channel's visibility, or a shared database advisory lock), pass an async context manager hook as `scope`:
+
+```python
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import ConversationSearch
+from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource, HistoryAccess
+from pydantic_ai_harness.conversation_store import SqliteConversationStore
+
+
+@dataclass
+class ChatDeps:
+    user_id: str
+    thread_id: str
+
+
+store = SqliteConversationStore(database='chats.db', search_index=True)
+source = ConversationStoreHistorySource[ChatDeps](store, conversation_scope=lambda ctx: ctx.deps.user_id)
+shared_threads: set[str] = set()
+recall_disabled_threads: set[str] = set()
+
+
+@asynccontextmanager
+async def recall_access(ctx: RunContext[ChatDeps]) -> AsyncGenerator[HistoryAccess, None]:
+    if ctx.deps.thread_id in recall_disabled_threads:
+        yield HistoryAccess(scope='none')
+        return
+    scope = 'conversation' if ctx.deps.thread_id in shared_threads else 'all'
+    yield HistoryAccess(scope=scope)
+
+
+agent = Agent(
+    'openai:gpt-5',
+    deps_type=ChatDeps,
+    capabilities=[
+        ConversationSearch(source, scope=recall_access, allow_read=True, allow_browse=True),
+    ],
+)
+```
+
+- **Authorization point:** the hook runs only inside each tool call's durable operation (`search`, `read`, and `browse`), never during `get_instructions()` or `prepare_tools`. A model request that makes no history tool call never enters the hook. Input validation (`query`, `since`/`until`, `ref`, `cursor`) runs before entering the hook.
+- **Async context manager only:** the hook must return an async context manager (for example decorated with `@asynccontextmanager`); passing an `async def` function or undecorated async generator raises `UserError` at construction so a lock or transaction cannot be accidentally released before the query runs. The 60-second query deadline runs inside the hook and never cancels `__aexit__`, and if `__aexit__` raises, the query result is discarded. Put lock-acquisition timeouts in the hook itself (for example `with anyio.fail_after(...):` around lock acquisition), and shield async cleanup in `finally` if it must survive external cancellation. Under a durable engine such as Temporal, keep `deps` serializable (since activities deserialize `ctx.deps`) and have the hook close over non-serializable resources such as the DB pool instead of reading them from `ctx.deps`.
+- **Three scopes:** `'all'`, `'conversation'` (still requires `ctx.conversation_id`, never falls back to `'all'`), or `'none'` (returns a uniform plain-text denial without touching the source, for search, read, and browse). Non-timeout `'all'` and `'conversation'` results under a dynamic hook state the effective scope (notices are clipped to 1,000 characters), and any `ref` or `cursor` issued under `'all'` is re-authorized against the narrowed scope if a later call narrows to `'conversation'` or `'none'`.
+- **Optional per-call `source`:** yield `source=` on `HistoryAccess` to run the query over the hook's own transaction/connection (avoiding pool deadlock) or a different store scope (for example after `ConversationStore.move`). Use `RunScopedHistorySource` when only the source depends on the run, and `HistoryAccess.source` when the source must share the hook's lock or transaction or change together with the scope. Passing `HistoryAccess(scope='none', source=...)` raises `UserError`. Yielding `HistoryAccess(scope='all')` over a `ConversationStoreHistorySource(store, conversation_scope=None)` searches every owner's conversations; multi-tenant apps must bind a per-tenant `conversation_scope` or yield a tenant-scoped `source`.
+- **Locking and transcript caveats:** a shared database lock makes the membership check and the history query atomic (the query runs entirely before or entirely after a membership change), but the lock releases before the model writes its reply, and any excerpts already recalled earlier in the same conversation remain in its message history. Re-check the audience before posting, and strip earlier history-tool results or start a new conversation when a thread's audience widens.
+
 ### Migrating from the `scope='all'` default
 
 `scope` used to default to `'all'` and now defaults to `'conversation'`. Pass `scope='all'` to keep store-wide search.
@@ -406,7 +457,7 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
-| `scope` | `'conversation'` | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
+| `scope` | `'conversation'` | Restricts search, read, and browse to the calling run's `conversation_id`, `'all'` (only when the source is limited to one principal), or a dynamic async context manager hook `(ctx) -> AbstractAsyncContextManager[HistoryAccess]` decided per call. Passing an `async def` hook raises `UserError`; any other unknown value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
@@ -419,7 +470,7 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 
 ## Telemetry
 
-`ConversationSearch` emits no spans of its own. Each search is a tool call, so core's tool-execution span already records its duration, the query, and the result (content behind the usual instrumentation settings).
+`ConversationSearch` emits no spans of its own. Each search, read, and browse is a tool call, so core's `execute_tool` span already records its duration, arguments, and result (content behind the usual instrumentation settings). When `scope` is a dynamic hook, each tool call annotates its `execute_tool` span with `pydantic_ai.conversation_search.scope` (`'all'`, `'conversation'`, or `'none'`), recorded regardless of content-capture settings so operators can tell denied or narrowed recall from empty searches.
 
 ## Multiple instances
 

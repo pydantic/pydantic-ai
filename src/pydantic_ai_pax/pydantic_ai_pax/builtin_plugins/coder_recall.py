@@ -16,7 +16,7 @@ from pathlib import Path
 import anyio
 from anyio import to_thread
 
-from pydantic_ai.capabilities import AgentCapability, Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search import (
@@ -653,7 +653,7 @@ def repo_scope(host: PluginHost[DepsT]) -> Callable[[], Awaitable[set[str]]] | N
     return _repo_conversation_ids(host.sessions, lambda: host.directory, select=_newest_for_any_model)
 
 
-def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AgentCapability[DepsT], ...]:
+def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AbstractCapability[DepsT], ...]:
     """Build Harness `ConversationSearch` capabilities for `host`.
 
     Over Pax's `sessions.db`, recall searches every saved session through the step store's search index, and the
