@@ -1612,6 +1612,64 @@ async def test_compact_context_call_no_response_holds_still_requests_compaction(
     assert requests.requested == RequestedCompaction(reason='model_requested', focus='the plan')
 
 
+class _AppendsAResponse(AbstractCapability[None]):
+    """Appends a response with one call to the history while the call `second` runs."""
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
+        if call.tool_call_id == 'second':
+            ctx.messages.append(ModelResponse(parts=[ToolCallPart('echo', {'label': 'x'}, tool_call_id='appended')]))
+        return await handler(args)
+
+
+def _appended_response_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # The run answers the appended call next, and compaction then keeps that exchange only.
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[_compact_call('first'), _compact_call('second')])
+
+
+appended_response_agent = Agent(
+    FunctionModel(_appended_response_model),
+    name='dbos_compaction_appended_response',
+    deps_type=type(None),
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        CompactOnRequest[None](),
+        _AppendsAResponse(),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def appended_response_workflow() -> dict[str, str]:
+    result = await appended_response_agent.run('go')
+    return _returns(result.all_messages())
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_compact_context_call_with_a_response_appended_while_it_runs(dbos: DBOS) -> None:
+    """A response a hook appends while `compact_context` calls run doesn't stop the run or change the order their
+    requests merge in.
+
+    Not a VCR test: the calls come from a `FunctionModel`, and they run in units of their own only under DBOS.
+    """
+    compactions.clear()
+    provider.reset()
+
+    assert await appended_response_workflow() == {'first': SCHEDULED, 'second': SCHEDULED}
+    assert compactions == [('model_requested', 'first\n\nsecond')]
+
+
 def _invalid_first_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returns = _returns(messages)
     if 'retried' in returns:

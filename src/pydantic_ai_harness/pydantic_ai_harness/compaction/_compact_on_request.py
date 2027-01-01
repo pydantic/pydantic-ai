@@ -69,12 +69,21 @@ class _Requests:
 class _ResponseCalls:
     """Where each tool call of one response is."""
 
-    response: ModelResponse
-    """Held so that no other response gets its `id` while the run goes on."""
-    positions: dict[str, int]
+    step: int = -1
+    """The run step the response was worked out in, or `-1` before any is."""
+    positions: dict[str, int] = field(default_factory=dict[str, int])
     """The position of each call, by call ID."""
-    firsts: list[bool]
+    firsts: list[bool] = field(default_factory=list[bool])
     """For each position, whether the call there is the first the response makes to its tool."""
+
+    def read(self, step: int, response: ModelResponse) -> None:
+        """Replace the entry with the calls of `response`."""
+        self.step, self.positions, self.firsts = step, {}, []
+        tool_names: set[str] = set()
+        for position, call in enumerate(response.tool_calls):
+            self.positions.setdefault(call.tool_call_id, position)
+            self.firsts.append(call.tool_name not in tool_names)
+            tool_names.add(call.tool_name)
 
 
 def _compaction_parts(messages: list[ModelMessage]) -> tuple[CompactionPart, ...]:
@@ -175,8 +184,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     # itself decides nothing. So the default `tool_access='refuse'` keeps it out of every durable unit's payload.
     _requests: ClassVar[CapabilityState[_Requests]] = CapabilityState(_Requests)
 
-    # Worked out once per response and looked up per call, by the response's `id`. Like `_requests`, never recorded.
-    _calls: ClassVar[CapabilityState[dict[int, _ResponseCalls]]] = CapabilityState(dict[int, _ResponseCalls])
+    # Worked out once per response and looked up per call. Like `_requests`, never recorded.
+    _calls: ClassVar[CapabilityState[_ResponseCalls]] = CapabilityState(_ResponseCalls)
 
     def __post_init__(self) -> None:
         if self.min_tokens is not None and self.min_tokens < 1:
@@ -292,37 +301,19 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     def _call_position(self, ctx: RunContext[AgentDepsT]) -> tuple[int, bool] | None:
         """The position of the context's call in the response that holds it, and whether it counts as first of its tool.
 
-        The latest response says which positions are first of their tool. `None` for a call no response holds.
+        The response is worked out once and reused for its other calls. `None` for a call no response holds.
         """
         if (tool_call_id := ctx.tool_call_id) is None:
             return None
-        responses = (message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
-        holder = next(
-            (
-                calls
-                for calls in (self._response_calls(ctx, response) for response in responses)
-                if tool_call_id in calls.positions
-            ),
-            None,
-        )
-        if holder is None:
-            return None
-        position = holder.positions[tool_call_id]
-        latest = next(message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
-        firsts = self._response_calls(ctx, latest).firsts
-        return position, not firsts or firsts[position]
-
-    def _response_calls(self, ctx: RunContext[AgentDepsT], response: ModelResponse) -> _ResponseCalls:
-        """Where each call of `response` is, worked out the first time it's asked for in the run."""
-        known = self._calls(ctx)
-        if (calls := known.get(id(response))) is None:
-            calls = known[id(response)] = _ResponseCalls(response, positions={}, firsts=[])
-            tool_names: set[str] = set()
-            for position, call in enumerate(response.tool_calls):
-                calls.positions.setdefault(call.tool_call_id, position)
-                calls.firsts.append(call.tool_name not in tool_names)
-                tool_names.add(call.tool_name)
-        return calls
+        calls = self._calls(ctx)
+        if calls.step != ctx.run_step or tool_call_id not in calls.positions:
+            responses = (message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
+            holder = next((r for r in responses if any(c.tool_call_id == tool_call_id for c in r.tool_calls)), None)
+            if holder is None:
+                return None
+            calls.read(ctx.run_step, holder)
+        position = calls.positions[tool_call_id]
+        return position, calls.firsts[position]
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
