@@ -233,7 +233,8 @@ message is dropped: an oversized message has its tool output cut instead. The sp
 and header settings from the request being compacted (such as `openai_store`,
 `openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
 `extra_headers`, plus explicit tools-off `tool_choice` normalized to `'none'`; output, timeout,
-retry, reasoning, enabled tool, and conversation-state settings are not inherited); a non-text model
+retry, reasoning, enabled tool, and conversation-state settings are not inherited, and the
+model's own provider-side continuation and provider-native tools are turned off); a non-text model
 (for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than

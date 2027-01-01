@@ -11,6 +11,7 @@ from pydantic_ai_harness.shell._events import (
     CommandProgressEvent,
     CommandStartedEvent,
     ShellLaunchTool,
+    StoppableShellJob,
 )
 from pydantic_ai_harness.shell._persistent import MAX_FOREGROUND_WAIT
 from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, ShellToolset
@@ -35,4 +36,5 @@ __all__ = [
     'ShellJobWatcher',
     'ShellLaunchTool',
     'ShellToolset',
+    'StoppableShellJob',
 ]

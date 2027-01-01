@@ -302,6 +302,7 @@ The suite runs on every push across a matrix of Python versions and install shap
 - Prove complexity bounds (a regex that must not backtrack, a parser that must stay linear) at small sizes, not by feeding one huge input: patch the limit the code enforces down and shrink the input with it, or assert on operation counts or output size at two or three sizes. Avoid asserting on wall-clock ratios, which flake on shared runners
 - Start an expensive server or engine once in a `session`- or `module`-scoped fixture and share it; under `pytest-xdist`, `@pytest.mark.xdist_group` keeps the tests that use it on one worker
 - Import heavy optional dependencies (`torch`, `transformers`, `sentence_transformers`, `prefect`, `temporalio`, ...) inside the test or fixture that needs them unless the whole module is about that dependency: collection imports every test module once per worker. Ruff's `TID253` bans the heaviest at module level under `tests/`, and the end-of-run summary names the slowest modules to collect
+- Don't add a function-scoped `autouse` fixture to `tests/conftest.py` or a plugin it registers: every test pays for it. Let the tests that need it request it, give it `session` or `module` scope, or use a hook. Never make an `autouse` fixture there async at any scope: every sync test would then set up fixtures on an event loop. `test_fixtures_every_sync_test_sets_up` and `test_fixtures_every_async_test_sets_up` in `tests/test_conftest.py` enforce both
 - Scrub `COVERAGE_*` from a required subprocess environment so `[tool.coverage.run] patch = ["subprocess"]` does not instrument the child
 
 `tests/cost_guards.py` enforces this, with two escape hatches that each need a `reason=` a reviewer can check:
@@ -316,6 +317,14 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
 - A module-level `READINESS_WAIT_TIMEOUT`. Import the shared one from `tests/_timeouts.py`
 - A port read from a socket bound to port 0 and used after that socket closes. Take one from `reserve_loopback_port()` in `tests/_ports.py`, or hand the bound socket to the server
 - A wait on the real clock whose delay or timeout is a number written in the test module, or a loop that sleeps. When the real wait is what the test proves, mark the line with `# real-wait: <reason>`, at its end or on the line above
+
+### Rewriting `assert`s before the workers start
+
+In CI, `tests/assert_prewarm.py` writes pytest's rewritten `.pyc` files before the `pytest-xdist` workers start, so
+that the workers don't each rewrite the same modules. The `assert prewarm:` line in the job log gives its duration,
+which the `worker startup and collection` time includes. If it fails, the run is unchanged and the job gets an
+`assert prewarm failed` warning: a pytest upgrade that changes the private functions it uses shows up there, and in
+`tests/test_assert_prewarm.py`.
 
 ### Reading the session telemetry
 
@@ -340,6 +349,7 @@ To see it locally on Linux, set `GITHUB_STEP_SUMMARY` to a scratch file.
   - A higher-scoped parametrized fixture finishes its old value in the next test's setup, so that test is blamed for it if the value is in no cycle. One in a cycle is reported as described next.
   - An object in a cycle that's still referenced when its test ends, such as one a module-scoped fixture holds, is collected after the last test if it's dropped later. It's reported on stderr as `Leaked by a test, and dropped after it ended`, without failing anything or naming a test. Until then it keeps whatever it holds, so close resources explicitly in higher-scoped fixtures.
   - A leak finalized in an `xfail` test's teardown is reported as `xfail`, not as an error.
+- After that last collection, a `pytest-xdist` worker freezes the whole heap, so that the collections pytest and the interpreter run as it exits don't walk it while the controller waits. An object that only becomes cyclic garbage after that, such as one a `pytest_sessionfinish` hook drops, isn't finalized if it was created earlier.
 
 ## Restarting from any point
 

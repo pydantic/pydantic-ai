@@ -32,6 +32,7 @@ from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.prompt_plugins import PROMPT_PLUGINS
 
 Reply = Sequence[str] | Sequence[DeltaToolCall] | Sequence[DeltaThinkingPart]
 """One scripted model response, as the chunks it streams: text, a single tool call's pieces, or thinking."""
@@ -106,10 +107,10 @@ def _user_text(content: str | Sequence[UserContent]) -> str:
 
 
 def stable(seen: list[list[ModelMessage]]) -> list[object]:
-    """Each request's messages as JSON, without the timestamps, durations, and run ids that differ between runs."""
+    """Each request's messages as JSON, without the timestamps, durations, run ids and plugin names that differ between runs."""
 
     def drop_volatile(fields: dict[str, object]) -> dict[str, object]:
-        return {key: value for key, value in fields.items() if key not in _VOLATILE}
+        return {key: value for key, value in fields.items() if key not in (*_VOLATILE, PROMPT_PLUGINS)}
 
     return [json.loads(ModelMessagesTypeAdapter.dump_json(messages), object_hook=drop_volatile) for messages in seen]
 

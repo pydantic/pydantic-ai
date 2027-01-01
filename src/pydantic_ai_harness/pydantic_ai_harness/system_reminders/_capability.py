@@ -21,7 +21,7 @@ from pydantic_ai.capabilities import (
     DurableTraits,
     durable_operation,
 )
-from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.capabilities._internal_agent import parent_egress, parent_instrumentation
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.framing import register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import (
@@ -697,7 +697,7 @@ class LLMReminder(Generic[AgentDepsT]):
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
                 usage_limits=ctx.usage_limits,
-                capabilities=parent_instrumentation(ctx),
+                capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)],
             )
         text = result.output.strip()
         return text or None

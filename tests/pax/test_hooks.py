@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sys
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import NoReturn
@@ -794,8 +795,8 @@ async def test_a_script_changed_after_its_check_runs_as_approved(
     settings = await approve_project_table(store, repo)
     run, read = hooks_module.communicate, hooks_module.read_regular_file
 
-    def change_once_read(path: Path) -> bytes:
-        contents = read(path)
+    def change_once_read(path: Path, *, follow_symlinks: bool = True, size: int = -1) -> bytes:
+        contents = read(path, follow_symlinks=follow_symlinks, size=size)
         write_program(script, 'second')
         return contents
 
@@ -872,6 +873,137 @@ async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
     output = io.StringIO()
     await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
     assert refusal in ' '.join(output.getvalue().split()) and (repo / 'generated.txt').exists()
+
+
+@pytest.mark.parametrize(
+    ('command', 'removed'),
+    [
+        (['./bin/run', 'scripts/rm.sh'], None),
+        (['sh', 'scripts/rm.sh', 'scripts/policy.txt'], None),
+        (['sh', 'scripts/rm.sh', 'scripts/policy.txt'], 'scripts/policy.txt'),
+        (['sh', 'scripts/rm.sh', './scripts/rm.sh'], None),
+    ],
+    ids=['script', 'argument', 'removed-since', 'itself'],
+)
+async def test_a_pinned_command_naming_another_project_file_is_refused(
+    tmp_path: Path, command: JsonValue, removed: str | None
+) -> None:
+    """Only one file runs from a copy, so another the command names could change between its check and its use."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    (repo / 'bin').mkdir()
+    (repo / 'bin' / 'run').write_text('#!/bin/sh\nexec sh "$1"\n')
+    (repo / 'bin' / 'run').chmod(0o755)
+    (repo / 'scripts').mkdir()
+    write_program(repo / 'scripts' / 'rm.sh', 'ran')
+    (repo / 'scripts' / 'policy.txt').write_text('')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    if removed is not None:
+        (repo / removed).unlink()
+    output = io.StringIO()
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert 'but it also names' in ' '.join(output.getvalue().split()) and not (repo / 'ran').exists()
+
+
+async def test_a_pinned_command_takes_a_folder_and_a_file_a_tool_call_fills(tmp_path: Path) -> None:
+    """Neither is a project file the approval covers."""
+    command: JsonValue = ['sh', 'scripts/mark.sh', '{path}', 'src']
+    repo = repository(tmp_path, 'repo', {'before_tool': [{'command': command, 'pin': True}]})
+    (repo / 'scripts').mkdir()
+    write_program(repo / 'scripts' / 'mark.sh', 'ran')
+    (repo / 'a').write_text('')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    written: list[str] = []
+    await note_agent(hooks_plugin(repo, settings, io.StringIO(), store.path), written).run('hello')
+    assert written == ['a'] and (repo / 'ran').exists()
+
+
+@pytest.fixture
+def small_pin_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    for limit, value in {'PIN_ENTRIES': 5, 'PIN_BYTES': 64, 'PIN_DEPTH': 2}.items():
+        monkeypatch.setattr(hooks_module, limit, value)
+
+
+@pytest.mark.usefixtures('small_pin_limits')
+@pytest.mark.parametrize('over', [0, 1], ids=['at-the-limit', 'past-it'])
+@pytest.mark.parametrize('limit', ['entries', 'bytes', 'script', 'depth'])
+async def test_a_pinned_script_in_a_folder_past_the_limits_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, over: int
+) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'scripts/mark.sh'], 'pin': True}]})
+    script = repo / 'scripts' / 'mark.sh'
+    script.parent.mkdir()
+    write_program(script, 'ran')
+    if limit == 'entries':
+        for number in range(hooks_module.PIN_ENTRIES - 1 + over):
+            (script.parent / str(number)).touch()
+    elif limit == 'bytes':
+        (script.parent / 'large').write_bytes(bytes(hooks_module.PIN_BYTES - script.stat().st_size + over))
+    elif limit == 'script':  # Two bytes over, the budget left for a sibling would be -1, which reads it whole.
+        script.write_text('touch ran\nexit\n'.ljust(hooks_module.PIN_BYTES + 2 * over, '\n'))
+        (script.parent / 'before').touch()
+    else:
+        script.parent.joinpath(*['deeper'] * (hooks_module.PIN_DEPTH + over)).mkdir(parents=True)
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    output, read, scandir = io.StringIO(), hooks_module.read_regular_file, os.scandir
+    budgets: list[int] = []
+
+    def record_budget(path: Path, *, follow_symlinks: bool = True, size: int = -1) -> bytes:
+        if not follow_symlinks:  # A sibling being copied.
+            budgets.append(size)
+        return read(path, follow_symlinks=follow_symlinks, size=size)
+
+    def by_name(path: Path) -> nullcontext[list[os.DirEntry[str]]]:
+        with scandir(path) as found:
+            return nullcontext(sorted(found, key=lambda entry: entry.name))
+
+    monkeypatch.setattr(os, 'scandir', by_name)
+    monkeypatch.setattr(hooks_module, 'read_regular_file', record_budget)
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert all(budget > 0 for budget in budgets), 'no sibling is read without a limit'
+    assert ('is too large to copy' in ' '.join(output.getvalue().split())) is bool(over)
+    assert (repo / 'ran').exists() is not bool(over)
+    assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'a partial copy is removed'
+
+
+@pytest.mark.usefixtures('small_pin_limits')
+async def test_a_pinned_script_emptied_after_its_check_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The limit counts the bytes checked, which are what is copied, not what the script holds by then."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'scripts/mark.sh'], 'pin': True}]})
+    script = repo / 'scripts' / 'mark.sh'
+    script.parent.mkdir()
+    write_program(script, 'ran')
+    (script.parent / 'large').write_bytes(bytes(hooks_module.PIN_BYTES))
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    read = hooks_module.read_regular_file
+
+    def empty_once_read(path: Path, *, follow_symlinks: bool = True, size: int = -1) -> bytes:
+        contents = read(path, follow_symlinks=follow_symlinks, size=size)
+        script.write_text('')
+        return contents
+
+    monkeypatch.setattr(hooks_module, 'read_regular_file', empty_once_read)
+    output = io.StringIO()
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert 'is too large to copy' in ' '.join(output.getvalue().split()) and not (repo / 'ran').exists()
+
+
+async def test_a_pinned_script_beside_a_fifo_is_refused(tmp_path: Path) -> None:
+    """Only regular files, folders and symlinks are copied, and opening a FIFO never waits for a writer."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'scripts/mark.sh'], 'pin': True}]})
+    (repo / 'scripts').mkdir()
+    write_program(repo / 'scripts' / 'mark.sh', 'ran')
+    os.mkfifo(repo / 'scripts' / 'pipe')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    output = io.StringIO()
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert 'pipe is not a regular file' in ' '.join(output.getvalue().split()) and not (repo / 'ran').exists()
 
 
 def test_pin_needs_a_project_table_and_an_argv() -> None:
