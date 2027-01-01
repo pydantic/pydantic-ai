@@ -2364,6 +2364,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
 
         tool_call_results: dict[str, DeferredToolResult | Literal['skip']] = {}
         tool_call_results.update(deferred_tool_results.to_tool_call_results())
+        # Filled from `last_model_response` by the first part that needs its calls.
+        response_calls: set[tuple[str, str]] = set()
         # A resumed pause can leave several requests after the response, such as ones with different instructions.
         for request in reversed(messages[response_index + 1 :]):
             for part in request.parts:
@@ -2373,6 +2375,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                     tool_call_results[part.tool_call_id],
                     part,
                     last_model_response,
+                    response_calls,
                     deferred_tool_results.answered_by,
                 ):
                     raise exceptions.UserError(
@@ -2426,23 +2429,27 @@ def _repeats_recorded_denial(
     supplied: DeferredToolResult | Literal['skip'],
     part: _messages.ModelRequestPart,
     response: _messages.ModelResponse,
+    response_calls: set[tuple[str, str]],
     answered_by: dict[str, str],
 ) -> bool:
     """Whether `supplied` is the denial `part` already records for a call of `response`.
 
     A run that failed after it recorded a denial it was given leaves it in the history, so resuming with the
     same results supplies it again. Naming a different answerer for the call isn't a repeat.
+
+    `response_calls` holds the `(tool_name, tool_call_id)` pairs of `response`, and is filled here when empty.
     """
-    return (
+    if not (
         isinstance(supplied, ToolDenied)
         and isinstance(part, _messages.ToolReturnPart)
         and part.outcome == 'denied'
         and part.content == supplied.message
         and answered_by.get(part.tool_call_id, part.answered_by) == part.answered_by
-        and any(
-            (call.tool_name, call.tool_call_id) == (part.tool_name, part.tool_call_id) for call in response.tool_calls
-        )
-    )
+    ):
+        return False
+    if not response_calls:
+        response_calls.update((call.tool_name, call.tool_call_id) for call in response.tool_calls)
+    return (part.tool_name, part.tool_call_id) in response_calls
 
 
 def _with_system_prompt_statements(
