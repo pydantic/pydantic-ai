@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
-from contextvars import Context
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -32,6 +32,9 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapToolExecuteHandler,
     on_event,
+)
+from pydantic_ai.durable_exec._toolset import (
+    compaction_request_not_supported_message,
 )
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -2225,6 +2228,61 @@ async def test_dbos_step_tool_in_a_concurrent_unit_refuses_a_compaction_request(
     with SetWorkflowID(str(uuid.uuid4())):
         with pytest.raises(UserError, match='`request_compaction` is not supported inside a durable'):
             await step_tool_workflow()
+
+
+# A workflow's arguments are recorded, and a `RunContext` can't be, so the tool hands its context over here.
+tool_ctx: ContextVar[RunContext[None]] = ContextVar('tool_ctx')
+
+
+@DBOS.workflow()
+async def compact_in_own_workflow() -> None:
+    tool_ctx.get().request_compaction()
+
+
+async def compact_workflow(ctx: RunContext[None], label: str) -> str:
+    tool_ctx.set(ctx)
+    try:
+        await compact_in_own_workflow()
+    except UserError as e:
+        return str(e)
+    return 'requested'  # pragma: no cover
+
+
+def _workflow_compacting_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[ToolCallPart('compact_workflow', {'label': label}, tool_call_id=label) for label in ('x', 'y')]
+    )
+
+
+workflow_tool_agent = Agent(
+    FunctionModel(_workflow_compacting_model),
+    name='dbos_compaction_workflow_tool',
+    deps_type=type(None),
+    tools=[compact_workflow],
+    capabilities=[provider.capability(), _Compactor(), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def workflow_tool_workflow() -> list[ModelMessage]:
+    return (await workflow_tool_agent.run('go')).all_messages()
+
+
+async def test_dbos_workflow_started_by_a_tool_in_a_concurrent_unit_refuses_a_compaction_request(dbos: DBOS) -> None:
+    """A request from a workflow the tool starts raises there, and nothing compacts.
+
+    Not a VCR test: which DBOS workflow the request comes from only shows on a real DBOS runtime.
+    """
+    compactions.clear()
+    provider.reset()
+    with SetWorkflowID(str(uuid.uuid4())):
+        messages = await workflow_tool_workflow()
+
+    returns = [str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    refusal = compaction_request_not_supported_message('tool call workflow', 'workflow')
+    assert (returns, compactions) == ([refusal, refusal], [])
 
 
 def _nested_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
