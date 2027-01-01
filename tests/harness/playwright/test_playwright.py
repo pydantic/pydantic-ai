@@ -46,7 +46,7 @@ import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Egress, Hooks, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -464,7 +464,9 @@ class _FakeBrowserContext:
         storage_state: StorageState | None = None,
         service_workers: str | None = None,
         accept_downloads: bool | None = None,
+        browser: _FakePlaywrightBrowser | None = None,
     ) -> None:
+        self.browser = browser
         self.page = page
         self.opened: list[_FakePage] = []
         self.storage_state = storage_state
@@ -969,6 +971,8 @@ class _FakeChromium:
         self.launch_timeouts: list[int] = []
         self.launch_args: list[list[str]] = []
         self.proxies: list[ProxySettings | None] = []
+        self.profiles: list[tuple[str, object]] = []
+        """Each profile a browser was launched on, and the preferences it held then."""
         self.browser: _FakePlaywrightBrowser | None = None
         self.browsers: list[_FakePlaywrightBrowser] = []
 
@@ -995,6 +999,26 @@ class _FakeChromium:
         self.browser = _FakePlaywrightBrowser(self._page, close_error=self._close_error)
         self.browsers.append(self.browser)
         return self.browser
+
+    async def launch_persistent_context(
+        self,
+        user_data_dir: str,
+        *,
+        headless: bool,
+        chromium_sandbox: bool = False,
+        timeout: int | None = None,
+        args: Sequence[str] | None = None,
+        proxy: ProxySettings | None = None,
+    ) -> _FakeBrowserContext:
+        preferences = await (anyio.Path(user_data_dir) / 'Default' / 'Preferences').read_text('utf-8')
+        self.profiles.append((user_data_dir, json.loads(preferences)))
+        browser = await self.launch(
+            headless=headless, chromium_sandbox=chromium_sandbox, timeout=timeout, args=args, proxy=proxy
+        )
+        context = _FakeBrowserContext(_FakePage(), browser=browser)
+        await context.new_page()
+        browser.contexts.append(context)
+        return context
 
     async def connect_over_cdp(
         self, endpoint_url: str, *, timeout: int | None = None, no_defaults: bool | None = None
@@ -5127,6 +5151,63 @@ class TestEnforcedPolicyPageApis:
         assert len(record) == 1
         assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH], [_BLINK_SWITCH]]
 
+    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['enforced', 'nothing-enforced'])
+    async def test_a_browser_with_a_window_launches_on_a_profile_that_opens_no_desktop_app(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, block_private_addresses: bool
+    ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(
+            TestModel(call_tools=['screenshot']),
+            capabilities=[PlaywrightBrowser(headless=False, block_private_addresses=block_private_addresses)],
+        )
+        await agent.run('screenshot the page')
+        chromium = cm.driver.chromium
+        assert chromium.launched == [False]
+        if not block_private_addresses:
+            assert chromium.profiles == []
+            return
+        assert chromium.launch_args == [
+            [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        ]
+        [(profile, preferences)] = chromium.profiles
+        assert preferences == {
+            'policy': {
+                'url_blocklist': ['*'],
+                'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+            }
+        }
+        assert not await anyio.Path(profile).exists()
+        assert chromium.browser is not None
+        startup, own = chromium.browser.contexts
+        assert [page.closed for page in startup.pages] == [True]
+        assert own.service_workers == 'block'
+
+    async def test_a_failed_setup_with_a_window_removes_its_profile_before_the_next_attempt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+
+        async def failing_context(self: _FakePlaywrightBrowser, **_: object) -> _FakeBrowserContext:
+            raise PlaywrightError('context creation failed')
+
+        async with PlaywrightBrowserSession(headless=False) as session:
+            with monkeypatch.context() as patched:
+                patched.setattr(_FakePlaywrightBrowser, 'new_context', failing_context)
+                with pytest.raises(PlaywrightError):
+                    await session.ensure_page()
+            await session.ensure_page()
+            kept = [await anyio.Path(profile).exists() for profile, _ in cm.driver.chromium.profiles]
+            assert kept == [False, True]
+
+    async def test_a_failed_launch_with_a_window_leaves_no_profile(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage(), launch_error=PlaywrightError('no display'))
+        async with PlaywrightBrowserSession(headless=False) as session:
+            with pytest.raises(PlaywrightError, match='no display'):
+                await session.ensure_page()
+            [(profile, _)] = cm.driver.chromium.profiles
+            assert not await anyio.Path(profile).exists()
+
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -7075,3 +7156,34 @@ class TestBrowserWideRequestCheck:
 
         blocked = [e for e in session.events if e.kind == 'request_blocked']
         assert [(e.url, e.message) for e in blocked] == [('ws://127.0.0.1:9000', 'refused by the egress policy')]
+
+
+# `PlaywrightBrowser` refuses a run under `Egress`: its browser does not go through the egress proxy, so it would
+# connect directly.
+PLAYWRIGHT_EGRESS_REFUSAL = '`PlaywrightBrowser` cannot run under `Egress`'
+
+
+async def test_playwright_browser_refuses_a_run_under_egress() -> None:
+    capabilities: list[AbstractCapability[None]] = [Egress('http://127.0.0.1:4750'), PlaywrightBrowser()]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=PLAYWRIGHT_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_deferred_playwright_browser_refuses_under_egress() -> None:
+    """`before_run` does not run for a deferred capability, so the toolset itself refuses when its tools are listed."""
+    capabilities: list[AbstractCapability[None]] = [
+        Egress('http://127.0.0.1:4750'),
+        PlaywrightBrowser(defer_loading=True),
+    ]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=PLAYWRIGHT_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_playwright_browser_toolset_passed_as_toolsets_refuses_under_egress() -> None:
+    """A toolset handed to the agent directly has no capability, so no `before_run`, and the toolset refuses."""
+    toolset = PlaywrightBrowser().get_toolset()
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset])
+    with pytest.raises(UserError, match=PLAYWRIGHT_EGRESS_REFUSAL):
+        await agent.run('hi')

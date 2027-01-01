@@ -43,6 +43,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
+from .._utils import pairs_bool_with_number
 from ..otel._errors import SpanTreeRecordingError
 from ..otel.span_tree import SpanNode, SpanTree
 from .context import EvaluatorContext
@@ -393,6 +394,8 @@ ArgumentMatchMode = Literal['exact', 'subset']
 
 - `'exact'`: actual must deep-equal expected.
 - `'subset'`: every key/value in expected must be present (and equal) in actual.
+
+In both modes, a boolean never matches a number, at any depth in dicts and lists.
 """
 
 ArgumentOccurrence = Literal['first', 'last']
@@ -414,7 +417,8 @@ class ArgumentCorrectness(Evaluator[object, object, object]):
             key/value is present in the actual arguments. `'exact'` requires
             deep equality. Note that the subset comparison applies only to
             top-level keys: an expected *value* (including a nested dict) must
-            compare equal to the actual value in full.
+            compare equal to the actual value in full. In both modes, a boolean
+            matches only a boolean, at any depth in dicts and lists.
         occurrence: Which invocation of the tool to inspect when the tool is
             called multiple times: `'first'`, `'last'`, or a 0-based integer
             index. A negative int is not supported.
@@ -515,7 +519,7 @@ def _diff_arguments(actual: dict[str, Any], expected: dict[str, Any], match_mode
     for key, expected_value in expected.items():
         if key not in actual:
             diffs.append(f'missing key {key!r}')
-        elif actual[key] != expected_value:
+        elif actual[key] != expected_value or pairs_bool_with_number(actual[key], expected_value):
             diffs.append(f'key {key!r}: expected {expected_value!r}, got {actual[key]!r}')
     if match_mode == 'exact':
         for key in actual:

@@ -14,7 +14,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelRequestContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Egress, EgressProxy
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -62,7 +62,9 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
+from ..._egress_proxy import current_run_proxy
 from ...conftest import try_import
+from .._nested_settings import nested
 from .._recording_durability import SerializedContextDurability
 from ._compact import handled
 
@@ -319,7 +321,7 @@ class TestRelevanceCompaction:
             model_settings=run_settings,
         )
 
-        assert observed_settings == [ModelSettings(extra_headers={'x-tenant': 'acme'}), run_settings]
+        assert observed_settings == [nested(ModelSettings(extra_headers={'x-tenant': 'acme'})), run_settings]
 
     @pytest.mark.parametrize('isolated', [False, True])
     async def test_durable_summary_gets_resolve_model_settings_without_recording_them(self, isolated: bool) -> None:
@@ -363,7 +365,10 @@ class TestRelevanceCompaction:
         assert any(name.endswith('.summarize') for name, _ in bound.calls)
         # The whole recorded input, run context included, and every recorded result.
         assert secret not in repr(bound.calls) + repr(bound.results)
-        assert observed_settings == [{'extra_headers': {'Authorization': secret}}] * 2
+        assert observed_settings == [
+            nested({'extra_headers': {'Authorization': secret}}),
+            {'extra_headers': {'Authorization': secret}},
+        ]
 
     async def test_summary_input_is_bounded(self) -> None:
         prompts: list[str] = []
@@ -1539,3 +1544,24 @@ async def test_judge_capabilities_observe_judge_requests() -> None:
     )
 
     assert seen and all(cid == 'conv-1' for cid in seen)
+
+
+async def test_the_judge_run_takes_the_compacted_runs_egress_route() -> None:
+    proxies: list[EgressProxy | None] = []
+    judge = _Judge()
+
+    def judge_on_the_route(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        proxies.append(current_run_proxy())
+        return judge(messages, info)
+
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            RelevanceCompaction(FunctionModel(judge_on_the_route), keep_tokens=10),
+        ],
+    )
+    await agent.compact_history(_history('a ', 'b '))
+
+    assert proxies == [EgressProxy('http://127.0.0.1:4750')]

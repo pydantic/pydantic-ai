@@ -398,9 +398,12 @@ def _project_listing(project: ProjectSettings, stored: dict[Path, dict[str, str]
         lines.append(f'  {SETTING_FIELDS[key]} ({state}): {setting_json(value)}')
     for key, value in project.pending.items():
         lines.append(f'  {SETTING_FIELDS[key]} (waiting for approval): {setting_json(value)}')
+    for key in project.locked:
+        lines.append(f"  {SETTING_FIELDS[key]} (ignored, locked by your organization's managed settings)")
     for rows in stored.values():
         lines.extend(
-            f'  {SETTING_FIELDS.get(key, key)} (approved earlier, the file does not set this value now): {value}'
+            f'  {SETTING_FIELDS.get(key, key)} (approved earlier, '
+            f'{"not applied while locked" if key in project.locked else "the file does not set this value now"}): {value}'
             for key, value in rows.items()
             if key not in project.approved
         )

@@ -32,7 +32,6 @@ import pydantic_core
 import pytest
 from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
-from coverage import Coverage
 from genai_prices.types import ModelInfo, ModelPrice, PriceContext
 from packaging.version import Version
 from pydantic import JsonValue, TypeAdapter
@@ -86,14 +85,16 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from . import (
+    assert_prewarm,
     cassette_hooks,
     cost_guards,
     gc_isolation,
-    import_writer_probe,
     io_reinit_probe,
     main_module_guard,
     session_telemetry,
     span_schema,
+    sys_modules_snapshot_guard,
+    worker_coverage,
 )
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
@@ -222,13 +223,16 @@ def _configure_deprecated_model_warning_filters(config: pytest.Config) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     _configure_shard_ignore(config)
     _configure_deprecated_model_warning_filters(config)
+    config.pluginmanager.register(assert_prewarm, 'pydantic_ai_assert_prewarm')
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
-    config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
+    config.pluginmanager.register(sys_modules_snapshot_guard, sys_modules_snapshot_guard.PLUGIN_NAME)
     config.pluginmanager.register(session_telemetry, session_telemetry.PLUGIN_NAME)
+    # After the telemetry, so that its `session finish hooks` step includes saving and checking the coverage.
+    config.pluginmanager.register(worker_coverage, worker_coverage.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -250,20 +254,6 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     if collection_path in config.stash[_SHARD_IGNORED_KEY]:
         return True
     return None
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_sessionfinish(session: pytest.Session) -> None:
-    """Save an `xdist` worker's coverage before the controller starts tearing the workers down.
-
-    Coverage saves at interpreter exit, but the worker first runs pytest's unconfigure cleanup, whose
-    repeated full `gc.collect()` takes seconds on a large heap. `pytest-xdist` kills a worker still
-    alive 10 seconds after it reports finishing, so a slow cleanup lost the worker's whole coverage
-    data. This hook runs before the worker reports finishing; the exit-time save still adds whatever
-    runs after it.
-    """
-    if hasattr(session.config, 'workerinput') and (coverage := Coverage.current()) is not None:
-        coverage.save()
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
@@ -812,7 +802,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.write', 'pydantic_ai_pax/cli/shell_terminal.py', 'pass_through'),
     ('os.write', 'pydantic_ai_pax/cli/self_update.py', '_print_line'),
     # On Windows, the socket pair that lets Ctrl+C wake the loop connects over loopback, once per turn.
-    ('socket.socket.accept', 'pydantic_ai_pax/ui/prompt/interrupts.py', '_wake'),
+    ('socket.socket.accept', 'pydantic_ai_pax/ui/prompt/interrupts.py', 'wake_on_signals'),
     # Rich writes each render to its console's file: the terminal, `os.devnull` for a background agent, or a test's file.
     ('io.TextIOWrapper.write', 'rich/console.py', '_write_buffer'),
     ('io.BufferedWriter.write', 'rich/console.py', '_write_buffer'),
@@ -918,6 +908,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/azure_container_apps_sandbox/fake_azure.py',
     'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
@@ -2241,6 +2232,11 @@ def meta_api_key() -> str:
 
 
 @pytest.fixture(scope='session')
+def sarvam_api_key() -> str:
+    return os.getenv('SARVAM_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
 def github_copilot_api_key() -> str:
     return os.getenv('GITHUB_COPILOT_API_KEY', 'mock-api-key')
 
@@ -2393,11 +2389,7 @@ def model(
     bedrock_provider: BedrockProvider,
 ) -> Model:  # pragma: lax no cover
     try:
-        if request.param == 'test':
-            from pydantic_ai.models.test import TestModel
-
-            return TestModel()
-        elif request.param == 'openai':
+        if request.param == 'openai':
             from pydantic_ai.models.openai import OpenAIChatModel
             from pydantic_ai.providers.openai import OpenAIProvider
 

@@ -1595,7 +1595,7 @@ async def test_sub_agents_on_an_engine_without_start_order_run_concurrently_unde
     """Only a delegate on an engine that identifies units by start order needs a durable orchestrator to overlap."""
     calls: list[str] = []
     orchestrator = build_orchestrator(RecordingDurability, summarize_model(calls), durable_orchestrator=False)
-    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    # Each task's model waits for the other, so the calls must overlap.
     assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
     assert calls[-1] == 'alpha 3'
 
@@ -1614,7 +1614,7 @@ async def test_sub_agents_on_a_start_order_engine_run_one_at_a_time_under_a_plai
     """Without a durable orchestrator to name their units, a start-order engine's delegates don't overlap."""
     calls: list[str] = []
     orchestrator = build_orchestrator(
-        _StartOrderDurability, summarize_model(calls, alpha_waits_for_beta=False), durable_orchestrator=False
+        _StartOrderDurability, summarize_model(calls, must_overlap=False), durable_orchestrator=False
     )
     assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
     assert calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
