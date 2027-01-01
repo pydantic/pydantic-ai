@@ -1170,20 +1170,20 @@ async def test_parent_cancellation_reaches_child_without_livelock(
 
         await handle.cancel()
         try:
-            with anyio.fail_after(10):
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 with pytest.raises(WorkflowFailureError) as parent_error:
                     await handle.result()
             assert isinstance(parent_error.value.__cause__, TemporalCancelledError)
 
             child_handle = client.get_workflow_handle(child_id)
-            with anyio.fail_after(10):
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 with pytest.raises(WorkflowFailureError) as child_error:
                     await child_handle.result()
         # Reached only when cancellation hangs, which a passing run never does.
         except TimeoutError:  # pragma: no cover
             history = await handle.fetch_history(rpc_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT))
             event_types = [EventType.Name(event.event_type) for event in history.events]
-            pytest.fail(f'Cancellation did not finish within 10s. Parent history: {event_types}')
+            pytest.fail(f'Cancellation did not finish within {READINESS_WAIT_TIMEOUT}s. Parent history: {event_types}')
 
         parent_history = await handle.fetch_history()
 
