@@ -2624,10 +2624,49 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
             },
             id='declared-beside-ref-to-any-of',
         ),
+        pytest.param(
+            {
+                'type': 'object',
+                'unevaluatedProperties': False,
+                'allOf': [{'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}],
+            },
+            id='all-of-around-any-of',
+        ),
+        pytest.param(
+            {
+                '$defs': {'U': {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}},
+                'type': 'object',
+                'unevaluatedProperties': False,
+                'allOf': [{'$ref': '#/$defs/U'}],
+            },
+            id='all-of-around-ref-to-any-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'allOf': [
+                    {
+                        'anyOf': [
+                            {'type': 'object', 'required': ['x', 'a'], 'propertyNames': {'const': 'x'}},
+                            {'type': 'object', 'maxProperties': 0},
+                        ]
+                    }
+                ],
+            },
+            id='all-of-around-member-forbidding-its-required-key',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'unevaluatedProperties': False,
+                'allOf': [{'oneOf': [{'type': 'object', 'required': ['x']}, {'type': 'object', 'maxProperties': 0}]}],
+            },
+            id='all-of-around-one-of',
+        ),
     ],
 )
-def test_test_model_multi_member_any_of_leaves_out_undeclared_required_key(schema: JsonSchema):
-    """Under an `anyOf` of two or more non-null members, a required key `properties` doesn't declare stays absent.
+def test_test_model_multi_member_union_leaves_out_undeclared_required_key(schema: JsonSchema):
+    """Behind an `anyOf` or `oneOf` of two or more non-null members, an undeclared required key stays absent.
 
     Not a VCR test: `TestModel` talks to no provider.
     """

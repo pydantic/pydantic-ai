@@ -618,7 +618,7 @@ class _JsonSchemaTestData:
         if isinstance(schema, bool):
             # a boolean schema has no structure to generate from
             return self._char()
-        elif not self._omit_undeclared_required and self._may_not_fit_undeclared_required(schema):
+        elif not self._omit_undeclared_required and self._resolves_through_union(schema):
             self._omit_undeclared_required = True
             try:
                 return self._gen_any(schema)
@@ -667,21 +667,37 @@ class _JsonSchemaTestData:
             case type_:
                 raise NotImplementedError(f'Unknown type: {type_}, please submit a PR to extend JsonSchemaTestData!')
 
-    @staticmethod
-    def _may_not_fit_undeclared_required(schema: dict[str, Any]) -> bool:
-        """Whether a key generated for a member's `required` could break `schema`, which `TestModel` can't check.
+    def _resolves_through_union(self, schema: dict[str, Any]) -> bool:
+        """Whether resolving `schema` passes through a `oneOf` or `anyOf` with two or more non-null members.
 
-        A `oneOf` of two or more members can't have a second one match too, even when a sibling `type` drives
-        generation. An `anyOf` member is generated without what else constrains the object, which another of its
-        non-null members may not be subject to.
+        Only `$ref`, `allOf` and unions are followed, which describe the same value as `schema`. Behind such a union, a
+        key generated for a member's `required` could break a constraint that member is generated without, or make a
+        second `oneOf` member match, and `TestModel` can't check either.
         """
-        if _utils.is_list(one_of := schema.get('oneOf')) and len(one_of) > 1:
-            return True
-        any_of = schema.get('anyOf')
-        return (
-            _utils.is_list(any_of)
-            and sum(not (_utils.is_str_dict(member) and member.get('type') == 'null') for member in any_of) > 1
-        )
+        pending: list[object] = [schema]
+        seen = set[str]()
+        while pending:
+            if (node := self._all_of_member(pending.pop(), seen)) is not None:
+                if (same_value := self._same_value_schemas(node)) is None:
+                    return True
+                pending.extend(same_value)
+        return False
+
+    @staticmethod
+    def _same_value_schemas(node: dict[str, Any]) -> list[object] | None:
+        """The union members, `allOf` members and `$ref` of `node`, or `None` at a union of two or more non-null ones."""
+        found: list[object] = []
+        for keyword in ('anyOf', 'oneOf'):
+            if _utils.is_list(union := node.get(keyword)):
+                if sum(not (_utils.is_str_dict(m) and m.get('type') == 'null') for m in union) > 1:
+                    return None
+                found.extend(union)
+        if _utils.is_list(all_of := node.get('allOf')):
+            found.extend(all_of)
+        # Truthiness first: `_all_of_member` hands an empty `$ref` back unresolved, which would loop.
+        if (chained := node.get('$ref')) and isinstance(chained, str):
+            found.append({'$ref': chained})
+        return found
 
     def _resolve_ref(self, ref: str) -> dict[str, Any] | bool:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
