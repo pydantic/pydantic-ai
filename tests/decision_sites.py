@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import PurePosixPath
 
 from .site_scan import REPO, Site, SiteVisitor, call_name, scan_roots
@@ -263,14 +263,17 @@ class _Visitor(SiteVisitor):
             self.generic_visit(node)
 
 
-def scan_source_lines(path: str, source: str) -> dict[Site, int]:
-    """The decision sites in one module's `source`, reported under `path`, each with the line it is on."""
-    tree = ast.parse(source, filename=path)
+def _scan_tree(path: str, tree: ast.Module) -> dict[Site, int]:
     visitor = _Visitor(path, _ModuleNames(tree, path))
     visitor.visit(tree)
     return visitor.sites
 
 
-def scan_decision_site_lines() -> dict[Site, int]:
-    """Every decision site under `ROOTS`, each with the line it is on."""
-    return scan_roots(ROOTS, scan_source_lines)
+def scan_source_lines(path: str, source: str) -> dict[Site, int]:
+    """The decision sites in one module's `source`, reported under `path`, each with the line it is on."""
+    return _scan_tree(path, ast.parse(source, filename=path))
+
+
+def scan_decision_site_lines(trees: Mapping[str, ast.Module]) -> dict[Site, int]:
+    """Every decision site in the `trees` under `ROOTS`, each with the line it is on."""
+    return scan_roots(ROOTS, trees, _scan_tree)

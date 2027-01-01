@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -78,10 +78,25 @@ class SiteVisitor(ast.NodeVisitor):
     visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scoped
 
 
-def scan_roots(roots: Iterable[Path], scan_source_lines: Callable[[str, str], dict[Site, int]]) -> dict[Site, int]:
-    """Every site under `roots`, found by parsing each module with `scan_source_lines`, each with its line."""
-    sites: dict[Site, int] = {}
+def parse_roots(roots: Iterable[Path]) -> dict[str, ast.Module]:
+    """Every module under `roots`, parsed, by its path relative to the repo. A file under two roots is parsed once."""
+    trees: dict[str, ast.Module] = {}
     for root in roots:
         for file in sorted(root.rglob('*.py')):
-            sites |= scan_source_lines(file.relative_to(REPO).as_posix(), file.read_text())
+            path = file.relative_to(REPO).as_posix()
+            if path not in trees:
+                trees[path] = ast.parse(file.read_text(), filename=path)
+    return trees
+
+
+def scan_roots(
+    roots: Iterable[Path], trees: Mapping[str, ast.Module], scan_tree: Callable[[str, ast.Module], dict[Site, int]]
+) -> dict[Site, int]:
+    """Every site in the `trees` under `roots`, found by scanning each with `scan_tree`, each with its line."""
+    sites: dict[Site, int] = {}
+    for root in roots:
+        prefix = f'{root.relative_to(REPO).as_posix()}/'
+        for path, tree in trees.items():
+            if path.startswith(prefix):
+                sites |= scan_tree(path, tree)
     return sites

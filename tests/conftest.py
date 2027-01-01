@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import ast
 import asyncio
 import dataclasses
+import gc
 import importlib.util
 import inspect
 import json
@@ -88,9 +89,11 @@ from . import (
     assert_prewarm,
     cassette_hooks,
     cost_guards,
+    decision_sites,
     gc_isolation,
     io_reinit_probe,
     main_module_guard,
+    role_sites,
     session_telemetry,
     span_schema,
     sys_modules_snapshot_guard,
@@ -105,6 +108,7 @@ from .function_model_prefix import (
     install_session_recorder,
     record_requests,
 )
+from .site_scan import parse_roots
 
 # `logfire` builds its JSON schema lookup table on first use with a lazy `import pandas`
 # (`logfire/_internal/json_schema.py`), and importing pandas reads timezone data from disk. When
@@ -601,6 +605,23 @@ def env() -> Iterator[TestEnv]:
     yield test_env
 
     test_env.reset()
+
+
+@pytest.fixture(scope='session')
+def library_trees() -> Mapping[str, ast.Module]:
+    """The library source the static site scans read, parsed once per worker."""
+    # Every tree is kept for the session, so collecting them while they are built, or during the test that built them,
+    # would free nothing and be charged for walking them all. Pause collection, then freeze them, as `gc_isolation`
+    # does to the heap before each test.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        trees = parse_roots((*role_sites.ROOTS, *decision_sites.ROOTS))
+        gc.freeze()
+    finally:
+        if collecting:
+            gc.enable()
+    return trees
 
 
 @pytest.fixture(scope='session')

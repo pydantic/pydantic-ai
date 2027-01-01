@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Mapping
 
 from .site_scan import REPO, Site, SiteVisitor, call_name as _name, scan_roots
 
@@ -118,11 +119,15 @@ class _Visitor(SiteVisitor):
             self.add(SYSTEM_FRAME, node)
 
 
+def _scan_tree(path: str, tree: ast.Module) -> dict[Site, int]:
+    visitor = _Visitor(path)
+    visitor.visit(tree)
+    return visitor.sites
+
+
 def scan_source_lines(path: str, source: str) -> dict[Site, int]:
     """The sites in one module's `source`, reported under `path`, each with the line it is on."""
-    visitor = _Visitor(path)
-    visitor.visit(ast.parse(source, filename=path))
-    return visitor.sites
+    return _scan_tree(path, ast.parse(source, filename=path))
 
 
 def scan_source(path: str, source: str) -> set[Site]:
@@ -130,6 +135,6 @@ def scan_source(path: str, source: str) -> set[Site]:
     return set(scan_source_lines(path, source))
 
 
-def scan_role_site_lines() -> dict[Site, int]:
-    """Every site under the library roots, found by parsing their source, each with the line it is on."""
-    return scan_roots(ROOTS, scan_source_lines)
+def scan_role_site_lines(trees: Mapping[str, ast.Module]) -> dict[Site, int]:
+    """Every site in the `trees` under the library roots, each with the line it is on."""
+    return scan_roots(ROOTS, trees, _scan_tree)
