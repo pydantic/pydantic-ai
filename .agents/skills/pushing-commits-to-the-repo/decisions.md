@@ -53,6 +53,24 @@ Stage 2 lists, Stage 2 wins.
 - A constraint that blocks a deliverable the maintainer asked for. Raise it; do not decline on your
   own.
 
+## How to ask the maintainer
+
+Ask so that the question stays visible until the maintainer answers it, and so that you keep working
+on everything the answer does not block. Never leave a question only in prose.
+
+- **In Paxie:** use its question tool. The question appears on the maintainer's **For you** page. Have an
+  admin turn on `questions_stay_open` under **Settings › Feature flags**: it is off by default, and a
+  question then stops the run until someone answers. It applies to a Paxie's Home only, so in any other
+  thread, finish the work that the answer does not block before you ask.
+- **In any other harness, Pax included:** use the waiting-on-you plugin. It keeps each open question in a
+  list beside the conversation and sends you the answer as a new prompt. When your session lacks its tools,
+  ask the person driving you to install the plugin for your harness from
+  [davids-ai-toolset](https://github.com/dsfaccini/davids-ai-toolset).
+- **When you cannot continue without the answer, or the plugin is missing:** use your harness's structured
+  question tool (`AskUserQuestion` in Claude Code).
+
+When another agent drives you, put the question in your report to that agent instead.
+
 ## Scope: fold, split or stop
 
 These rules bound what joins a PR after it opens and, under the bundle step in [bundle.md](bundle.md), before its first push. PR size is not the measure: a PR grows only along
