@@ -85,6 +85,9 @@ agent = Agent(model)
 the `headers`, `bill_to` (billing to an HF organization you're a member of), `base_url` etc. as defined in the
 [Hugging Face Hub python library docs](https://huggingface.co/docs/huggingface_hub/package_reference/inference_client).
 
+The client carries its own authentication, so `HF_TOKEN` isn't required. Pass the key to the client: passing `api_key`
+to the provider along with `hf_client` raises an error.
+
 ```python
 from huggingface_hub import AsyncInferenceClient
 

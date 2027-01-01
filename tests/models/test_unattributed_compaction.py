@@ -589,7 +589,7 @@ The user is naming their new project. They settled on the codename 'Bluefin'.\
 @pytest.mark.skipif(not huggingface_available(), reason='huggingface_hub not installed')
 async def test_huggingface_sends_the_summary_as_framed_data(allow_model_requests: None):
     client = MockHuggingFace.create_mock(_Sent())
-    model = HuggingFaceModel('Qwen/Qwen3-235B-A22B', provider=HuggingFaceProvider(hf_client=client, api_key='x'))
+    model = HuggingFaceModel('Qwen/Qwen3-235B-A22B', provider=HuggingFaceProvider(hf_client=client))
     with pytest.raises(_Sent):
         await Agent(model).run(QUESTION, message_history=_compacted_history())
 
