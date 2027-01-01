@@ -604,9 +604,11 @@ async def execute_choice_action(action: Callable[[], Any]) -> Any:
     function's does, and may still return an awaitable. A `ModelRetry` it raises propagates to the output
     process hooks, which turn it into a retry prompt exactly as they do for an output function.
     """
-    if _utils.is_async_callable(action):
-        return await action()
-    return await _utils.await_maybe(await _utils.run_in_executor(action))
+    # A `Choices` action resolves settings the way an output function does.
+    with tool_function_scope():
+        if _utils.is_async_callable(action):
+            return await action()
+        return await _utils.await_maybe(await _utils.run_in_executor(action))
 
 
 @dataclass
