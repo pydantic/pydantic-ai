@@ -49,7 +49,7 @@ The module-level [`configure()`][pydantic_evals.online.configure] and [`evaluate
 
 ## Target
 
-Each decorated function (or agent) emits results tagged with a **target** — a name that groups results in downstream sinks and dashboards. By default the target is the decorated function's `__name__`, but you can override it with `target=...`:
+Each decorated function (or agent) emits results tagged with a **target** — a name that groups results in downstream sinks and dashboards. By default the target is the decorated function's `__name__`, but you can override it with `target=...`. A callable without a `__name__` still gets a default: a `functools.partial` is named after the function it wraps, and an instance with `__call__` is named after its class, like `ClassName.__call__`. The default name of its call span is `Calling` followed by the same name; pass `msg_template=` or `span_name=` to pick another.
 
 ```python
 from dataclasses import dataclass

@@ -13,12 +13,16 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import anyio.to_thread
 import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.durable_exec.conformance import EngineRun
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.repo_context import RepoContext
+from tests.workspace_fakes import LoggedWorkspace
 
 from ..capability_cases import DURABLE_AWS_LAMBDA, engine_table
 from ._durable_cases import BuiltInEngineSuite, suite_cases
@@ -127,3 +131,33 @@ class TestAWSLambda(BuiltInEngineSuite):
     @pytest.fixture
     def can_fork_mid_run(self) -> bool:
         return True
+
+
+async def test_repo_context_makes_its_calls_one_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AWS Lambda can't scope concurrent steps, so a load makes the calls it made before it could make them together.
+
+    Without `AGENTS.md`, asking ahead would also ask where it leads. Not a VCR test: it counts workspace calls.
+    """
+    (tmp_path / '.git').mkdir()
+    (tmp_path / 'CLAUDE.md').write_text('Rules.', encoding='utf-8')
+    workspace = LoggedWorkspace(tmp_path)
+    engine = AWSLambdaEngine()
+    agent = Agent(
+        TestModel(custom_output_text='done'),
+        name='repo_agent',
+        deps_type=type(None),
+        capabilities=[workspace, RepoContext[None](), engine.durability()],
+    )
+    patched = AWSLambdaDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def before_the_patch(self: AWSLambdaDurability[object], patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai_harness:repo_context_look_ahead' and await patched(self, patch_id)
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(AWSLambdaDurability, '_patched', before_the_patch)
+        assert (await engine.run(agent, 'go')).output == 'done'
+    before = list(workspace.calls)
+    workspace.calls.clear()
+    assert (await engine.run(agent, 'go')).output == 'done'
+    assert workspace.calls == before
+    assert ('realpath', 'AGENTS.md') not in before

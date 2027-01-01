@@ -109,6 +109,9 @@ def test_default_render_duration():
         (1234.567, snapshot('1,234.6s')),
         (12345.67, snapshot('12,345.7s')),
         (123456.7, snapshot('123,456.7s')),
+        (float('inf'), snapshot('inf')),
+        (float('-inf'), snapshot('-inf')),
+        (float('nan'), snapshot('nan')),
     ]
     for value, expected in cases:
         assert default_render_duration(value) == expected, value
@@ -129,6 +132,16 @@ def test_default_render_duration_diff():
         (0.02, 25.0, snapshot('+25.0s / 1,250x')),
         (0.02, -25.0, snapshot('-25.0s / -1,250x')),
         (0.001, 25.0, snapshot('+25.0s')),
+        (1.0, float('inf'), snapshot(None)),
+        (1.0, float('-inf'), snapshot(None)),
+        (float('inf'), 1.0, snapshot(None)),
+        (float('-inf'), 1.0, snapshot(None)),
+        (1.0, float('nan'), snapshot(None)),
+        (float('nan'), 1.0, snapshot(None)),
+        (float('-inf'), float('inf'), snapshot(None)),
+        (float('nan'), float('nan'), snapshot(None)),
+        # Both durations are finite, but their difference overflows to infinity.
+        (-1e308, 1e308, snapshot(None)),
     ]
     for old, new, expected in cases:
         assert default_render_duration_diff(old, new) == expected, (old, new)

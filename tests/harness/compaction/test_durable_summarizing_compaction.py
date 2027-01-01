@@ -20,6 +20,7 @@ from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, Mod
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.compaction import SummarizingCompaction
+from tests.harness._nested_settings import nested
 
 try:
     from logfire.testing import CaptureLogfire
@@ -214,7 +215,7 @@ async def test_dbos_summary_inherits_allowlisted_run_settings(dbos: DBOS) -> Non
         assert await _settings_workflow() == 'done'
 
     assert _settings_observed == [
-        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
+        nested(ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none')),
         ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
     ]
 

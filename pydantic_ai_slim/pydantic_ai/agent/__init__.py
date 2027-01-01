@@ -90,6 +90,7 @@ from .._capability_loads import deferred_capability_ids, keep_revocations_after_
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
+from .._egress import check_same_proxy
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -164,6 +165,7 @@ from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
 from ..native_tools._tool_search import ToolSearchTool
+from ..network import Network
 from ..output import OutputDataT, OutputSpec, StructuredDict
 from ..run import AgentRun, AgentRunResult, CompactionRunResult
 from ..settings import ModelSettings, merge_model_settings
@@ -882,6 +884,19 @@ def _select_pre_run_workspace(
             )
         initial_ctx.root_capability = pre_run_root
     return selected, pre_run_root
+
+
+def _run_network(ctx: RunContext[AgentDepsT], resolved: _ResolvedRunCapabilities[AgentDepsT]) -> Network:
+    """The run's `Network`, refusing an `Egress` passed for the run that would replace the agent's with another proxy.
+
+    A capability passed for a run replaces its agent-level namesake whole, so the two never meet in `combine`. The
+    agent's side is read after `for_run`, so an `Egress` a capability function returns counts too.
+    """
+    network = resolved.run_capability._configure_network(ctx, ctx.network)  # pyright: ignore[reportPrivateUsage]
+    agent_proxy = resolved.agent_layer._configure_network(ctx, Network()).proxy  # pyright: ignore[reportPrivateUsage]
+    if agent_proxy is not None:
+        check_same_proxy(network.proxy, agent_proxy)
+    return network
 
 
 def _workspace_ref(workspace: Workspace | None) -> WorkspaceRef | None:
@@ -2521,6 +2536,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         initial_ctx.root_capability = run_capability
+        initial_ctx.network = _run_network(initial_ctx, resolved_caps)
         _select_post_for_run_workspace(
             initial_ctx,
             resolved_caps,
@@ -2677,6 +2693,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             loaded_capability_ids=loaded_capability_ids,
             discovered_tool_names=discovered_tool_names,
             workspace=initial_ctx.workspace,
+            network=initial_ctx.network,
             # `'new'` asked to leave the conversation's workspace, so its ref isn't carried forward.
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
@@ -4754,6 +4771,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             toolsets=toolsets,
             resolved_layers=resolved_layers,
             run_layer=run_layer,
+            agent_layer=agent_layer,
             gates_deferred_wrappers=gates_deferred_wrappers,
         )
 
@@ -5110,6 +5128,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
+        run_context.network = _run_network(run_context, resolved_caps)
         if run_capability._has_get_workspace or self._has_workspace_override():  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
             run_context.workspace = Workspace(UnavailableWorkspace('Realtime sessions do not support workspaces yet.'))
@@ -6127,7 +6146,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             try:
                 # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
                 # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
-                await graph_deps.in_flight._aclose(raise_callback_errors=run_error is None)  # pyright: ignore[reportPrivateUsage]
+                await graph_deps.in_flight._aclose(run_error=run_error)  # pyright: ignore[reportPrivateUsage]
             finally:
                 if agent_run.result is not None:
                     self.resolve_metadata(agent_run.ctx)
@@ -6149,7 +6168,9 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                     teardown_ctx._run_error = _run_error(run_error, agent_run, [])  # pyright: ignore[reportPrivateUsage]
                 else:
                     teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
-                await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
+                # A run abandoned without a result can be cancelled while the close waits for its in-flight work: the
+                # cancellation is then what it leaves with, so a failing `on_deactivate` mustn't replace it either.
+                await _deactivate_recording_failure(teardown_ctx, run_error or ending_error, deactivation_errors)
 
 
 async def _deactivate_recording_failure(
@@ -6158,14 +6179,15 @@ async def _deactivate_recording_failure(
     """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it.
 
     When the run is leaving with a cancellation, or another error that isn't an `Exception`, that stays what it leaves
-    with and what `on_deactivate` raised isn't raised, as when `CombinedCapability` rolls back a cancelled activation:
-    raising it would hide the cancellation from the scope that cancelled the run, and let `on_run_error` recover a
-    cancelled run.
+    with and what `on_deactivate` raised is added to its notes instead, as when `CombinedCapability` rolls back a
+    cancelled activation: raising it would hide the cancellation from the scope that cancelled the run, and let
+    `on_run_error` recover a cancelled run.
     """
     try:
         await deactivate_capabilities(run_context)
     except Exception as error:
         if run_error is not None and not isinstance(run_error, Exception):
+            _utils.note_dropped_errors(run_error, 'Deactivating the capabilities', [error])
             return
         failures.append(error)
         raise
@@ -6854,6 +6876,23 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _check_deferrable(cap: AbstractCapability[Any]) -> None:
+    """Raise `UserError` for a capability that sets up something for the whole run and so can't be deferred."""
+    if cap.defer_loading is not True:
+        return
+    if cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        raise exceptions.UserError(
+            f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
+            "can't be deferred. Remove `defer_loading=True`."
+        )
+    for leaf in collect_leaves(cap):
+        if (inner := _innermost_capability(leaf))._has_configure_network:  # pyright: ignore[reportPrivateUsage]
+            raise exceptions.UserError(
+                f"`{type(inner).__name__}` configures the run's network, which applies for the whole run, so it can't "
+                'be deferred. Remove `defer_loading=True`.'
+            )
+
+
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6871,11 +6910,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
-        if cap.defer_loading is True and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
-            raise exceptions.UserError(
-                f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
-                "can't be deferred. Remove `defer_loading=True`."
-            )
+        _check_deferrable(cap)
         if cap.defer_loading is True and cap.id is None:
             raise exceptions.UserError(
                 'Deferred capabilities must use stable explicit `id` values. '
@@ -6984,6 +7019,8 @@ class _ResolvedRunCapabilities(Generic[AgentDepsT]):
     capability changed the model contribution during resolution (`model_layers_unchanged`)."""
     run_layer: AbstractCapability[AgentDepsT] | None
     """The run's own capabilities after `for_run`, combined, or `None` when the run passed none."""
+    agent_layer: AbstractCapability[AgentDepsT]
+    """The agent's capabilities after `for_run`, combined."""
     gates_deferred_wrappers: bool
     """Whether a deferred capability's wrapper toolset is gated on its load: see `DEFERRED_WRAPPER_GATE_PATCH`."""
 

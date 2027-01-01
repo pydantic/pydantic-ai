@@ -165,6 +165,7 @@ class _RecordCounted(FunctionModel):
     def __init__(self, function: Recorder, *, count_fails: bool = False, model_name: str | None = None) -> None:
         super().__init__(function, model_name=model_name)
         self.count_fails = count_fails
+        self.counted_settings: list[ModelSettings | None] = []
 
     async def count_tokens(
         self,
@@ -172,6 +173,7 @@ class _RecordCounted(FunctionModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> RequestUsage:
+        self.counted_settings.append(model_settings)
         last = messages[-1].parts[-1]
         if not (isinstance(last, UserPromptPart) and '<compaction>' in str(last.content)):
             return RequestUsage(input_tokens=10)
@@ -208,6 +210,10 @@ class _DurableUnitModel(FunctionModel):
 
     def _hands_requests_to_durable_unit(self) -> bool:
         return True
+
+
+class _DurableUnitRecordCounted(_DurableUnitModel, _RecordCounted):
+    """`_RecordCounted` as a durable engine's model."""
 
 
 def _rejects_records(response: ModelResponse) -> bool:
@@ -689,6 +695,49 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert result.usage.output_tokens >= 2 * 60
         assert result.usage.requests == 2
 
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    @pytest.mark.parametrize(
+        'rejects', [_rejects_the_first_record, _rejects_records], ids=['then_answered', 'all_rejected']
+    )
+    async def test_rejected_record_attempts_are_on_the_run_span(
+        self, capfire: CaptureLogfire, rejects: Callable[[ModelResponse], bool]
+    ):
+        recorder = Recorder(record='<summary>s</summary>')
+        model = FallbackModel(
+            FunctionModel(recorder, model_name='a'),
+            FunctionModel(recorder, model_name='b'),
+            fallback_on=rejects,
+        )
+        agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
+        agent.instrument = InstrumentationSettings()
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'invoke_agent agent']
+        attributes = span['attributes']
+        span_usage = (
+            attributes['gen_ai.aggregated_usage.input_tokens'],
+            attributes['gen_ai.aggregated_usage.output_tokens'],
+        )
+        assert span_usage == snapshot((1901, 121))
+        assert span_usage == (result.usage.input_tokens, result.usage.output_tokens)
+
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    async def test_an_unused_record_is_on_the_run_span(self, capfire: CaptureLogfire):
+        agent = Agent(FunctionModel(Recorder(record='no record')), capabilities=[InContextCompaction(), Summarize()])
+        agent.instrument = InstrumentationSettings()
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'invoke_agent agent']
+        attributes = span['attributes']
+        span_usage = (
+            attributes['gen_ai.aggregated_usage.input_tokens'],
+            attributes['gen_ai.aggregated_usage.output_tokens'],
+        )
+        assert span_usage == snapshot((1001, 61))
+        assert span_usage == (result.usage.input_tokens, result.usage.output_tokens)
+
     async def test_manual_raises_a_failed_record_request(self):
         recorder = Recorder(record=ModelAPIError('function', 'overloaded'))
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), Summarize()])
@@ -1137,6 +1186,28 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             assert headers == {'X-Route': 'eu'}
         else:
             assert headers == {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
+
+    @pytest.mark.parametrize('durable_unit', [False, True], ids=['sent-here', 'sent-by-a-durable-unit'])
+    async def test_counting_ahead_of_the_record_gets_the_settings_capabilities_resolve(self, durable_unit: bool):
+        recorder = Recorder()
+        model = _DurableUnitRecordCounted(recorder) if durable_unit else _RecordCounted(recorder)
+        agent = Agent(
+            model,
+            deps_type=type(None),
+            capabilities=[_GatewayCredential(), InContextCompaction()],
+            model_settings={'extra_headers': {'X-Route': 'eu'}},
+        )
+
+        await agent.run(
+            'next',
+            message_history=history(),
+            compact=True,
+            usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+        )
+
+        # The record, then the run's own request.
+        headers = {'X-Route': 'eu'} if durable_unit else {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
+        assert [(settings or {}).get('extra_headers') for settings in model.counted_settings] == [headers, headers]
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
         recorder = Recorder()

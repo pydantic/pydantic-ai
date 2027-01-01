@@ -90,7 +90,8 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
 
     Code still running then is interrupted with `KeyboardInterrupt`, and the kernel keeps its state.
     Code that ignores the interrupt for 5 more seconds gets its kernel shut down, and the next call
-    starts a fresh one. `None` removes the limit.
+    starts a fresh one. A killed kernel that doesn't exit can hold up shutdown for up to 30 more seconds.
+    `None` removes the limit.
     """
 
     kernel: IPythonKernel | None = None

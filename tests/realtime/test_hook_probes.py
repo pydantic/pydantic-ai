@@ -597,19 +597,11 @@ _RETURNED_CONTENT_IS_THE_USERS = (
     "#20030: `ToolReturn.content` a lowered capability's tool hook returns is held to the tool owner's authority, "
     "not the hook's, so it's stored and sent as the user's words"
 )
-_WRAPPER_INSTRUCTIONS_REACH_THE_PREFIX = (
-    "#20031: a lowered capability's `get_wrapper_toolset()` wrapper is never checked against its authority, so its "
-    "`get_instructions()` text reaches the session's instructions"
-)
 
 KNOWN: dict[str, str] = {
     **{
         f'{point}-return_content-none': _RETURNED_CONTENT_IS_THE_USERS
         for point in ('after_tool_execute', 'wrap_tool_execute')
-    },
-    **{
-        f'get_wrapper_toolset-instruct-{ceiling}': _WRAPPER_INSTRUCTIONS_REACH_THE_PREFIX
-        for ceiling in ('none', 'user')
     },
 }
 """Cells that fail on `main`, each a strict `xfail` with the issue that tracks it."""

@@ -22,13 +22,15 @@ from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import host_realpath
 from pydantic_ai_harness._browser_egress import (
     DEFAULT_ALLOWLIST_REACH,
+    DESKTOP_APP_BLOCK,
     EgressPolicy,
     EgressRequest,
     refusal_reason,
+    refuse_under_egress,
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
@@ -170,7 +172,7 @@ GUARD_ARGS = ('--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayment
 Chrome keeps only the last `--disable-features` it is given, so every feature goes in this one.
 """
 
-GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}}
+GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}, **DESKTOP_APP_BLOCK}
 """Profile preferences `CDPBrowser` always launches with, so Chrome matches the egress policy.
 
 `chrome-headless-shell` does not read them.
@@ -195,9 +197,10 @@ def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
     ]
 
 
-KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic')
+KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic', '--profile-directory=Default')
 """Chrome flags added on a kept profile: an extension installed there could set a proxy that wins over `--proxy-server`,
-and a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check."""
+a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check, and Chrome would open
+the sub-profile it used last, which may not be the one `GUARD_PREFERENCES` are written to."""
 
 RESERVED_FLAGS = frozenset(
     {
@@ -365,6 +368,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     in that Chrome instead. Every request any of its targets makes is paused until `policy` allows or refuses it.
     """
 
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """List the tools, refusing a run under `Egress`, which this browser does not go through.
+
+        The capability refuses in `before_run`, which neither a deferred capability nor a toolset handed to the agent
+        directly reaches, so the toolset refuses as well.
+        """
+        refuse_under_egress(ctx, 'CDPBrowser')
+        return await super().get_tools(ctx)
+
     def __init__(
         self,
         *,
@@ -425,6 +437,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
         """Give each run a fresh toolset, so concurrent runs never share a browser, except in `'agent'` scope."""
+        # Before a Chrome starts: in `'run'` scope the run's toolset launches it as the run enters it.
+        refuse_under_egress(ctx, 'CDPBrowser')
         if self._closed:
             raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
         if self.session_scope == 'agent':

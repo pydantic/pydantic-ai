@@ -66,6 +66,7 @@ from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
+from tests.lazy_hint_utils import lazy_hint_source
 from tests.pax.home import fake_home
 
 RECORDER = """
@@ -344,6 +345,35 @@ async def test_add_keeps_settings_the_plugin_saves_while_activating(
         'Added and loaded migrating.'
     )
     assert [plugin.settings for plugin in harness.store.plugins()] == [{'version': 2}]
+
+
+@pytest.mark.parametrize(
+    'name, body',
+    [
+        (
+            'clai_lazy_init',
+            'class Lazy(AbstractCapability[None]):\n'
+            '    def __init__(self, *, limit: Decimal | int = 1) -> None:\n'
+            '        self.limit = limit\n',
+        ),
+        ('clai_lazy_dataclass', '@dataclass\nclass Lazy(AbstractCapability[None]):\n    limit: Decimal | int = 1\n'),
+    ],
+)
+async def test_capability_class_with_type_checking_only_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, body: str
+) -> None:
+    """Not a VCR test: loading a capability class makes no model request."""
+    header = (
+        'from dataclasses import dataclass\n'
+        'from typing import TYPE_CHECKING\n'
+        'from pydantic_ai.capabilities import AbstractCapability\n'
+        'if TYPE_CHECKING:\n'
+        '    from decimal import Decimal\n'
+    )
+    site_modules(tmp_path, monkeypatch, **{name: lazy_hint_source(header + body)})
+    harness = Harness(tmp_path)
+
+    assert await harness.loader.command(['add', 'lazy', f'{name}:Lazy', '{"limit": 2}']) == 'Added and loaded lazy.'
 
 
 async def test_declared_plugin_and_capability_classes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2073,6 +2103,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.interrupt()
             calls.append(f'{host.directory.name} {host.setting("theme")} {host.tasks} {host.idle}')
             assert await host.resolve_model('chosen') == f'{host.directory.name}:chosen'
+            assert await host.expand_model('chosen') == [f'{host.directory.name}:chosen']
             assert host.model_settings('chosen') == {'temperature': 0.1 if host.directory.name == 'a' else 0.2}
 
     Follows.__module__ = module.__name__
@@ -2084,6 +2115,9 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     def session(name: str) -> PluginLoader[None]:
         async def resolve_model(model: str) -> str:
             return f'{name}:{model}'
+
+        async def expand_model(model: str) -> list[str]:
+            return [f'{name}:{model}']
 
         commands = Commands()
         commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
@@ -2102,6 +2136,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             idle=lambda: name == 'a',
             live_id=name,
             resolve_model=resolve_model,
+            expand_model=expand_model,
             model_settings=lambda model: ModelSettings(temperature=0.1 if name == 'a' else 0.2),
         )
 
@@ -2116,6 +2151,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert live is not None and live.plugin.host.live is not None
         assert live.plugin.host.live.current() is a.live_session
         assert await live.plugin.host.resolve_model('chosen') == 'a:chosen'
+        assert await live.plugin.host.expand_model('chosen') == ['a:chosen']
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
     assert (other.running, other.directory, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
