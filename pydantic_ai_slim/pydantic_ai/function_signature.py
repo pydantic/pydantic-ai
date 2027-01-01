@@ -638,11 +638,6 @@ class _SchemaConversion:
 _schema_conversion: ContextVar[_SchemaConversion] = ContextVar('_schema_conversion')
 
 
-def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
-    """Convert a JSON type string to a SimpleTypeExpr."""
-    return SimpleTypeExpr(_JSON_SIMPLE_TYPE_TO_PYTHON.get(json_type, 'Any'))
-
-
 _NON_ALNUM_RE = re.compile(r'[^a-zA-Z0-9]')
 
 
@@ -941,22 +936,17 @@ def _type_list_to_expr(
     tool_name: str,
     path: str,
 ) -> TypeExpr:
-    """Handle type lists like ['string', 'null']."""
-    # Check if this is object with properties + null
-    if 'object' in schema_type and 'properties' in schema:
-        base_expr = _type_to_expr('object', schema, defs, referenced_types, tool_name, path)
-        if 'null' in schema_type:
-            return UnionTypeExpr(members=[base_expr, _NONE])
-        return base_expr
+    """Handle type lists like `['string', 'null']` or `['array', 'null']`."""
+    type_exprs: list[TypeExpr] = []
+    has_null = False
 
-    type_exprs: list[TypeExpr] = [_json_type_to_python(t) for t in schema_type]
-    type_exprs = [t for t in type_exprs if str(t)]
-    if len(type_exprs) == 2 and any(str(t) == 'None' for t in type_exprs):
-        non_none = [t for t in type_exprs if str(t) != 'None'][0]
-        return UnionTypeExpr(members=[non_none, _NONE])
-    if type_exprs:
-        return UnionTypeExpr(members=type_exprs) if len(type_exprs) > 1 else type_exprs[0]
-    return _ANY
+    for t in schema_type:
+        if t == 'null':
+            has_null = True
+        else:
+            type_exprs.append(_type_to_expr(t, schema, defs, referenced_types, tool_name, path))
+
+    return _build_union_expr(type_exprs, has_null=has_null)
 
 
 def _render_expr(expr: TypeExpr) -> str:
@@ -983,6 +973,28 @@ def _render_expr(expr: TypeExpr) -> str:
     return text
 
 
+def _build_union_expr(type_exprs: list[TypeExpr], *, has_null: bool) -> TypeExpr:
+    """Deduplicate union members in order, appending `None` if `has_null`."""
+    seen: set[str] = set()
+    unique_exprs: list[TypeExpr] = []
+    for expr in type_exprs:
+        rendered = _render_expr(expr)
+        if rendered not in seen:
+            seen.add(rendered)
+            unique_exprs.append(expr)
+        else:
+            _schema_conversion.get().rendered.pop(id(expr), None)
+
+    if has_null:
+        unique_exprs.append(_NONE)
+
+    if not unique_exprs:
+        return _ANY
+    if len(unique_exprs) == 1:
+        return unique_exprs[0]
+    return UnionTypeExpr(members=unique_exprs)
+
+
 def _handle_union_schema(
     schemas: list[dict[str, Any] | bool],
     defs: dict[str, dict[str, Any]],
@@ -1001,23 +1013,7 @@ def _handle_union_schema(
         else:
             type_exprs.append(_schema_to_type_expr(s, defs, referenced_types, tool_name, path))
 
-    # Deduplicate while preserving order (compare rendered strings)
-    seen: set[str] = set()
-    unique_exprs: list[TypeExpr] = []
-    for expr in type_exprs:
-        rendered = _render_expr(expr)
-        if rendered not in seen:
-            seen.add(rendered)
-            unique_exprs.append(expr)
-        else:
-            _schema_conversion.get().rendered.pop(id(expr), None)
-
-    if has_null:
-        unique_exprs.append(_NONE)
-
-    if len(unique_exprs) == 1:
-        return unique_exprs[0]
-    return UnionTypeExpr(members=unique_exprs)
+    return _build_union_expr(type_exprs, has_null=has_null)
 
 
 def _build_and_register_type(

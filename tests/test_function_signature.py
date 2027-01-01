@@ -2481,3 +2481,36 @@ Event = TypedDict('Event', {
 })\
 """)
     ast.parse(rendered)
+
+
+def test_schema_type_lists_preserve_compound_and_multi_types():
+    """Type lists preserve `array`/`object` schemas, keep sibling types alongside `object`, and normalize `null`."""
+    sig = FunctionSignature.from_schema(
+        name='query',
+        parameters_schema={
+            'type': 'object',
+            'properties': {
+                'tags': {'type': ['array', 'null'], 'items': {'type': 'string'}},
+                'counts': {'type': ['object', 'null'], 'additionalProperties': {'type': 'integer'}},
+                'extra': {'type': ['object', 'null']},
+                'target': {
+                    'type': ['object', 'string', 'null'],
+                    'properties': {'id': {'type': 'integer'}},
+                    'required': ['id'],
+                },
+                'ids': {'type': ['string', 'array'], 'items': {'type': 'integer'}},
+                'mixed': {'type': ['null', 'string', 'integer']},
+                'nothing': {'type': ['null', 'null']},
+            },
+            'required': ['tags', 'counts', 'extra', 'target', 'ids', 'mixed', 'nothing'],
+        },
+    )
+    rendered = _catalog(sig)
+    assert rendered == snapshot("""\
+class QueryTarget(TypedDict):
+    id: int
+
+def query(*, tags: list[str] | None, counts: dict[str, int] | None, extra: dict[str, Any] | None, target: QueryTarget | str | None, ids: str | list[int], mixed: str | int | None, nothing: None) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
