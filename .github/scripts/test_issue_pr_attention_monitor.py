@@ -2858,7 +2858,9 @@ def _lock_pins(stem: str) -> dict[str, str]:
     return {name: version for name, version, _ in entries}
 
 
-@pytest.mark.parametrize('stem', ['scripts/requirements', 'scripts/telemetry-requirements'])
+@pytest.mark.parametrize(
+    'stem', ['scripts/requirements', 'scripts/telemetry-requirements', 'scripts/tool-requirements']
+)
 def test_each_requirements_lock_pins_and_hashes_every_package_of_its_input(stem: str):
     """`--require-hashes --no-deps` installs exactly a lock's lines, so each pins one version and carries its hashes."""
     pins = _lock_pins(stem)
@@ -2882,21 +2884,24 @@ _SCRIPT_LOCK_INSTALL = re.compile(
     r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
 )
 _BLANKS = re.compile(r'[ \t]+')
-# One package install: pip, pip3, `python -m pip`, `uv pip`, `uv tool install`, uvx, pipx, or a `--with`
-# package, also on its own line of a command split over several lines.
+# One package install: pip, pip3, a quoted path to pip, `python -m pip`, `uv pip`, `uv tool install`, uvx, pipx,
+# or a `--with` package, also on its own line of a command split over several lines.
 _INSTALL = re.compile(
-    r'(?:\bpip3? install\b|\buv tool install\b|\buvx\b|\bpipx\b|\buv run\b[^\n;&|]*?--with[= ]|(?<!\S)--with[= ])'
+    r'(?:\bpip3?"? install\b|\buv tool install\b|\buvx\b|\bpipx\b|\buv run\b[^\n;&|]*?--with[= ]|(?<!\S)--with[= ])'
     r'[^\n;&|]*'
 )
-# One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
-# `publish-review` fetches; or the published engine definition's runtime lock: the copy its preinstall step
-# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-refuseless.md` imports, or the checkout's.
+# The tool lock or `setup-douwebot-tools`' Vibe lock, in a virtual environment; one of the two script locks, from
+# the checkout, from `setup-douwebot-tools`' own path, or from the copy `publish-review` fetches; or the published
+# engine definition's runtime lock: the copy its preinstall step fetches by blob id, the copy `ci.yml` reads at the
+# revision `shared/engine-refuseless.md` imports, or the checkout's.
 _LOCKED_INSTALL_FORM = re.compile(
     _SCRIPT_LOCK_INSTALL.pattern
     + r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
     + r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
     + r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
     + r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
+    + r'|pip" install --quiet --require-hashes --no-deps --only-binary :all: -r '
+    + r'(?:\.github/scripts/tool-requirements\.txt|"\$GITHUB_ACTION_PATH/vibe-requirements\.txt")'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 # Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
@@ -2930,16 +2935,9 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
         'the FastMCP versions of the MCP test matrix',
     ),
     (
-        re.compile(r'uv tool install --with uv-dynamic-versioning hatchling|uvx hatchling version\)'),
-        'hatchling, to read the package versions',
-    ),
-    (re.compile(r'uvx twine check --strict dist/\*'), 'twine, to check the built distributions'),
-    (re.compile(r'uvx tinicly docs --check'), 'tinicly, to check the docs'),
-    (
         re.compile(r'uvx --from opensandbox-server==\S+ opensandbox-server\)'),
         'the OpenSandbox server a live sandbox test starts',
     ),
-    (re.compile(r'uv tool install pre-commit'), 'pre-commit, for the checks of the @claude job'),
 ]
 
 

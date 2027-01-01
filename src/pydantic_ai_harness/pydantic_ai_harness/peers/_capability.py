@@ -29,7 +29,7 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset, ToolsetTool
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness.peers._message import make_peer_message, read_peer_message
+from pydantic_ai_harness.peers._message import PeerMessagePart, read_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
@@ -455,7 +455,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         return held
 
     def _deliver(self, ctx: RunContext[AgentDepsT], message: PeerMessage) -> None:
-        enqueue_id = ctx.enqueue(make_peer_message(message), priority='asap')
+        enqueue_id = ctx.enqueue(PeerMessagePart.from_message(message), priority='asap')
         assert enqueue_id is not None
         self._read_state(ctx).delivering[enqueue_id] = message.id
 

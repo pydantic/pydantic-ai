@@ -19,7 +19,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -57,6 +57,7 @@ from .._run_context import (
     RealtimeEventBuffer,
     context_window_fraction,
     run_step_scope,
+    set_current_run_context,
 )
 from .._tool_execution import (
     _reject_unloaded_capability_reveals,  # pyright: ignore[reportPrivateUsage]
@@ -3624,6 +3625,20 @@ class RealtimeSession:
             return await self._handle_pump_event_bound(event)
 
     @contextmanager
+    def _bind_session_context(self) -> Generator[None]:
+        """Bind the session's user and run context without touching `RunStepValues`.
+
+        Used across the pump loop so reconnect history replay inside `frames()` downloads URL parts through the
+        session's `RunContext.network`, while per-event `wrap_run`/`before_run` values stay scoped to each event.
+        """
+        ctx = self._tool_manager.ctx
+        with (
+            _run_user.bind_user_id(ctx.user_id if ctx is not None else None),
+            set_current_run_context(ctx) if ctx is not None else nullcontext(),
+        ):
+            yield
+
+    @contextmanager
     def _bind_session_step(self) -> Generator[None]:
         """Make the session's user what a run started in the block inherits, and its context and `wrap_run` values current.
 
@@ -3792,19 +3807,10 @@ class RealtimeSession:
         token = otel_context.attach(context) if context is not None else None
         core_events = self._core_events(self._core)
         try:
-            response_done = response_closed = False
-            async for effects, event in core_events:
-                if isinstance(event, ToolCall):
-                    self._check_tool_call(event)
-                self._emit_effects(effects)
-                response_closed = response_closed or any(isinstance(effect, ResponseClosed) for effect in effects)
-                if event is not None:
-                    response_done = response_done or isinstance(event, ResponseDone)
-                    if await self._handle_pump_event(event):
-                        return  # a usage limit tripped: stop reading the upstream
-                    continue
-                await self._after_frame(response_done=response_done, response_closed=response_closed)
-                response_done = response_closed = False
+            # Bind the session's user and run context across `frames()` so reconnect history replay downloads
+            # URL parts through `ctx.network`, while keeping `RunStepValues` scoped per event in `_handle_pump_event`.
+            with self._bind_session_context():
+                await self._drain_core_events(core_events)
         except Exception as e:
             self._pump_error = e
         finally:
@@ -3819,6 +3825,23 @@ class RealtimeSession:
             self._queue_put(self._queue_changed)
             if token is not None:
                 otel_context.detach(token)
+
+    async def _drain_core_events(
+        self, core_events: AsyncGenerator[tuple[list[Effect], RealtimeCodecEvent | None]]
+    ) -> None:
+        response_done = response_closed = False
+        async for effects, event in core_events:
+            if isinstance(event, ToolCall):
+                self._check_tool_call(event)
+            self._emit_effects(effects)
+            response_closed = response_closed or any(isinstance(effect, ResponseClosed) for effect in effects)
+            if event is not None:
+                response_done = response_done or isinstance(event, ResponseDone)
+                if await self._handle_pump_event(event):
+                    return  # a usage limit tripped: stop reading the upstream
+                continue
+            await self._after_frame(response_done=response_done, response_closed=response_closed)
+            response_done = response_closed = False
 
     async def _after_frame(self, *, response_done: bool, response_closed: bool) -> None:
         # The frame is handled. What the provider holds of tool rounds that are over can go, and queued

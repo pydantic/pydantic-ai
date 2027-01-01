@@ -2,8 +2,9 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping, Set as AbstractSet
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import httpx2
 from anthropic import APIConnectionError, APIStatusError, APITimeoutError
@@ -23,6 +24,9 @@ from .. import (
 )
 from .._anthropic_schema_limits import SCHEMA_TOO_COMPLEX_HINT, is_schema_too_complex_error
 from .._transport_errors import transport_error_message
+
+if TYPE_CHECKING:
+    from ...tools import ToolDefinition
 
 # https://platform.claude.com/docs/en/api/errors#http-errors
 ERROR_TYPE_STATUS_CODES = {
@@ -116,7 +120,13 @@ def thread_error_code(body: object | None) -> object:
 
 
 @contextmanager
-def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Generator[None]:
+def map_api_errors(
+    model_name: str,
+    model_id_namespace: str = 'anthropic',
+    *,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
+) -> Generator[None]:
     try:
         yield
     except APIStatusError as e:
@@ -129,6 +139,8 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
             headers=dict(e.response.headers),
             # An `error` event inside a stream comes with the stream's own 200 status.
             in_stream=e.status_code < 400,
+            tool_defs=tool_defs,
+            url_derived_toolset_ids=url_derived_toolset_ids,
         ) from e
     except APIConnectionError as e:
         if isinstance(cause := e.__cause__, httpx2.HTTPStatusError):
@@ -147,6 +159,8 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
                 message=text,
                 headers=dict(response.headers),
                 in_stream=False,
+                tool_defs=tool_defs,
+                url_derived_toolset_ids=url_derived_toolset_ids,
             ) from e
         raise _model_errors.connection_error(model_name, e.message, e, timeout=isinstance(e, APITimeoutError)) from e
     except httpx2.TransportError as e:
@@ -170,6 +184,8 @@ def api_error(
     message: str,
     headers: dict[str, str] | None,
     in_stream: bool,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> ModelAPIError:
     """The error for an error response, stream `error` event, or errored Message Batches result with `body`."""
     error = nested if _utils.is_str_dict(body) and _utils.is_str_dict(nested := body.get('error')) else {}
@@ -200,9 +216,9 @@ def api_error(
         # only a `message` in the body, so it's classified the way `BedrockConverseModel` classifies the code.
         provider_error_code = amzn_error_type.split(':', 1)[0]
         category = _model_errors.bedrock_code_category(provider_error_code, reported_message)
-    hint = None
-    if status_code == 400 and is_schema_too_complex_error(reported_message):
-        category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
+    hint_category, hint = _api_error_hint(status_code, reported_message, tool_defs, url_derived_toolset_ids)
+    if hint_category is not None:
+        category = hint_category
     return ModelHTTPError.for_category(
         category or _model_errors.http_status_category(status_code, reported_message),
         status_code=status_code,
@@ -215,6 +231,22 @@ def api_error(
         provider_error_type=provider_error_type,
         in_stream=in_stream,
     )
+
+
+def _api_error_hint(
+    status_code: int,
+    reported_message: object,
+    tool_defs: Mapping[str, ToolDefinition] | None,
+    url_derived_toolset_ids: AbstractSet[str] | None,
+) -> tuple[_model_errors.HTTPErrorCategory | None, str | None]:
+    """The category override and hint for a 400 `reported_message`, if either applies.
+
+    A schema-too-complex 400 names its own category and hint; otherwise the hint is the tool-name one, which
+    overrides no category.
+    """
+    if status_code == 400 and is_schema_too_complex_error(reported_message):
+        return ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
+    return None, _model_errors.invalid_tool_name_hint(status_code, reported_message, tool_defs, url_derived_toolset_ids)
 
 
 def _bedrock_stream_exception_status(error_type: str | None) -> int | None:

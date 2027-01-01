@@ -109,15 +109,11 @@ async def test_last_turn_and_session_from_the_file_tools(tmp_path: Path) -> None
 
     session = await session_changes(history.messages, tmp_path, scope='session')
     assert listed(session) == [('a.py', 'A', 3, 0), ('b.py', 'A', 2, 0), ('c.py', 'A', 2, 0)]
-    assert session.files[0].diff.diff == (
-        '--- /dev/null\n+++ b/a.py\n@@ -0,0 +1,3 @@\n+def hello():\n+    """Say hello."""\n+    return "a"'
-    )
+    assert session.files[0].diff.diff == '@@ -0,0 +1,3 @@\n+def hello():\n+    """Say hello."""\n+    return "a"'
 
     turn = await session_changes(history.messages, tmp_path, scope='turn')
     assert listed(turn) == [('a.py', 'M', 1, 0), ('c.py', 'A', 2, 0)]
-    assert turn.files[0].diff.diff == (
-        '--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n def hello():\n+    """Say hello."""\n     return "a"'
-    )
+    assert turn.files[0].diff.diff == '@@ -1,2 +1,3 @@\n def hello():\n+    """Say hello."""\n     return "a"'
 
 
 async def test_a_change_to_the_final_newline_alone_shows(tmp_path: Path) -> None:
@@ -126,7 +122,27 @@ async def test_a_change_to_the_final_newline_alone_shows(tmp_path: Path) -> None
     history.turn('one', edit('a.py', 'x = 1\n', 'x = 1'))
     [change] = (await session_changes(history.messages, tmp_path, scope='session')).files
     assert (change.status, change.added, change.removed) == ('M', 1, 1)
+    assert change.diff.diff.startswith('@@ ')
     assert change.diff.diff.endswith('-x = 1\n+x = 1\n\\ No newline at end of file')
+
+
+@pytest.mark.parametrize(
+    ('old', 'new', 'rows'),
+    [
+        pytest.param('x = 1\x0cy = 2\n', 'x = 1\x0cy = 3\n', ['-x = 1\x0cy = 2', '+x = 1\x0cy = 3'], id='changed'),
+        pytest.param('a\x0cb\n', 'a\nb\n', ['-a\x0cb', '+a', '+b'], id='split'),
+        pytest.param('a\x0c-b\n', 'a\x0c-c\n', ['-a\x0c-b', '+a\x0c-c'], id='signs'),
+    ],
+)
+async def test_a_file_diff_splits_at_line_feeds(tmp_path: Path, old: str, new: str, rows: list[str]) -> None:
+    (tmp_path / 'a.py').write_text(new)
+    history = History()
+    history.turn('one', edit('a.py', old, new))
+    [change] = (await session_changes(history.messages, tmp_path, scope='session')).files
+    hunk, *body = change.diff.diff.split('\n')
+    assert hunk.startswith('@@ ')
+    assert body == rows
+    assert (change.added, change.removed) == (len(rows) - 1, 1)
 
 
 async def test_edits_of_a_file_the_session_did_not_create_are_undone_from_the_disk(tmp_path: Path) -> None:
@@ -139,6 +155,7 @@ async def test_edits_of_a_file_the_session_did_not_create_are_undone_from_the_di
 
     session = await session_changes(history.messages, tmp_path, scope='session')
     assert listed(session) == [('main.py', 'M', 2, 2)]
+    assert session.files[0].diff.diff.startswith('@@ ')
     assert '-x = 1\n-y = 1\n+x = 3\n+y = 4' in session.files[0].diff.diff
 
     # The last turn holds the failed edit alone, which changed nothing.

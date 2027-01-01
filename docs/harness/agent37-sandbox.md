@@ -52,9 +52,9 @@ Set `metadata` to tag a new instance. Set `auto_sleep=True` and optionally `idle
 
 ## Command and file behavior
 
-Harness raises [`WorkspaceOutputLimitError`][pydantic_ai.workspaces.WorkspaceOutputLimitError] when Agent37 reports [truncated output](https://www.agent37.com/docs/agents-api/exec#response). Redirect large output to a file to read it in chunks. Harness performs file operations, including binary transfers, through commands in the workspace. An attached instance needs Python 3, a writable `/tmp`, and standard Linux shell utilities. An optional caller-owned `http_client` handles requests to both [Agent37 API endpoints](https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key).
+Harness raises [`WorkspaceOutputLimitError`][pydantic_ai.workspaces.WorkspaceOutputLimitError] when Agent37 reports [truncated output](https://www.agent37.com/docs/agents-api/exec#response). Redirect large output to a file to read it in chunks. Harness performs file operations, including binary transfers, through commands in the workspace. It writes a file larger than 96 KiB in pieces, with up to 8 commands at a time out of the [48 an instance runs at once](https://www.agent37.com/docs/agents-api/exec), and replaces the target only once every piece has arrived. An attached instance needs Python 3, a writable `/tmp`, and standard Linux shell utilities. An optional caller-owned `http_client` handles requests to both [Agent37 API endpoints](https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key).
 
-[Agent37's exec limit](https://www.agent37.com/docs/agents-api/exec#response) still applies when you set a longer `timeout`. When a command times out or its caller cancels, the backend asks the remote supervisor to stop the foreground process group. Check the command's outcome before resubmitting an interrupted exec.
+[Agent37's exec limit](https://www.agent37.com/docs/agents-api/exec#response) still applies when you set a longer `timeout`. When a command times out or its caller cancels, the backend asks the remote supervisor to stop the foreground process group. The pieces of a large file get no stop: each one ends by itself once it has written the data it carries, and it cannot change the target. Check the command's outcome before resubmitting an interrupted exec.
 
 ## Security model
 
