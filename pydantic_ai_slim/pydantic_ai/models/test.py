@@ -797,11 +797,17 @@ class _JsonSchemaTestData:
         property_names = self._usable_property_names(schema.get('propertyNames'))
         required = set(schema.get('required', []))
 
-        data: dict[str, Any] = {}
         properties: dict[str, Any] = schema.get('properties') or {}
-        for key, value in properties.items():
-            if key not in required:
-                continue
+        addition_props = schema.get('additionalProperties')
+        undeclared = [key for key in schema.get('required') or [] if key not in properties]
+        required_schemas = {key: value for key, value in properties.items() if key in required}
+        # `required` may name keys `properties` doesn't declare; `additionalProperties` is the only value source
+        # they get, so an undeclared required key stays absent when that is missing or `false`.
+        if addition_props:
+            required_schemas.update(dict.fromkeys(undeclared, addition_props))
+
+        data: dict[str, Any] = {}
+        for key, value in required_schemas.items():
             generated = self._gen_any(value)
             if generated is _RECURSIVE_REF:
                 # Without this key the object cannot validate, so the object itself is unproductive and a
@@ -809,9 +815,10 @@ class _JsonSchemaTestData:
                 return _RECURSIVE_REF
             data[key] = generated
 
-        addition_props = schema.get('additionalProperties')
         max_properties = self._finite_bound(schema, 'maxProperties')
-        if addition_props and (max_properties is None or max_properties > len(data)):
+        # An undeclared required key generated from `additionalProperties` already is one, so no synthetic
+        # additional property is added beside it.
+        if addition_props and not undeclared and (max_properties is None or max_properties > len(data)):
             self._add_initial_additional_property(data, properties, addition_props, property_names)
 
         if not self._add_min_properties(

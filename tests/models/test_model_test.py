@@ -2180,6 +2180,11 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
     'multipleOf-fractional-number': {'type': 'number', 'multipleOf': 0.5, 'minimum': 0.3},
     'format-longer-than-maxLength': {'type': 'string', 'format': 'uri', 'maxLength': 3},
     'not': {'type': 'string', 'not': {'const': 'a'}},
+    'required-outside-properties': {
+        'type': 'object',
+        'required': ['x'],
+        'additionalProperties': {'type': 'integer'},
+    },
 }
 """Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
 
@@ -2516,6 +2521,28 @@ def test_test_model_arguments_validate(name: str, schema: JsonSchema, adapter: T
         assert invalid, f'`TestModel` now generates valid arguments for `{name}`: remove the entry for {expected}'
     else:
         assert not invalid, f'`TestModel` generates invalid arguments for `{name}`: {invalid}'
+
+
+def test_structured_dict_required_key_outside_properties():
+    """`StructuredDict` validates the required key `TestModel` generates from `additionalProperties`."""
+    schema: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
+    agent = Agent(TestModel(), output_type=StructuredDict(schema, validate=True))
+    result = agent.run_sync('go')
+    assert result.output == {'x': 0}
+
+
+def test_test_model_schema_only_tool_required_key_outside_properties():
+    """A schema-only tool gets the required key `properties` doesn't declare, so its function receives it."""
+    schema: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
+    calls: list[int] = []
+
+    def f(x: int) -> str:
+        calls.append(x)
+        return 'done'
+
+    tool = Tool.from_schema(f, name='f', description='f', json_schema=schema)
+    Agent(TestModel(), tools=[tool]).run_sync('go')
+    assert calls == [0]
 
 
 @pytest.mark.parametrize(
