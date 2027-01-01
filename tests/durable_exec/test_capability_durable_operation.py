@@ -74,6 +74,7 @@ from pydantic_ai.durable_exec._toolset import ToolConfig
 from pydantic_ai.durable_exec._workspace import RejectWorkspaceInContainer
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UserError
 from pydantic_ai.messages import (
+    BinaryContent,
     CapabilityEvent,
     CapabilityPart,
     CapabilitySource,
@@ -105,6 +106,7 @@ from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolse
 from pydantic_ai.ui._adapter import _DefaultUIVisibility  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.usage import RequestUsage, RunUsage
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
 from ..harness._recording_durability import (
@@ -5169,6 +5171,33 @@ async def test_run_side_is_allowed_in_a_capability_operation_around_a_tool() -> 
 
     result = await agent.run('go')
     assert result.usage.requests == 3
+
+
+async def test_replayed_parallel_descriptions_count_each_one_once() -> None:
+    """Not a VCR test: a local fake engine records and replays the units."""
+    describing = 0
+    both = anyio.Event()
+
+    async def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal describing
+        describing += 1
+        if describing == 2:
+            both.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await both.wait()
+        return ModelResponse(parts=[TextPart('described')])
+
+    durability = ReplayingDurability()
+    agent = Agent(
+        TestModel(profile=ModelProfile(supports_image_input=False)),
+        name='replayed',
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describe)), durability],
+    )
+    files = [BinaryContent(name, media_type='image/png') for name in (b'one', b'two')]
+
+    assert (await agent.run(files)).usage.requests == 3
+    assert (await agent.run(files)).usage.requests == 3
+    assert describing == 2
 
 
 async def test_run_side_in_a_capability_operation_called_inside_a_tool_unit_is_refused() -> None:

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING, TypeGuard, TypeVar
 
 from pydantic_ai._file_descriptions import FRAMEWORK_METADATA_KEY, NAMESPACE_KEY, file_identity, own_namespace, str_dict
 from pydantic_ai._file_input import SendableFile, inferred_media_type, unsupported_file_input
+from pydantic_ai._usage_reservations import reserved_usage_limits
 from pydantic_ai._utils import format_inlined_text_file, gather, is_str_dict, is_text_like_media_type
 from pydantic_ai.messages import (
     BinaryContent,
@@ -22,16 +24,18 @@ from pydantic_ai.models import (
     _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     download_item,
 )
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ._internal_agent import parent_egress, parent_instrumentation
 from .abstract import AbstractCapability
 from .durable_operation import durable_operation
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 
 _T = TypeVar('_T')
 
@@ -86,8 +90,9 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
     500 MiB per request, one download at a time (under a durable engine that runs each operation from its serialized
     inputs, such as Temporal, only the 50 MiB per-file limit applies). Each describing call is a run of its own, but
     its requests, tokens and cost are added to the agent run's [usage][pydantic_ai.usage.RunUsage], and the run's
-    [usage limits][pydantic_ai.usage.UsageLimits] are checked before any is sent, as if the describing requests were
-    the run's next ones.
+    [usage limits][pydantic_ai.usage.UsageLimits] apply to it: the request limit is checked before any is sent, as if
+    the describing requests were the run's next ones, and the token and cost limits as each file is described. With
+    `count_tokens_before_request`, a describing model that can't count tokens is used without the count.
     """
 
     fallback_subagent_model: Model | KnownModelName | str
@@ -210,19 +215,54 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         """The file as text, with the usage it cost.
 
         A text-like document is its own content, at no cost; anything else is described by `fallback_subagent_model`. The
-        usage is returned rather than added to the run's here, so it reaches the run whether this runs in place or
-        under a durable engine, and the caller adds it.
+        describing run counts on the run's own usage in place, and returns none. Inside a durable unit it counts on
+        a copy and returns the difference for the caller to add: the unit's recorded result is what carries it back,
+        and parallel descriptions on one counter would record each other's.
         """
         from pydantic_ai.agent import Agent
 
         if isinstance(item, DocumentUrl) and _text_media_type(item) is not None:
             return (await download_item(item, data_format='text'))['data'], RunUsage()
 
-        agent: Agent[None, str] = Agent(
-            self.fallback_subagent_model, output_type=str, instructions=self.instructions or _DEFAULT_INSTRUCTIONS
+        capabilities: list[AbstractCapability[object]] = [*parent_instrumentation(ctx), *parent_egress(ctx)]
+        if ctx.usage_limits is not None and ctx.usage_limits.count_tokens_before_request:
+            capabilities.append(_CountTokensIfSupported())
+        agent: Agent[object, str] = Agent(
+            self.fallback_subagent_model,
+            output_type=str,
+            instructions=self.instructions or _DEFAULT_INSTRUCTIONS,
+            capabilities=capabilities,
         )
-        result = await agent.run([item], capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)])
-        return result.output, result.usage
+        if not ctx._in_durable_unit:  # pyright: ignore[reportPrivateUsage]
+            return (await agent.run_side(ctx, [item])).output, RunUsage()
+
+        usage = deepcopy(ctx.usage)
+        parent = replace(ctx, usage=usage, usage_limits=reserved_usage_limits(ctx.usage, ctx.usage_limits))
+        result = await agent.run_side(parent, [item])
+        return result.output, usage - ctx.usage
+
+
+class _UncountedIfUnsupportedModel(WrapperModel):
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        try:
+            return await super().count_tokens(messages, model_settings, model_request_parameters)
+        except NotImplementedError:
+            return RequestUsage()
+
+
+class _CountTokensIfSupported(AbstractCapability[object]):
+    """Lets a model that can't count tokens run under `count_tokens_before_request`, decided before anything is sent."""
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.model = _UncountedIfUnsupportedModel(request_context.model)
+        return request_context
 
 
 def _split_unaccepted_files(
