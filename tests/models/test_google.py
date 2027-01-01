@@ -8020,7 +8020,7 @@ async def test_google_non_json_response_body_raises_model_api_error(
     ('model_name', 'sent'),
     [
         ('gemini-3.8-flash', False),
-        # Helium isn't listed by name; it's covered by "Gemini 3.6 Flash and newer".
+        # A Gemini 4 model without a `gemini-4` prefix.
         ('gemini-helium', False),
         ('gemini-3.6-pro', True),
     ],
@@ -8072,7 +8072,7 @@ async def test_google_sampling_params_omitted_on_documented_models(
         ('gemini-3.5-flash', True),
         ('gemini-3.5-flash-lite', True),
         ('gemini-3.6-flash', False),
-        # Helium succeeds 3.6 Flash, so the "3.6 Flash and newer" rule covers it on Google Cloud too.
+        # A Gemini 4 model, so Google Cloud omits them too, unlike the 3.5 models.
         ('gemini-helium', False),
     ],
 )

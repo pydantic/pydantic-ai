@@ -418,6 +418,7 @@ def test_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_s
         ('gemini-3.5-flash', True),
         ('gemini-3.5-flash-lite', True),
         ('gemini-3.6-flash', False),
+        ('gemini-helium', False),
     ],
 )
 async def test_sampling_params_cloud_generation_config(
