@@ -830,53 +830,51 @@ def _ref_to_expr(
 ) -> TypeExpr:
     """Convert a `$ref` to a TypeExpr."""
     ref_name = ref.split('/')[-1]
+    if (expr := _unnamed_ref_to_expr(ref_name, defs)) is not None:
+        return expr
+    # Only an inline def gets this far while objects render unnamed, and it is resolved whether or not its name is taken.
+    registered = {} if _unnamed_objects.get() else referenced_types
     # Ensure referenced def generates TypeSignature if needed
-    unnamed = _unnamed_objects.get()
-    if ref_name in defs and (unnamed or ref_name not in referenced_types):
+    if ref_name in defs and ref_name not in registered:
         ref_schema = _normalize_schema_node(defs[ref_name])
         if ref_schema.get('type') == 'object' and 'properties' in ref_schema:
-            if unnamed:
-                return GenericTypeExpr(base='dict', args=[SimpleTypeExpr('str'), _ANY])
             _build_and_register_type(ref_name, ref_schema, defs, referenced_types, tool_name, path)
         elif '$ref' not in ref_schema:
-            return _inline_def_to_expr(ref_name, ref_schema, defs, referenced_types, tool_name, path)
-    if unnamed:
-        # An alias or a missing def has only a name to offer, which this member can't use.
-        return _ANY
+            # Only object defs become TypedDicts. Pydantic emits enums, constrained
+            # aliases, list aliases and unions as non-object defs, which would render as
+            # a bare class name that is never defined, so resolve them inline instead:
+            # `Literal[...]`, `int`, `list[str]`, `int | None`.
+            resolving = _resolving_refs.get()
+            if ref_name in resolving:
+                # A self-referential non-object def has no finite inline expression and no
+                # TypedDict to name, so `Any` keeps the rendered signature self-contained.
+                return _ANY
+            resolutions = _schema_conversion.get()
+            resolutions.count += 1
+            if resolutions.count > _MAX_INLINE_RESOLUTIONS:
+                return _ANY
+            token = _resolving_refs.set(resolving | {ref_name})
+            try:
+                return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
+            finally:
+                _resolving_refs.reset(token)
     # Return the TypeSignature object if available, otherwise the name
     if ref_name in referenced_types:
         return referenced_types[ref_name]
     return TypeSignature(name=ref_name)
 
 
-def _inline_def_to_expr(
-    ref_name: str,
-    ref_schema: dict[str, Any],
-    defs: dict[str, dict[str, Any]],
-    referenced_types: dict[str, TypeSignature],
-    tool_name: str,
-    path: str,
-) -> TypeExpr:
-    """Resolve a non-object def in place of its `$ref`.
-
-    Only object defs become TypedDicts. Pydantic emits enums, constrained aliases, list aliases and unions as non-object
-    defs, which would render as a bare class name that is never defined, so they resolve inline instead: `Literal[...]`,
-    `int`, `list[str]`, `int | None`.
-    """
-    resolving = _resolving_refs.get()
-    if ref_name in resolving:
-        # A self-referential non-object def has no finite inline expression and no TypedDict to name, so `Any` keeps
-        # the rendered signature self-contained.
+def _unnamed_ref_to_expr(ref_name: str, defs: dict[str, dict[str, Any]]) -> TypeExpr | None:
+    """What a `$ref` renders as without a type name, or `None` if it resolves as it does elsewhere."""
+    if not _unnamed_objects.get():
+        return None
+    if ref_name not in defs:
         return _ANY
-    resolutions = _schema_conversion.get()
-    resolutions.count += 1
-    if resolutions.count > _MAX_INLINE_RESOLUTIONS:
-        return _ANY
-    token = _resolving_refs.set(resolving | {ref_name})
-    try:
-        return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
-    finally:
-        _resolving_refs.reset(token)
+    ref_schema = _normalize_schema_node(defs[ref_name])
+    if ref_schema.get('type') == 'object' and 'properties' in ref_schema:
+        return GenericTypeExpr(base='dict', args=[SimpleTypeExpr('str'), _ANY])
+    # An alias of another def has only a name to offer.
+    return _ANY if '$ref' in ref_schema else None
 
 
 def _type_to_expr(
