@@ -101,6 +101,7 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from ._telemetry_params import run_params
 from .revalidation_errors import assert_holds_no_input
 
 with try_import() as imports_successful:
@@ -125,6 +126,8 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
+        ModelCompactMessagesParams,
+        ModelRequestParams,
         ToolsetCallToolParams,
     )
     from pydantic_ai.durable_exec.hatchet import (
@@ -1796,6 +1799,97 @@ def test_request_sets_cross_sorted():
         _RequestWire, {'model_request_parameters': {'revealed_tool_names': list(parameters.revealed_tool_names)}}
     )
     assert payload == {'model_request_parameters': {'revealed_tool_names': ['alpha', 'bravo', 'charlie']}}
+
+
+class _UnboundRuntime:
+    """What the transports need from `HatchetDurability`, for a run context that doesn't cross."""
+
+    agent = None
+
+    def __init__(self, ctx: RunContext[object]) -> None:
+        self._ctx = ctx
+
+    def serialize_operation_run_context(self, ctx: RunContext[object]) -> dict[str, object]:
+        return {}
+
+    def deserialize_operation_run_context(self, serialized: dict[str, object], deps: object) -> RunContext[object]:
+        return self._ctx
+
+    def dump_deps(self, deps: object) -> None:
+        return None
+
+    def load_deps(self, payload: object) -> None:
+        return None
+
+
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('content_ids', [False, True])
+def test_model_request_input_is_the_one_main_records(content_ids: bool, rebuilt: bool, compact: bool):
+    """Hatchet compares a replayed child task's input with the recorded one, so it must not change.
+
+    A unit test: a run can't replay a history that another version of this code recorded.
+    """
+    model = TestModel()
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    transports = HatchetParameterTransports(_UnboundRuntime(ctx))
+    parameters = run_params(content_ids, rebuilt)
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    if compact:
+        request = ModelRequestContext(
+            model=model, messages=messages, model_settings=None, model_request_parameters=parameters
+        )
+        compact_transport = transports.compact_messages()
+        payload = compact_transport.dump(
+            ModelCompactMessagesParams(request_context=request, instructions=None, run_context=ctx)
+        )
+        loaded = compact_transport.load(payload, runtime=object()).request_context.model_request_parameters
+    else:
+        request_transport = transports.model_request(ModelResponse)
+        payload = request_transport.dump(
+            ModelRequestParams(
+                messages=messages, model_settings=None, model_request_parameters=parameters, run_context=ctx
+            )
+        )
+        loaded = request_transport.load(payload, runtime=object()).model_request_parameters
+    wire = payload.params
+    assert isinstance(wire, dict)
+    # Inside the child task, telemetry therefore records content ids, as on `main`.
+    assert loaded._telemetry_content_capability_ids == set()  # pyright: ignore[reportPrivateUsage]
+
+    # The wire keys and trace-only values `main` sends for the same run.
+    keys = (
+        {
+            'instructions',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'streaming',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+        if compact
+        else {
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+    )
+    telemetry: dict[str, object] = {
+        'telemetry_mcp_url_ids': [],
+        'telemetry_mcp_url_toolset_ids': [],
+        'telemetry_mcp_url_tool_names': None if rebuilt else [],
+    }
+    assert set(wire) == keys
+    assert {key: value for key, value in wire.items() if key.startswith('telemetry_')} == telemetry
 
 
 def test_engine_spec_names_hatchet_nondeterminism_error():

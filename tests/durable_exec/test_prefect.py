@@ -206,6 +206,8 @@ from pydantic_ai.workspaces import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
+from ._telemetry_params import run_params
+
 try:
     from prefect import flow, task
     from prefect.cache_policies import INPUTS, NO_CACHE
@@ -8729,3 +8731,16 @@ def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowe
 
     assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
     assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)
+
+
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('content_ids', [False, True])
+def test_model_request_parameters_hash_to_the_key_main_records(content_ids: bool, rebuilt: bool):
+    """A retried flow finds the model task it recorded before.
+
+    Not a VCR test: it pins the cache key, which no run shows.
+    """
+    inputs = {'model_request_parameters': run_params(content_ids, rebuilt)}
+    key = PrefectAgentInputs().compute_key(task_ctx=MagicMock(), inputs=inputs, flow_parameters={})
+    # Recorded on `main`.
+    assert key == ('cc37c9cf17d041c29b04f749af9ac707' if rebuilt else '141870d317ada1dbd7b01932a8e54345')

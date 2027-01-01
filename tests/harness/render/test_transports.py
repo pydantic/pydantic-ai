@@ -14,6 +14,7 @@ from pydantic import (
     Field,
     Json,
     SecretStr,
+    TypeAdapter,
     ValidationError,
     computed_field,
     with_config,
@@ -47,6 +48,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import RenderWorkflows
+from tests.durable_exec._telemetry_params import run_params
 
 from ...durable_exec.revalidation_errors import assert_holds_no_input, upper_once
 from .conftest import RecordingTaskContext, run_agent_in_task
@@ -924,13 +926,19 @@ def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> Non
             _telemetry_mcp_url_ids={identity},
             _telemetry_mcp_url_toolset_ids={identity},
             _telemetry_mcp_url_tool_names={'ping'},
+            deferred_capability_ids={'SENTINEL-skill'},
+            _telemetry_content_capability_ids={'SENTINEL-skill'},
         )
 
     def assert_restored(restored: ModelRequestParameters) -> None:
         assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
         assert restored._telemetry_mcp_url_toolset_ids == {identity}  # pyright: ignore[reportPrivateUsage]
         assert restored._telemetry_mcp_url_tool_names == {'ping'}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_content_capability_ids == {'SENTINEL-skill'}  # pyright: ignore[reportPrivateUsage]
         assert identity not in str(model_request_parameters_attributes(restored))
+        attributes = str(model_request_parameters_attributes(restored, include_content=False))
+        assert identity not in attributes
+        assert 'SENTINEL-skill' not in attributes
 
     request_transport = transports.model_request(ModelResponse)
     params = ModelRequestParams(
@@ -942,6 +950,13 @@ def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> Non
         attempt=1,
     )
     assert_restored(request_transport.load(request_transport.dump(params), runtime=None).model_request_parameters)
+
+    # A payload from before the content id set existed still loads.
+    old_payload = request_transport.dump(params)
+    assert isinstance(old_payload, dict)
+    del old_payload['telemetry_content_capability_ids']
+    old = request_transport.load(old_payload, runtime=None).model_request_parameters
+    assert old._telemetry_content_capability_ids == set()  # pyright: ignore[reportPrivateUsage]
 
     compact_transport = transports.compact_messages()
     compact = ModelCompactMessagesParams(
@@ -1038,3 +1053,73 @@ async def test_capability_operation_payload_from_2_82_decodes_without_the_histor
     assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
     assert not hasattr(params.run_context, '_history_processed')
     assert not params.history_processed
+
+
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('content_ids', [False, True])
+def test_render_model_request_payload_matches_the_one_main_records(content_ids: bool, rebuilt: bool, compact: bool):
+    """A run without content ids sends what `main` sends, so a payload it dumped means the same here.
+
+    Not a VCR test: it pins the task input, which no run shows.
+    """
+    model = TestModel()
+    ctx = RunContext(deps=None, model=model, usage=RunUsage(), run_id='run', run_step=1)
+    parameters = run_params(content_ids, rebuilt)
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
+    agent = Agent(model, name='wire', capabilities=[RenderWorkflows(Workflows())])
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    transports = runtime.get_durable_operation_backend().parameter_transports
+    if compact:
+        request = ModelRequestContext(
+            model=model, messages=messages, model_settings=None, model_request_parameters=parameters
+        )
+        payload = transports.compact_messages().dump(
+            ModelCompactMessagesParams(request_context=request, instructions=None, run_context=ctx)
+        )
+    else:
+        payload = transports.model_request(ModelResponse).dump(
+            ModelRequestParams(
+                messages=messages, model_settings=None, model_request_parameters=parameters, run_context=ctx
+            )
+        )
+    wire = TypeAdapter(dict[str, object]).validate_python(payload)
+
+    # The wire keys and trace-only values `main` sends for the same run.
+    keys = (
+        {
+            'instructions',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'run_context',
+            'streaming',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+        if compact
+        else {
+            'attempt',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'run_context',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+    )
+    telemetry: dict[str, object] = {
+        'telemetry_mcp_url_ids': [],
+        'telemetry_mcp_url_toolset_ids': [],
+        'telemetry_mcp_url_tool_names': None if rebuilt else [],
+    }
+    if content_ids:
+        keys.add('telemetry_content_capability_ids')
+        telemetry['telemetry_content_capability_ids'] = ['docs']
+    assert set(wire) == keys
+    assert {key: value for key, value in wire.items() if key.startswith('telemetry_')} == telemetry

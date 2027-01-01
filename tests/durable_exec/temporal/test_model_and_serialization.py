@@ -57,9 +57,9 @@ from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai._framing import lookalike_note_announcement
-from pydantic_ai._instrumentation import model_request_parameters_attributes
+from pydantic_ai._instrumentation import model_request_parameters_attributes, restore_telemetry_ids
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
-from pydantic_ai._run_context import get_current_run_context, with_tool_name_layer
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context, with_tool_name_layer
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
@@ -73,6 +73,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
+from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.durable_exec._utils import (
     mark_resolved_output_mode,
     mark_streamed_before_failing,
@@ -120,6 +121,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import (
     CompletedStreamedResponse,
+    ModelRequestContext,
     ModelRequestParameters,
     infer_model,
     infer_model_profile,
@@ -136,6 +138,7 @@ from pydantic_ai.tools import SpanReference, ToolDefinition
 
 from ..._inline_snapshot import snapshot
 from ...model_lifecycle_utils import LifecycleTrackingModel
+from .._telemetry_params import run_params
 
 try:
     import temporalio.api.common.v1
@@ -170,6 +173,7 @@ try:
         TemporalAgent,  # pyright: ignore[reportDeprecated]
         TemporalDurability,
         _logfire as temporal_logfire,  # pyright: ignore[reportPrivateUsage]
+        _model as temporal_model_module,
         _payload_converter as temporal_payload_converter,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.durable_exec.temporal._activity_execution import (
@@ -2434,6 +2438,7 @@ async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: 
         parameters = info.model_request_parameters
         assert parameters._telemetry_mcp_url_ids is not None  # pyright: ignore[reportPrivateUsage]
         observed_ids.append(parameters._telemetry_mcp_url_ids)  # pyright: ignore[reportPrivateUsage]
+        assert 'SENTINEL-skill' not in str(model_request_parameters_attributes(parameters, include_content=False))
         attributes = model_request_parameters_attributes(parameters)
         serialized = attributes['model_request_parameters']
         assert isinstance(serialized, str)
@@ -2479,10 +2484,11 @@ async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: 
                     'server guidance', id=InstructionId(ToolsetInstructionSource(identity), name='instructions')
                 )
             ],
-            deferred_capability_ids={identity},
+            deferred_capability_ids={identity, 'SENTINEL-skill'},
             _telemetry_mcp_url_ids={identity},
         ),
         telemetry_mcp_url_ids={identity},
+        telemetry_content_capability_ids={'SENTINEL-skill'},
         serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
     )
     wire = TypeAdapter(_RequestParams).dump_python(params, mode='json')
@@ -2499,6 +2505,61 @@ async def test_temporal_activity_restores_request_telemetry_ids(legacy_payload: 
         await ActivityEnvironment().run(temporal_model.request_activity, decoded, deps)
 
     assert observed_ids == [{identity}]
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_temporal_model_sends_content_capability_ids_to_the_activity(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    """Not a VCR test: telemetry read inside the activity is what shows whether the ids crossed."""
+    observed_ids: list[object] = []
+
+    def check_parameters(info: AgentInfo) -> None:
+        attributes = model_request_parameters_attributes(info.model_request_parameters, include_content=False)
+        serialized = attributes['model_request_parameters']
+        assert isinstance(serialized, str)
+        observed_ids.append(json.loads(serialized)['deferred_capability_ids'])
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        check_parameters(info)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def respond_stream(_messages: list[ModelMessage], info: AgentInfo) -> AsyncGenerator[str, None]:
+        check_parameters(info)
+        yield 'ok'
+
+    async def handle_stream(_ctx: RunContext[object], _stream: AsyncIterable[AgentStreamEvent]) -> None:
+        pass
+
+    async def execute_activity(*, activity: Callable[..., Any], args: list[Any], **_config: Any) -> Any:
+        params, deps = args
+        wire = TypeAdapter(_RequestParams).dump_python(params, mode='json')
+        return await ActivityEnvironment().run(activity, TypeAdapter(_RequestParams).validate_python(wire), deps)
+
+    model = FunctionModel(respond, stream_function=respond_stream)
+    temporal_model = TemporalModel(
+        model,
+        activity_name_prefix='test__content_capability_ids',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+        event_stream_handler=handle_stream,
+    )
+    monkeypatch.setattr(workflow, 'in_workflow', lambda: True)
+    monkeypatch.setattr(temporal_model_module, 'execute_activity', execute_activity)
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    parameters = ModelRequestParameters(
+        deferred_capability_ids={'SENTINEL-skill'}, _telemetry_content_capability_ids={'SENTINEL-skill'}
+    )
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+
+    with set_current_run_context(ctx):
+        if streaming:
+            async with temporal_model.request_stream(messages, None, parameters, ctx):
+                pass
+        else:
+            await temporal_model.request(messages, None, parameters)
+
+    assert observed_ids == [['[REDACTED]']]
 
 
 async def test_temporal_direct_activity_recovers_url_derived_native_mcp_id() -> None:
@@ -2682,7 +2743,9 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
     model = TestModel()
     ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
     parameters = ModelRequestParameters(
-        function_tools=[ToolDefinition(name='ping', capability_id=identity)], _telemetry_mcp_url_ids={identity}
+        function_tools=[ToolDefinition(name='ping', capability_id=identity)],
+        deferred_capability_ids={'SENTINEL-skill'},
+        _telemetry_mcp_url_ids={identity},
     )
     common: dict[str, Any] = {
         'messages': [ModelRequest.user_text_prompt('hello')],
@@ -2700,6 +2763,7 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
             telemetry_mcp_url_ids={identity},
             telemetry_mcp_url_toolset_ids={identity},
             telemetry_mcp_url_tool_names={'ping'},
+            telemetry_content_capability_ids={'SENTINEL-skill'},
             streaming=False,
             instructions=None,
         )
@@ -2708,6 +2772,7 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
             wire.pop('telemetry_mcp_url_ids')
             wire.pop('telemetry_mcp_url_toolset_ids')
             wire.pop('telemetry_mcp_url_tool_names')
+            wire.pop('telemetry_content_capability_ids')
         decoded = TypeAdapter(_CompactMessagesParams).validate_python(wire)
         loaded = _CompactMessagesTransport(bound_durability).load((decoded, None), runtime=object())
         restored = loaded.request_context.model_request_parameters
@@ -2717,12 +2782,14 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
             telemetry_mcp_url_ids={identity},
             telemetry_mcp_url_toolset_ids={identity},
             telemetry_mcp_url_tool_names={'ping'},
+            telemetry_content_capability_ids={'SENTINEL-skill'},
         )
         wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
         if legacy_payload:
             wire.pop('telemetry_mcp_url_ids')
             wire.pop('telemetry_mcp_url_toolset_ids')
             wire.pop('telemetry_mcp_url_tool_names')
+            wire.pop('telemetry_content_capability_ids')
         decoded = TypeAdapter(_RequestParams).validate_python(wire)
         loaded = _ModelRequestTransport(bound_durability, result_type=ModelResponse).load(
             (decoded, None), runtime=object()
@@ -2732,7 +2799,12 @@ def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy
     assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
     assert restored._telemetry_mcp_url_toolset_ids == (set() if legacy_payload else {identity})  # pyright: ignore[reportPrivateUsage]
     assert restored._telemetry_mcp_url_tool_names == (None if legacy_payload else {'ping'})  # pyright: ignore[reportPrivateUsage]
+    assert restored._telemetry_content_capability_ids == (set() if legacy_payload else {'SENTINEL-skill'})  # pyright: ignore[reportPrivateUsage]
     assert identity not in str(model_request_parameters_attributes(restored))
+    attributes = str(model_request_parameters_attributes(restored, include_content=False))
+    assert identity not in attributes
+    # A payload from before the field says nothing about which ids come from content.
+    assert ('SENTINEL-skill' in attributes) == legacy_payload
 
 
 @pytest.mark.parametrize('derived_id', [True, False])
@@ -5142,3 +5214,85 @@ async def test_response_duration_is_measured_in_the_activity_and_replayed(client
     assert recorded_sent is not None
     assert recorded_duration is not None and recorded_duration >= timedelta(seconds=0.05)
     assert replayed == (recorded_sent, recorded_duration)
+
+
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('rebuilt', [False, True])
+@pytest.mark.parametrize('content_ids', [False, True])
+def test_temporal_model_request_payload_as_the_payload_converter_sends_it(
+    content_ids: bool, rebuilt: bool, compact: bool
+):
+    """Temporal's converter dumps the wire by its runtime type, which ignores `exclude` and `exclude_if`.
+
+    So the trace-only fields are sent even when empty, and what a rebuilding hook restores is recorded in history.
+    Not a VCR test: it pins the activity input, which no run shows.
+    """
+    model = TestModel()
+    ctx = RunContext[object](deps=None, model=model, usage=RunUsage())
+    durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG).for_agent(Agent(model, name='wire'))
+    assert isinstance(durability, TemporalDurability)
+    parameters = run_params(content_ids, rebuilt=False)
+    if rebuilt:
+        built = replace(parameters, _telemetry_mcp_url_ids={'mcp.example.test'})
+        parameters = restore_telemetry_ids(ModelRequestParameters(), built)
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    if compact:
+        request = ModelRequestContext(
+            model=model, messages=messages, model_settings=None, model_request_parameters=parameters
+        )
+        compact_params, _ = _CompactMessagesTransport(durability).dump(
+            ModelCompactMessagesParams(request_context=request, instructions=None, run_context=ctx)
+        )
+        wire = json.loads(PydanticAIPayloadConverter().to_payloads([compact_params])[0].data)
+    else:
+        request_params, _ = _ModelRequestTransport(durability, result_type=ModelResponse).dump(
+            ModelRequestParams(
+                messages=messages, model_settings=None, model_request_parameters=parameters, run_context=ctx
+            )
+        )
+        wire = json.loads(PydanticAIPayloadConverter().to_payloads([request_params])[0].data)
+
+    keys = (
+        {
+            'instructions',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'streaming',
+            'telemetry_content_capability_ids',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+        if compact
+        else {
+            'attempt',
+            'messages',
+            'model_id',
+            'model_request_parameters',
+            'model_settings',
+            'serialized_run_context',
+            'telemetry_content_capability_ids',
+            'telemetry_mcp_url_ids',
+            'telemetry_mcp_url_tool_names',
+            'telemetry_mcp_url_toolset_ids',
+        }
+    )
+    telemetry: dict[str, object] = {
+        'telemetry_content_capability_ids': ['docs'] if content_ids else [],
+        'telemetry_mcp_url_ids': [],
+        'telemetry_mcp_url_toolset_ids': [],
+        'telemetry_mcp_url_tool_names': None if rebuilt else [],
+    }
+    assert set(wire) == keys
+    assert {key: value for key, value in wire.items() if key.startswith('telemetry_')} == telemetry
+    sent_parameters = wire['model_request_parameters']
+    assert {key: sent_parameters[key] for key in sent_parameters if key.startswith('_telemetry_')} == {
+        '_telemetry_mcp_url_ids': None if rebuilt else [],
+        '_telemetry_mcp_url_toolset_ids': [],
+        '_telemetry_mcp_url_tool_names': None if rebuilt else [],
+        '_telemetry_content_capability_ids': ['docs'] if content_ids else [],
+        '_telemetry_hook_restored_ids': [['mcp.example.test'], [], []] if rebuilt else None,
+    }

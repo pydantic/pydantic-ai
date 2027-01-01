@@ -25,6 +25,7 @@ from pydantic_ai._instrumentation import (
     ToolsetRecord,
     add_toolset_records,
     capability_records,
+    content_capability_ids,
     get_agent_run_baggage_attributes,
     get_instruction_parts,
     get_instructions,
@@ -49,6 +50,7 @@ from pydantic_ai._instrumentation import (
     tool_result_otel_value,
     track_top_level_conversation,
     unowned_part_capability_ids,
+    with_restored_telemetry_ids,
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
@@ -458,14 +460,17 @@ class Instrumentation(AbstractCapability[Any]):
                 if ctx.tool_manager is not None
                 else None
             ),
-        )
-        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_part_capability_ids(
-            message_history,
-            ctx.capabilities,
             include_content=settings.include_content,
-            content_ids=[
-                capability_id for capability_id, capability in ctx.capabilities.items() if capability._id_is_content()
-            ],
+        )
+        history_ids = mcp_telemetry_history_ids(
+            message_history,
+            mcp_url_ids
+            | unowned_part_capability_ids(
+                message_history,
+                ctx.capabilities,
+                include_content=settings.include_content,
+                content_ids=content_capability_ids(ctx.capabilities),
+            ),
         )
 
         if new_messages is None:
@@ -549,7 +554,7 @@ class Instrumentation(AbstractCapability[Any]):
             self._last_messages = context.messages
             added = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
             self._last_added_messages = (added.messages or [])[added.new_message_index :]
-            self._last_model_request_parameters = context.model_request_parameters
+            self._last_model_request_parameters = with_restored_telemetry_ids(context.model_request_parameters)
             current_instructions = get_instructions(context.messages, context.model_request_parameters)
             if not isinstance(self._last_formatted_instructions, Unset):
                 if current_instructions != self._last_formatted_instructions:
@@ -613,7 +618,7 @@ class Instrumentation(AbstractCapability[Any]):
         include_content = self.settings.include_content
         toolset = ctx.tool_manager.toolset if ctx.tool_manager is not None else None
         # The ids the graph derived for this request's parameters, so per-step and run-end attributes share one source.
-        url_ids = model_request_telemetry_url_ids(request_context.model_request_parameters)
+        url_ids = model_request_telemetry_url_ids(with_restored_telemetry_ids(request_context.model_request_parameters))
         active_ids = ctx.active_capability_ids
         self._active_capability_ids |= active_ids
         # An agent run always has a tool manager by its first model request; the type allows a run context without one.

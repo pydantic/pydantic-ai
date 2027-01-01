@@ -126,6 +126,7 @@ class TemporalModel(WrapperModel):
                 params.telemetry_mcp_url_ids,
                 params.telemetry_mcp_url_toolset_ids,
                 params.telemetry_mcp_url_tool_names,
+                params.telemetry_content_capability_ids,
                 self._agent,
             )
             with activity_run_context(
@@ -159,6 +160,7 @@ class TemporalModel(WrapperModel):
                 params.telemetry_mcp_url_ids,
                 params.telemetry_mcp_url_toolset_ids,
                 params.telemetry_mcp_url_tool_names,
+                params.telemetry_content_capability_ids,
                 self._agent,
             )
             with activity_run_context(
@@ -283,6 +285,7 @@ class TemporalModel(WrapperModel):
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
                         telemetry_mcp_url_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
                         telemetry_mcp_url_tool_names=model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+                        telemetry_content_capability_ids=model_request_parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
                         serialized_run_context=serialized_run_context,
                         model_id=model_id,
                     ),
@@ -332,6 +335,7 @@ class TemporalModel(WrapperModel):
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
                         telemetry_mcp_url_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
                         telemetry_mcp_url_tool_names=model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+                        telemetry_content_capability_ids=model_request_parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
                         serialized_run_context=serialized_run_context,
                         model_id=model_id,
                     ),

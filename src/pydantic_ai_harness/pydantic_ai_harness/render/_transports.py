@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Annotated, Any, Generic, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import Field, TypeAdapter
 
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec import DurabilityEngineSpec, ParameterTransports
@@ -107,6 +107,7 @@ class _ModelRequestPayload:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
+    telemetry_content_capability_ids: Annotated[set[str] | None, Field(exclude_if=lambda ids: not ids)] = None
     run_context: JSONObject
     model_id: str | None = None
     attempt: int = 1
@@ -127,6 +128,7 @@ class _CompactMessagesPayload:
     telemetry_mcp_url_ids: set[str] | None = None
     telemetry_mcp_url_toolset_ids: set[str] | None = None
     telemetry_mcp_url_tool_names: set[str] | None = None
+    telemetry_content_capability_ids: Annotated[set[str] | None, Field(exclude_if=lambda ids: not ids)] = None
     streaming: bool
     instructions: str | None
     run_context: JSONObject
@@ -299,10 +301,11 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTranspor
 def _restore_telemetry(
     parameters: ModelRequestParameters, payload: _ModelRequestPayload | _CompactMessagesPayload
 ) -> None:
-    """Restore the MCP URL provenance the provider request payload omits; telemetry reads it worker-side."""
+    """Restore the trace-only ID provenance the provider request payload omits; telemetry reads it worker-side."""
     parameters._telemetry_mcp_url_ids = payload.telemetry_mcp_url_ids or set()  # pyright: ignore[reportPrivateUsage]
     parameters._telemetry_mcp_url_toolset_ids = payload.telemetry_mcp_url_toolset_ids or set()  # pyright: ignore[reportPrivateUsage]
     parameters._telemetry_mcp_url_tool_names = payload.telemetry_mcp_url_tool_names  # pyright: ignore[reportPrivateUsage]
+    parameters._telemetry_content_capability_ids = payload.telemetry_content_capability_ids or set()  # pyright: ignore[reportPrivateUsage]
 
 
 class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[ModelRequestParams]):
@@ -319,6 +322,7 @@ class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[Model
             telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
             telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
             telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+            telemetry_content_capability_ids=parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
             run_context=self._context_codec.dump(params.run_context),
             model_id=params.model_id,
             attempt=params.attempt,
@@ -355,6 +359,7 @@ class RenderCompactMessagesTransport(Generic[AgentDepsT], RenderJSONTransport[Mo
             telemetry_mcp_url_ids=model_request_telemetry_url_ids(parameters),
             telemetry_mcp_url_toolset_ids=parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
             telemetry_mcp_url_tool_names=parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
+            telemetry_content_capability_ids=parameters._telemetry_content_capability_ids,  # pyright: ignore[reportPrivateUsage]
             streaming=request_context.streaming,
             instructions=params.instructions,
             run_context=self._context_codec.dump(params.run_context),

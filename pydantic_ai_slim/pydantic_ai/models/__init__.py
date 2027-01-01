@@ -457,6 +457,9 @@ class DeferredCapabilityEntry:
 class ModelRequestParameters:
     """Configuration for an agent's request to a model, specifically related to tools and output handling."""
 
+    # Fills fields an older pickle, such as a recorded durable step result, lacks.
+    __setstate__ = _utils.dataclass_setstate
+
     function_tools: list[ToolDefinition] = field(default_factory=list[ToolDefinition])
     native_tools: list[AbstractNativeTool] = field(default_factory=list[AbstractNativeTool])
     _telemetry_mcp_url_ids: Annotated[set[str] | None, Field(exclude=True)] = field(
@@ -471,6 +474,19 @@ class ModelRequestParameters:
         default=None, repr=False, compare=False
     )
     """Resolved local MCP tool names; `None` means old payloads lack ownership provenance."""
+    _telemetry_content_capability_ids: Annotated[set[str], Field(exclude=True)] = field(
+        default_factory=set[str], repr=False, compare=False
+    )
+    """IDs of capabilities whose ID comes from run content, which telemetry records only with content."""
+    _telemetry_hook_restored_ids: Annotated[tuple[set[str], set[str], set[str] | None] | None, Field(exclude=True)] = (
+        field(default=None, repr=False, compare=False)
+    )
+    """URL-derived MCP ids, toolset ids and tool names restored after a request hook rebuilt the parameters.
+
+    Kept apart from the `_telemetry_mcp_url_*` fields, which durable engines send and hash: only telemetry reads it,
+    through `with_restored_telemetry_ids`. `exclude=True` keeps it out of what a `TypeAdapter` dumps, but Temporal's
+    payload converter ignores that, so Temporal sends it to activities and records it in history.
+    """
     _framing_announcement: Annotated[FramingAnnouncement | None, Field(exclude=True)] = field(
         default=None, repr=False, compare=False
     )
@@ -2294,6 +2310,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 | model_request_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
             ),
             _telemetry_mcp_url_tool_names=tool_names,
+            _telemetry_content_capability_ids=(
+                customized_params._telemetry_content_capability_ids  # pyright: ignore[reportPrivateUsage]
+                | model_request_parameters._telemetry_content_capability_ids  # pyright: ignore[reportPrivateUsage]
+            ),
         )
         params = prepare_return_schemas(
             params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
