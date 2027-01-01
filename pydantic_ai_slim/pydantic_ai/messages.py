@@ -2769,6 +2769,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             A 3-tuple of (`data_parts`, `file_parts`, `was_list`) where `was_list` indicates
             whether the original content was a list, or a tuple that holds a file.
         """
+        if isinstance(self.content, str):
+            return [self.content], [], False
         if is_multi_modal_content(self.content):
             return [], [self.content], False
         elif self._is_item_sequence(self.content):
@@ -2868,9 +2870,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         """Serialize content items as `content_items` does in `mode`, files as they are."""
         result: list[str | MultiModalContent] | list[Any | MultiModalContent] = []
         for item in items:
-            if is_multi_modal_content(item):
-                result.append(item)
-            elif isinstance(item, str):
+            if isinstance(item, str) or is_multi_modal_content(item):
                 result.append(item)
             elif mode == 'str':
                 result.append(_tool_return_text(item))

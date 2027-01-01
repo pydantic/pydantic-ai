@@ -290,7 +290,8 @@ class AnthropicModelProfile(ModelProfile, total=False):
     """Whether the API accepts Anthropic Files API file IDs and code execution container IDs. Default: `True`.
 
     `AnthropicModel` sets it to `False` on the Bedrock, Vertex AI and Foundry clients. There, an
-    [`UploadedFile`][pydantic_ai.messages.UploadedFile] from Anthropic raises a `UserError`, a
+    [`UploadedFile`][pydantic_ai.messages.UploadedFile] from Anthropic raises a
+    [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError], a
     [`CodeExecutionTool`][pydantic_ai.native_tools.CodeExecutionTool]'s Anthropic files aren't uploaded to its
     container, and no container from earlier in the history, including a paused turn's, is sent.
     """
@@ -312,7 +313,7 @@ class AnthropicModelProfile(ModelProfile, total=False):
     `AnthropicModel` rejects a request over it before sending, where `anthropic_enforces_strict_schema_limits`
     is on. On Claude Opus 5.6 and Sonnet 5.6 the Claude API allows 256; `AnthropicProvider` sets that for the
     5.6 models, and `AnthropicModel` resets it to the standard value on the Google Cloud, Bedrock, Bedrock
-    Mantle, and Claude Platform on AWS clients, whose 5.6 limits are unverified.
+    Mantle, Vertex, Foundry, and Claude Platform on AWS clients, whose 5.6 limits are unverified.
     """
 
     anthropic_max_strict_optional_parameters: int | None

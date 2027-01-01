@@ -1666,8 +1666,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # There's nothing to connect with until a run resolves `auth`/`headers`: each run enters
             # its own copy instead, so entering this one (e.g. via `async with agent:`) is a no-op.
             return self
+        # With FastMCP 4, a cancelled last exit can leave its close holding this lock, so when the server hangs on
+        # shutdown, this entry waits, up to about 5s, for FastMCP to give up on it.
         async with self._enter_lock:
-            if self._running_count == 0 and self._kept_tools is None:
+            # With FastMCP 4, a last exit releases its entry before it has this lock, so the count can be zero
+            # while the session it left is still here to reuse.
+            needs_session = self._exit_stack is None if _MCP_SDK_V2 else self._running_count == 0
+            if needs_session and self._kept_tools is None:
                 await self._open_session()
             self._running_count += 1
         return self
@@ -1743,6 +1748,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:
             return None
+        if _MCP_SDK_V2:
+            await self._release_entry_then_close()
+            return None
         # Shielded so an exit inside a cancelled scope still releases its entry and closes the session.
         with anyio.CancelScope(shield=True):
             async with self._enter_lock:
@@ -1754,15 +1762,63 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         await self._exit_stack.aclose()
                     finally:
                         self._exit_stack = None
-                        self._server_info = None
-                        self._server_capabilities = None
-                        self._instructions = None
-                        self._session_run_context = None
-                        self._calling_run_contexts = None
-                        self._cached_tools = None
-                        self._cached_resources = None
-                        self._cached_prompts = None
+                        self._forget_session()
         return None
+
+    async def _release_entry_then_close(self) -> None:
+        """Exit with FastMCP 4, where a native `Task.cancel()` can't leave the session open.
+
+        An AnyIO shield doesn't stop such a cancel, so nothing is awaited before the entry is released and the close
+        has either started or has a task of its own to run in.
+        """
+        if self._running_count == 0:
+            raise ValueError(f'`{self.__class__.__name__}.__aexit__` called more times than `__aenter__`')
+        self._running_count -= 1
+        if self._running_count > 0 or self._exit_stack is None:
+            return
+        # Shielded so an exit inside a cancelled scope still closes the session.
+        with anyio.CancelScope(shield=True):
+            try:
+                # Taking a free lock this way has no checkpoint.
+                self._enter_lock.acquire_nowait()
+            except anyio.WouldBlock:
+                # Waiting for the lock is waiting for whatever holds it, which can be a connect that never finishes.
+                # A cancel ends this task's wait, and leaves the close to happen when the lock is free.
+                closer = asyncio.create_task(self._close_when_free())
+                _closers.add(closer)
+                closer.add_done_callback(_closers.discard)
+                await asyncio.wait((closer,))
+                closer.result()
+            else:
+                try:
+                    await self._close_session()
+                finally:
+                    self._enter_lock.release()
+
+    async def _close_when_free(self) -> None:
+        async with self._enter_lock:
+            await self._close_session()
+
+    async def _close_session(self) -> None:
+        """Close the session unless it was entered again since its last exit; the caller holds `_enter_lock`."""
+        if self._running_count > 0 or self._exit_stack is None:
+            return
+        try:
+            await self._exit_stack.aclose()
+        finally:
+            self._exit_stack = None
+            self._forget_session()
+
+    def _forget_session(self) -> None:
+        """Drop what was recorded from a session that's closed."""
+        self._server_info = None
+        self._server_capabilities = None
+        self._instructions = None
+        self._session_run_context = None
+        self._calling_run_contexts = None
+        self._cached_tools = None
+        self._cached_resources = None
+        self._cached_prompts = None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
         """Return the server's instructions if `include_instructions` is enabled."""
@@ -2349,6 +2405,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     def __hash__(self) -> int:
         return hash((self._id, self._id_explicit, id(self.client)))
+
+
+# Keeps each task running `MCPToolset._close_when_free` alive, as one outlives a cancelled exit.
+_closers: set[asyncio.Task[None]] = set()
 
 
 async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -> None:
