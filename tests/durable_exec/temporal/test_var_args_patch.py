@@ -30,6 +30,15 @@ pytestmark = [
 ]
 
 
+def _records_the_patch(history: WorkflowHistory) -> bool:
+    return any(
+        b'pydantic_ai:accept_omitted_var_args' in payload.data
+        for event in history.events
+        for details in event.marker_recorded_event_attributes.details.values()
+        for payload in details.payloads
+    )
+
+
 @pytest.fixture
 def blockbuster_enabled() -> bool:
     return False
@@ -63,7 +72,7 @@ async def test_a_run_recorded_with_a_retry_for_omitted_var_args_replays(scenario
 async def test_a_new_run_calls_the_function_without_var_args(client: Client) -> None:
     """Not a VCR test: it pins the patch marker Temporal records."""
     ended: dict[str, Outcome] = {}
-    histories: dict[str, str] = {}
+    recorded: dict[str, bool] = {}
     async with Worker(
         client,
         task_queue='var-args',
@@ -78,11 +87,10 @@ async def test_a_new_run_calls_the_function_without_var_args(client: Client) -> 
             await handle.result()
             ended[scenario] = outcomes[-1]
             history = await handle.fetch_history()
-            histories[scenario] = history.to_json()
+            recorded[scenario] = _records_the_patch(history)
 
             await _replayer().replay_workflow(history)
             assert outcomes[-1] == ended[scenario]
 
     assert ended == PATCHED_OUTCOMES
-    # The patch marker, which Temporal records as an event naming it.
-    assert all('core_patch' in history for history in histories.values())
+    assert recorded == {'function_tool': True, 'tool_output': True, 'prompted_output': True}

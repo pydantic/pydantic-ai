@@ -143,7 +143,7 @@ async def test_a_new_run_calls_the_function_without_var_args(dbos: None) -> None
 async def test_a_new_exhaustive_run_asks_the_patch_before_its_calls_fan_out(dbos: None) -> None:
     """Not a VCR test: it pins the steps DBOS records.
 
-    The output call is validated beside a function tool's step, which would interrupt a first ask made there.
+    The output call is validated beside a function tool's step, which a first ask made there would race.
     """
     new_id = str(uuid.uuid4())
     with SetWorkflowID(new_id):
