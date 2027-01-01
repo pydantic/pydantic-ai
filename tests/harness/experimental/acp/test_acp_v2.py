@@ -282,6 +282,73 @@ class TestV2LifecycleAndStreaming:
         await client.wait_for_idle()
         assert calls == 1
 
+    async def test_on_turn_started_gets_each_turn_but_no_replay(self) -> None:
+        """The hook is called with every accepted prompt's task, a queued one included, and not for a retried prompt."""
+        started: list[tuple[str, asyncio.Task[None]]] = []
+
+        class Adapter(PydanticAIACPv2Agent[None, str]):
+            def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
+                started.append((session_id, task))
+
+        adapter = Adapter(Agent(TestModel()))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        for key in ('k1', 'k1', 'k2'):
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')], idempotency_key=key)
+        assert [session_id for session_id, _ in started] == [sid, sid]
+        assert not any(task.done() for _, task in started)
+        await asyncio.wait_for(asyncio.gather(*(task for _, task in started)), timeout=READINESS_WAIT_TIMEOUT)
+
+    async def test_prompt_queue_is_bounded_by_count(self) -> None:
+        """A session holds a bounded number of unfinished turns; a retry of an accepted prompt still gets its receipt."""
+        release = asyncio.Event()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            await release.wait()
+            yield 'done'
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        receipts = [
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')], idempotency_key=f'k{i}') for i in range(32)
+        ]
+        with pytest.raises(RequestError) as exc:
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')], idempotency_key='rejected')
+        assert exc.value.code == -32600
+        assert exc.value.data == {'session_id': sid, 'reason': 'too many prompts are queued'}
+        retry = await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')], idempotency_key='k31')
+        assert retry == receipts[31]
+
+        release.set()
+        await client.wait_for_idle(count=32)
+        # A rejected prompt left no receipt behind, so its key can be sent again.
+        accepted = await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')], idempotency_key='rejected')
+        assert accepted.message_id not in {receipt.message_id for receipt in receipts}
+        await client.wait_for_idle(count=33)
+
+    async def test_prompt_queue_is_bounded_by_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unfinished prompts have a total size bound, which a prompt sent to an idle session may exceed."""
+        monkeypatch.setattr('pydantic_ai_harness.experimental.acp._v2_adapter._MAX_QUEUED_PROMPT_BYTES', 1000)
+        release = asyncio.Event()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            await release.wait()
+            yield 'done'
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('x' * 600)])
+        with pytest.raises(RequestError) as exc:
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('x' * 600)])
+        assert exc.value.data == {'session_id': sid, 'reason': 'too many prompts are queued'}
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
+        release.set()
+        await client.wait_for_idle(count=2)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('x' * 2000)])
+        await client.wait_for_idle(count=3)
+
     async def test_prompt_unknown_session_and_mcp_without_session_config(self) -> None:
         adapter = PydanticAIACPv2Agent(Agent(TestModel()))
         client = V2WireClient()
@@ -1847,6 +1914,40 @@ class TestV2ModelsAndPersistence:
         assert idle.stop_reason == 'cancelled'
         assert idle.usage is not None
         assert adapter.session_history(sid)
+
+    async def test_concurrent_resumes_both_commit(self) -> None:
+        """A resume that another resume overtakes builds on the session it left, so the last config built is in use."""
+        building = asyncio.Event()
+        release = asyncio.Event()
+        seen: list[str] = []
+
+        async def session_config(session: ACPv2Session) -> ACPSessionConfig[str]:
+            if session.cwd == '/slow':
+                building.set()
+                await release.wait()
+            return ACPSessionConfig(deps=session.cwd)
+
+        agent = Agent(TestModel(), deps_type=str)
+
+        @agent.tool
+        async def where(ctx: RunContext[str]) -> str:
+            seen.append(ctx.deps)
+            return ctx.deps
+
+        adapter = PydanticAIACPv2Agent(agent, deps='', session_config=session_config)
+        client = V2WireClient()
+        adapter.on_connect(client)
+        await adapter.initialize(protocol_version=2, info=_CLIENT_INFO)
+        sid = (await adapter.new_session(cwd='/ws')).session_id
+        slow = asyncio.create_task(adapter.resume_session(session_id=sid, cwd='/slow'))
+        await asyncio.wait_for(building.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.resume_session(session_id=sid, cwd='/fast')
+        release.set()
+        await slow
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')])
+        # Each resume reported an idle session too.
+        await client.wait_for_idle(count=3)
+        assert seen == ['/slow']
 
     async def test_resume_during_in_flight_turn_preserves_turn_and_reports_running_state(self) -> None:
         in_flight = asyncio.Event()

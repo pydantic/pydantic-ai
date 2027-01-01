@@ -34,6 +34,8 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponseStreamEvent,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     OperatorSource,
     PartDeltaEvent,
     PartEndEvent,
@@ -47,6 +49,7 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
@@ -505,6 +508,57 @@ async def test_model_request_sends_plain_history_unprepared():
     await model_request(FunctionModel(respond), history)
 
     assert received == [history]
+
+
+@pytest.mark.parametrize(
+    'provider_name', [pytest.param('anthropic', id='another-provider'), pytest.param(None, id='no-provider')]
+)
+async def test_model_request_sends_another_providers_native_tool_parts_as_tool_calls(provider_name: str | None):
+    """Another provider's native tool parts reach the model as function tool calls and returns, as in an agent run.
+
+    The adapter leaves out a native tool part it neither sends back nor owns, so without preparation the model would
+    see the answer but not the tool call that produced it. A part without a `provider_name` stays as it is. Not a VCR
+    test: the claim is about the messages the model receives, which a provider cassette doesn't assert.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('What is 1+1?')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart('code_execution', {'code': '1+1'}, 'call', provider_name=provider_name),
+                NativeToolReturnPart('code_execution', '2', 'call', provider_name=provider_name),
+                TextPart('2'),
+            ],
+            provider_name=provider_name,
+        ),
+        ModelRequest(parts=[UserPromptPart('And times 3?')]),
+    ]
+    await model_request(FunctionModel(respond), history)
+
+    [sent] = received
+    assert (sent == history) is (provider_name is None)
+    tool_calls = [
+        (part.tool_name, part.tool_call_id, part.args)
+        for message in sent
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    tool_returns = [
+        (part.tool_name, part.tool_call_id, part.content)
+        for message in sent
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    if provider_name is None:
+        assert (tool_calls, tool_returns) == ([], [])
+    else:
+        assert tool_calls == [('code_execution', 'call', {'code': '1+1'})]
+        assert tool_returns == [('code_execution', 'call', '"2"')]
 
 
 @dataclass(kw_only=True)

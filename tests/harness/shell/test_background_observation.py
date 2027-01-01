@@ -48,6 +48,7 @@ from pydantic_ai_harness.shell import (
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from .._recording_durability import RecordingDurability
 from ._context import (
+    FakeJob,
     fake_job as _fake_job,
     job_notices as _job_notices,
     open_gate as _open_gate,
@@ -432,6 +433,70 @@ class TestShellBackgroundEvents:
             assert await job.status() == (True, None)
         finally:
             _release_fifo(gate)
+
+    @_requires_posix
+    async def test_watcher_stop_kills_a_job_and_queues_its_notice_once(self, tmp_path: Path) -> None:
+        """`ShellJobWatcher.stop` ends a real job's processes, and its conversation's next run hears of it once.
+
+        Not a VCR test: a local scripted model starts a real process.
+        """
+        gate = tmp_path / 'gate'
+        os.mkfifo(gate)
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(messages)
+            if len(seen) == 1:
+                command = f'cat {shlex.quote(str(gate))}'
+                return ModelResponse(
+                    parts=[ToolCallPart('shell', {'command': command, 'mode': 'background'}, tool_call_id='bg')]
+                )
+            return ModelResponse(parts=[TextPart('ok')])
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-1', can_wake=lambda: True, wake=lambda: None)
+        agent = Agent(
+            streamed(respond),
+            capabilities=[Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']), watcher.reports()],
+        )
+        try:
+            async with watcher.opened():
+                first = await agent.run('start', conversation_id='conv-1')
+                assert watcher.running('conv-2') == []
+                (job,) = watcher.running('conv-1')
+                await _wait_alive(job)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await watcher.stop(job.job_id)
+                    await watcher.stop(job.job_id)
+                assert watcher.running('conv-1') == []
+                assert await job.status() == (False, 143)
+                assert watcher.waiting('conv-1')
+                result = await agent.run('next', message_history=first.all_messages(), conversation_id='conv-1')
+        finally:
+            _release_fifo(gate)
+        assert [(notice.job_id, notice.exit_code) for notice in _job_notices(result.all_messages())] == [
+            (job.job_id, 143)
+        ]
+
+    async def test_watcher_stop_without_an_exit_code_drops_the_watch(self) -> None:
+        """`stop` gives no notice for a job without an exit code, and refuses one it can't kill.
+
+        Not a VCR test: fake jobs, with no provider exchange to record.
+        """
+
+        async def status() -> tuple[bool, int | None]:
+            return True, None
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-1', can_wake=lambda: True, wake=lambda: None)
+        async with watcher.opened():
+            job = _fake_job(status=status)
+            watcher.on_job_started(job)
+            await watcher.stop(job.job_id)
+            assert not watcher.busy('conv-1')
+
+            watcher.on_job_started(FakeJob(status_fn=status, job_id='b' * 32))
+            with pytest.raises(TypeError, match=r'has no `kill\(\)`'):
+                await watcher.stop('b' * 32)
+            assert watcher.busy('conv-1')
 
     async def test_windows_job_watcher_throttles_liveness_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """`ShellJobWatcher` throttles `'windows'` `Get-Process` liveness checks to `liveness_check_interval`.

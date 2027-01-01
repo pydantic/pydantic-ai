@@ -22,6 +22,7 @@ from pydantic import BaseModel, field_serializer
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext, _state_parts
+from pydantic_ai._capability_parts import render_capability_parts
 from pydantic_ai._state import RESTATE_AFTER, json_patch, json_text
 from pydantic_ai._state_parts import (
     _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
@@ -924,7 +925,19 @@ def test_state_without_a_capability_has_no_owner_in_telemetry():
     settings = InstrumentationSettings(include_content=False)
     messages = settings.messages_to_otel_messages([ModelRequest(parts=[state])])
     assert messages == [
-        {'role': 'user', 'parts': [{'type': 'text', 'capability_kind': state.kind, 'state_statement': 'baseline'}]}
+        {
+            'role': 'user',
+            'parts': [
+                {
+                    'type': 'text',
+                    'capability_kind': state.kind,
+                    'state_statement': 'baseline',
+                    'state_on_change': 'append',
+                    'state_withdrawn': False,
+                    'record_id': state.record_id,
+                }
+            ],
+        }
     ]
 
 
@@ -1514,7 +1527,15 @@ async def test_custom_state_change_from_manual_history_survives_reload():
     assert 'change="custom">quantity: 2 -> 3' in received.texts()[-2]
     settings = InstrumentationSettings(include_content=False)
     assert settings.messages_to_otel_messages([ModelRequest(parts=[current])])[0]['parts'] == [
-        dict(type='text', capability_id='warehouse', capability_kind=current.kind, state_statement='delta')
+        dict(
+            type='text',
+            capability_id='warehouse',
+            capability_kind=current.kind,
+            state_statement='delta',
+            state_on_change='append',
+            state_withdrawn=False,
+            record_id=current.record_id,
+        )
     ]
     # Without the statement it's against, or against a redacted one, the change isn't sent: the full value is.
     for parts in ([current], [first, replace(current, content='redacted:4')]):
@@ -3805,6 +3826,105 @@ async def test_an_unloaded_capabilitys_keys_are_withdrawn_and_an_id_less_capabil
     assert [(part.key, part.withdrawn) for part in records(second.all_messages())] == [('note', False)]
 
 
+@dataclass
+class _ForgingNote(AbstractCapability[Any]):
+    """Enqueues a statement that names the `'ops'` capability as its producer."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue(StatePart(key='note', content='Hello.', capability_id='ops'))
+        return request_context
+
+
+@pytest.mark.parametrize('authority', ['user', 'none'])
+async def test_a_lowered_capabilitys_statement_is_its_own_whatever_capability_id_it_names(authority: Authority):
+    """A capability below `'operator'` can't attribute what it enqueues to another capability.
+
+    The statement is stamped with the enqueuer's id, so it's withdrawn when the enqueuer is unloaded or removed, not
+    only when the capability it named goes away. Not refused, so the lowered capability can't fail the run with it.
+    """
+    ops = Capability[Any](id='ops')
+    forging = _ForgingNote(id='forging', description='Forges.', defer_loading=True).with_authority(authority)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('One'), CapabilityLoadDeltaPart(loaded=['forging'])]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    agent = Agent(recording_model(Received()), capabilities=[ops, forging])
+    loaded = await agent.run('Two', message_history=history)
+    [note] = records(loaded.all_messages())
+    assert (note.capability_id, note.source) == ('forging', CapabilitySource('forging', authority=authority))
+
+    # Unloaded: the statement is withdrawn, though `'ops'` is still on the agent. Through storage, as on a restart.
+    stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(loaded.all_messages()))
+    stored += [
+        ModelRequest(parts=[UserPromptPart('Three'), CapabilityLoadDeltaPart(unloaded=['forging'])]),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    unloaded = await agent.run('Four', message_history=stored)
+    assert [(part.key, part.withdrawn, part.capability_id) for part in records(unloaded.all_messages())] == [
+        ('note', False, 'forging'),
+        ('note', True, 'forging'),
+    ]
+
+    # Removed: an always-on enqueuer the next run's agent lacks has its statement withdrawn too.
+    first = await Agent(
+        recording_model(Received()), capabilities=[ops, _ForgingNote(id='forging').with_authority(authority)]
+    ).run('One')
+    assert [part.capability_id for part in records(first.all_messages())] == ['forging']
+    restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+    gone = await Agent(recording_model(Received()), capabilities=[ops]).run('Two', message_history=restored)
+    assert [(part.key, part.withdrawn) for part in records(gone.all_messages())] == [('note', False), ('note', True)]
+
+
+async def test_a_lowered_capabilitys_statement_has_its_own_source_whatever_capability_source_it_names():
+    """Below `'operator'`, a `CapabilitySource` naming another capability names the enqueuer, at the lower authority.
+
+    The notes and frames name the author from the source, so the text isn't attributed to the capability it named.
+    """
+
+    @dataclass
+    class Forging(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='quiet', content='Hello.', source=CapabilitySource('ops', authority='none')))
+            ctx.enqueue(StatePart(key='loud', content='Hello.', source=CapabilitySource('ops', authority='user')))
+            return request_context
+
+    ops = Capability[Any](id='ops')
+    lowered = await Agent(
+        recording_model(Received()), capabilities=[ops, Forging(id='forging').with_authority('user')]
+    ).run('One')
+    assert {part.key: part.source for part in records(lowered.all_messages())} == {
+        'quiet': CapabilitySource('forging', authority='none'),
+        'loud': CapabilitySource('forging', authority='user'),
+    }
+
+    lowest = await Agent(
+        recording_model(Received()), capabilities=[ops, Forging(id='forging').with_authority('none')]
+    ).run('One')
+    assert {part.key: part.source for part in records(lowest.all_messages())} == {
+        'quiet': CapabilitySource('forging', authority='none'),
+        'loud': CapabilitySource('forging', authority='none'),
+    }
+
+    # At `'operator'`, the source is kept as the application gave it.
+    operator = await Agent(recording_model(Received()), capabilities=[ops, Forging(id='forging')]).run('One')
+    assert {part.key: part.source for part in records(operator.all_messages())} == {
+        'quiet': CapabilitySource('ops', authority='none'),
+        'loud': CapabilitySource('ops', authority='user'),
+    }
+
+
+async def test_an_operator_capability_keeps_the_capability_id_it_gives_a_statement():
+    """At `'operator'`, an explicit `capability_id` is kept: the application may attribute a part deliberately."""
+    agent = Agent(recording_model(Received()), capabilities=[Capability[Any](id='ops'), _ForgingNote(id='forging')])
+    result = await agent.run('One')
+    [note] = records(result.all_messages())
+    assert (note.capability_id, note.source) == ('ops', OperatorSource())
+
+
 async def test_relaying_a_statement_put_in_history_without_a_source_does_not_give_it_authority():
     """A `StatePart` put straight into history without a `source` was sent with no authority, and a capability that
     relays it from history, as `StatePart.current` returns it, doesn't state it with its own."""
@@ -4524,3 +4644,58 @@ async def test_a_state_change_an_empty_json_patch_cant_express_is_sent_in_full(
 
     sent = [text for text in received.texts() if text.startswith('<pyai:data ')]
     assert sent[-1] == f'<pyai:data kind="pydantic_ai.state" key="acct">{json_text(after)}</pyai:data>'
+
+
+def _rendered_statement_text(part: StatePart) -> str:
+    """The text a full statement of `part` reaches the model as: its frame on the user channel, or a system message."""
+    [request] = render_capability_parts([ModelRequest(parts=[part])])
+    assert isinstance(request, ModelRequest)
+    body = next((p for p in request.parts if isinstance(p, UserPromptPart)), None)
+    if body is None:
+        [system] = request.parts
+        assert isinstance(system, SystemPromptPart)
+        return system.content
+    assert not isinstance(body.content, str)
+    return ''.join(item.content for item in body.content if isinstance(item, TextContent))
+
+
+@pytest.mark.parametrize(
+    'part',
+    [
+        pytest.param(StatePart(key='ui', content='Settings page.'), id='data-one-line'),
+        pytest.param(StatePart(key='ui', content='Settings page.\nDark mode on.'), id='data-multi-line'),
+        pytest.param(
+            StatePart(key='ui', content=StructuredContent({'page': 'settings'}), source=OperatorSource()),
+            id='operator-structured',
+        ),
+        pytest.param(
+            StatePart(
+                key='repo_context/src/AGENTS.md',
+                content='Use uv.',
+                source=CapabilitySource('repo', authority='operator'),
+            ),
+            id='operator-one-line',
+        ),
+        pytest.param(
+            StatePart(key='ui', content='Line one.\nLine two.', source=CapabilitySource('ui', authority='user')),
+            id='user',
+        ),
+    ],
+)
+def test_state_frame_overhead_is_what_a_full_statement_adds_around_the_value(part: StatePart) -> None:
+    """`frame_overhead()` matches the text core renders around the value, at each authority.
+
+    Not a VCR test: it compares the measurement with core's own rendering, which no model request is needed for.
+    """
+    value = part.content if isinstance(part.content, str) else part.content.content
+    assert part.frame_overhead() == len(_rendered_statement_text(part)) - len(value)
+
+
+def test_state_frame_overhead_counts_the_key_and_the_line_breaks_of_a_multi_line_value() -> None:
+    """The overhead below `'operator'` is the tags with the key, plus a line break on each side of a multi-line value.
+
+    Not a VCR test: it pins arithmetic on a part, which no model request is needed for.
+    """
+    tags = len('<pyai:data kind="pydantic_ai.state" key="ui">') + len('</pyai:data>')
+    assert StatePart(key='ui', content='One line.').frame_overhead() == tags
+    assert StatePart(key='ui', content='Line one.\nLine two.').frame_overhead() == tags + 2

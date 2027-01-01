@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeAlias
 from uuid import UUID
 
 import pytest
@@ -57,7 +57,14 @@ from pydantic_ai.tools import (
     ToolApproved,
     ToolDefinition,
 )
-from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+from pydantic_ai.toolsets import (
+    AbstractToolset,
+    CombinedToolset,
+    DynamicToolset,
+    FunctionToolset,
+    PrefixedToolset,
+    RenamedToolset,
+)
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -4261,6 +4268,46 @@ def _auto(ctx: RunContext[None]) -> PermissionMode:
     return 'auto'
 
 
+_WrapToolset: TypeAlias = Callable[[AbstractToolset[object]], AbstractToolset[object]]
+
+_RENAMINGS: dict[str, tuple[str, _WrapToolset]] = {
+    'own-name': ('delegate_task', lambda toolset: toolset),
+    'prefixed': ('a_delegate_task', lambda toolset: PrefixedToolset(toolset, 'a')),
+    'renamed': ('ask', lambda toolset: RenamedToolset(toolset, {'ask': 'delegate_task'})),
+    'prefixed-around-renamed': (
+        'a_ask',
+        lambda toolset: PrefixedToolset(RenamedToolset(toolset, {'ask': 'delegate_task'}), 'a'),
+    ),
+    'renamed-around-prefixed': (
+        'ask',
+        lambda toolset: RenamedToolset(PrefixedToolset(toolset, 'a'), {'ask': 'a_delegate_task'}),
+    ),
+    'prefixed-around-combined': (
+        'b_a_delegate_task',
+        lambda toolset: PrefixedToolset(CombinedToolset([PrefixedToolset(toolset, 'a')]), 'b'),
+    ),
+}
+"""Each way core's toolsets rename a tool: the name the model gets for `delegate_task`, and the wrapper."""
+
+
+@dataclass
+class _WrapsTools(AbstractCapability[object]):
+    wrap: _WrapToolset
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return self.wrap(toolset)
+
+
+@dataclass
+class _WrapsOwnTools(WrapperCapability[object]):
+    wrap: _WrapToolset
+
+    def get_toolset(self) -> AbstractToolset[object]:
+        toolset = super().get_toolset()
+        assert toolset is not None and not callable(toolset)
+        return self.wrap(toolset)
+
+
 class TestInheritedBySubAgents:
     """`SubAgents` holds every delegate to the managed layer, whatever it shares; the person's own layer stays opt-in."""
 
@@ -4415,6 +4462,35 @@ class TestInheritedBySubAgents:
         assert ('managed_layer' in str(key[1])) is managed
         assert ("'tools': ['x']" in str(key[1])) is managed
         assert ('managed_layer' in repr(durability.calls)) is managed
+
+    @pytest.mark.parametrize(('tool_name', 'wrap'), _RENAMINGS.values(), ids=_RENAMINGS.keys())
+    @pytest.mark.parametrize('around_agent', [False, True], ids=['own-toolset', 'agent-toolset'])
+    async def test_a_durable_delegation_carries_the_layer_whatever_renames_its_tool(
+        self,
+        tool_name: str,
+        wrap: _WrapToolset,
+        around_agent: bool,
+    ) -> None:
+        """`Permissions` recognizes the delegate tool by its toolset's own name for it, so no wrapper may hide that."""
+        durability = _ToolUnitDurability(name='renaming_parent')
+        child = Agent[object, str](TestModel(), deps_type=object)
+        sub_agents = SubAgents[object](agents=[SubAgent(child, name='child')], agent_folders=None)
+        renaming = [sub_agents, _WrapsTools(wrap)] if around_agent else [_WrapsOwnTools(sub_agents, wrap)]
+        parent = Agent[object, str](
+            call_then_echo(tool_name, {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                *renaming,
+                durability,
+                Permissions[object](managed_rules=[PermissionRule('deny', tools=['x'])]),
+            ],
+        )
+        assert (await parent.run('go')).output == 'parent done'
+        contexts: list[RunContext[object]] = [
+            value for _, key in durability.calls for value in key if isinstance(value, RunContext) and value.tool_name
+        ]
+        [ctx] = contexts
+        assert "'tools': ['x']" in str(DurableRunContext.serialize_run_context(ctx))
 
     async def test_a_unit_without_an_agent_refuses_a_carried_layer(self) -> None:
         """The deprecated `TemporalAgent` path rebuilds a unit with no agent, so the layer can't be checked: fail closed."""

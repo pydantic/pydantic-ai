@@ -14,7 +14,7 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Egress, EgressProxy, LocalWorkspace
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.network import Network
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
@@ -44,6 +45,7 @@ from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.tasks import specialists
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow_async
 from tests.pax.dialog_script import Back, ScriptedDialogs, Type
@@ -255,6 +257,7 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
         capability for capability in cast(Coder[None], coder).capabilities if isinstance(capability, SubAgents)
     ]
     assert delegation.agent_folders == (CoderSettings(agent_folders=folders).folders(home=Path.home()) or None)
+    assert delegation.untrusted_agents == 'ask'
     assert store.plugins() == [declaration]
     await loader.unload('coder')
 
@@ -572,6 +575,55 @@ def test_review_downsizes_images_like_the_other_specialists() -> None:
     (review,) = delegation.agents
     (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
     assert file_system.max_image_side == MAX_IMAGE_SIDE
+
+
+async def test_pax_specialists_and_review_inherit_parent_egress(tmp_path: Path) -> None:
+    """Pax's built-in `Explore`, `Plan`, and `Review` sub-agents inherit the parent run's `Egress` proxy."""
+    plugin = CoderPlugin[object].from_host(coder_host(review_agent=True, skill_folders=[]))
+    coder, *_ = plugin.get_capabilities()
+    assert isinstance(coder, Coder)
+    capabilities = cast(Coder[object], coder).capabilities
+    (delegation,) = [capability for capability in capabilities if isinstance(capability, SubAgents)]
+    (review,) = delegation.agents
+    built_ins = [*specialists().values(), review]
+    names = [sub_agent.resolved_name for sub_agent in built_ins]
+    assert names == ['Explore', 'Plan', 'Review']
+
+    seen_networks: list[Network] = []
+
+    class _RecordNetwork(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            seen_networks.append(ctx.network)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages):
+            return ModelResponse(parts=[TextPart('done')])
+        if not any(tool.name == 'delegate_task' for tool in info.function_tools):
+            return ModelResponse(parts=[TextPart('ok')])
+        return ModelResponse(
+            parts=[ToolCallPart('delegate_task', {'agent_name': name, 'task': 'check'}) for name in names]
+        )
+
+    async def stream_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'ok'
+
+    proxy = EgressProxy('http://127.0.0.1:4750')
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream_respond),
+        deps_type=object,
+        capabilities=[
+            Egress(proxy),
+            LocalWorkspace[object](tmp_path),
+            SubAgents[object](agents=built_ins, agent_folders=None, shared_capabilities=[_RecordNetwork()]),
+        ],
+    )
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    all_parts = [part for msg in result.all_messages() for part in msg.parts]
+    tool_returns = [part for part in all_parts if isinstance(part, ToolReturnPart)]
+    assert [(part.tool_name, part.outcome) for part in tool_returns] == [('delegate_task', 'success')] * 3
+    assert seen_networks == [Network(proxy=proxy)] * 3
 
 
 async def test_instructions_are_edited_over_several_lines() -> None:

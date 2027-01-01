@@ -204,9 +204,8 @@ def _update_combined_output(
     value: EvaluationScalar,
     reason: str | None,
     config: OutputConfig,
-    default_name: str,
+    name: str,
 ) -> None:
-    name = config.get('evaluation_name') or default_name
     if config.get('include_reason') and reason is not None:
         combined_output[name] = EvaluationReason(value=value, reason=reason)
     else:
@@ -296,20 +295,33 @@ class LLMJudge(Evaluator[object, object, object]):
                 )
 
         output: dict[str, EvaluationScalar | EvaluationReason] = {}
-        include_both = self.score is not False and self.assertion is not False
-        evaluation_name = self.get_default_evaluation_name()
-
         if self.score is not False:
-            default_name = f'{evaluation_name}_score' if include_both else evaluation_name
-            _update_combined_output(
-                output, self._require_unit_score(grading_output.score), grading_output.reason, self.score, default_name
-            )
+            score = self._require_unit_score(grading_output.score)
+            name = self._output_name(self.score, 'score')
+            _update_combined_output(output, score, grading_output.reason, self.score, name)
 
         if self.assertion is not False:
-            default_name = f'{evaluation_name}_pass' if include_both else evaluation_name
-            _update_combined_output(output, grading_output.pass_, grading_output.reason, self.assertion, default_name)
+            name = self._output_name(self.assertion, 'pass')
+            _update_combined_output(output, grading_output.pass_, grading_output.reason, self.assertion, name)
 
         return output
+
+    def _output_name(self, config: OutputConfig, suffix: Literal['score', 'pass']) -> str:
+        """The name of the score or assertion result that `config` configures."""
+        if evaluation_name := config.get('evaluation_name'):
+            return evaluation_name
+        default_name = self.get_default_evaluation_name()
+        include_both = self.score is not False and self.assertion is not False
+        return f'{default_name}_{suffix}' if include_both else default_name
+
+    def _reported_evaluation_names(self) -> tuple[str, ...]:
+        names: list[str] = []
+        if self.score is not False:
+            names.append(self._output_name(self.score, 'score'))
+        if self.assertion is not False:
+            names.append(self._output_name(self.assertion, 'pass'))
+        # The score and the assertion can be configured with one name, which is then one result.
+        return tuple(dict.fromkeys(names))
 
     @staticmethod
     def _require_unit_score(score: float) -> float:
@@ -488,6 +500,13 @@ class StructuredJudge(Evaluator[object, object, object]):
 
     def get_default_evaluation_name(self) -> str:
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
+
+    def _reported_evaluation_names(self) -> tuple[str, ...]:
+        if isinstance(self.questions, str):
+            return (self.get_default_evaluation_name(),)
+        from .llm_as_a_judge import _question_fields  # pyright: ignore[reportPrivateUsage]
+
+        return tuple(_question_fields(self.questions))
 
     def _serialization_spec(self) -> EvaluatorSpec:
         # Written by name, a type would load back as a string: a model of questions as a single question that is the

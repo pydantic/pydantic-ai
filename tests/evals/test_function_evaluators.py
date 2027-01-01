@@ -637,6 +637,12 @@ async def test_non_coroutine_awaitable():
     )
 
 
+def test_partial_callable_instance_evaluator_name():
+    """An evaluator is named by its own rule, not by the one for tasks."""
+    evaluator = FunctionEvaluator(partial(AsyncCallable()))
+    assert evaluator.get_default_evaluation_name() == 'partial'
+
+
 def test_evaluate_sync():
     """`evaluate_sync` returns a sync function's result and runs an awaitable one to completion."""
     context = _make_context('HELLO')

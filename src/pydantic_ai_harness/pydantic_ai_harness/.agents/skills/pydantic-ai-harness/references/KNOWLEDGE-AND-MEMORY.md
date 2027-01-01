@@ -251,10 +251,19 @@ under-search (such as `gpt-*` or small models), set `add_instructions=False` and
 `ModelInstructions({'gpt-*': always_line, '*': when_needed_line})`, naming `search_conversation_history` in each. Pass `search_when='always'` too, so every model gets a tool description that fits either line.
 
 For history saved in a `ConversationStore`, pass
-`ConversationStoreHistorySource(store, conversation_scope=user_id)`. `conversation_scope` is required: it limits
-every search to conversations saved with that `scope`, and `None` means every owner. Build it per run for a
-multi-tenant app. It searches each conversation's current history (not left branches), returns a forked history
-once, and takes its own `max_scanned_messages`.
+`ConversationStoreHistorySource(store, conversation_scope=user_scope)` (with a typed function such as
+`def user_scope(ctx: RunContext[str]) -> str: return ctx.deps`, or an async equivalent) to resolve the owner per
+run on a shared `Agent`, or pass a fixed string for a single-owner store. `conversation_scope` is required: it
+limits every search to conversations saved with that `scope`, and `None` means every owner. A callable resolver
+fails closed with `UserError` if it returns `None`, a blank string, or a non-string. Pass `search_index=True` to
+`SqliteConversationStore` (FTS5) or `PostgresConversationStore` (`GIN (tsv)`) so each search queries the database
+index and loads only the winning conversations. Call `await store.reindex_search()` to backfill an existing
+database and again after upgrading (a release that changes rendering or tokenization marks existing rows stale, and
+every process sharing the database must run the same release); every store writing to that database must set
+`search_index=True`, otherwise searches fall back to the scan path with a `UserWarning`. Without `search_index=True`,
+under `scope='all'` it stops loading once it has `max_scanned_messages`
+messages. Either way it searches each conversation's current history (not left branches) and returns a forked
+history once.
 
 To search a whole history without loading it, pass a `SearchableHistorySource`: an object whose async
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
@@ -270,13 +279,32 @@ scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` 
 `SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
 memory, since search can find them; `Memory` then holds lasting facts and preferences.
 
+To search an instrumented agent's past runs in Logfire, with nothing stored locally, use the shipped
+`LogfireHistorySource()` (install `pydantic-ai-harness[logfire]` with `logfire>=5.0.0`; a given `client` is reused
+across queries, the default one is built per query). With no arguments it uses the configuration the instrumentation uses (`logfire.configure()`):
+the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `project:write_otlp` to also send; a
+write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
+environment (runs with no environment when none is configured; `environment=[...]` changes it, `[]` searches nothing;
+an environment set only via `OTEL_RESOURCE_ATTRIBUTES` isn't seen, so set it in `configure()`). Or pass `client` (an
+`AsyncLogfireQueryClient` with a read token) and `service_name`. By default agents share runs under the same
+`name` (`'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
+rename). `conversation_ids` (an allowlist; empty searches nothing) narrows further; the model never chooses the scope.
+If the run isn't traced or `include_content=False`, the result starts with a note that it isn't being recorded. A
+custom source can scope itself per run the same way by implementing an async `RunScopedHistorySource.for_run(ctx)`. A Logfire
+key reads its whole project, so the key's project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
+traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
+span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use
+`StepPersistence` with `SqliteIndexedHistorySource` for agents that compact within a run. Optional:
+`lookback=timedelta(days=30)`, `max_runs=20` (whole conversations read and ranked per search).
+
 Gotchas:
 - `scope` defaults to `'conversation'`. A step store has no per-run store resolver or
   tenant filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
   both capabilities per run with `scope='all'`:
   `agent.run(q, capabilities=[StepPersistence(store=s), ConversationSearch(SnapshotHistorySource(s), scope='all')])`.
 - `scope='all'` is safe only when the source is limited to one principal: a step store holding one principal's
-  history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`.
+  history, or a `ConversationStoreHistorySource` with that principal's `conversation_scope` (static or resolved per
+  run via a callable).
 - `'conversation'` matches runs by `conversation_id`. Pass an authenticated, tenant-scoped
   `agent.run(..., conversation_id=...)`; follow-up runs that thread `message_history` inherit it,
   a run with neither gets a fresh id and searches only itself.
@@ -387,6 +415,9 @@ A host that lets a person invoke a skill (a `/code-review src/app.py` command) r
 with `catalog = await skills.load(LocalWorkspaceBackend('.'))` and sends
 `skill.render(arguments)` as the prompt: `$ARGUMENTS` in the body is substituted, else
 `ARGUMENTS: ...` is appended (indexed forms like `$0` and `$ARGUMENTS[0]` are left as-is).
+`await skill_source(workspace, skill.path)` (from `pydantic_ai_harness.skills`) is the `WorkspaceSource` a run
+gives the skill's file: when its `authority` is below `'operator'`, send the text in a capability part with that source,
+not as the prompt. For a library lowered with `with_authority('none')`, use `source.lowered('none')`.
 `catalog.skipped` lists the `SKILL.md` files and library paths left out as `SkippedSkill(path,
 reason, message)`, `reason` one of `'invalid'`, `'duplicate_name'`, `'not_a_directory'`,
 `'skill_package'`, `'unreadable'`, `'flagged'` (the `scanner=` skip), for the host to show; `load` emits no warnings itself.

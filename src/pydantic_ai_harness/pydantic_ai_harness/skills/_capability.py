@@ -6,13 +6,12 @@ import warnings
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, Self, get_args, overload
-from weakref import WeakValueDictionary
+from typing import Annotated, Any, ClassVar, Self, get_args, overload
 
 from pydantic import Field
 
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DurableTraits, Toolset
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, DurableTraits, Toolset
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import WorkspaceSource
@@ -20,13 +19,11 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.workspaces import (
-    SupportsCommands,
-    SupportsRealpath,
     Workspace,
     WorkspaceBackend,
 )
 from pydantic_ai_harness._kept_parts import KeptParts
-from pydantic_ai_harness._workspace import innermost_backend, require_workspace, secondary_workspace
+from pydantic_ai_harness._workspace import require_workspace, resolve_contained, resolves_symlinks, secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
 from pydantic_ai_harness.skills._loader import (
@@ -90,6 +87,15 @@ class _Entry:
     skill: SkillDefinition
     workspace: Workspace
     source: _SkillSource
+
+
+@dataclass
+class _RunSkills:
+    """What a run's `list_skills`, `load_skill` and `read_skill_file` calls need of the skills it started with."""
+
+    lowered_names: frozenset[str] | None = None
+    """The skills below `'operator'` authority the run's copy offers, as `for_run` found them; `None` when no copy gave
+    them, such as in a durable unit a workflow dispatched before they were carried into it."""
 
 
 class _Skill(AbstractCapability[AgentDepsT]):
@@ -213,8 +219,14 @@ class Skills(AbstractCapability[AgentDepsT]):
     """The listings of `_user_skills`, kept in the conversation. Built at the run's first request rather than in
     `for_run`, so the parts' timestamps come from a durable engine's clock."""
 
-    _runs: WeakValueDictionary[str, Skills[AgentDepsT]] = field(init=False, repr=False, compare=False)
-    """Each live run's copy by run ID, shared with the copies, so the shared toolset finds the run's lowered names."""
+    _origin: Skills[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The instance this run's copy was made from, which holds the shared toolset; `None` on any other instance."""
+
+    # Read by `list_skills`, `load_skill` and `read_skill_file`, which a durable engine runs in a unit of their own,
+    # such as a Temporal activity in another process, so `tool_access='copy'` carries it into the unit. They're bound
+    # to the instance the agent was built with, and the run names a `for_run` copy's state by that instance, so the run
+    # copy sets it there, in `before_run`, which runs in the run's own code and is replayed with it.
+    _run_skills: ClassVar[CapabilityState[_RunSkills]] = CapabilityState(_RunSkills, tool_access='copy')
 
     @overload
     def __init__(  # pragma: no cover - overload is enforced by static type checking
@@ -327,7 +339,6 @@ class Skills(AbstractCapability[AgentDepsT]):
             ),
         )
         self._toolset = self._build_toolset()
-        self._runs = WeakValueDictionary()
 
     @classmethod
     def _bundled(
@@ -530,13 +541,12 @@ class Skills(AbstractCapability[AgentDepsT]):
         listed = (
             {name: source for name, source in lowered.items() if source.authority == 'user'} if operator_wins else {}
         )
-        return self._offer(entries, lowered, ctx.run_id, listed=listed)
+        return self._offer(entries, lowered, listed=listed)
 
     def _offer(
         self,
         entries: dict[str, _Entry],
         lowered: Mapping[str, WorkspaceSource],
-        run_id: str | None,
         *,
         listed: Mapping[str, WorkspaceSource],
     ) -> AbstractCapability[AgentDepsT]:
@@ -560,8 +570,7 @@ class Skills(AbstractCapability[AgentDepsT]):
             for entry in invocable
             if entry.skill.name in listed
         )
-        if run_id is not None:
-            self._runs[run_id] = run
+        run._origin = self
         # Its own id, the one its toolset has: a wrapper such as `PrefixTools` carries this capability's id, and
         # would claim it alongside the copy it holds, as an `'operator'` skill of that name would. No skill can
         # have this one, since skill names have no underscores. A run's copy still replaces the agent's.
@@ -592,6 +601,12 @@ class Skills(AbstractCapability[AgentDepsT]):
                 '`Skills.load()` needs the workspace the libraries are in, such as `LocalWorkspaceBackend(".")`.'
             )
         return await self._load(run_workspace)
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Give the tools of the instance this run's copy was made from the skills below `'operator'` it offers."""
+        # `for_run` returns this capability only as the run's copy, so no other copy gets this hook.
+        assert self._origin is not None, 'only the copy `for_run` makes takes part in a run'
+        self._origin._run_skills(ctx).lowered_names = self._lowered_names
 
     def get_instructions(self) -> str | None:
         """Point at `list_skills` in a run that has skills below `'operator'` authority."""
@@ -628,8 +643,8 @@ class Skills(AbstractCapability[AgentDepsT]):
 
         Only the skills `for_run` found below `'operator'` are read again. `for_run` already warned about skips, so
         this reports them to the model instead: a warning per tool call would repeat, and turn into an error where
-        warnings are errors. Where the run's copy isn't reachable, such as in a durable engine's activity, every
-        library is read, and only the skills still below `'operator'` are offered.
+        warnings are errors. Where the run's copy gave no names, such as in a durable unit a workflow dispatched before
+        they were carried into it, every library is read, and only the skills still below `'operator'` are offered.
         """
         operator_wins = await _operator_wins(ctx)
         entries, skipped = await self._read(
@@ -651,9 +666,8 @@ class Skills(AbstractCapability[AgentDepsT]):
         """The lowered skill names this run's copy of this capability found at the start of the run, if it's here."""
         if self._lowered_names is not None:
             return self._lowered_names
-        # The shared toolset calls the instance that built it, which keeps each live run's copy.
-        run = self._runs.get(ctx.run_id) if ctx.run_id is not None else None
-        return None if run is None else run._lowered_names
+        # The shared toolset calls the instance that built it, to which the run's copy gave its names in `before_run`.
+        return self._run_skills(ctx).lowered_names
 
     def _report_skipped(
         self, ctx: RunContext[AgentDepsT], entries: dict[str, _Entry], skipped: tuple[SkippedSkill, ...]
@@ -783,10 +797,10 @@ async def _read_text(entry: _Entry, path: str) -> str:
         raise ModelRetry(
             f"Give a path relative to the directory of skill {skill!r}, such as 'references/guide.md', not {path!r}."
         )
-    if not isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands)):
+    if not resolves_symlinks(workspace):
         raise ToolFailed(f'The workspace of skill {skill!r} cannot resolve symlinks, so its files are not read.')
     try:
-        target = await _contained(workspace, directory, path)
+        target = await resolve_contained(workspace, directory, path)
         if target is None:
             raise ModelRetry(f'{path!r} is outside the directory of skill {skill!r}.')
         if (size := (await workspace.stat(target)).size) is not None and size > _MAX_FILE_BYTES:
@@ -798,17 +812,6 @@ async def _read_text(entry: _Entry, path: str) -> str:
         raise ToolFailed(f'{path!r} in skill {skill!r} cannot be read: permission denied.') from None
     except UnicodeDecodeError:
         raise ModelRetry(f'{path!r} in skill {skill!r} is not a UTF-8 text file.') from None
-
-
-async def _contained(workspace: Workspace, directory: str, path: str) -> str | None:
-    """Where `path`, relative to `directory`, leads with every symlink followed, or `None` when that is outside it."""
-    root = await workspace.realpath(directory)
-    # Joined, not normalized: `link/..` climbs from the link's target, as it would in a shell.
-    target = await workspace.realpath(workspace.paths.join(directory, path))
-    # A resolution that stopped at its symlink limit still holds a link, so resolving it again moves it.
-    if not target.startswith(root + workspace.paths.sep) or await workspace.realpath(target) != target:
-        return None
-    return target
 
 
 def _flagged(scanner: ArtifactScanner | None, skill: SkillDefinition) -> SkippedSkill | None:

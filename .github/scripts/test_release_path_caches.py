@@ -7,6 +7,7 @@ A job is on that path when it ships something itself, or when a job on the path 
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,6 +119,59 @@ def test_release_path_follows_artifacts():
         ('pax-bleeding.yml', 'publish'): ['publish', 'validate / web-ui'],
         ('pax-web-bundle.yml', 'pull-request'): ['build', 'pull-request'],
     }
+
+
+def test_release_build_uploads_right_after_the_build():
+    """The upload follows the build, and the versions come from the wheels."""
+    steps = _workflow('ci.yml').jobs['release-build'].steps
+    upload = next(index for index, step in enumerate(steps) if step.id == 'upload')
+    assert [step.action or step.run for step in steps[: upload + 1]] == [
+        'actions/checkout',
+        'astral-sh/setup-uv',
+        'rm -rf src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static',
+        'actions/download-artifact',
+        'uv build --all-packages --no-sources',
+        'actions/upload-artifact',
+    ]
+    assert steps[upload + 1].id == 'inspect_package'
+
+
+@pytest.mark.parametrize(
+    ('wheels', 'outputs'),
+    [
+        pytest.param(
+            ['pydantic_ai-2.90.0', 'pydantic_ai_slim-2.90.0', 'pydantic_ai_harness-1.6.0'],
+            'version=2.90.0\nharness-version=1.6.0\n',
+            id='release',
+        ),
+        pytest.param(
+            ['pydantic_ai-3.0.0b1', 'pydantic_ai_harness-2.0.0b1'],
+            'version=3.0.0b1\nharness-version=2.0.0b1\n',
+            id='pre-release',
+        ),
+        pytest.param(['pydantic_ai_slim-2.90.0', 'pydantic_ai_harness-1.6.0'], None, id='missing wheel'),
+        pytest.param(['pydantic_ai-2.90.0', 'pydantic_ai-2.91.0'], None, id='two versions'),
+    ],
+)
+def test_release_build_reads_versions_from_the_wheels(tmp_path: Path, wheels: list[str], outputs: str | None):
+    (step,) = [step for step in _workflow('ci.yml').jobs['release-build'].steps if step.id == 'inspect_package']
+    (tmp_path / 'dist').mkdir()
+    for wheel in wheels:
+        (tmp_path / 'dist' / f'{wheel}-py3-none-any.whl').touch()
+        (tmp_path / 'dist' / f'{wheel}.tar.gz').touch()
+    output = tmp_path / 'output'
+    output.touch()
+    # GitHub runs a step without `shell:` as `bash -e`.
+    result = subprocess.run(
+        ['bash', '-e', '-c', step.run], cwd=tmp_path, env={'GITHUB_OUTPUT': str(output)}, capture_output=True, text=True
+    )
+    if outputs is None:
+        assert result.returncode != 0
+        assert '::error::Expected one pydantic_ai wheel' in result.stderr
+        assert output.read_text() == ''
+    else:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text() == outputs
 
 
 def test_every_publishing_job_is_a_shipping_job():

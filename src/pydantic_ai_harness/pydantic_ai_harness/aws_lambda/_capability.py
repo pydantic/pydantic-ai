@@ -118,6 +118,9 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         # A step that fails once its retries are spent is checkpointed, so a resumed invocation raises it again.
         _records_unit_failures=True,
     )
+    # A failed step checkpoints what its body enqueued and emitted in its error's data, and the step raises the SDK's
+    # error rebuilt from the checkpoint with them, on the first run and on a replay alike (see `_run_unit_step`).
+    _delivers_failed_unit_side_effects = True
 
     def __init__(
         self,
