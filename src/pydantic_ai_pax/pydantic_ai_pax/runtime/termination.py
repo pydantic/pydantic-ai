@@ -65,6 +65,9 @@ def end_on_signals() -> Generator[Termination]:
     A signal that is ignored, as `nohup` leaves `SIGHUP`, or that the application handles stays as it is. After the
     first signal, a `SIGTERM` ends the process at once. A repeated `SIGHUP` does not: closing one terminal sends
     several, from the kernel and from the shell. On Windows, and outside the main thread, this does nothing.
+
+    When `SIGHUP` is the first signal, a body that raises only `EIO` errors, as a write to a closed terminal does,
+    exits with `128 + SIGHUP`.
     """
     termination = Termination()
     # Windows has no `SIGHUP`, and nothing there sends `SIGTERM`.
@@ -96,6 +99,14 @@ def end_on_signals() -> Generator[Termination]:
     except SystemExit:
         # `/update` raises one to restart Pax, but a signal that came since ends it.
         termination.exit_if_signalled()
+        raise
+    except BaseException as exc:
+        # Wrapped, so that `split` judges a lone error and any nesting of groups alike.
+        other = BaseExceptionGroup('', [exc]).split(
+            lambda inner: isinstance(inner, OSError) and inner.errno == errno.EIO
+        )[1]
+        if termination.signum == signal.SIGHUP and other is None:
+            termination.exit_if_signalled()
         raise
     finally:
         for signum in taken:

@@ -277,6 +277,46 @@ async def test_output_goes_nowhere_only_once_its_terminal_is_gone(limits: Simple
         os.close(follower)
 
 
+def closed_terminal() -> OSError:
+    return OSError(errno.EIO, 'Input/output error')
+
+
+@pytest.mark.parametrize(
+    'error',
+    [closed_terminal(), ExceptionGroup('', [closed_terminal(), ExceptionGroup('', [closed_terminal()])])],
+    ids=['alone', 'grouped'],
+)
+async def test_a_closed_terminal_error_after_sighup_exits_with_the_signal(
+    limits: SimpleQueue[tuple[float, int]], error: Exception
+) -> None:
+    """Not a VCR test: it raises in the body of `end_on_signals` with no provider request."""
+    with pytest.raises(SystemExit) as exited, end_on_signals():
+        signal.raise_signal(signal.SIGHUP)
+        raise error
+    assert exited.value.code == 128 + signal.SIGHUP
+
+
+@pytest.mark.parametrize(
+    ('error', 'signum'),
+    [
+        (ExceptionGroup('', [closed_terminal(), ValueError()]), signal.SIGHUP),
+        (OSError(errno.ENOSPC, 'No space left on device'), signal.SIGHUP),
+        (closed_terminal(), signal.SIGTERM),
+        (closed_terminal(), None),
+    ],
+    ids=['mixed', 'other-errno', 'after-sigterm', 'no-signal'],
+)
+async def test_other_errors_leave_the_body_as_they_are(
+    limits: SimpleQueue[tuple[float, int]], error: Exception, signum: signal.Signals | None
+) -> None:
+    """Not a VCR test: it raises in the body of `end_on_signals` with no provider request."""
+    with pytest.raises(type(error)) as raised, end_on_signals():
+        if signum is not None:
+            signal.raise_signal(signum)
+        raise error
+    assert raised.value is error
+
+
 async def test_the_time_limit_ends_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
     exits: list[int] = []
     exited = threading.Event()
@@ -349,14 +389,34 @@ async def close_the_terminal_during_a_turn(tmp_path: Path, *args: str) -> tuple[
 
 @pytest.mark.subprocess(reason='only a process with a controlling terminal gets `SIGHUP` as that terminal closes')
 @pytest.mark.slow(reason='starts a real session in a fresh interpreter and waits for it to shut down')
-async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finished_line(tmp_path: Path) -> None:
-    """The kernel sends the signal, and every later write to the terminal fails with `EIO`."""
-    status, errors = await close_the_terminal_during_a_turn(tmp_path)
+@pytest.mark.parametrize('args', [[], ['repaint-first']], ids=['as-it-comes', 'repaint-first'])
+async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finished_line(
+    tmp_path: Path, args: list[str]
+) -> None:
+    """The kernel sends the signal, and every later write to the terminal fails with `EIO`.
+
+    With `repaint-first`, a repaint fails before the signal is handled.
+
+    Not a VCR test: the turn is a local `FunctionModel` one with no provider request.
+    """
+    status, errors = await close_the_terminal_during_a_turn(tmp_path, *args)
+    assert (tmp_path / 'repaint-failed').exists() == bool(args), errors
     assert status == 128 + signal.SIGHUP, errors
     messages = await saved(tmp_path)
     assert 'partial reply' in messages
     assert 'line-2' in messages
     assert (tmp_path / 'ended').read_text() == 'exit'
+
+
+@pytest.mark.subprocess(reason='only a process with a controlling terminal gets `SIGHUP` as that terminal closes')
+@pytest.mark.slow(reason='starts a real session in a fresh interpreter and waits for it to shut down')
+async def test_a_failed_repaint_ends_the_session_when_sighup_is_ignored(tmp_path: Path) -> None:
+    """As under `nohup`, no signal ends the session, so the failure has to.
+
+    Not a VCR test: the turn is a local `FunctionModel` one with no provider request.
+    """
+    _, errors = await close_the_terminal_during_a_turn(tmp_path, 'sighup-ignored')
+    assert (tmp_path / 'repaint-failed').exists(), errors
 
 
 @pytest.mark.subprocess(reason='only a process with a controlling terminal gets `SIGHUP` as that terminal closes')

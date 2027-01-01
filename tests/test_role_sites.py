@@ -404,6 +404,7 @@ it with `KNOWN: <issue>` for a site where text below `'operator'` is known to re
 """
 
 
+@pytest.mark.slow(reason='walks the whole library source, which is what it proves')
 def test_role_sites_are_classified():
     sites = scan_role_site_lines()
     # A `#N` key names a position, not code, so an unlisted site is reported with the line it is on.

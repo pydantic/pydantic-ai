@@ -43,19 +43,31 @@ class Ends(Plugin):
         Path('ended').write_text(event.reason, encoding='utf-8')
 
 
-def ignore_sighup_and_record_a_failed_repaint() -> None:
-    """Ignore `SIGHUP`, as `nohup` does, and leave a file once a repaint fails."""
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+def watch_for_a_failed_repaint(*, ignore_sighup: bool) -> None:
+    """Record a repaint that fails once the terminal closes.
+
+    Unless `ignore_sighup`, as `nohup` does, handle the `SIGHUP` of that terminal only after the failure.
+    """
+    if ignore_sighup:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    else:
+        # Before any thread starts, so that every thread inherits the mask and none takes the signal.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})
     tick = LivePrompt.tick
 
-    def recorded_tick(self: LivePrompt) -> float:
+    def tick_then_hang_up(self: LivePrompt) -> float:
         try:
             return tick(self)
         except OSError:
             Path('repaint-failed').touch()
+            if not ignore_sighup:
+                # The write can fail before the kernel has sent the signal, so take it first, then deliver it.
+                signal.sigwait({signal.SIGHUP})
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP})
+                signal.raise_signal(signal.SIGHUP)
             raise
 
-    LivePrompt.tick = recorded_tick
+    LivePrompt.tick = tick_then_hang_up
 
 
 if __name__ == '__main__':
@@ -64,7 +76,7 @@ if __name__ == '__main__':
     folder = Path(sys.argv[1])
     stream_function = reply
     if sys.argv[2:]:
-        ignore_sighup_and_record_a_failed_repaint()
+        watch_for_a_failed_repaint(ignore_sighup=sys.argv[2] == 'sighup-ignored')
     if sys.argv[2:] == ['sighup-ignored', 'stuck-cleanup']:
         stream_function = reply_with_a_cleanup_that_never_finishes
         interrupts.SHUTDOWN_LIMIT = 0.1
