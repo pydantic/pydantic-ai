@@ -1,9 +1,8 @@
 """Parallel tool calls that change `tool_access='copy'` state under `DBOSDurability`, in a run with a workspace.
 
-`test_dbos_workspace.py` runs these in-process. Run as a module, it kills its own process partway through a run, and
-another process recovers the workflow:
-`python -m tests.durable_exec.copy_state_scenarios <dir> first|recover <kind> same|end`.
-For `twice`, the recovery is killed too: run `first`, `recover-and-kill`, then `recover`.
+`test_dbos_workspace.py` runs these in-process. Run as a module, it kills its own process while the second call of a
+`@DBOS.step` tool runs, kills the process that recovers the workflow too, and recovers it again in a third:
+`python -m tests.durable_exec.copy_state_scenarios <dir> first|recover-and-kill|recover`.
 """
 
 from __future__ import annotations
@@ -275,7 +274,7 @@ async def copy_state_error_workflow(prompt: str) -> str:
     return 'no error'  # pragma: no cover
 
 
-async def _main(directory: Path, phase: str, kind: Kind, case: str) -> None:  # pragma: no cover
+async def _main(directory: Path, phase: str) -> None:  # pragma: no cover
     config: DBOSConfig = {
         'name': 'pydantic_copy_state_kill',
         'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}',
@@ -287,16 +286,16 @@ async def _main(directory: Path, phase: str, kind: Kind, case: str) -> None:  # 
     launch_dbos(config)
     try:
         if phase == 'first':
-            crashes.at, crashes.kill = 'end' if case == 'end' else 'b' if case == 'twice' else 'model', True
+            crashes.at, crashes.kill = 'b', True
             with SetWorkflowID('killed'):
-                await copy_state_workflow(kind, f'{"same" if case == "twice" else case} a')
+                await copy_state_workflow('step', 'same a')
             print(f'UNREACHED {ended}')
         else:
             await (await DBOS.retrieve_workflow_async('killed')).get_result()
-            print(f'SEEN {ended[-1] if case == "end" else seen[-1][0]}')
+            print(f'SEEN {seen[-1][0]}')
     finally:
         DBOS.destroy()
 
 
 if __name__ == '__main__':  # pragma: no cover
-    asyncio.run(_main(Path(sys.argv[1]), sys.argv[2], 'step' if sys.argv[3] == 'step' else 'plain', sys.argv[4]))
+    asyncio.run(_main(Path(sys.argv[1]), sys.argv[2]))

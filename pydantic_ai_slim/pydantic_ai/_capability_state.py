@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import time
 import warnings
@@ -453,12 +454,17 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
-MergedState: TypeAlias = dict[str, tuple[int, Any, Any]]
-"""What a tool call wrote back to the run's values: by state key, when it wrote, the value it started from, and its value.
+MergedState: TypeAlias = dict[str, tuple[int, int, Any, Any]]
+"""What a tool call wrote back to the run's values, by state key.
+
+Each entry holds when it wrote, its place among the writes of its process, the value it started from, and its value.
 
 Built-in types only, so a recording that holds it loads in a version that doesn't read it.
 """
 
+
+_MERGE_ORDER = itertools.count()
+"""Orders the writes of one process that the clock stamps with the same time."""
 
 _MERGE_LOG: ContextVar[tuple[CapabilityStateValues, MergedState, AbstractCapability[Any]] | None] = ContextVar(
     'pydantic_ai.capability_state_merge_log', default=None
@@ -631,7 +637,7 @@ class CapabilityStateValues:
         if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
             return  # A call reads and writes its own copies: the writes wait for the run's code.
         held, self._held_merges = self._held_merges, []
-        history: dict[str, list[tuple[int, Any, Any]]] = {}
+        history: dict[str, list[tuple[int, int, Any, Any]]] = {}
         for merged in held:
             for key, write in merged.items():
                 history.setdefault(key, []).append(write)
@@ -645,12 +651,12 @@ class CapabilityStateValues:
             self._replay(capability, state, writes)
 
     def _replay(
-        self, capability: AbstractCapability[Any], state: CapabilityState[Any], writes: list[tuple[int, Any, Any]]
+        self, capability: AbstractCapability[Any], state: CapabilityState[Any], writes: list[tuple[int, int, Any, Any]]
     ) -> None:
         """Make `writes` to one state in the order they were first made, skipping those made over another value."""
         start = value = state._dump(self.get(capability, state))  # pyright: ignore[reportPrivateUsage]
         # A clock that jumps back between two parallel calls may drop the later write.
-        for _, base, written in sorted(writes, key=lambda write: write[0]):
+        for _, _, base, written in sorted(writes, key=lambda write: write[:2]):
             # A write from `start` again means its call never saw the writes before it, such as after two crashes.
             if state._same_value(base, value) or state._same_value(base, start):  # pyright: ignore[reportPrivateUsage]
                 value = written
@@ -805,7 +811,7 @@ class CapabilityStateValues:
             # A call made by another call writes to that call's copies, which its own write back covers.
             if log is not None and log[0] is self and self._open_scope() is None:
                 if self._replays_to(log[2], key, copy):
-                    log[1][key] = (time.time_ns(), copy.base, value)
+                    log[1][key] = (time.time_ns(), next(_MERGE_ORDER), copy.base, value)
 
     def _replays_to(self, root_capability: AbstractCapability[Any], key: str, copy: _Copy) -> bool:
         """Whether a replayed write under `key` reaches the value `copy` was written back to."""

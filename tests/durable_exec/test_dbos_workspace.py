@@ -12,6 +12,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context
@@ -24,7 +25,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, Tool, ToolOutput
-from pydantic_ai._capability_state import MergedState
+from pydantic_ai._capability_state import CapabilityStateValues, MergedState
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -1074,6 +1075,25 @@ async def test_dbos_recovery_keeps_what_parallel_calls_changed(
 
 
 @pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_orders_writes_stamped_with_the_same_time(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    The clock doesn't tick between the two calls' writes, and the recorded result of the later write arrives first.
+    """
+
+    def hold_latest_first(values: CapabilityStateValues, merged: MergedState) -> None:
+        values._held_merges.insert(0, merged)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(time, 'time_ns', lambda: 1)
+    monkeypatch.setattr(CapabilityStateValues, 'hold_merges', hold_latest_first)
+
+    state, _ = await _recovered_copy_state(kind, 'same a', 'model')
+    assert state == (['a', 'b'], [])
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
 async def test_dbos_a_call_that_runs_alone_reads_what_recovered_calls_changed(
     dbos: DBOS, kind: copy_state.Kind
 ) -> None:
@@ -1394,10 +1414,10 @@ async def test_dbos_sequential_tool_runs_through_a_hand_built_tool_manager() -> 
     assert await manager.handle_call(ToolCallPart('alone', {})) == 'ran'
 
 
-def _run_copy_state_process(directory: Path, phase: str, kind: str, case: str) -> subprocess.CompletedProcess[str]:
+def _run_copy_state_process(directory: Path, phase: str) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
     return subprocess.run(
-        [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(directory), phase, kind, case],
+        [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(directory), phase],
         cwd=Path(__file__).parents[2],
         env=env,
         capture_output=True,
@@ -1406,24 +1426,9 @@ def _run_copy_state_process(directory: Path, phase: str, kind: str, case: str) -
     )
 
 
-@pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')
-@pytest.mark.parametrize('case', ['same', 'end'])
-@pytest.mark.parametrize('kind', ['plain', 'step'])
-def test_dbos_recovery_of_a_killed_process_keeps_what_parallel_calls_changed(
-    tmp_path: Path, kind: str, case: str
-) -> None:
-    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
-
-    def run(phase: str) -> subprocess.CompletedProcess[str]:
-        return _run_copy_state_process(tmp_path, phase, kind, case)
-
-    killed = run('first')
-    assert killed.returncode == 9, killed.stderr
-    recovered = run('recover')
-    assert "SEEN ['a', 'b']" in recovered.stdout, recovered.stderr
-
-
-@pytest.mark.subprocess(reason='a killed process is what the recovery has to start from')
+@pytest.mark.subprocess(
+    reason="a second crash happens in a resumed workflow, which an in-process test can't await reliably"
+)
 @pytest.mark.slow(reason='two kills and a recovery need three processes')
 def test_dbos_second_recovery_of_a_killed_process_keeps_the_later_change(tmp_path: Path) -> None:
     """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
@@ -1431,7 +1436,7 @@ def test_dbos_second_recovery_of_a_killed_process_keeps_the_later_change(tmp_pat
     The process is killed while the second call runs, and again at the model request after the recovery.
     """
     for phase in ('first', 'recover-and-kill'):
-        killed = _run_copy_state_process(tmp_path, phase, 'step', 'twice')
+        killed = _run_copy_state_process(tmp_path, phase)
         assert killed.returncode == 9, killed.stderr
-    recovered = _run_copy_state_process(tmp_path, 'recover', 'step', 'twice')
+    recovered = _run_copy_state_process(tmp_path, 'recover')
     assert "SEEN ['b']" in recovered.stdout, recovered.stderr
