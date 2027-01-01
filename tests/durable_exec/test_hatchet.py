@@ -89,12 +89,6 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness.system_reminders import (
-    GeneratedReminder,
-    LLMReminder,
-    SystemReminders,
-    _capability as _system_reminders_capability,
-)
 
 from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -159,6 +153,12 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.mcp import MCPToolset
     from pydantic_ai_harness.repo_context import RepoContext
+    from pydantic_ai_harness.system_reminders import (
+        GeneratedReminder,
+        LLMReminder,
+        SystemReminders,
+        _capability as _system_reminders_capability,
+    )
     from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
     from tests.workspace_fakes import LoggedWorkspace
