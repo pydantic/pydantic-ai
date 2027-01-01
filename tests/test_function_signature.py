@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import gc
 import tracemalloc
 import typing
 from collections.abc import Callable
@@ -1659,6 +1660,68 @@ class U(TypedDict):
             id='ref-to-a-scalar-def-whose-name-is-taken',
         ),
         pytest.param(
+            {'properties': {'a': _array_or_null({'$ref': '#/$defs/U'})}, '$defs': {'U': _object_schema('U', 'y')}},
+            snapshot(
+                (
+                    """\
+def tool(*, a: list[U] | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class U(TypedDict):
+    y: NotRequired[str]\
+"""
+                    ],
+                )
+            ),
+            id='ref-to-a-def-with-its-own-name',
+        ),
+        pytest.param(
+            {
+                'properties': {'a': {'$ref': '#/$defs/Node'}},
+                '$defs': {
+                    'Node': {'type': 'object', 'properties': {'children': _array_or_null({'$ref': '#/$defs/Node'})}}
+                },
+            },
+            snapshot(
+                (
+                    """\
+def tool(*, a: Node | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class Node(TypedDict):
+    children: NotRequired[list[Node] | None]\
+"""
+                    ],
+                )
+            ),
+            id='ref-to-the-def-being-built',
+        ),
+        pytest.param(
+            {
+                'properties': {'a': {'type': ['object', 'null'], 'additionalProperties': {'$ref': '#/$defs/U'}}},
+                '$defs': {'U': _object_schema('U', 'y')},
+            },
+            snapshot(
+                (
+                    """\
+def tool(*, a: dict[str, U] | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class U(TypedDict):
+    y: NotRequired[str]\
+"""
+                    ],
+                )
+            ),
+            id='object-member-ref-to-a-def-with-its-own-name',
+        ),
+        pytest.param(
             {'properties': {'a': {**_object_schema('T', 'x'), 'type': ['null', 'object', ['x']]}}},
             snapshot(
                 (
@@ -2828,3 +2891,25 @@ Event = TypedDict('Event', {
 })\
 """)
     ast.parse(rendered)
+
+
+def test_type_list_ref_reads_only_types_built_by_the_same_conversion():
+    """Not a VCR test: signature rendering makes no model request."""
+    properties = {'a': _array_or_null({'$ref': '#/$defs/U'})}
+    own_name = {'U': _object_schema('U', 'y')}
+    taken_name = {
+        'A': {'type': 'object', 'properties': {'inner': _object_schema('U', 'x')}},
+        'U': _object_schema('U', 'y'),
+    }
+
+    def convert(defs: object) -> str:
+        schema = {'type': 'object', 'properties': properties, '$defs': defs}
+        signature = FunctionSignature.from_schema(name='tool', parameters_schema=schema)
+        return str(signature.params['a'].type)
+
+    # Each conversion frees its types before the next one runs, so later types can reuse their `id`s.
+    for _ in range(200):
+        assert convert(own_name) == 'list[U] | None'
+        gc.collect(0)
+        assert convert(taken_name) == 'list[dict[str, Any]] | None'
+        gc.collect(0)
