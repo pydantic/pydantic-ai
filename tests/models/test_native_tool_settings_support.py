@@ -374,7 +374,6 @@ def _responses_reply() -> Response:
     return response_message([message])
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_openai_responses_web_search_empty_allowed_domains(allow_model_requests: None) -> None:
     """An empty allowlist, which the API rejects, never becomes an unrestricted search.
@@ -399,7 +398,6 @@ async def test_openai_responses_web_search_empty_allowed_domains(allow_model_req
     assert not get_mock_responses_kwargs(mock_client)[0].get('tools')
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 @pytest.mark.parametrize('provider_name', ['openrouter', 'deepseek', 'together'])
 async def test_openai_responses_web_search_empty_allowed_domains_on_other_providers(
@@ -425,7 +423,6 @@ async def test_openai_responses_web_search_empty_allowed_domains_on_other_provid
     assert not get_mock_responses_kwargs(mock_client)[0].get('tools')
 
 
-@pytest.mark.anyio
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_codex_empty_allowed_domains_rejected(
     allow_model_requests: None, request_capture: RequestCapture
