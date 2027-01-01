@@ -7,13 +7,14 @@ produces on demand, such as stored histories and changed calls. The recorded run
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 
 import pytest
 from httpx2 import AsyncClient, MockTransport, Request, Response
 from inline_snapshot import snapshot
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
 from pydantic_ai import (
     Agent,
@@ -23,7 +24,14 @@ from pydantic_ai import (
     RunContext,
     ToolDenied,
 )
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ProcessHistory, RawToolArgs, ValidatedToolArgs
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    Hooks,
+    ProcessHistory,
+    RawToolArgs,
+    ValidatedToolArgs,
+)
 from pydantic_ai.computer_use import (
     COMPUTER_KIND,
     Click,
@@ -42,6 +50,7 @@ from pydantic_ai.native_tools import AbstractNativeTool, ComputerTool
 from pydantic_ai.profiles.google import GoogleModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef
 
 from ...computer_fakes import FAKE_DISPLAY_SIZE, FakeComputer
@@ -735,3 +744,182 @@ async def test_calls_gemini_did_not_make_go_back_as_function_calls(allow_model_r
     (call,) = response.parts
     assert isinstance(call, ComputerCallPart)
     assert call.tool_call_id.startswith('pyd_ai_')
+
+
+def _text(text: str) -> dict[str, JsonValue]:
+    return {'text': text}
+
+
+class _City(BaseModel):
+    city: str
+
+
+_FINAL_PARTS: list[dict[str, JsonValue]] = [_text('Working.'), _call('final_result', 'out', city='Bogota')]
+
+
+@pytest.mark.parametrize('final', _FINAL_PARTS, ids=['text', 'output_tool'])
+async def test_a_call_in_a_streamed_response_with_a_final_output(
+    allow_model_requests: None, final: dict[str, JsonValue]
+) -> None:
+    provider = ScreenProvider()
+    gemini = _Gemini([final, _call('type', text='send', safety_decision=FLAGGED)])
+    output_type = [str if 'text' in final else _City, DeferredToolRequests]
+    async with gemini.model() as model:
+        agent = Agent(model, capabilities=[provider.capability(), ComputerUse()], output_type=output_type)
+        async with agent.run_stream('Go.') as streamed:
+            await streamed.get_output()
+    assert provider.actions == []
+
+
+@pytest.mark.parametrize('approved', [True, False])
+async def test_a_call_that_is_the_whole_streamed_response(allow_model_requests: None, approved: bool) -> None:
+    provider = ScreenProvider()
+    gemini = _Gemini([_call('type', text='send', safety_decision=FLAGGED)], [{'text': 'done'}])
+    async with gemini.model() as model:
+        agent = Agent(
+            model, capabilities=[provider.capability(), ComputerUse()], output_type=[str, DeferredToolRequests]
+        )
+        async with agent.run_stream('Go.') as streamed:
+            output = await streamed.get_output()
+        assert isinstance(output, DeferredToolRequests)
+        assert provider.actions == []
+        (call,) = output.approvals
+        await agent.run(
+            message_history=streamed.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={call.tool_call_id: approved}),
+        )
+    assert provider.actions == ([TypeText(text='send')] if approved else [])
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_the_calls_after_one_in_the_same_response(allow_model_requests: None, stream: bool) -> None:
+    provider = ScreenProvider()
+    gemini = _Gemini(
+        [
+            _text('Working.'),
+            _call('type', 'first', text='send', safety_decision=FLAGGED),
+            _call('type', 'second', text='second'),
+            _call('type', 'third', text='third'),
+        ],
+        [{'text': 'done'}],
+    )
+    async with gemini.model() as model:
+        agent = Agent(
+            model, capabilities=[provider.capability(), ComputerUse()], output_type=[str, DeferredToolRequests]
+        )
+        if stream:
+            async with agent.run_stream('Go.') as streamed:
+                await streamed.get_output()
+            messages = streamed.all_messages()
+        else:
+            result = await agent.run('Go.')
+            assert isinstance(result.output, DeferredToolRequests)
+            assert [call.tool_call_id for call in result.output.approvals] == ['first']
+            messages = result.all_messages()
+    assert provider.actions == []
+    assert [
+        (part.tool_call_id, part.content)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id != 'first'
+    ] == [
+        ('second', 'Not executed: an earlier computer action in this turn failed.'),
+        ('third', 'Not executed: an earlier computer action in this turn failed.'),
+    ]
+
+
+@pytest.mark.parametrize('approved', [True, False])
+async def test_a_handler_answers_for_a_call(allow_model_requests: None, approved: bool) -> None:
+    provider = ScreenProvider()
+    asked: list[str] = []
+
+    async def answer(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+        asked.extend(call.tool_call_id for call in requests.approvals)
+        return requests.build_results(approvals={call.tool_call_id: approved for call in requests.approvals})
+
+    gemini = _Gemini(
+        [_text('Working.'), _call('type', 'first', text='send', safety_decision=FLAGGED)], [{'text': 'done'}]
+    )
+    async with gemini.model() as model:
+        agent = Agent(
+            model, capabilities=[provider.capability(), ComputerUse(), HandleDeferredToolCalls(handler=answer)]
+        )
+        await agent.run('Go.')
+    assert asked == ['first']
+    assert provider.actions == ([TypeText(text='send')] if approved else [])
+
+
+@dataclass
+class _ChangedContext(WrapperToolset[object]):
+    """Calls the wrapped toolset with a changed `RunContext`."""
+
+    change: Callable[[RunContext[object]], RunContext[object]]
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
+    ) -> object:
+        return await super().call_tool(name, tool_args, self.change(ctx), tool)
+
+
+@dataclass
+class _ChangeContext(AbstractCapability[object]):
+    change: Callable[[RunContext[object]], RunContext[object]]
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return _ChangedContext(toolset, self.change)
+
+
+async def test_two_calls_through_a_wrapper_toolset_in_a_streamed_response(allow_model_requests: None) -> None:
+    provider = ScreenProvider()
+    gemini = _Gemini(
+        [
+            _text('Working.'),
+            _call('type', 'first', text='send', safety_decision=FLAGGED),
+            _call('type', 'second', text='second'),
+        ]
+    )
+    change = _ChangeContext(lambda ctx: replace(ctx, tool_call_approved=True))
+    async with gemini.model() as model:
+        agent = Agent(model, capabilities=[provider.capability(), ComputerUse(), change])
+        async with agent.run_stream('Go.') as streamed:
+            await streamed.get_output()
+    assert provider.actions == [TypeText(text='send'), TypeText(text='second')]
+
+
+async def test_a_call_whose_context_holds_no_messages(allow_model_requests: None) -> None:
+    provider = ScreenProvider()
+
+    async def answer(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approve_all=True)
+
+    gemini = _Gemini([_call('type', text='send', safety_decision=FLAGGED)], [{'text': 'done'}])
+    async with gemini.model() as model:
+        agent = Agent(
+            model,
+            capabilities=[
+                provider.capability(),
+                ComputerUse(),
+                _ChangeContext(lambda ctx: replace(ctx, messages=[])),
+                HandleDeferredToolCalls(handler=answer),
+            ],
+        )
+        await agent.run('Go.')
+    assert provider.actions == [TypeText(text='send')]
+
+
+async def test_a_screenshot_taken_while_a_call_is_handled(allow_model_requests: None) -> None:
+    provider = ScreenProvider()
+
+    async def answer(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+        assert ctx.tool_manager is not None
+        screenshot: dict[str, JsonValue] = {'actions': [{'type': 'screenshot'}]}
+        await ctx.tool_manager.handle_call(ToolCallPart('computer', screenshot, tool_call_id='look'))
+        return requests.build_results(approve_all=True)
+
+    gemini = _Gemini([_call('type', text='send', safety_decision=FLAGGED)], [{'text': 'done'}])
+    async with gemini.model() as model:
+        agent = Agent(
+            model, capabilities=[provider.capability(), ComputerUse(), HandleDeferredToolCalls(handler=answer)]
+        )
+        assert (await agent.run('Go.')).output == 'done'
+    assert provider.actions == [TypeText(text='send')]
