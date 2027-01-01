@@ -643,7 +643,7 @@ def _trimming_agent(model: _LookUp) -> Agent[None, str]:
 @pytest.mark.parametrize('output_type', [str, int])
 @pytest.mark.parametrize('read_inside', [True, False])
 async def test_a_streamed_run_ending_on_its_streamed_response_keeps_what_a_capability_trims(
-    output_type: type[Any], read_inside: bool
+    output_type: type[str] | type[int], read_inside: bool
 ) -> None:
     """`run_stream()` builds the settled result from its own copy of the history, which still gets the full history.
 
@@ -655,7 +655,7 @@ async def test_a_streamed_run_ending_on_its_streamed_response_keeps_what_a_capab
     expected_run = await agent.run('two', conversation=conversation)
     expected = expected_run.conversation.messages
 
-    settled: AgentRunResult[Any] | None = None
+    settled: AgentRunResult[str | int] | None = None
     async with agent.run_stream('two', conversation=conversation) as stream:
         await stream.get_output()
         expected_parts = [part for message in copy.deepcopy(stream.new_messages()) for part in message.parts]
