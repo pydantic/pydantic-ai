@@ -1450,7 +1450,7 @@ class TestWrapOutputValidate:
         first_json = '{"result":{"kind":"first","data":{"x":1}}}'
         second_json = '{"result":{"kind":"second","data":{"x":2}}}'
 
-        def first(x: int) -> str:
+        def first(x: int) -> str:  # pragma: no cover
             return f'first:{x}'
 
         def second(x: int) -> str:
