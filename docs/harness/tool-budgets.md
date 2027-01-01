@@ -25,6 +25,27 @@ flowchart TB
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
+```mermaid
+sequenceDiagram
+    participant Model
+    participant Agent
+    participant TB as ToolBudgets
+    participant Tool
+
+    Model->>Agent: tool call request
+    Agent->>TB: check budget (per_tool / total / repeat)
+    TB-->>Agent: allowed or refused
+
+    alt Allowed
+        Agent->>Tool: execute call
+        Tool-->>Agent: result
+        Agent-->>Model: tool result
+    else Refused (budget exceeded)
+        Agent-->>Model: refusal result (budget name + usage)
+        Model-->>Agent: adjust and continue
+    end
+```
+
 ## Usage
 
 ```bash
