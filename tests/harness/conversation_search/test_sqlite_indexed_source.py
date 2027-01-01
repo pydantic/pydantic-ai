@@ -267,18 +267,28 @@ def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callabl
     monkeypatch.setattr(sqlite3, 'connect', open_connection)
 
 
+@pytest.fixture(scope='module')
+async def seeded(tmp_path_factory: pytest.TempPathFactory) -> tuple[InMemoryStepStore, SqliteStepStore, Path]:
+    """Both stores holding `_seed`, with every run indexed, for tests that only search them."""
+    database = tmp_path_factory.mktemp('seeded') / 'sessions.db'
+    memory = InMemoryStepStore()
+    sqlite = SqliteStepStore(database=database)
+    await _seed(memory)
+    await _seed(sqlite)
+    # Only a search of scope `all` with no `run_id` indexes every run, and narrower searches need the other runs indexed
+    # to leave them out. This one builds the index, so compare it too.
+    cold = await _search(_toolset(sqlite), 'ZEBRA')
+    assert _excerpts(cold) == _excerpts(await _search(_toolset(memory), 'ZEBRA'))
+    return memory, sqlite, database
+
+
 class TestSqliteIndexedHistorySource:
-    async def test_finds_what_the_scan_finds(self, tmp_path: Path) -> None:
-        """Every query, scope, `run_id`, and context width gives the scan's excerpts in its order.
-
-        The queries include FTS5 query syntax, which must be searched as text, not interpreted.
-        """
-        memory = InMemoryStepStore()
-        sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
-        await _seed(memory)
-        await _seed(sqlite)
-
-        cases: list[tuple[SearchScope, str | None, str | None]] = [
+    # One case per scope, conversation, and run, so that each stays within CI's per-test time budget. One xdist worker
+    # runs them all, so `seeded` is set up once.
+    @pytest.mark.xdist_group('sqlite_search_parity')
+    @pytest.mark.parametrize(
+        ('scope', 'conversation_id', 'run_id'),
+        [
             ('all', None, None),
             ('conversation', 'c1', None),
             ('conversation', 'c2', None),
@@ -288,17 +298,30 @@ class TestSqliteIndexedHistorySource:
             ('conversation', 'c3', None),
             ('conversation', 'c3', 'stated'),
             ('all', None, 'stated'),
-        ]
-        for scope, conversation_id, run_id in cases:
-            for context_lines in (0, 2):
-                scanned = _toolset(memory, scope=scope, context_lines=context_lines)
-                indexed = _toolset(sqlite, scope=scope, context_lines=context_lines)
-                for query in _QUERIES:
-                    expected = await _search(scanned, query, conversation_id=conversation_id, run_id=run_id)
-                    actual = await _search(indexed, query, conversation_id=conversation_id, run_id=run_id)
-                    assert _excerpts(actual) == _excerpts(expected), (scope, conversation_id, run_id, query)
+        ],
+    )
+    async def test_finds_what_the_scan_finds(
+        self,
+        seeded: tuple[InMemoryStepStore, SqliteStepStore, Path],
+        scope: SearchScope,
+        conversation_id: str | None,
+        run_id: str | None,
+    ) -> None:
+        """Every query, scope, `run_id`, and context width gives the scan's excerpts in its order.
 
-        indexed_runs = _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
+        The queries include FTS5 query syntax, which must be searched as text, not interpreted.
+        """
+        memory, sqlite, database = seeded
+
+        for context_lines in (0, 2):
+            scanned = _toolset(memory, scope=scope, context_lines=context_lines)
+            indexed = _toolset(sqlite, scope=scope, context_lines=context_lines)
+            for query in _QUERIES:
+                expected = await _search(scanned, query, conversation_id=conversation_id, run_id=run_id)
+                actual = await _search(indexed, query, conversation_id=conversation_id, run_id=run_id)
+                assert _excerpts(actual) == _excerpts(expected), (scope, conversation_id, run_id, query)
+
+        indexed_runs = _rows(database, 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
         assert indexed_runs == [
             ('decomposed',),
             ('empty',),
