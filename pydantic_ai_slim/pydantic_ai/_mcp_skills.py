@@ -144,7 +144,8 @@ class _Server:
     async def read(self, capability_id: str, path: str) -> str | messages.BinaryContent:
         """A file of a listed skill, checked against the skill's listing.
 
-        A "dynamic" skill lists no files, so its files are read from its folder unchecked, except for the frontmatter.
+        A "dynamic" skill lists no files, so its files are read from its folder by path, with only the path (in
+        `read_file`) and the frontmatter checked.
 
         Raises:
             _Unreadable: If the skill has no such file, the file doesn't match its listing, or the server returns an
@@ -190,7 +191,8 @@ class _Server:
         refusal = f'`path` must be a file inside the skill, relative to it; got {path!r}.'
         if '\\' in path or path.startswith(('/', '../')) or path in ('.', '..'):
             raise exceptions.ModelRetry(refusal)
-        # A dynamic skill's path is also checked at each level of percent-decoding, up to 4 levels.
+        # A dynamic skill's path is also checked at each level of percent-decoding, up to 4 levels, because the client
+        # doesn't know how a server decodes the URI.
         if not isinstance(self.skills[skill].resources, list):
             decoded = path
             for _ in range(5):
