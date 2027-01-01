@@ -22,7 +22,7 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
     from tests.temporal_utils import temporal_dev_server_cache_dir
 
-    from .main_recorded_var_args import VarArgsWorkflow, agents, history_path, outcomes, workflow_id
+    from .main_recorded_var_args import CutOffWorkflow, VarArgsWorkflow, agents, history_path, outcomes, workflow_id
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='temporalio not installed'),
@@ -54,7 +54,9 @@ async def client() -> AsyncIterator[Client]:
 
 def _replayer() -> Replayer:
     return Replayer(
-        workflows=[VarArgsWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+        workflows=[VarArgsWorkflow, CutOffWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
     )
 
 
@@ -67,6 +69,13 @@ async def test_a_run_recorded_with_a_retry_for_omitted_var_args_replays(scenario
     await _replayer().replay_workflow(history)
 
     assert outcomes[-1] == MAIN_OUTCOMES[scenario]
+
+
+async def test_a_cut_off_call_beside_an_output_call_without_var_args_still_raises_on_replay() -> None:
+    """Not a VCR test: it replays a workflow history recorded on `main` at e5c3389986, which raised before any tool."""
+    history = WorkflowHistory.from_json(workflow_id('cut_off'), history_path('cut_off').read_text())
+
+    await _replayer().replay_workflow(history)
 
 
 async def test_a_new_run_calls_the_function_without_var_args(client: Client) -> None:

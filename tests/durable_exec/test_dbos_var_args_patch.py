@@ -51,6 +51,15 @@ def _record_with_values(messages: list[ModelMessage], info: AgentInfo) -> ModelR
     )
 
 
+def _record_fenced_beside_a_step(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(
+        parts=[
+            ToolCallPart('lookup', {}, tool_call_id='call-1'),
+            ToolCallPart(info.output_tools[0].name, '```json\n{"label": "a"}\n```', tool_call_id='call-2'),
+        ]
+    )
+
+
 if imports_successful():
     sends_agent = Agent(
         FunctionModel(_record_with_values),
@@ -79,6 +88,19 @@ if imports_successful():
     @DBOS.workflow()
     async def exhaustive_workflow() -> Outcome:
         return outcome(await exhaustive_agent.run('go'))
+
+    fenced_agent = Agent(
+        FunctionModel(_record_fenced_beside_a_step),
+        name='dbos_var_args_fenced',
+        output_type=ToolOutput(record),
+        end_strategy='exhaustive',
+        capabilities=[DBOSDurability()],
+    )
+    fenced_agent.tool_plain(name='lookup')(lookup)
+
+    @DBOS.workflow()
+    async def fenced_workflow() -> Outcome:
+        return outcome(await fenced_agent.run('go'))
 
 
 @pytest.fixture(scope='module')
@@ -163,3 +185,17 @@ async def test_a_run_that_sends_var_args_records_no_patch(dbos: None) -> None:
             output='a: (1,)', returns=['tool-return: Final result processed.']
         )
     assert await _steps(new_id) == ['dbos_var_args_sent__model.request']
+
+
+async def test_a_new_run_with_fenced_output_args_asks_the_patch_before_its_calls_fan_out(dbos: None) -> None:
+    """Not a VCR test: it pins the steps DBOS records."""
+    new_id = str(uuid.uuid4())
+    with SetWorkflowID(new_id):
+        assert await fenced_workflow() == Outcome(
+            output='a: ()', returns=['tool-return: found', 'tool-return: Final result processed.']
+        )
+    assert await _steps(new_id) == [
+        'dbos_var_args_fenced__model.request',
+        'DBOS.patch-pydantic_ai:accept_omitted_var_args',
+        'lookup',
+    ]

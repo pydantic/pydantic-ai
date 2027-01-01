@@ -46,8 +46,8 @@ ACCEPT_OMITTED_VAR_ARGS_PATCH = 'pydantic_ai:accept_omitted_var_args'
 """Patch ID marking durable histories in which a call that leaves out `*args` runs the function.
 
 Such a call once got a `Field required` retry, so the durable units that follow differ: a history recorded before has
-another model request where the function's unit, or the end of the run, would now be. Asked only when a complete call
-leaves out `*args`.
+another model request where the function's unit, or the end of the run, would now be. Asked when a complete call
+leaves out `*args`, and ahead of output calls validated concurrently unless their arguments clearly hold it.
 """
 
 

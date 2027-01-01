@@ -11,30 +11,30 @@ import asyncio
 from datetime import timedelta
 from pathlib import Path
 
-from temporalio import workflow
+from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.workflow import ActivityConfig
 
 import pydantic_ai
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
+from pydantic_ai.exceptions import IncompleteToolCall
 
-from ..var_args_scenarios import SCENARIOS, Outcome, outcome, scenario_agent
+from ..var_args_scenarios import SCENARIOS, Outcome, cut_off_agent, outcome, scenario_agent
 
 HISTORIES = Path(__file__).parent / 'histories'
 IDENTITY = 'var-args-recorder'
 
-agents = {
-    scenario: scenario_agent(
-        scenario,
-        f'temporal_var_args_{scenario}',
-        TemporalDurability[None](
-            activity_config=ActivityConfig(
-                start_to_close_timeout=timedelta(seconds=60), retry_policy=RetryPolicy(maximum_attempts=1)
-            )
-        ),
+
+def _durability() -> TemporalDurability[None]:
+    return TemporalDurability[None](
+        activity_config=ActivityConfig(
+            start_to_close_timeout=timedelta(seconds=60), retry_policy=RetryPolicy(maximum_attempts=1)
+        )
     )
-    for scenario in SCENARIOS
-}
+
+
+agents = {scenario: scenario_agent(scenario, f'temporal_var_args_{scenario}', _durability()) for scenario in SCENARIOS}
+cut_off = cut_off_agent('temporal_var_args_cut_off', _durability())
 outcomes: list[Outcome] = []
 """What each workflow run ended with, which a replay doesn't otherwise report. Needs an unsandboxed runner."""
 
@@ -46,6 +46,24 @@ class VarArgsWorkflow:
         ended = outcome(await agents[scenario].run('go'))
         outcomes.append(ended)
         return ended.output
+
+
+@activity.defn
+async def recover_from_cut_off() -> str:  # pragma: no cover
+    return 'recovered'
+
+
+@workflow.defn
+class CutOffWorkflow:
+    """Schedules an activity of its own when the run raises, so what the run dispatched before raising shows."""
+
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            await cut_off.run('go')
+        except IncompleteToolCall:
+            return await workflow.execute_activity(recover_from_cut_off, start_to_close_timeout=timedelta(seconds=60))
+        return 'completed'  # pragma: no cover
 
 
 def history_path(scenario: str) -> Path:
@@ -71,17 +89,27 @@ async def _record() -> None:  # pragma: no cover
             env.client,
             task_queue='var-args',
             identity=IDENTITY,
-            workflows=[VarArgsWorkflow],
-            plugins=[AgentPlugin(agent) for agent in agents.values()],
+            workflows=[VarArgsWorkflow, CutOffWorkflow],
+            activities=[recover_from_cut_off],
+            plugins=[AgentPlugin(agent) for agent in [*agents.values(), cut_off]],
             workflow_runner=UnsandboxedWorkflowRunner(),
         ):
+            # A recorded history stays as it is: delete it to record it again.
             for scenario in SCENARIOS:
+                if history_path(scenario).exists():
+                    continue
                 handle = await env.client.start_workflow(
                     VarArgsWorkflow.run, scenario, id=workflow_id(scenario), task_queue='var-args'
                 )
                 await handle.result()
                 print(scenario, outcomes[-1])
-                history_path(scenario).write_text((await handle.fetch_history()).to_json())
+                history_path(scenario).write_text((await handle.fetch_history()).to_json() + '\n')
+            if not history_path('cut_off').exists():
+                handle = await env.client.start_workflow(
+                    CutOffWorkflow.run, id=workflow_id('cut_off'), task_queue='var-args'
+                )
+                print('cut_off', await handle.result())
+                history_path('cut_off').write_text((await handle.fetch_history()).to_json() + '\n')
 
 
 if __name__ == '__main__':  # pragma: no cover

@@ -1547,7 +1547,7 @@ class ToolManager(Generic[AgentDepsT]):
         assert self.ctx is not None and self.tools is not None
         await ask_var_positional_patch(self.ctx, self.tools[call.tool_name].args_validator, call.args_as_dict())
 
-    def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
+    async def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
         """Whether an output tool call's arguments pass the output processor's own validation.
 
         Only the processor's `hook_validate` runs. The capabilities' output validate hooks (`before_output_validate`,
@@ -1557,7 +1557,9 @@ class ToolManager(Generic[AgentDepsT]):
         """
         try:
             _name, _tool, ctx, processor = self._resolve_output_tool(call, allow_partial=False)
-            processor.hook_validate(call.args if call.args is not None else {}, run_context=ctx)
+            await validate_replaying_var_positional(
+                ctx, lambda: processor.hook_validate(call.args if call.args is not None else {}, run_context=ctx)
+            )
         except (ValidationError, ModelRetry):
             return False
         return True

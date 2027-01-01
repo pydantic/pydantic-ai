@@ -41,7 +41,6 @@ from ._utils import (
     takes_run_context,
 )
 from .messages import (
-    INVALID_JSON_KEY,
     ToolReturn,
     _keeps_set_file_fields,  # pyright: ignore[reportPrivateUsage]
     _validating_tool_args,  # pyright: ignore[reportPrivateUsage]
@@ -690,7 +689,10 @@ async def validate_replaying_var_positional(ctx: RunContext[Any], validate: Call
     """Run `validate`, rejecting a left out `*args` in a durable run recorded before it was accepted.
 
     Such a run recorded a retry where this code would run the function, so it has to get that retry again. The durable
-    engine is asked only when `*args` was left out, so no other run records anything.
+    engine is asked only when `*args` was left out, or may be by `ask_var_positional_patch`.
+
+    A run on the old path validates twice, so it runs the other parameters' validators twice. Looking for `*args` in
+    the arguments first would not see those a union output nests in its envelope.
     """
     check = _VarPositionalCheck()
 
@@ -725,9 +727,10 @@ async def validate_replaying_var_positional(ctx: RunContext[Any], validate: Call
 async def ask_var_positional_patch(ctx: RunContext[Any], validator: object, args: dict[str, Any]) -> None:
     """Ask the replay patch of `validate_replaying_var_positional` ahead of validations that run concurrently.
 
-    A durable engine has to be first asked at a point that doesn't race other durable units.
+    A durable engine has to be first asked at a point that doesn't race other durable units. So it's asked unless
+    `args` clearly holds `*args`: validation may read arguments this can't, such as JSON in a Markdown fence.
     """
-    if isinstance(validator, _VarPositionalValidator) and validator.name not in args and INVALID_JSON_KEY not in args:
+    if isinstance(validator, _VarPositionalValidator) and validator.name not in args:
         from .durable_exec._patches import ACCEPT_OMITTED_VAR_ARGS_PATCH, replay_patched
 
         await replay_patched(ctx, ACCEPT_OMITTED_VAR_ARGS_PATCH)

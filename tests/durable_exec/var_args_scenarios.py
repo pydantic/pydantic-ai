@@ -107,3 +107,31 @@ PATCHED_OUTCOMES = {
     'prompted_output': Outcome(output='a: ()', returns=[]),
 }
 """What each run ends with when it calls the function without `*args`."""
+
+
+def lookup() -> str:
+    return 'found'
+
+
+def _cut_off_beside_output(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(
+        parts=[
+            ToolCallPart('lookup', {}, tool_call_id='call-1'),
+            ToolCallPart(info.output_tools[0].name, {'label': 'a'}, tool_call_id='call-2'),
+            ToolCallPart('lookup', '{"a":', tool_call_id='call-3'),
+        ],
+        finish_reason='length',
+    )
+
+
+def cut_off_agent(name: str, durability: AbstractCapability[None]) -> Agent[None, str]:
+    agent = Agent(
+        FunctionModel(_cut_off_beside_output),
+        name=name,
+        deps_type=type(None),
+        output_type=record,
+        end_strategy='exhaustive',
+        capabilities=[durability],
+    )
+    agent.tool_plain(lookup)
+    return agent

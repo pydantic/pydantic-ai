@@ -1181,7 +1181,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Tracked like an output tool's status part, so retry-wins can replace it.
             self.winning_output_part = part
 
-    def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
+    async def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
         """Raise `IncompleteToolCall` for a function tool call whose arguments the token limit cut off.
 
         Re-prompting the model with the same token limit would only cut the arguments off again, so the call isn't
@@ -1197,11 +1197,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             not validated.args_valid
             and self.final_result is None
             and self.ctx.state.is_incomplete_tool_call(validated.call)
-            and not any(
-                self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
-                for i in self.output_indices
-            )
         ):
+            for i in self.output_indices:
+                if await self.tool_manager._output_tool_call_args_valid(self.tool_calls[i]):  # pyright: ignore[reportPrivateUsage]
+                    return
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
     def _release_unrun_call(self, call: _messages.ToolCallPart) -> None:
@@ -1265,7 +1264,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
-            self._raise_if_cut_off(validated)
+            await self._raise_if_cut_off(validated)
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -1931,7 +1930,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
-            self._raise_if_cut_off(validated)
+            await self._raise_if_cut_off(validated)
 
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
