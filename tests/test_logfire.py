@@ -17,7 +17,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import Base64Bytes, BaseModel, ConfigDict, TypeAdapter, ValidationError, model_serializer
+from pydantic import Base64Bytes, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -2126,6 +2126,14 @@ def _decode_model_with_count(model: _Base64InputModel, count: int) -> str:
     return 'decoded'
 
 
+class _ExcludedFieldModel(_Base64InputModel):
+    note: str = Field('not-for-dumps', exclude=True)
+
+
+def _decode_excluded_field_model_with_count(model: _ExcludedFieldModel, count: int) -> str:
+    return 'decoded'
+
+
 def _decode_base64(data: Base64Bytes) -> str:
     return 'decoded'
 
@@ -2171,6 +2179,12 @@ def _decode_mapping(data: dict[str, object]) -> str:
             '{"model":{"data":"//4="},"count":1}',
             snapshot('{"model":"data=b\'\\\\xff\\\\xfe\'","count":1}'),
         ),
+        # Its text would include the excluded field, so only its type is recorded.
+        (
+            _decode_excluded_field_model_with_count,
+            '{"model":{"data":"//4="},"count":1}',
+            snapshot('{"model":"Unable to serialize: _ExcludedFieldModel","count":1}'),
+        ),
     ],
     ids=[
         'utf8',
@@ -2185,6 +2199,7 @@ def _decode_mapping(data: dict[str, object]) -> str:
         'no-json-form-mapping',
         'mapping-utf8-sibling',
         'model-arguments',
+        'excluded-field-model-arguments',
     ],
 )
 def test_unencodable_output_function_args_span_attributes(
@@ -2193,7 +2208,7 @@ def test_unencodable_output_function_args_span_attributes(
     args: str | dict[str, object],
     recorded: str,
 ) -> None:
-    """Arguments that can't be written as JSON are recorded as base64 or their `str()`, not raised.
+    """Arguments that can't be written as JSON are recorded as base64, their `str()` or their type, not raised.
 
     This is not a VCR test: the change is in how span attributes encode arguments, and several of these
     values, such as a circular list, can't be carried by a provider response.
