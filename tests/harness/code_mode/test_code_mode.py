@@ -431,7 +431,7 @@ class TestCodeMode:
         Not a VCR test: the catalog is built before any provider call.
         """
         noop = Tool.from_schema(
-            lambda **kwargs: None,
+            add,
             name='noop',
             description=None,
             json_schema={'type': 'object', 'properties': {'nothing': {'type': ['null', 'null']}}},

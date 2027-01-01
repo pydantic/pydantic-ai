@@ -619,6 +619,11 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
+# Set while converting an `array` member of a type list, or an `object` member without `properties`. Types are registered
+# by `title` or path and the first one wins, so an object inside such a member renders unnamed, which keeps it from
+# taking a name from, or lending one to, an object elsewhere in the schema.
+_unnamed_objects: ContextVar[bool] = ContextVar('_unnamed_objects', default=False)
+
 # The most inline `$ref` resolutions one `from_schema` call takes. A chain of defs that each refer to the next twice
 # takes 2**(n + 1) - 1 of them for n levels, and the work and the rendered text grow with their number, so a `$ref`
 # past the budget resolves to `Any` where it is. Each resolution counts as one whatever the def renders to, so the
@@ -826,33 +831,52 @@ def _ref_to_expr(
     """Convert a `$ref` to a TypeExpr."""
     ref_name = ref.split('/')[-1]
     # Ensure referenced def generates TypeSignature if needed
-    if ref_name in defs and ref_name not in referenced_types:
+    unnamed = _unnamed_objects.get()
+    if ref_name in defs and (unnamed or ref_name not in referenced_types):
         ref_schema = _normalize_schema_node(defs[ref_name])
         if ref_schema.get('type') == 'object' and 'properties' in ref_schema:
+            if unnamed:
+                return GenericTypeExpr(base='dict', args=[SimpleTypeExpr('str'), _ANY])
             _build_and_register_type(ref_name, ref_schema, defs, referenced_types, tool_name, path)
         elif '$ref' not in ref_schema:
-            # Only object defs become TypedDicts. Pydantic emits enums, constrained
-            # aliases, list aliases and unions as non-object defs, which would render as
-            # a bare class name that is never defined, so resolve them inline instead:
-            # `Literal[...]`, `int`, `list[str]`, `int | None`.
-            resolving = _resolving_refs.get()
-            if ref_name in resolving:
-                # A self-referential non-object def has no finite inline expression and no
-                # TypedDict to name, so `Any` keeps the rendered signature self-contained.
-                return _ANY
-            resolutions = _schema_conversion.get()
-            resolutions.count += 1
-            if resolutions.count > _MAX_INLINE_RESOLUTIONS:
-                return _ANY
-            token = _resolving_refs.set(resolving | {ref_name})
-            try:
-                return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
-            finally:
-                _resolving_refs.reset(token)
+            return _inline_def_to_expr(ref_name, ref_schema, defs, referenced_types, tool_name, path)
+    if unnamed:
+        # An alias or a missing def has only a name to offer, which this member can't use.
+        return _ANY
     # Return the TypeSignature object if available, otherwise the name
     if ref_name in referenced_types:
         return referenced_types[ref_name]
     return TypeSignature(name=ref_name)
+
+
+def _inline_def_to_expr(
+    ref_name: str,
+    ref_schema: dict[str, Any],
+    defs: dict[str, dict[str, Any]],
+    referenced_types: dict[str, TypeSignature],
+    tool_name: str,
+    path: str,
+) -> TypeExpr:
+    """Resolve a non-object def in place of its `$ref`.
+
+    Only object defs become TypedDicts. Pydantic emits enums, constrained aliases, list aliases and unions as non-object
+    defs, which would render as a bare class name that is never defined, so they resolve inline instead: `Literal[...]`,
+    `int`, `list[str]`, `int | None`.
+    """
+    resolving = _resolving_refs.get()
+    if ref_name in resolving:
+        # A self-referential non-object def has no finite inline expression and no TypedDict to name, so `Any` keeps
+        # the rendered signature self-contained.
+        return _ANY
+    resolutions = _schema_conversion.get()
+    resolutions.count += 1
+    if resolutions.count > _MAX_INLINE_RESOLUTIONS:
+        return _ANY
+    token = _resolving_refs.set(resolving | {ref_name})
+    try:
+        return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
+    finally:
+        _resolving_refs.reset(token)
 
 
 def _type_to_expr(
@@ -915,6 +939,8 @@ def _object_to_expr(
 ) -> TypeExpr:
     """Convert an object schema to a TypeExpr."""
     if 'properties' in schema:
+        if _unnamed_objects.get():
+            return GenericTypeExpr(base='dict', args=[SimpleTypeExpr('str'), _ANY])
         # Use `title` from the schema if available and is a valid Python identifier
         # (preserves real class names like `User`), otherwise fall back to a path-based name
         title = schema.get('title')
@@ -942,14 +968,38 @@ def _type_list_to_expr(
     path: str,
 ) -> TypeExpr:
     """Handle type lists like ['string', 'null']."""
+    # The annotation says every member is a string, but nothing has validated the schema.
+    if not all(isinstance(t, str) for t in schema_type):
+        return _invalid_type_list_to_expr(schema_type, schema, defs, referenced_types, tool_name, path)
     # JSON Schema forbids repeated members, but schemas with them reach us. Drop them before converting: converting a
     # repeated `array` or `object` member walks its subschema again, which is exponential in the nesting depth.
-    type_exprs: list[TypeExpr] = [
-        _type_to_expr(t, schema, defs, referenced_types, tool_name, path)
-        if t in ('array', 'object')
-        else _json_type_to_python(t)
-        for t in dict.fromkeys(schema_type)
-    ]
+    return _join_type_list(
+        [
+            _type_list_member_to_expr(t, schema, defs, referenced_types, tool_name, path)
+            for t in dict.fromkeys(schema_type)
+        ]
+    )
+
+
+def _invalid_type_list_to_expr(
+    schema_type: list[str],
+    schema: dict[str, Any],
+    defs: dict[str, dict[str, Any]],
+    referenced_types: dict[str, TypeSignature],
+    tool_name: str,
+    path: str,
+) -> TypeExpr:
+    """Handle a type list with a non-string member: an object with `properties` stands alone, else each by type name."""
+    if 'object' in schema_type and 'properties' in schema:
+        base_expr = _type_to_expr('object', schema, defs, referenced_types, tool_name, path)
+        if 'null' in schema_type:
+            return UnionTypeExpr(members=[base_expr, _NONE])
+        return base_expr
+    return _join_type_list([_json_type_to_python(t) for t in schema_type])
+
+
+def _join_type_list(type_exprs: list[TypeExpr]) -> TypeExpr:
+    """The union of a type list's converted members, with `None` last when it is one of two."""
     type_exprs = [t for t in type_exprs if str(t)]
     if len(type_exprs) == 2 and any(str(t) == 'None' for t in type_exprs):
         non_none = [t for t in type_exprs if str(t) != 'None'][0]
@@ -957,6 +1007,26 @@ def _type_list_to_expr(
     if type_exprs:
         return UnionTypeExpr(members=type_exprs) if len(type_exprs) > 1 else type_exprs[0]
     return _ANY
+
+
+def _type_list_member_to_expr(
+    member: str,
+    schema: dict[str, Any],
+    defs: dict[str, dict[str, Any]],
+    referenced_types: dict[str, TypeSignature],
+    tool_name: str,
+    path: str,
+) -> TypeExpr:
+    """Convert one member of a type list, reading `items` and the like from the schema that holds the list."""
+    if member == 'object' and 'properties' in schema:
+        return _object_to_expr(schema, defs, referenced_types, tool_name, path)
+    if member not in ('array', 'object'):
+        return _json_type_to_python(member)
+    token = _unnamed_objects.set(True)
+    try:
+        return _type_to_expr(member, schema, defs, referenced_types, tool_name, path)
+    finally:
+        _unnamed_objects.reset(token)
 
 
 def _render_expr(expr: TypeExpr) -> str:

@@ -1454,6 +1454,183 @@ def f(*, x: list[list[list[str]]]) -> Any:
     assert len(built) == 3
 
 
+def _object_schema(title: str, field: str) -> dict[str, object]:
+    return {'type': 'object', 'title': title, 'properties': {field: {'type': 'string'}}}
+
+
+def _array_or_null(items: dict[str, object]) -> dict[str, object]:
+    return {'type': ['array', 'null'], 'items': items}
+
+
+@pytest.mark.parametrize(
+    'parameters_schema,expected',
+    [
+        pytest.param(
+            {'properties': {'a': _array_or_null(_object_schema('U', 'x')), 'b': _object_schema('U', 'y')}},
+            snapshot(
+                (
+                    """\
+def tool(*, a: list[dict[str, Any]] | None = None, b: U | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class U(TypedDict):
+    y: NotRequired[str]\
+"""
+                    ],
+                )
+            ),
+            id='array-member-first',
+        ),
+        pytest.param(
+            {'properties': {'b': _object_schema('U', 'y'), 'a': _array_or_null(_object_schema('U', 'x'))}},
+            snapshot(
+                (
+                    """\
+def tool(*, b: U | None = None, a: list[dict[str, Any]] | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class U(TypedDict):
+    y: NotRequired[str]\
+"""
+                    ],
+                )
+            ),
+            id='array-member-last',
+        ),
+        pytest.param(
+            {
+                'properties': {
+                    'a': {**_object_schema('U', 'y'), 'type': ['array', 'object'], 'items': _object_schema('U', 'x')}
+                }
+            },
+            snapshot(
+                (
+                    """\
+def tool(*, a: list[dict[str, Any]] | U | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class U(TypedDict):
+    y: NotRequired[str]\
+"""
+                    ],
+                )
+            ),
+            id='array-beside-object-member',
+        ),
+        pytest.param(
+            {
+                'properties': {'a': _array_or_null({'$ref': '#/$defs/U'})},
+                '$defs': {
+                    'A': {'type': 'object', 'properties': {'inner': _object_schema('U', 'x')}},
+                    'U': _object_schema('U', 'y'),
+                },
+            },
+            snapshot(
+                (
+                    """\
+def tool(*, a: list[dict[str, Any]] | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class A(TypedDict):
+    inner: NotRequired[U]\
+""",
+                        """\
+class U(TypedDict):
+    x: NotRequired[str]\
+""",
+                    ],
+                )
+            ),
+            id='ref-to-a-def-whose-name-is-taken',
+        ),
+        pytest.param(
+            {
+                '$defs': {
+                    'A': {'type': 'object', 'properties': {'f': _array_or_null({'$ref': '#/$defs/B'})}},
+                    'C': {'type': 'object', 'properties': {'inner': _object_schema('B', 'z')}},
+                    'B': _object_schema('B', 'y'),
+                },
+            },
+            snapshot(
+                (
+                    """\
+def tool() -> Any:
+    ...\
+""",
+                    [
+                        """\
+class A(TypedDict):
+    f: NotRequired[list[dict[str, Any]] | None]\
+""",
+                        """\
+class C(TypedDict):
+    inner: NotRequired[B]\
+""",
+                        """\
+class B(TypedDict):
+    z: NotRequired[str]\
+""",
+                    ],
+                )
+            ),
+            id='ref-to-a-def-not-yet-registered',
+        ),
+        pytest.param(
+            {
+                'properties': {'a': _array_or_null({'$ref': '#/$defs/Alias'})},
+                '$defs': {'Alias': {'$ref': '#/$defs/Kind'}, 'Kind': {'type': 'string', 'enum': ['k']}},
+            },
+            snapshot(
+                (
+                    """\
+def tool(*, a: list[Any] | None = None) -> Any:
+    ...\
+""",
+                    [],
+                )
+            ),
+            id='ref-to-an-alias',
+        ),
+        pytest.param(
+            {'properties': {'a': {**_object_schema('T', 'x'), 'type': ['object', ['x']]}}},
+            snapshot(
+                (
+                    """\
+def tool(*, a: T | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class T(TypedDict):
+    x: NotRequired[str]\
+"""
+                    ],
+                )
+            ),
+            id='non-string-member',
+        ),
+    ],
+)
+def test_type_list_members_leave_type_names_alone(
+    parameters_schema: dict[str, object], expected: tuple[str, list[str]]
+):
+    """Typing a type list's members never changes which schema a type name stands for elsewhere.
+
+    A non-string member makes the list invalid, and such a list still renders.
+
+    Not a VCR test: the conversion from JSON schema to signature makes no provider call.
+    """
+    assert _rendered_with_types({'type': 'object', **parameters_schema}) == expected
+
+
 def test_schema_signature_optional_params_and_return():
     """Optional params, return schema edge cases, anyOf dedup."""
     # Optional already nullable
