@@ -343,6 +343,76 @@ async def test_span_tree_add_spans_places_reparented_span_in_start_order():
     assert [node.name for node in tree.roots[0].children] == snapshot(['p', 'moved', 'later'])
 
 
+async def test_span_tree_add_spans_removes_span_from_old_parent():
+    tree = SpanTree()
+    child = _span('c', 3, 1)
+    tree.add_spans([_span('p', 1, None), _span('q', 2, None), child])
+    child.parent_span_id = 2
+    tree.add_spans([child])
+    p, q = tree.roots
+
+    assert [node.name for node in p.children] == snapshot([])
+    assert [node.name for node in q.children] == snapshot(['c'])
+    assert child.parent is q
+
+
+async def test_span_tree_add_spans_removes_re_added_span_from_old_parent():
+    """The same trace and span id, added again as a new node under another parent."""
+    tree = SpanTree()
+    tree.add_spans([_span('p', 1, None), _span('q', 2, None), _span('c', 3, 1)])
+    tree.add_spans([_span('c', 3, 2)])
+    p, q = tree.roots
+
+    assert not p.any_descendant({'name_equals': 'c'})
+    assert [node.name for node in q.descendants] == snapshot(['c'])
+
+
+async def test_span_tree_add_spans_root_gains_then_loses_parent():
+    tree = SpanTree()
+    child = _span('c', 2, None)
+    tree.add_spans([_span('p', 1, None), child])
+    child.parent_span_id = 1
+    tree.add_spans([child])
+    assert [node.name for node in tree.roots] == snapshot(['p'])
+
+    child.parent_span_id = None
+    tree.add_spans([child])
+    assert [node.name for node in tree.roots] == snapshot(['p', 'c'])
+    assert tree.roots[0].children == []
+    assert child.parent is None
+
+
+@pytest.mark.parametrize('new_parent_span_id', [None, 99])
+async def test_span_tree_add_spans_child_that_loses_its_parent_becomes_root(new_parent_span_id: int | None):
+    """A span becomes a root both with no parent id and with a parent id that is not in the tree."""
+    tree = SpanTree()
+    child = _span('c', 2, 1)
+    tree.add_spans([_span('p', 1, None), child, _span('grandchild', 3, 2)])
+    child.parent_span_id = new_parent_span_id
+    tree.add_spans([child])
+    p, root_child = tree.roots
+
+    assert p.descendants == []
+    assert root_child is child
+    assert child.ancestors == []
+    assert [node.name for node in child.descendants] == snapshot(['grandchild'])
+
+
+@pytest.mark.parametrize('new_parent_span_id', [None, 99])
+async def test_span_tree_add_spans_clears_link_to_replaced_parent(new_parent_span_id: int | None):
+    """The parent is added again as a new node in the same call in which its child leaves it."""
+    tree = SpanTree()
+    child = _span('c', 2, 1)
+    tree.add_spans([_span('p', 1, None), child])
+    child.parent_span_id = new_parent_span_id
+    tree.add_spans([_span('p', 1, None), child])
+    p, root_child = tree.roots
+
+    assert p.children == []
+    assert root_child is child
+    assert child.parent is None
+
+
 async def test_span_node_matches(span_tree: SpanTree):
     """Test the matches method of SpanNode."""
     root_node = span_tree.roots[0]
@@ -427,6 +497,43 @@ async def test_span_node_matches_native_sequence_attributes():
 
     assert node.matches(SpanQuery(has_attributes={'seq_attr': [1, 2, 3]}))
     assert not node.matches(SpanQuery(has_attributes={'seq_attr': [1, 2]}))
+
+
+@pytest.mark.parametrize(
+    'stored,expected,matches',
+    [
+        pytest.param(1, True, False, id='int-vs-true'),
+        pytest.param(True, 1, False, id='bool-vs-int'),
+        pytest.param(0, False, False, id='int-vs-false'),
+        pytest.param(1.0, True, False, id='float-vs-true'),
+        pytest.param('{"v": 1}', {'v': True}, False, id='json-dict'),
+        pytest.param('{"v": [{"w": true}]}', {'v': [{'w': 1}]}, False, id='json-nested'),
+        pytest.param('[true, 2]', [1, 2], False, id='json-list'),
+        pytest.param({'v': 1}, {'v': True}, False, id='native-dict'),
+        pytest.param((1, 2), [True, 2], False, id='tuple-vs-list'),
+        pytest.param((True, 2), (1, 2), False, id='tuple-vs-tuple'),
+        pytest.param({'v': (1, {'w': True})}, {'v': (1, {'w': 1})}, False, id='nested-tuple'),
+        pytest.param(True, True, True, id='bool'),
+        pytest.param(1, 1.0, True, id='int-vs-float'),
+        pytest.param('{"v": 1}', {'v': 1.0}, True, id='json-int-vs-float'),
+        pytest.param((1, True), [1.0, True], True, id='tuple-mixed'),
+    ],
+)
+def test_span_node_attribute_boolean_does_not_match_number(
+    stored: AttributeValue, expected: AttributeValue, matches: bool
+):
+    """Attribute matching is an in-memory comparison: there is no provider request for a cassette to record."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    node = SpanNode(
+        name='span',
+        trace_id=1,
+        span_id=1,
+        parent_span_id=None,
+        start_timestamp=timestamp,
+        end_timestamp=timestamp,
+        attributes={'value': stored},
+    )
+    assert node.matches(SpanQuery(has_attributes={'value': expected})) is matches
 
 
 @pytest.mark.parametrize(

@@ -92,17 +92,11 @@ branch either: under `pull_request` it is the merge commit.
 A PR that changes a privileged job and a script the job runs therefore runs its own copy of the
 job with `main`'s script. Expect the script change's first real run to be on `main`.
 
-A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
-before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
-restores no cache on such an event. `setup-douwebot-tools` caches nothing. A job that caches its tools
-restores them with its own `actions/cache/restore` step, only when `github.ref` is `refs/heads/main`, and
-passes `cache-hit` to the action; a job on a pull request event installs the pinned tools every run.
-Give `setup-uv` `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
-
-A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
-level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
-`CACHE_INPUTS` in `.github/scripts/workflow_caches.py` lists the actions such a job may use, and the
-inputs that turn their caches off.
+A privileged job restores no cache on any event, except the jobs in `EXEMPT` in
+`.github/scripts/test_write_permission_caches.py`. It installs its pinned tools every run, so
+`setup-douwebot-tools` caches nothing. Give `setup-uv` `enable-cache: false` in such a job: its default,
+`auto`, caches on `pull_request`. `CACHE_INPUTS` in `.github/scripts/workflow_caches.py` lists the actions such
+a job may use, and the inputs that turn their caches off.
 
 On a run that ships something, a job on the release path restores no cache, and downloads an
 artifact only by `artifact-ids`, with the `|| 'none'` fallback.
@@ -220,6 +214,9 @@ that day cannot break CI (0.14.0 fails `uv run --script` on a script with no loc
 To add a package a script needs, add it to `.github/scripts/requirements.in`, recompile
 `requirements.txt` with the command in its header, and install it with
 `pip install --require-hashes --no-deps -r .github/scripts/requirements.txt`.
+
+`tinicly`, `twine` and the `pre-commit` of `at-claude.yml` install the same way from `tool-requirements.txt`, into a
+virtual environment. Add a new command-line tool to `tool-requirements.in` instead of running it with `uvx`.
 
 # `Protect .github` keeps external changes out of this directory
 
@@ -961,6 +958,14 @@ The repository's Actions cache storage holds 40 GB. GitHub evicts the least rece
 past that limit, and a merge group restores only its own caches and `main`'s (#15958). So only a
 run on `main` saves a uv cache, and the cache set `main` saves must fit in that limit.
 
+A job that installs packages outside `uv.lock` saves no cache that another job restores. When it uses a
+cache, give it a
+[`cache-mode`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcache-mode)
+of `read`, or `none` when no cache fits what it installs, and add it to `CACHE_MODES` in
+`.github/scripts/test_write_permission_caches.py`. When it also saves a cache under a key only it uses,
+set no `cache-mode` and restore the shared cache with `actions/cache/restore`. `setup-uv`'s
+`enable-cache` and `save-cache` set only what that action does; `cache-mode` sets what the whole job can do.
+
 Give a new uv cache key only to an environment that no job caches yet. A job that installs another
 job's environment, or all but a few packages of it, restores that job's key with
 `save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
@@ -1095,7 +1100,7 @@ The agent job runs every setup step before a step that checks out a PR:
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
 `.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
-The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`, after restoring its cache with their own `actions/cache/restore` step.
+The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
 - The detector sends the prompt gh-aw renders to `GH_AW_PROMPT`. It checks the agent's outputs, never the PR under review.

@@ -23,7 +23,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import _model_errors
-from ..._utils import is_str_dict
+from ..._utils import is_body_mapping, is_str_dict
 from ...exceptions import UserError
 from ...messages import ModelResponse
 from .. import check_allow_model_requests, get_user_agent
@@ -146,7 +146,7 @@ async def batch_encode(model: OpenAIResponsesModel, request: BatchRequest) -> En
     # Merged as the SDK merges `extra_body` into the body of a create call.
     body: dict[str, object] = dict(create_params)
     if (extra_body := settings.get('extra_body')) is not None:
-        if not is_str_dict(extra_body):
+        if not is_body_mapping(extra_body):
             raise UserError('OpenAI Batch API `extra_body` must be a mapping with string keys.')
         body.update(extra_body)
     body = {key: value for key, value in body.items() if not isinstance(value, Omit)}

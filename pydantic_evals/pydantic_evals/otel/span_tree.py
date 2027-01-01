@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from pydantic import TypeAdapter
 from typing_extensions import TypeAliasType, TypedDict
 
-from .._utils import decode_duration
+from pydantic_ai._utils import is_list, is_str_dict
+
+from .._utils import decode_duration, pairs_bool_with_number
 
 if TYPE_CHECKING:  # pragma: no cover
     # Since opentelemetry isn't a required dependency, don't actually import these at runtime
@@ -56,9 +58,9 @@ class SpanQuery(TypedDict, total=False):
 
     ## Attribute conditions
     has_attributes: dict[str, Any]
-    """Attribute values are compared with equality; a dict or list value also matches an attribute stored as its
-    JSON serialization, as used by instrumentation libraries like Logfire. A list value also matches an attribute
-    stored as a tuple."""
+    """Attribute values are compared with equality, except that a boolean never matches a number, at any depth in
+    dicts, lists and tuples. A dict or list value also matches an attribute stored as its JSON serialization, as used
+    by instrumentation libraries like Logfire. A list value also matches an attribute stored as a tuple."""
     has_attribute_keys: list[str]
 
     ## Status conditions
@@ -280,18 +282,17 @@ class SpanNode:
     def _attribute_matches(self, key: str, expected: Any) -> bool:
         """Check if a span attribute matches an expected value, handling JSON-serialized dicts and lists."""
         stored = self.attributes.get(key)
-        if stored == expected:
-            return True
         # Instrumentation libraries like Logfire may store structured values as JSON strings.
-        if isinstance(expected, dict | list) and isinstance(stored, str):
+        if (is_str_dict(expected) or is_list(expected)) and isinstance(stored, str):
             try:
-                return json.loads(stored) == expected
+                decoded = json.loads(stored)
+                return decoded == expected and not pairs_bool_with_number(decoded, expected)
             except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
                 return False
         # The OTel SDK stores sequence attribute values as tuples
-        if isinstance(expected, list) and isinstance(stored, tuple):
-            return list(stored) == expected
-        return False
+        if is_list(expected) and isinstance(stored, tuple):
+            stored = list(stored)
+        return stored == expected and not pairs_bool_with_number(stored, expected)
 
     def _matches_query(self, query: SpanQuery) -> bool:
         """Check if the span matches the query conditions."""
@@ -532,6 +533,9 @@ class SpanTree:
         tree_children: dict[str, list[SpanNode]] = {}
         for node in self.nodes_by_id.values():
             parent_node_key = node.parent_node_key
+            # Drop a link to an earlier parent, which may no longer be in the tree; `add_child` sets the current one.
+            if node.parent is not None and node.parent.node_key != parent_node_key:
+                node.parent = None
             if parent_node_key is not None:
                 parent_node = self.nodes_by_id.get(parent_node_key)
                 if parent_node is not None:
@@ -549,19 +553,19 @@ class SpanTree:
                 self.roots.append(node)
 
     def _order_tree_children(self, tree_children: dict[str, list[SpanNode]]) -> None:
-        """Put this tree's spans in start order under their parents.
+        """Put this tree's spans in start order under their parents, and remove those whose parent changed.
 
-        Needed after an earlier rebuild. Other children keep their positions.
+        Needed after an earlier rebuild. Children that were never added to the tree keep their positions.
         """
         for node_key, node in self.nodes_by_id.items():
             ordered = iter(tree_children.get(node_key, []))
             children: dict[str, SpanNode] = {}
             for child_key, child in node.children_by_id.items():
-                if child_key in self.nodes_by_id and self.nodes_by_id[child_key].parent_node_key == node_key:
+                if child_key not in self.nodes_by_id:
+                    children[child_key] = child
+                elif self.nodes_by_id[child_key].parent_node_key == node_key:
                     next_child = next(ordered)
                     children[next_child.node_key] = next_child
-                else:
-                    children[child_key] = child
             node.children_by_id = children
 
     # -------------------------------------------------------------------------
