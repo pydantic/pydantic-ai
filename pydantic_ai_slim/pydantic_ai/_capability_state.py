@@ -25,7 +25,7 @@ from typing import (
 )
 
 from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter, ValidationError
-from typing_extensions import TypeVar
+from typing_extensions import TypedDict, TypeVar
 
 from ._utils import is_classvar_annotation, is_list, is_str_dict, own_annotations
 from ._warnings import PydanticAIDeprecationWarning
@@ -70,7 +70,11 @@ as a tool, gets:
   [`CallDeferred`][pydantic_ai.exceptions.CallDeferred], [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired],
   a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
   execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
-  replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
+  replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule. With
+  `DBOSDurability`, when a recovery reuses the recorded result of a tool that is itself a `@DBOS.step`, the tool's
+  change is there only if it ran in parallel with other calls in a run with a workspace. When a recovery reuses the
+  result of such a parallel call, a change made in `before_tool_execute` or `after_tool_execute` around it isn't
+  there.
   Code the call starts that outlives it, such as a task the tool doesn't await, raises a
   [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
   The value must be serializable by Pydantic. Two capabilities of the same class that both hold such state need
@@ -454,10 +458,21 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
-MergedState: TypeAlias = dict[str, tuple[int, int, Any, Any]]
-"""What a tool call wrote back to the run's values, by state key.
+class _MergedWrite(TypedDict):
+    """One write back to a run's value. A plain `dict` at runtime."""
 
-Each entry holds when it wrote, its place among the writes of its process, the value it started from, and its value.
+    time_ns: int
+    """When the call wrote."""
+    order: int
+    """The write's place among the writes of its process."""
+    base: object
+    """The serialized value the call started from."""
+    value: object
+    """The serialized value the call wrote."""
+
+
+MergedState: TypeAlias = dict[str, _MergedWrite]
+"""What a tool call wrote back to the run's values, by state key.
 
 Built-in types only, so a recording that holds it loads in a version that doesn't read it.
 """
@@ -466,9 +481,17 @@ Built-in types only, so a recording that holds it loads in a version that doesn'
 _MERGE_ORDER = itertools.count()
 """Orders the writes of one process that the clock stamps with the same time."""
 
-_MERGE_LOG: ContextVar[tuple[CapabilityStateValues, MergedState, AbstractCapability[Any]] | None] = ContextVar(
-    'pydantic_ai.capability_state_merge_log', default=None
-)
+
+@dataclass
+class _MergeLog:
+    """What `CapabilityStateValues.logging_merges` is collecting."""
+
+    store: CapabilityStateValues
+    merged: MergedState
+    root_capability: AbstractCapability[Any]
+
+
+_MERGE_LOG: ContextVar[_MergeLog | None] = ContextVar('pydantic_ai.capability_state_merge_log', default=None)
 
 
 _FOR_RUN_STORE: ContextVar[CapabilityStateValues | None] = ContextVar(
@@ -614,7 +637,7 @@ class CapabilityStateValues:
         """
         merged: MergedState = {}
         previous = _MERGE_LOG.get()
-        _MERGE_LOG.set((self, merged, root_capability))
+        _MERGE_LOG.set(_MergeLog(self, merged, root_capability))
         try:
             yield merged
         finally:
@@ -637,7 +660,7 @@ class CapabilityStateValues:
         if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
             return  # A call reads and writes its own copies: the writes wait for the run's code.
         held, self._held_merges = self._held_merges, []
-        history: dict[str, list[tuple[int, int, Any, Any]]] = {}
+        history: dict[str, list[_MergedWrite]] = {}
         for merged in held:
             for key, write in merged.items():
                 history.setdefault(key, []).append(write)
@@ -651,12 +674,13 @@ class CapabilityStateValues:
             self._replay(capability, state, writes)
 
     def _replay(
-        self, capability: AbstractCapability[Any], state: CapabilityState[Any], writes: list[tuple[int, int, Any, Any]]
+        self, capability: AbstractCapability[Any], state: CapabilityState[Any], writes: list[_MergedWrite]
     ) -> None:
         """Make `writes` to one state in the order they were first made, skipping those made over another value."""
         start = value = state._dump(self.get(capability, state))  # pyright: ignore[reportPrivateUsage]
         # A clock that jumps back between two parallel calls may drop the later write.
-        for _, _, base, written in sorted(writes, key=lambda write: write[:2]):
+        for write in sorted(writes, key=lambda write: (write['time_ns'], write['order'])):
+            base, written = write['base'], write['value']
             # A write from `start` again means its call never saw the writes before it, such as after two crashes.
             if state._same_value(base, value) or state._same_value(base, start):  # pyright: ignore[reportPrivateUsage]
                 value = written
@@ -809,9 +833,14 @@ class CapabilityStateValues:
         for key, copy, value in copies.changes():
             self._merge(copy.capability, copy.state, copy.base, copy.value)
             # A call made by another call writes to that call's copies, which its own write back covers.
-            if log is not None and log[0] is self and self._open_scope() is None:
-                if self._replays_to(log[2], key, copy):
-                    log[1][key] = (time.time_ns(), next(_MERGE_ORDER), copy.base, value)
+            if log is not None and log.store is self and self._open_scope() is None:
+                if self._replays_to(log.root_capability, key, copy):
+                    log.merged[key] = {
+                        'time_ns': time.time_ns(),
+                        'order': next(_MERGE_ORDER),
+                        'base': copy.base,
+                        'value': value,
+                    }
 
     def _replays_to(self, root_capability: AbstractCapability[Any], key: str, copy: _Copy) -> bool:
         """Whether a replayed write under `key` reaches the value `copy` was written back to."""

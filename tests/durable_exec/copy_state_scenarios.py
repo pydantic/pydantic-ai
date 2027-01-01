@@ -45,8 +45,8 @@ from tests.dbos_utils import launch_dbos
 
 from ..workspace_fakes import InMemoryProvider
 
-Kind = Literal['plain', 'step', 'exhaustive']
-"""Whether each tool is itself a `@DBOS.step`, or function tools run beside the output tool."""
+Kind = Literal['plain', 'step', 'exhaustive', 'step-without-workspace']
+"""Whether each tool is itself a `@DBOS.step`, function tools run beside the output tool, or the run has no workspace."""
 
 ToolsOnly = Literal[
     'wrapped', 'wrapper-around-group', 'wrapper-inside-group', 'not-registered', 'key-shared', 'unregistered-twin'
@@ -114,6 +114,15 @@ def _scenario(prompt: object) -> tuple[str, str]:
     return case, first
 
 
+_HOOK_CASES = ('before-hook', 'after-hook')
+"""The scenarios where a hook around each call changes state, and the tools change none."""
+
+
+def _note_call(ctx: RunContext[None], call_id: str) -> None:
+    """Note the call in a state of its own, so the two calls' changes don't conflict."""
+    notes(ctx, 'notes' if call_id == 'a' else 'other').append(call_id)
+
+
 @dataclass
 class _WriteFirst(AbstractCapability[None]):
     """Starts the other call only once the one the prompt names has finished, so their writes have one order."""
@@ -127,18 +136,28 @@ class _WriteFirst(AbstractCapability[None]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> object:
-        _, first = _scenario(ctx.prompt)
-        if call.tool_call_id not in ('a', 'b'):
+        case, first = _scenario(ctx.prompt)
+        if call.tool_call_id not in ('a', 'b', 'c', 'd'):
             return await handler(args)
         done = finished.setdefault(f'{ctx.run_id} {call.tool_call_id}', asyncio.Event())
-        if call.tool_call_id != first:
+        # `revisit` runs its four calls one after another, and any other case only the two it names an order for.
+        previous = {'b': 'a', 'c': 'b', 'd': 'c'}.get(call.tool_call_id) if case == 'revisit' else first
+        if previous is not None and call.tool_call_id != previous:
             await asyncio.wait_for(
-                finished.setdefault(f'{ctx.run_id} {first}', asyncio.Event()).wait(), READINESS_WAIT_TIMEOUT
+                finished.setdefault(f'{ctx.run_id} {previous}', asyncio.Event()).wait(), READINESS_WAIT_TIMEOUT
             )
         try:
             return await handler(args)
         finally:
             done.set()
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        case, _ = _scenario(ctx.prompt)
+        if case == 'before-hook':
+            _note_call(ctx, call.tool_call_id)
+        return args
 
     async def after_tool_execute(
         self,
@@ -152,6 +171,8 @@ class _WriteFirst(AbstractCapability[None]):
         case, _ = _scenario(ctx.prompt)
         if case == 'after' and call.tool_call_id == 'a':
             raise ModelRetry('again')
+        if case == 'after-hook':
+            _note_call(ctx, call.tool_call_id)
         return result
 
     async def before_model_request(
@@ -175,8 +196,13 @@ def finish(response: int) -> int:
 
 
 async def a(ctx: RunContext[None]) -> str:
-    notes(ctx, 'notes').append('a')
     case, _ = _scenario(ctx.prompt)
+    if case == 'revisit':
+        notes(ctx, 'notes')[:] = ['x']
+        return 'a'
+    if case in _HOOK_CASES:
+        return 'a'
+    notes(ctx, 'notes').append('a')
     if case == 'enqueue':
         ctx.enqueue('note a')
     if case == 'nested':
@@ -194,8 +220,24 @@ async def b(ctx: RunContext[None]) -> str:
         assert ctx.tool_manager is not None
         nested_reads.append(await ctx.tool_manager.handle_call(ToolCallPart('alone', {}, tool_call_id='nested')))
         return 'b'
+    if case == 'revisit':
+        notes(ctx, 'notes')[:] = ['y']
+        return 'b'
+    if case in _HOOK_CASES:
+        return 'b'
     notes(ctx, 'other' if case == 'different' else 'notes').append('b')
     return 'b'
+
+
+async def c(ctx: RunContext[None]) -> str:
+    """Sets the state back to its start, then raises, so this write isn't recorded."""
+    notes(ctx, 'notes').clear()
+    raise ModelRetry('again')
+
+
+async def d(ctx: RunContext[None]) -> str:
+    notes(ctx, 'notes')[:] = ['x']
+    return 'd'
 
 
 async def inner(ctx: RunContext[None]) -> str:
@@ -216,7 +258,7 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('done')])
     prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
     case, _ = _scenario(prompt)
-    names = ['a', 'b', 'alone'] if case == 'alone' else ['a', 'b']
+    names = {'alone': ['a', 'b', 'alone'], 'revisit': ['a', 'b', 'c', 'd'], 'lone': ['a']}.get(case, ['a', 'b'])
     calls = [ToolCallPart(name, {}, tool_call_id=name) for name in names]
     if case == 'end':
         calls.append(ToolCallPart('final_result', {'response': 1}, tool_call_id='output'))
@@ -224,8 +266,12 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 def _agent(kind: Kind, tools: dict[str, Callable[..., object]]) -> Agent[None, str | int]:
-    if kind == 'step':
-        tools = {name: DBOS.step(name=f'copy_state_{name}')(tool) for name, tool in tools.items()}
+    if kind in ('step', 'step-without-workspace'):
+        prefix = 'copy_state' if kind == 'step' else 'copy_state_without_workspace'
+        tools = {name: DBOS.step(name=f'{prefix}_{name}')(tool) for name, tool in tools.items()}
+    workspace: list[AbstractCapability[None]] = []
+    if kind != 'step-without-workspace':
+        workspace.append(InMemoryProvider('copy_state', in_unit=lambda: DBOS.step_id is not None).capability())
     return Agent(
         FunctionModel(_model),
         name=f'dbos_copy_state_{kind}',
@@ -234,7 +280,7 @@ def _agent(kind: Kind, tools: dict[str, Callable[..., object]]) -> Agent[None, s
         end_strategy='exhaustive' if kind == 'exhaustive' else 'graceful',
         tools=[*(Tool(tool, name=name) for name, tool in tools.items()), Tool(inner), Tool(alone, sequential=True)],
         capabilities=[
-            InMemoryProvider('copy_state', in_unit=lambda: DBOS.step_id is not None).capability(),
+            *workspace,
             Notes(id='notes'),
             OtherNotes(id='other'),
             _WriteFirst(),
@@ -244,7 +290,8 @@ def _agent(kind: Kind, tools: dict[str, Callable[..., object]]) -> Agent[None, s
 
 
 agents: dict[Kind, Agent[None, str | int]] = {
-    kind: _agent(kind, {'a': a, 'b': b}) for kind in ('plain', 'step', 'exhaustive')
+    kind: _agent(kind, {'a': a, 'b': b, 'c': c, 'd': d})
+    for kind in ('plain', 'step', 'exhaustive', 'step-without-workspace')
 }
 
 

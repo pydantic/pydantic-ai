@@ -1094,6 +1094,16 @@ async def test_dbos_recovery_orders_writes_stamped_with_the_same_time(
 
 
 @pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_of_writes_after_one_that_was_not_recorded(dbos: DBOS, kind: copy_state.Kind) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    The order comes from the writes' stamps, not from each write's base: an unrecorded write leaves a gap in the bases.
+    """
+    state, _ = await _recovered_copy_state(kind, 'revisit a', 'model')
+    assert state == (['x'], [])
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
 async def test_dbos_a_call_that_runs_alone_reads_what_recovered_calls_changed(
     dbos: DBOS, kind: copy_state.Kind
 ) -> None:
@@ -1101,6 +1111,42 @@ async def test_dbos_a_call_that_runs_alone_reads_what_recovered_calls_changed(
     state, read_alone = await _recovered_copy_state(kind, 'alone a', 'model')
     assert state == (['a', 'b'], [])
     assert read_alone == ["['a', 'b']"]
+
+
+async def _live_and_recovered_copy_state(
+    kind: copy_state.Kind, prompt: str
+) -> tuple[tuple[list[str], list[str]], tuple[list[str], list[str]]]:
+    """The states after the tool calls in a run without a crash, and in one that crashes and recovers."""
+    copy_state.seen.clear()
+    copy_state.finished.clear()
+    await copy_state.copy_state_workflow(kind, prompt)
+    live = copy_state.seen[-1]
+    recovered, _ = await _recovered_copy_state(kind, prompt, 'model')
+    return live, recovered
+
+
+async def test_dbos_recovery_of_parallel_step_tools_without_a_workspace(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('step-without-workspace', 'different a')
+    assert (live, recovered) == ((['a'], ['b']), ([], []))
+
+
+async def test_dbos_recovery_of_a_lone_step_tool(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('step', 'lone a')
+    assert (live, recovered) == ((['a'], []), ([], []))
+
+
+async def test_dbos_recovery_of_a_change_before_tool_execute(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('plain', 'before-hook a')
+    assert (live, recovered) == ((['a'], ['b']), ([], []))
+
+
+async def test_dbos_recovery_of_a_change_after_tool_execute(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('plain', 'after-hook a')
+    assert (live, recovered) == ((['a'], ['b']), ([], []))
 
 
 @pytest.mark.parametrize('kind', ['plain', 'step'])
