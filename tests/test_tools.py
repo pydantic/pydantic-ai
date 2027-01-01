@@ -36,10 +36,11 @@ from pydantic import (
     ValidationError,
     WithJsonSchema,
 )
+from pydantic.config import JsonDict
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue, SkipJsonSchema
 from pydantic_core import PydanticOmit, PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
-from typing_extensions import TypeAliasType, TypedDict, TypeVar
+from typing_extensions import TypeAliasType, TypedDict, TypeForm, TypeVar
 
 from pydantic_ai import (
     AbstractToolset,
@@ -1200,7 +1201,7 @@ def takes_maybe_foo_root(value: MaybeFooRoot) -> str:
     ],
 )
 def test_root_model_with_non_object_root_is_wrapped(
-    function: Callable[..., str], root_model: type[RootModel[Any]], root_type: Any
+    function: Callable[..., str], root_model: type[RootModel[object]], root_type: TypeForm[object]
 ):
     """A `RootModel` whose schema isn't an object is wrapped like its root type, as a tool parameter and as output."""
     agent = Agent()
@@ -1275,9 +1276,9 @@ def takes_foo_map_root(value: FooMapRoot) -> None:
 )
 def test_root_model_with_object_root_is_not_wrapped(
     function: Callable[..., None],
-    annotation: type[RootModel[Any]],
-    tool_schema: dict[str, Any],
-    output_schema: dict[str, Any],
+    annotation: type[RootModel[object]],
+    tool_schema: dict[str, object],
+    output_schema: dict[str, object],
 ):
     agent = Agent()
     agent.tool_plain(function)
@@ -1435,7 +1436,7 @@ def test_schema_generator_editing_the_core_schema_keeps_validation_of_wrapped_ro
 def test_root_model_output_runs_schema_callback_once_per_schema():
     descriptions: list[str] = []
 
-    def describe(schema: dict[str, Any]) -> None:
+    def describe(schema: JsonDict) -> None:
         descriptions.append(f'Render {len(descriptions) + 1}')
         schema['description'] = descriptions[-1]
 
