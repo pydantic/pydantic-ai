@@ -29,8 +29,8 @@ from copy import copy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, NoReturn, Self, cast, overload
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, Self, cast, overload
 from uuid import uuid4
 
 import anyio
@@ -393,8 +393,6 @@ class _WrapRunHandoff:
     run_ready: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_done: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_error: BaseException | None = None
-    replaced_stop_traceback: TracebackType | None = None
-    """Where a node raised the `StopAsyncIteration` that replaced the caller's error as `run_error`."""
     handler_errors: list[BaseException] = dataclasses.field(default_factory=list[BaseException])
     """Errors `on_run_error` and `after_run` raised, so the one `wrap_run` re-raises replaces the run error."""
     wrap_context: list[tuple[ContextVar[Any], Any]] = dataclasses.field(
@@ -480,32 +478,6 @@ class _WrapRunHandoff:
 
     def result_is_ready(self) -> bool:
         return self.result_ready is None or self.result_ready()
-
-    def take_body_error(self, error: BaseException) -> None:
-        """Set `run_error` for the error the caller's block raised."""
-        self.run_error = self.extract(error)
-        if isinstance(self.run_error, StopAsyncIteration) and not isinstance(error, StopAsyncIteration):
-            self.replaced_stop_traceback = self.run_error.__traceback__
-
-    def raise_run_error(self) -> NoReturn:
-        """Raise the error that neither `on_run_error` nor `wrap_run` recovered.
-
-        The async generator this is raised from can only raise a `StopAsyncIteration` the caller's block raised:
-        `contextlib` turns it into a `RuntimeError` and back. One a node raised, which the hooks saw in place of the
-        iteration's `AgentRunError`, leaves as an `AgentRunError`.
-        """
-        assert self.run_error is not None
-        if self.replaced_stop_traceback is None or not isinstance(self.run_error, StopAsyncIteration):
-            raise self.run_error
-        # Teardown re-raised it while the caller's error was being handled, making that error its context, and through
-        # frames that hold it. Both are cycles that would keep the run alive until garbage collection.
-        body_error = self.run_error.__context__
-        self.run_error.__context__ = None
-        self.run_error.with_traceback(self.replaced_stop_traceback)
-        # The iteration's own `AgentRunError`, whose traceback `contextlib` restores when it's raised again.
-        if isinstance(body_error, exceptions.AgentRunError) and body_error.__cause__ is self.run_error:
-            raise body_error
-        raise exceptions.AgentRunError(_utils.STOP_ASYNC_ITERATION_MESSAGE) from self.run_error
 
     def short_circuited(self, wrap: _utils.ScopedTask[AgentRunResult[Any]]) -> bool:
         """Whether `wrap_run` returned without calling the handler."""
@@ -643,7 +615,7 @@ async def _run_lifecycle_hooks(
             handoff.step_values[:] = _step_context_values(handoff.wrap_context)
             yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.step_values)
         except BaseException as exc:
-            handoff.take_body_error(exc)
+            handoff.run_error = handoff.extract(exc)
             # Don't attempt recovery for GeneratorExit/KeyboardInterrupt: the `finally` below cancels
             # `wrap_run` instead.
             if isinstance(handoff.run_error, _SHUTDOWN_EXCEPTIONS):
@@ -670,7 +642,7 @@ async def _run_lifecycle_hooks(
         # If neither on_run_error nor wrap_run recovered, re-raise. In an
         # @asynccontextmanager, not re-raising suppresses the exception.
         if handoff.run_error is not None:
-            handoff.raise_run_error()
+            raise handoff.run_error
     finally:
         if restore_context_on is None:
             _reset_context_vars(context_tokens)

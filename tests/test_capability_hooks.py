@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+import traceback
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -48,6 +49,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    RunCancelled,
     SkipModelRequest,
     SkipToolExecution,
     SkipToolValidation,
@@ -3279,6 +3281,22 @@ class _RecoversStopCap(_StopFirstNodeCap):
         return AgentRunResult(output='recovered')
 
 
+class _CancelsFromStopCap(_StopFirstNodeCap):
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        except AgentRunError as error:
+            raise RunCancelled('cancelled by `wrap_run`') from error
+
+
+@dataclass
+class _RaisesFreshStopCap(_StopFirstNodeCap):
+    fresh: StopAsyncIteration = field(default_factory=StopAsyncIteration)
+
+    async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[object]:
+        raise self.fresh
+
+
 @dataclass
 class _StopInFlightCap(AbstractCapability[object]):
     """Starts in-flight work that raises `stop` before the model request's step ends."""
@@ -3414,7 +3432,7 @@ class TestNodeHookStopAsyncIteration:
 
     @pytest.mark.parametrize('surface', ['anext', 'async for'])
     async def test_on_run_error_recovers_the_original_error(self, surface: str):
-        """`on_run_error` gets the hook's own `StopAsyncIteration`, and can recover from it.
+        """`on_run_error` gets the `AgentRunError` the iteration raises, and can recover from it.
 
         Not a VCR test: the behavior is independent of the model's response.
         """
@@ -3429,7 +3447,9 @@ class TestNodeHookStopAsyncIteration:
                 async for _ in agent_run:
                     pass
 
-        assert cap.seen == [cap.stop]
+        [error] = cap.seen
+        assert isinstance(error, AgentRunError)
+        assert error.__cause__ is cap.stop
         assert agent_run.result is not None
         assert agent_run.result.output == 'recovered'
 
@@ -3438,7 +3458,7 @@ class TestNodeHookStopAsyncIteration:
     async def test_unrecovered_error_leaves_iter_as_agent_run_error(
         self, cap_type: type[_StopFirstNodeCap], surface: str
     ):
-        """It leaves `async with` as `AgentRunError`, and `wrap_run` sees the hook's own error.
+        """It leaves `async with` as `AgentRunError`, the same one `wrap_run` sees.
 
         Not a VCR test: the behavior is independent of the model's response.
         """
@@ -3455,7 +3475,44 @@ class TestNodeHookStopAsyncIteration:
                         pass
 
         assert exc_info.value.__cause__ is cap.stop
-        assert cap.seen == ([cap.stop] if cap_type is _ObservesStopCap else [])
+        assert cap.seen == ([exc_info.value] if cap_type is _ObservesStopCap else [])
+
+    @pytest.mark.parametrize('surface', ['anext', 'async for'])
+    async def test_wrap_run_raising_run_cancelled_leaves_the_node_error(self, surface: str):
+        """An error `wrap_run` raises in place of the node's is not what the run leaves with.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _CancelsFromStopCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with pytest.raises(AgentRunError) as exc_info:
+            async with agent.iter('hello') as agent_run:
+                if surface == 'anext':
+                    await anext(agent_run)
+                    await anext(agent_run)
+                else:
+                    async for _ in agent_run:
+                        pass
+
+        assert not isinstance(exc_info.value, RunCancelled)
+        assert exc_info.value.__cause__ is cap.stop
+
+    async def test_on_run_error_raising_its_own_stop_async_iteration_keeps_its_traceback(self):
+        """The hook's own error is what the run leaves with, as `contextlib` reports it.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _RaisesFreshStopCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as exc_info:
+            async with agent.iter('hello') as agent_run:
+                async for _ in agent_run:
+                    pass
+
+        assert exc_info.value.__cause__ is cap.fresh
+        assert 'on_run_error' in [frame.name for frame in traceback.extract_tb(cap.fresh.__traceback__)]
 
     @pytest.mark.parametrize('surface', ['iter', 'run_stream_events'])
     async def test_in_flight_work_raising(self, surface: str):
