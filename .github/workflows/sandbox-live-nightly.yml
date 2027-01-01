@@ -6,8 +6,7 @@ name: Sandbox live nightly
 #
 # A manual run tests any providers on the branch chosen in "Use workflow from". To run the
 # live tests for a fork's pull request, read its diff first, push its head to a branch in
-# this repository, and run this workflow from that branch. There is no ref input: checking
-# out another ref from a run on `main` would let untested code write to `main`'s cache.
+# this repository, and run this workflow from that branch. There is no ref input.
 
 on:
   schedule:
