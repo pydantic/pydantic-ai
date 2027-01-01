@@ -210,8 +210,9 @@ class UsageBase:
     @classmethod
     def __get_pydantic_core_schema__(cls, source_type: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
         """Preserve arbitrary usage fields across Pydantic serialization."""
-        schema = handler(source_type)
         # A later use of the class resolves to whichever schema holds the ref, so it must be the wrapper.
+        # The copy keeps the `pop` off a schema the handler may have returned from a cache.
+        schema = handler(source_type).copy()
         ref = schema.pop('ref', None)
         assert ref is None or isinstance(ref, str)
         field_names = frozenset(field.name for field in dataclasses.fields(source_type))
