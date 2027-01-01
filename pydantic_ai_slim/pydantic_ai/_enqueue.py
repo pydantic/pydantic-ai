@@ -845,7 +845,10 @@ class UnitSideEffects:
     """The reason and focus of each `ctx.request_compaction()`, in a unit that records them."""
 
     compaction_deferred: Annotated[bool, Field(exclude_if=lambda deferred: not deferred)] = False
-    """Whether a hook in the unit left a compaction decision to the run."""
+    """Whether a hook in the unit left a compaction request to the run."""
+
+    compaction_focus: Annotated[str | None, Field(exclude_if=lambda focus: focus is None)] = None
+    """The focus of the request left to the run."""
 
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
     """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.

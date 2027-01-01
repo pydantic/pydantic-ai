@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 from contextvars import Context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import anyio
@@ -30,11 +30,13 @@ from pydantic_ai.capabilities import (
     Toolset,
     ValidatedToolArgs,
     WrapToolExecuteHandler,
+    on_event,
 )
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilitySource,
     CompactionPart,
+    CompactionStartEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -46,10 +48,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.compaction import CompactOnRequest
 
@@ -1588,6 +1591,103 @@ async def test_dbos_lone_compact_context_call_is_counted_once(dbos: DBOS) -> Non
     ]
 
 
+class _CancelsFirstCompaction(AbstractCapability[None]):
+    @on_event(CompactionStartEvent)
+    async def cancel_first(self, ctx: RunContext[None], event: CompactionStartEvent) -> None:
+        if event.focus == 'first':
+            event.cancel()
+
+
+class _CompactsAfterSecondCall(AbstractCapability[None]):
+    """Requests a compaction of its own before the model request that follows the call `second`."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        responses = [message for message in ctx.messages if isinstance(message, ModelResponse)]
+        if responses and any(call.tool_call_id == 'second' for call in responses[-1].tool_calls):
+            ctx.request_compaction(focus='unrelated')
+        return request_context
+
+
+def _cancelled_then_refused_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = _returns(messages)
+    if 'third' in returns:
+        return ModelResponse(parts=[TextPart('done')])
+    call_id = 'third' if 'second' in returns else 'second' if 'first' in returns else 'first'
+    parts = [_compact_call(call_id)]
+    if call_id == 'second':
+        parts.append(ToolCallPart('echo', {'label': 'x'}, tool_call_id='x'))
+    return ModelResponse(parts=parts)
+
+
+async def _cancelled_then_refused_stream(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    # The event listener below makes the run stream its model requests.
+    response = _cancelled_then_refused_model(messages, info)
+    if not response.tool_calls:
+        yield 'done'
+        return
+    yield {
+        index: DeltaToolCall(name=call.tool_name, json_args=call.args_as_json_str(), tool_call_id=call.tool_call_id)
+        for index, call in enumerate(response.tool_calls)
+    }
+
+
+class _SmallHistoryAtSecondCall(AbstractCapability[None]):
+    """Reports a history below `min_tokens` when the call `second` is made."""
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        small = any(call.tool_call_id == 'second' for call in response.tool_calls)
+        return replace(response, usage=RequestUsage(input_tokens=10 if small else 100_000))
+
+
+cancelled_then_refused_agent = Agent(
+    FunctionModel(_cancelled_then_refused_model, stream_function=_cancelled_then_refused_stream),
+    name='dbos_compaction_cancelled_then_refused',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[
+        provider.capability(),
+        _Compactor(),
+        _CancelsFirstCompaction(),
+        _CompactsAfterSecondCall(),
+        _SmallHistoryAtSecondCall(),
+        CompactOnRequest[None](min_tokens=1000, max_per_run=1),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow()
+async def cancelled_then_refused_workflow() -> str:
+    result = await cancelled_then_refused_agent.run('go')
+    return _returns(result.all_messages())['third']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_compact_context_after_a_cancelled_request_and_a_refusal_beside_a_call(dbos: DBOS) -> None:
+    """The third call is refused, live and on a fork.
+
+    The first call's compaction is cancelled. The second call, made beside another one, is refused in a workflow of
+    its own, so the first request isn't settled there. A compaction from elsewhere before the third call is then
+    counted for the first request. A live run and a fork give the third call the same answer.
+    """
+    compactions.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await cancelled_then_refused_workflow() == LIMIT_REACHED
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    last_request = [step for step in steps if step['function_name'].endswith('__model.request_stream')][-1]
+    handle = await DBOS.fork_workflow_async(workflow_id, last_request['function_id'])
+    assert await handle.get_result() == LIMIT_REACHED
+    assert compactions == [('manual', 'unrelated')] * 2
+
+
 @dataclass
 class _SkipsFirstCall(AbstractCapability[None]):
     """Answers the call `first` itself, without running it."""
@@ -1887,14 +1987,15 @@ async def annotated_workflow() -> list[tuple[str, object]]:
     ]
 
 
-async def test_dbos_concurrent_compact_context_refusal_replaces_an_earlier_hooks_return(dbos: DBOS) -> None:
+async def test_dbos_concurrent_compact_context_refusal_reaches_an_earlier_hook(dbos: DBOS) -> None:
     annotator.seen.clear()
     provider.reset()
     with SetWorkflowID(str(uuid.uuid4())):
         [(content, metadata)] = await annotated_workflow()
-    assert content.startswith('Not compacted: the history is about ')
-    assert metadata is None
-    assert annotator.seen == [SCHEDULED]
+    assert content.startswith('annotated: Not compacted: the history is about ')
+    assert metadata == {'annotated': True}
+    [seen] = annotator.seen
+    assert str(seen).startswith('Not compacted: the history is about ')
 
 
 @DBOS.step()

@@ -858,7 +858,7 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     if effects.compaction_deferred:
         requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
         assert requests is not None and ctx.tool_call_id is not None, 'only a tool call defers a decision'
-        requests.defer(ctx.tool_call_id)
+        requests.defer(ctx.tool_call_id, effects.compaction_focus)
     for reason, focus in effects.compaction_requests:
         requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
         assert requests is not None, 'a durable unit carries compaction requests only from a run'
@@ -978,8 +978,10 @@ class CompactionRequestGuard(CompactionRequests):
     def reject_nested(self) -> None:
         raise UserError(self._message)
 
-    def defer(self, tool_call_id: str) -> None:
-        self._recording_effects().compaction_deferred = True
+    def defer(self, tool_call_id: str, focus: str | None) -> None:
+        effects = self._recording_effects()
+        effects.compaction_deferred = True
+        effects.compaction_focus = focus
 
     def request(self, requested: RequestedCompaction) -> None:
         effects = self._recording_effects()

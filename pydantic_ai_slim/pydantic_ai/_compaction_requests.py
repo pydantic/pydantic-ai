@@ -129,12 +129,14 @@ class CompactionRequests:
     _unmerged: bool = dataclasses.field(default=False, init=False, repr=False, compare=False)
     """Whether `_in_call_order` has requests that `_pending` doesn't yet hold."""
 
-    deferred: set[str] = dataclasses.field(default_factory=set[str], init=False, repr=False, compare=False)
-    """The IDs of the tool calls whose compaction decision a durable unit left to the run."""
+    deferred: dict[str, str | None] = dataclasses.field(
+        default_factory=dict[str, str | None], init=False, repr=False, compare=False
+    )
+    """The focus of each tool call whose accepted request a durable unit left to the run, by the call's ID."""
 
-    def defer(self, tool_call_id: str) -> None:
-        """Leave the compaction decision of the call to the run's code."""
-        self.deferred.add(tool_call_id)
+    def defer(self, tool_call_id: str, focus: str | None) -> None:
+        """Leave the compaction request of the call to the run's code."""
+        self.deferred[tool_call_id] = focus
 
     def reject_nested(self) -> None:
         """Raise inside a durable unit, for a request from a call nested under the ID of the unit's call."""
