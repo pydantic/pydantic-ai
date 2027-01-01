@@ -244,7 +244,7 @@ async def test_reads_outside_a_loaded_skill_are_refused(
     server: FastMCP, skills_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Files are read only from a loaded skill, only if its listing names them, and only inside it."""
-    (skills_dir / 'pdf-processing' / 'references' / '100%25.md').write_text('All of it.\n')
+    (skills_dir / 'pdf-processing' / 'references' / 'notes%5Cdraft.md').write_text('A draft.\n')
     capability = MCP(local=server, id='docs', include_skills=True)
 
     def with_outside_resource(entries: list[MCPSkill]) -> list[MCPSkill]:
@@ -266,12 +266,7 @@ async def test_reads_outside_a_loaded_skill_are_refused(
                 load(),
                 read('../other/SKILL.md'),
                 read('..\\other\\SKILL.md'),
-                read('%2e%2e/other/SKILL.md'),
-                read('references/%252E%252E%252F%252E%252E%252Fother/SKILL.md'),
-                read('references%255C..%255Cother'),
-                read('references/100%25.md'),
-                read('references/100%25252525.md'),
-                read('references/100%2525252525.md'),
+                read('references/notes%5Cdraft.md'),
                 read('SKILL.md', skill='docs/docx'),
                 read('SKILL.md', skill='docs/csv-tools'),
                 read('references/MISSING.md'),
@@ -279,7 +274,7 @@ async def test_reads_outside_a_loaded_skill_are_refused(
             )
         ),
         capabilities=[capability],
-        retries=12,
+        retries=7,
     )
     result = await agent.run('Fill in the form.')
     assert read_results(result.all_messages()) == snapshot(
@@ -287,16 +282,11 @@ async def test_reads_outside_a_loaded_skill_are_refused(
             'Load the skill `docs/pdf-processing` with `load_capability` before reading its files.',
             "`path` must be a file inside the skill, relative to it; got '../other/SKILL.md'.",
             "`path` must be a file inside the skill, relative to it; got '..\\\\other\\\\SKILL.md'.",
-            "`path` must be a file inside the skill, relative to it; got '%2e%2e/other/SKILL.md'.",
-            "`path` must be a file inside the skill, relative to it; got 'references/%252E%252E%252F%252E%252E%252Fother/SKILL.md'.",
-            "`path` must be a file inside the skill, relative to it; got 'references%255C..%255Cother'.",
-            'All of it.\n',
-            "The skill has no file 'references/100%25252525.md'. Its files are: SKILL.md, logo.png, references/100%25.md, references/FORMS.md.",
-            "`path` must be a file inside the skill, relative to it; got 'references/100%2525252525.md'.",
+            'A draft.\n',
             'There is no MCP skill `docs/docx`. The skills are: docs/csv-tools, docs/pdf-processing.',
             'Load the skill `docs/csv-tools` with `load_capability` before reading its files.',
-            "The skill has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/100%25.md, references/FORMS.md.",
-            "The skill has no file 'references/OUTSIDE.md'. Its files are: SKILL.md, logo.png, references/100%25.md, references/FORMS.md.",
+            "The skill has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/FORMS.md, references/notes%5Cdraft.md.",
+            "The skill has no file 'references/OUTSIDE.md'. Its files are: SKILL.md, logo.png, references/FORMS.md, references/notes%5Cdraft.md.",
         ]
     )
 
@@ -534,12 +524,16 @@ async def test_skill_ids_follow_the_uri_and_dynamic_skills_wait_for_opt_in(
     )
 
 
-async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
+async def test_dynamic_skill_files_are_read_from_its_folder(
+    server: FastMCP, skills_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
     """With `include_skills={'allow_dynamic': True}`, a skill that lists no files is offered, and its files are read by path.
 
     The listing has no sizes or digests to check them against, so only the frontmatter of `SKILL.md` is checked, and
     a file the server doesn't have is the server's error.
     """
+
+    (skills_dir / 'pdf-processing' / 'references' / '100%25.md').write_text('All of it.\n')
 
     def dynamic(entries: list[MCPSkill]) -> list[MCPSkill]:
         return [entry.model_copy(update={'resources': 'dynamic'}) for entry in entries]
@@ -557,9 +551,21 @@ async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, mon
         return [] if uri.endswith('empty.txt') else await original(uri)
 
     monkeypatch.setattr(toolset.client, 'read_resource', read_resource)
-    paths = ('references/FORMS.md', 'logo.png', 'MISSING.md', 'empty.txt', '%25252e%25252e/other/SKILL.md')
+    paths = (
+        'references/FORMS.md',
+        'logo.png',
+        'MISSING.md',
+        'empty.txt',
+        '%2e%2e/other/SKILL.md',
+        '%25252e%25252e/other/SKILL.md',
+        'references/%252E%252E%252F%252E%252E%252Fother/SKILL.md',
+        'references%255C..%255Cother',
+        'references/100%25.md',
+        'references/100%25252525.md',
+        'references/100%2525252525.md',
+    )
     reads = [read(path) for path in paths]
-    agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=6)
+    agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=11)
     result = await agent.run('Fill in the form.')
     assert skill_instructions(result.all_messages()) == [ORIGIN + SKILL_MD.removesuffix('\n')]
     assert read_results(result.all_messages()) == [
@@ -567,8 +573,15 @@ async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, mon
         BinaryContent(LOGO, media_type='image/png'),
         IsStr(regex='The server returned an error: .+'),
         "The server sent the file 'empty.txt' as something other than one text or binary item.",
+        "`path` must be a file inside the skill, relative to it; got '%2e%2e/other/SKILL.md'.",
         "`path` must be a file inside the skill, relative to it; got '%25252e%25252e/other/SKILL.md'.",
+        "`path` must be a file inside the skill, relative to it; got 'references/%252E%252E%252F%252E%252E%252Fother/SKILL.md'.",
+        "`path` must be a file inside the skill, relative to it; got 'references%255C..%255Cother'.",
+        'All of it.\n',
+        IsStr(regex='The server returned an error: .+'),
+        "`path` must be a file inside the skill, relative to it; got 'references/100%2525252525.md'.",
     ]
+    assert any(uri.endswith('references/100%2525.md') for uri in uris)
     assert not any('other' in uri for uri in uris)
 
 
