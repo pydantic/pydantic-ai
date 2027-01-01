@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial, update_wrapper
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Any
@@ -11,9 +13,9 @@ from typing import Annotated, Any
 import pytest
 
 from pydantic_graph import BaseNode, End, GraphBuilder, GraphRunContext, StepContext, StepNode
-from pydantic_graph.exceptions import GraphBuildingError, GraphSetupError
+from pydantic_graph.exceptions import GraphBuildingError, GraphSetupError, GraphValidationError
 from pydantic_graph.join import JoinNode, reduce_list_append
-from pydantic_graph.step import NodeStep
+from pydantic_graph.step import NodeStep, Step
 
 from ..._inline_snapshot import snapshot
 
@@ -707,3 +709,269 @@ def test_add_reachable_errors():
 
     with pytest.raises(GraphBuildingError, match='unique node IDs'):
         g.add_reachable(Duplicate, Other)
+
+
+@dataclass
+class CallableStepFinish(BaseNode[None, None, int]):
+    value: int
+
+    async def run(self, ctx: GraphRunContext[None, None]) -> End[int]:
+        return End(self.value)
+
+
+async def create_finish(ctx: object, value: int = 1) -> CallableStepFinish:
+    return CallableStepFinish(value)
+
+
+class CreateFinish:
+    async def __call__(self, ctx: object, value: int = 2) -> CallableStepFinish:
+        return CallableStepFinish(value)
+
+
+CALLABLE_STEPS: dict[str, tuple[Callable[..., Awaitable[CallableStepFinish]], int]] = {
+    'instance': (CreateFinish(), 2),
+    'partial': (partial(create_finish, value=3), 3),
+    'partial_instance': (partial(CreateFinish(), value=4), 4),
+    'nested_partial': (partial(partial(create_finish, value=5), value=6), 6),
+}
+
+
+@pytest.mark.parametrize('kind', CALLABLE_STEPS)
+async def test_callable_step_with_explicit_edge(kind: str) -> None:
+    call, expected = CALLABLE_STEPS[kind]
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, CallableStepFinish] = g.step(call, node_id='create')
+    g.add(
+        g.node(CallableStepFinish),
+        g.edge_from(g.start_node).to(step),
+        g.edge_from(step).to(g.decision().branch(g.match_node(CallableStepFinish))),
+    )
+
+    assert await g.build().run() == expected
+
+
+@pytest.mark.parametrize('kind', CALLABLE_STEPS)
+async def test_callable_step_without_edge_is_a_dead_end(kind: str) -> None:
+    call, _ = CALLABLE_STEPS[kind]
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, CallableStepFinish] = g.step(call, node_id='create')
+    g.add(g.node(CallableStepFinish), g.edge_from(g.start_node).to(step))
+
+    with pytest.raises(GraphValidationError, match=r"The following nodes have no outgoing edges: \['create'\]"):
+        g.build()
+
+
+async def test_function_step_annotation_error_raises() -> None:
+    async def broken(ctx: object) -> None:
+        pass  # pragma: no cover
+
+    broken.__annotations__['return'] = 'int | 1'
+
+    g = GraphBuilder(output_type=int)
+    with pytest.raises(TypeError, match='unsupported operand'):
+        g.add(g.edge_from(g.start_node).to(g.step(broken)))
+
+
+class Decorated:
+    def __init__(self, func: Callable[[object], Awaitable[object]]) -> None:
+        update_wrapper(self, func)
+        self.func = func
+
+    async def __call__(self, ctx: object) -> object:
+        return await self.func(ctx)
+
+
+async def test_decorated_callable_step_annotation_error_raises() -> None:
+    async def create(ctx: object) -> CallableStepFinish | 1:  # pyright: ignore[reportGeneralTypeIssues,reportUnknownParameterType]
+        return CallableStepFinish(1)  # pragma: no cover
+
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, object] = g.step(Decorated(create), node_id='create')  # pyright: ignore[reportUnknownArgumentType]
+    with pytest.raises(TypeError, match='unsupported operand'):
+        g.add(g.edge_from(g.start_node).to(step))
+
+
+async def test_decorated_callable_step_infers_edge() -> None:
+    async def create(ctx: object) -> CallableStepFinish:
+        return CallableStepFinish(7)
+
+    g = GraphBuilder(output_type=int)
+    step: Step[None, None, None, object] = g.step(Decorated(create), node_id='create')
+    g.add(g.node(CallableStepFinish), g.edge_from(g.start_node).to(step))
+
+    assert await g.build().run() == 7
+
+
+@dataclass
+class UnionFinish(BaseNode[None, None, str]):
+    value: int
+
+    async def run(self, ctx: GraphRunContext[None, None]) -> End[str]:
+        return End(f'finish {self.value}')
+
+
+@dataclass
+class UnionSubFinish(UnionFinish):
+    async def run(self, ctx: GraphRunContext[None, None]) -> End[str]:
+        return End(f'sub finish {self.value}')
+
+
+async def create_union(ctx: StepContext[None, None, int]) -> UnionFinish | UnionSubFinish | End[str]:
+    if ctx.inputs == 0:
+        return End('end')
+    return UnionFinish(ctx.inputs) if ctx.inputs > 0 else UnionSubFinish(ctx.inputs)
+
+
+@pytest.mark.parametrize('wrap', [False, True], ids=['function', 'callable_instance'])
+async def test_union_returning_step_routes_by_returned_type(wrap: bool) -> None:
+    g = GraphBuilder(input_type=int, output_type=object)
+    step: Step[None, None, int, object] = g.step(
+        Decorated(create_union) if wrap else create_union,  # pyright: ignore[reportArgumentType]
+        node_id='create',
+    )
+    g.add(g.node(UnionFinish), g.node(UnionSubFinish), g.edge_from(g.start_node).to(step))
+    graph = g.build()
+
+    assert await graph.run(inputs=1) == 'finish 1'
+    assert await graph.run(inputs=-1) == 'sub finish -1'
+    assert await graph.run(inputs=0) == 'end'
+
+
+async def test_union_step_routes_unlisted_subclass_to_nearest_member() -> None:
+    @dataclass
+    class Unlisted(UnionSubFinish):
+        pass
+
+    async def create(ctx: StepContext[None, None, None]) -> UnionFinish | UnionSubFinish:
+        return Unlisted(1)
+
+    g = GraphBuilder(output_type=str)
+    step = g.step(create)
+    g.add(g.node(UnionFinish), g.node(UnionSubFinish), g.edge_from(g.start_node).to(step))
+
+    async with g.build().iter() as run:
+        node_ids = [task.node_id async for event in run if isinstance(event, list) for task in event]
+    assert node_ids == snapshot(['create', 'decision', 'UnionSubFinish'])
+    assert run.output == 'sub finish 1'
+
+
+async def test_union_step_with_step_node_member() -> None:
+    g = GraphBuilder(output_type=str)
+
+    @g.step
+    async def other(ctx: StepContext[None, None, object]) -> str:
+        return 'other'  # pragma: no cover
+
+    async def create(ctx: StepContext[None, None, None]) -> UnionFinish | Annotated[StepNode[None, None], other]:
+        return UnionFinish(1)
+
+    g.add(
+        g.node(UnionFinish),
+        g.edge_from(g.start_node).to(g.step(create)),
+        g.edge_from(other).to(g.end_node),
+    )
+
+    assert await g.build().run() == 'finish 1'
+
+
+async def test_union_step_returning_none_ends_run_when_end_is_listed_first() -> None:
+    async def create(ctx: StepContext[None, None, None]) -> End[int] | UnionFinish:
+        return None  # pyright: ignore[reportReturnType]
+
+    g = GraphBuilder(output_type=object)
+    g.add(g.node(UnionFinish), g.edge_from(g.start_node).to(g.step(create)))
+
+    assert await g.build().run() is None
+
+
+@pytest.mark.parametrize('union', [False, True], ids=['single', 'union'])
+async def test_step_returning_step_node_passes_bound_inputs(union: bool) -> None:
+    g = GraphBuilder(output_type=object)
+
+    @g.step
+    async def other(ctx: StepContext[None, None, int]) -> str:
+        return f'other got {ctx.inputs}'
+
+    async def single(ctx: StepContext[None, None, None]) -> Annotated[StepNode[None, None], other]:
+        return other.as_node(1)
+
+    async def either(ctx: StepContext[None, None, None]) -> Annotated[StepNode[None, None], other] | End[int]:
+        return other.as_node(1)
+
+    g.add(
+        g.edge_from(g.start_node).to(g.step(either if union else single)),
+        g.edge_from(other).to(g.end_node),
+    )
+
+    assert await g.build().run() == 'other got 1'
+
+
+async def test_union_step_routes_step_nodes_by_step() -> None:
+    g = GraphBuilder(input_type=int, output_type=str)
+
+    @g.step
+    async def first(ctx: StepContext[None, None, int]) -> str:
+        return f'first got {ctx.inputs}'
+
+    @g.step
+    async def second(ctx: StepContext[None, None, int]) -> str:
+        return f'second got {ctx.inputs}'
+
+    async def route(
+        ctx: StepContext[None, None, int],
+    ) -> Annotated[StepNode[None, None], first] | Annotated[StepNode[None, None], second]:
+        return (first if ctx.inputs == 1 else second).as_node(ctx.inputs)
+
+    g.add(
+        g.edge_from(g.start_node).to(g.step(route)),
+        g.edge_from(first, second).to(g.end_node),
+    )
+    graph = g.build()
+
+    assert await graph.run(inputs=1) == 'first got 1'
+    assert await graph.run(inputs=2) == 'second got 2'
+
+
+@pytest.mark.parametrize('union', [False, True], ids=['single', 'union'])
+async def test_step_returning_join_node_passes_bound_inputs(union: bool) -> None:
+    g = GraphBuilder(output_type=list[int])
+    collect = g.join(reduce_list_append, initial_factory=list[int])
+
+    @g.step
+    async def items(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2]
+
+    async def single(ctx: StepContext[None, None, int]) -> Annotated[JoinNode[None, None], collect]:
+        return collect.as_node(ctx.inputs * 10)
+
+    async def either(ctx: StepContext[None, None, int]) -> Annotated[JoinNode[None, None], collect] | End[int]:
+        return collect.as_node(ctx.inputs * 10)
+
+    g.add(
+        g.edge_from(g.start_node).to(items),
+        g.edge_from(items).map().to(g.step(either if union else single)),
+        g.edge_from(collect).to(g.end_node),
+    )
+
+    assert sorted(await g.build().run()) == [10, 20]
+
+
+async def test_step_returning_end_outputs_its_data() -> None:
+    async def create(ctx: StepContext[None, None, None]) -> End[int]:
+        return End(1)
+
+    g = GraphBuilder(output_type=int)
+    g.add(g.edge_from(g.start_node).to(g.step(create)))
+
+    assert await g.build().run() == 1
+
+
+async def test_user_defined_edge_passes_returned_end_through() -> None:
+    async def create(ctx: StepContext[None, None, None]) -> object:
+        return End(1)
+
+    g = GraphBuilder(output_type=object)
+    step = g.step(create)
+    g.add(g.edge_from(g.start_node).to(step), g.edge_from(step).to(g.end_node))
+
+    assert await g.build().run() == End(1)
