@@ -220,6 +220,7 @@ from ._native_tools import (
     map_web_search_tool_param,
     native_tool_return_part,
     recorded_native_status,
+    unsupported_web_search_settings,
     web_search_results_for_replay,
 )
 from ._persistent import add_clock, persistent_reasoning, timing_input, timing_part
@@ -856,16 +857,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
 
     def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
-        """Return `native_tool`'s restricting settings that the Responses `web_search` tool can't apply.
-
-        Those are `max_uses`, and an empty `allowed_domains`, which the API rejects.
-        """
-        if isinstance(native_tool, WebSearchTool):
-            applied = {'blocked_domains', 'external_web_access'}
-            if native_tool.allowed_domains != []:
-                applied.add('allowed_domains')
-            return native_tool.restricting_settings - applied
-        return frozenset()
+        """Return `native_tool`'s restricting settings that the Responses `web_search` tool can't apply."""
+        return unsupported_web_search_settings(native_tool) if isinstance(native_tool, WebSearchTool) else frozenset()
 
     async def compact_messages(
         self,

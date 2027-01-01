@@ -152,6 +152,17 @@ def map_file_search_tool_param(tool: FileSearchTool) -> responses.FileSearchTool
     return file_search_tool
 
 
+def unsupported_web_search_settings(tool: WebSearchTool) -> frozenset[str]:
+    """Return the restricting settings of `tool` that the Responses `web_search` tool can't apply.
+
+    Those are `max_uses`, and an empty `allowed_domains`, which the API rejects with a 400 `empty_array`.
+    """
+    applied = {'blocked_domains', 'external_web_access'}
+    if tool.allowed_domains != []:
+        applied.add('allowed_domains')
+    return tool.restricting_settings - applied
+
+
 def map_web_search_tool_param(tool: WebSearchTool) -> responses.WebSearchToolParam:
     """Map a [`WebSearchTool`][pydantic_ai.native_tools.WebSearchTool] to a Responses `web_search` tool."""
     web_search_tool = responses.WebSearchToolParam(type='web_search', search_context_size=tool.search_context_size)

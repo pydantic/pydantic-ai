@@ -27,7 +27,7 @@ For DeepSeek native web search and fetch, use `DeepSeekChatModel` or `DeepSeekRe
 Restricting settings (`allowed_domains`, `blocked_domains`, `max_uses`, and `external_web_access=False` on web search;
 the first three on web fetch) are not dropped silently. On a model whose native tool can't apply one that is set
 (Gemini and DeepSeek's `deepseek-flash` web tools apply none), the tool counts as unsupported: a local fallback runs in its place if one is configured, an
-`optional=True` tool is left out, and `UserError` is raised otherwise. Domain filters set on `WebFetch` itself leave only
+`optional=True` tool is left out, and `UserError` is raised otherwise. OpenAI Responses and GPT-Live can't apply an empty `allowed_domains`, so it counts the same way. Domain filters set on `WebFetch` itself leave only
 the bundled `local=True` tool as a fallback, because a `local` tool of your own doesn't receive them. With `native=False`, they
 raise `UserError` at construction beside your own tool. To fall back to your own tool, set the filters on the native tool
 only, `WebFetch(native=WebFetchTool(allowed_domains=[...]), local=my_fetch)`, and apply them in `my_fetch` yourself.
