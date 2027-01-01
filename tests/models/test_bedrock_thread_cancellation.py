@@ -794,8 +794,8 @@ class _ObservedEventStream:
             {'messageStop': {'stopReason': 'end_turn'}},
         ]
         for event in events:
-            if self.client.on_read is not None:
-                anyio.from_thread.run_sync(self.client.on_read)
+            assert self.client.on_read is not None
+            anyio.from_thread.run_sync(self.client.on_read)
             yield event
 
     def close(self) -> None:
