@@ -15,6 +15,7 @@ import pydantic_ai_pax
 from pydantic_ai_pax.models.github_copilot import _PREFERRED  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.ui.prompt.prompt_transcript import _MARKS  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.ui.rendering.tool_output import _KEPT_SEQUENCES  # pyright: ignore[reportPrivateUsage]
 from tests._regex_call_sites import PackageScan
 from tests._regex_steps import linearity_failure
 
@@ -22,6 +23,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
     'KEY_NAME': {'KEY_NAME': (KEY_NAME, 0)},
     '_PREFERRED': {str(index): (pattern, 0) for index, pattern in enumerate(_PREFERRED)},
     '_MARKS': {'_MARKS': (_MARKS.pattern, _MARKS.flags)},
+    '_KEPT_SEQUENCES': {'_KEPT_SEQUENCES': (_KEPT_SEQUENCES.pattern, _KEPT_SEQUENCES.flags)},
 }
 """Built-in string patterns compiled through runtime or cross-module names."""
 
@@ -41,6 +43,7 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     'ui/rendering/rendering.py::_MARKED_URL_RE': (
         'built from `chr(...)` marker constants `_URL_START` and `_URL_END`',
     ),
+    'ui/rendering/tool_output.py::_KEPT_SEQUENCES': ('built from the code points of the sequences it keeps',),
     'ui/stderr_relay.py::_NOTICE': ('bytes pattern (not modeled by `StepCounter`)',),
     'ui/terminal_background.py::_BACKGROUND_REPLY': ('bytes pattern (not modeled by `StepCounter`)',),
     'ui/terminal_background.py::_ANY_BACKGROUND_REPLY': ('bytes pattern (not modeled by `StepCounter`)',),

@@ -11,6 +11,7 @@ run live. `pydantic_ai_harness.pgtask._conformance` declares the cells that aren
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -49,6 +50,9 @@ pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the
 _TASK = 'suite'
 _RAN_AGAIN = ' (ran again)'
 """What a recovered run's unit is suffixed with when its step's body ran instead of returning its checkpoint."""
+
+_UNIT_SCOPE = re.compile(r'\.unit-[0-9a-f]{16}$')
+"""The scope of a step in a concurrent unit, a digest of the unit's key, which names the run and so differs each time."""
 
 _FAILED: dict[str, list[str]] = {}
 """The steps whose body raised in a task's latest attempt, by task id. pgtask stores no checkpoint for a step that
@@ -229,7 +233,7 @@ class PGTaskEngine:
         ran = set(_RAN[run.task_id])
 
         def unit(name: str) -> str:
-            return name.removeprefix(prefix)
+            return _UNIT_SCOPE.sub('.unit', name.removeprefix(prefix))
 
         units = [
             unit(name) + (_RAN_AGAIN if (name, occurrence) in retained and (name, occurrence) in ran else '')

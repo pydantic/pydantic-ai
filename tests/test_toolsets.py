@@ -21,6 +21,7 @@ from pydantic_ai import (
     FunctionToolset,
     PrefixedToolset,
     PreparedToolset,
+    RenamedToolset,
     ToolCallPart,
     ToolsetTool,
     WrapperToolset,
@@ -64,6 +65,8 @@ if TYPE_CHECKING or has_mcp:  # pragma: lax no cover
     # Imported at collection, outside the event loop: first imported inside an async test, BlockBuster blocks the
     # `importlib.metadata` scans this import runs, and `importlib.metadata` caches the empty result for the process.
     from fastmcp.client.transports import FastMCPTransport
+    from fastmcp.server import FastMCP
+    from mcp import types as mcp_types
 
     from pydantic_ai.mcp import MCPToolset
 
@@ -754,6 +757,13 @@ async def test_comprehensive_toolset_composition():
             ),
         ]
     )
+
+
+def server_with_tool(tool_name: str) -> FastMCP:
+    """An in-process MCP server with one tool, `tool_name`."""
+    mcp_server = FastMCP()
+    mcp_server.tool(name=tool_name)(lambda: tool_name)
+    return mcp_server
 
 
 def in_process_mcp_toolset(transport: FastMCPTransport | None = None) -> MCPToolset:
@@ -2137,6 +2147,129 @@ async def test_renamed_toolset_name_collision():
     assert sorted(swapped.keys()) == ['a', 'b']
 
 
+@pytest.mark.parametrize(
+    ('name_map', 'expected', 'dropped'),
+    [
+        pytest.param({'x': 'foo', 'y': 'foo'}, {'y': 'foo', 'bar': 'bar'}, "'x' for tool 'foo'", id='two_names'),
+        pytest.param(
+            {'y': 'foo', 'foo': 'foo'}, {'foo': 'foo', 'bar': 'bar'}, "'y' for tool 'foo'", id='original_name_last'
+        ),
+        pytest.param(
+            {'foo': 'foo', 'z': 'foo'}, {'z': 'foo', 'bar': 'bar'}, "'foo' for tool 'foo'", id='original_name_first'
+        ),
+        pytest.param(
+            {'a': 'foo', 'b': 'bar', 'c': 'foo', 'd': 'bar', 'e': 'foo'},
+            {'e': 'foo', 'd': 'bar'},
+            "'a' for tool 'foo', 'b' for tool 'bar', 'c' for tool 'foo'",
+            id='several_tools',
+        ),
+    ],
+)
+async def test_renamed_toolset_warns_about_dropped_names(
+    name_map: dict[str, str], expected: dict[str, str], dropped: str
+):
+    """Listing tools a map gives several new names warns; only the last name is listed and callable.
+
+    Not a VCR test: the warning, listing and dispatch happen locally, so `FunctionModel` drives them.
+    """
+    listed: list[str] = []
+
+    def foo() -> str:
+        return 'foo'
+
+    def bar() -> str:
+        return 'bar'
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            listed.extend(tool.name for tool in info.function_tools)
+            return ModelResponse(parts=[ToolCallPart(name) for name in listed])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), toolsets=[FunctionToolset([foo, bar]).renamed(name_map)])
+    with pytest.warns(UserWarning) as warned:
+        result = await agent.run('Call every tool.')
+
+    assert {str(warning.message) for warning in warned} == {
+        f'`RenamedToolset` uses one new name per tool, the last one in `name_map`, so these are dropped: {dropped}.'
+    }
+    assert listed == list(expected)
+    assert {
+        part.tool_name: part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+    } == expected
+
+
+async def test_renamed_toolset_no_warning_for_a_tool_the_wrapped_toolset_lacks():
+    """Several new names for a tool that isn't there drop nothing, so nothing warns.
+
+    Not a VCR test: there's no model request. Warnings are errors in this test suite.
+    """
+
+    def bar() -> str:
+        return 'bar'  # pragma: no cover
+
+    tools = await FunctionToolset([bar]).renamed({'x': 'foo', 'y': 'foo'}).get_tools(build_run_context(None))
+
+    assert list(tools) == ['bar']
+
+
+async def test_renamed_toolset_warns_about_a_name_added_after_construction():
+    """The warning follows `name_map` as it is when the tools are listed.
+
+    Not a VCR test: there's no model request.
+    """
+
+    def foo() -> str:
+        return 'foo'  # pragma: no cover
+
+    toolset = FunctionToolset([foo]).renamed({'x': 'foo'})
+    toolset.name_map['y'] = 'foo'
+
+    with pytest.warns(UserWarning, match="so these are dropped: 'x' for tool 'foo'."):
+        tools = await toolset.get_tools(build_run_context(None))
+
+    assert list(tools) == ['y']
+
+
+async def test_renamed_toolset_warning_ignores_a_name_added_while_listing():
+    """The warning reads `name_map` as it was when the listing read it.
+
+    Here the wrapped toolset's `get_tools` adds an entry while `RenamedToolset` awaits it.
+    Not a VCR test: there's no model request. Warnings are errors in this test suite.
+    """
+    name_map = {'x': 'foo'}
+
+    class EditingToolset(WrapperToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            name_map['y'] = 'foo'
+            return await super().get_tools(ctx)
+
+    def foo() -> str:
+        return 'foo'  # pragma: no cover
+
+    tools = await EditingToolset(FunctionToolset[None]([foo])).renamed(name_map).get_tools(build_run_context(None))
+
+    assert list(tools) == ['x']
+
+
+async def test_renamed_toolset_name_collision_raises_before_the_warning():
+    """A map that drops a name and collides with another tool raises the collision error.
+
+    Not a VCR test: there's no model request. Warnings are errors in this test suite.
+    """
+
+    def foo() -> str:
+        return 'foo'  # pragma: no cover
+
+    def bar() -> str:
+        return 'bar'  # pragma: no cover
+
+    toolset = FunctionToolset([foo, bar]).renamed({'x': 'foo', 'bar': 'foo'})
+
+    with pytest.raises(UserError, match=re.escape("Tool name conflicts with previously renamed tool: 'bar'.")):
+        await toolset.get_tools(build_run_context(None))
+
+
 async def test_combined_toolset_instructions():
     """Test that CombinedToolset aggregates instructions from all contained toolsets."""
     instructions1 = 'Instructions from toolset 1.'
@@ -3377,6 +3510,125 @@ def test_apply_walks_combined_and_wrapper_toolsets():
     assert inner2 in visited
 
 
+@pytest.mark.skipif(not has_mcp, reason='mcp is not installed')
+async def test_combined_toolset_get_tool_for_tool_def_skips_only_prefixed_mcp_servers_without_the_name():
+    """A child is skipped when its prefix rules the name out and listing it would run no user function.
+
+    Not a VCR test: it counts in-process MCP listings, which no provider recording shows.
+    """
+    listed: list[str] = []
+
+    class Subclassed(MCPToolset[None]):
+        pass
+
+    class SubclassedRename(RenamedToolset[None]):
+        pass
+
+    class RecordingFunctions(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            listed.append('function')
+            return await super().get_tools(ctx)
+
+    def recording(toolset: MCPToolset[None], label: str) -> MCPToolset[None]:
+        list_tools = toolset.list_tools
+
+        async def record() -> list[mcp_types.Tool]:
+            listed.append(label)
+            return await list_tools()
+
+        toolset.list_tools = record
+        return toolset
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    combined = CombinedToolset(
+        [
+            PrefixedToolset(recording(MCPToolset(server_with_tool('echo')), 'owner'), 'a'),
+            PrefixedToolset(recording(MCPToolset(server_with_tool('echo')), 'plain'), 'b'),
+            PrefixedToolset(
+                WrapperToolset(
+                    RenamedToolset(recording(MCPToolset(server_with_tool('echo')), 'renamed'), {'say': 'echo'})
+                ),
+                'c',
+            ),
+            PrefixedToolset(recording(Subclassed(server_with_tool('echo')), 'subclass'), 'd'),
+            PrefixedToolset(
+                recording(MCPToolset(server_with_tool('echo')), 'filtered').filtered(lambda ctx, td: True), 'e'
+            ),
+            PrefixedToolset(
+                WrapperToolset(
+                    recording(MCPToolset(server_with_tool('echo')), 'wrapped-filtered').filtered(lambda ctx, td: True)
+                ),
+                'f',
+            ),
+            PrefixedToolset(
+                RenamedToolset(
+                    recording(MCPToolset(server_with_tool('echo')), 'renamed-filtered').filtered(lambda ctx, td: True),
+                    {},
+                ),
+                'g',
+            ),
+            PrefixedToolset(
+                SubclassedRename(recording(MCPToolset(server_with_tool('echo')), 'renamed-subclass'), {}), 'h'
+            ),
+            PrefixedToolset(RecordingFunctions(), 'i'),
+        ]
+    )
+    async with combined:
+        tool_def = (await combined.get_tools(ctx))['a_echo'].tool_def
+
+        listed.clear()
+        tool = await combined.get_tool_for_tool_def(tool_def, ctx)
+        assert sorted(listed) == [
+            'filtered',
+            'function',
+            'owner',
+            'renamed-filtered',
+            'renamed-subclass',
+            'subclass',
+            'wrapped-filtered',
+        ]
+        assert tool.tool_def == tool_def
+
+        listed.clear()
+        with pytest.raises(KeyError):
+            await combined.get_tool_for_tool_def(ToolDefinition(name='missing'), ctx)
+        assert sorted(listed) == [
+            'filtered',
+            'function',
+            'renamed-filtered',
+            'renamed-subclass',
+            'subclass',
+            'wrapped-filtered',
+        ]
+
+
+@pytest.mark.skipif(not has_mcp, reason='mcp is not installed')
+async def test_combined_toolset_get_tool_for_tool_def_keeps_subclasses_in_charge():
+    """A subclass that overrides `get_tools` may name its tools another way, or decide what there is to call.
+
+    Not a VCR test: it pins how a single tool is rebuilt in-process, which no provider recording shows.
+    """
+
+    class Unprefixing(PrefixedToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            return await self.wrapped.get_tools(ctx)
+
+    class Hiding(CombinedToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            return {}
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    children = [
+        PrefixedToolset(MCPToolset(server_with_tool('ping')), 'a'),
+        Unprefixing(MCPToolset(server_with_tool('echo')), 'b'),
+    ]
+    tool = await CombinedToolset(children).get_tool_for_tool_def(ToolDefinition(name='echo'), ctx)
+    assert tool.tool_def.name == 'echo'
+
+    with pytest.raises(KeyError):
+        await Hiding(children).get_tool_for_tool_def(ToolDefinition(name='echo'), ctx)
+
+
 async def test_get_tool_for_tool_def_lists_tools_by_default():
     """The default rebuild lists the toolset's tools, which is always correct."""
     listings = 0
@@ -3430,3 +3682,23 @@ async def test_dynamic_toolset_delegates_get_tool_for_tool_def():
     tool = await resolved.get_tool_for_tool_def(tool_def, ctx)
     assert rebuilt == ['echo']
     assert await resolved.call_tool('echo', {'text': 'hi'}, ctx, tool) == 'hi'
+
+
+@pytest.mark.parametrize('timeout', [0, -1.5])
+def test_function_toolset_rejects_non_positive_timeout(timeout: float):
+    """Not a VCR test: construction-time validation makes no model request."""
+    with pytest.raises(UserError, match=re.escape(f'timeout must be > 0, got {timeout}')):
+        FunctionToolset(timeout=timeout)
+
+
+def test_function_toolset_rejects_negative_max_retries():
+    """Not a VCR test: construction-time validation makes no model request."""
+    with pytest.raises(UserError, match=re.escape('max_retries must be >= 0, got -1')):
+        FunctionToolset(max_retries=-1)
+
+
+@pytest.mark.parametrize(('timeout', 'max_retries'), [(None, None), (0.5, 0), (5, 2)])
+def test_function_toolset_accepts_valid_limits(timeout: float | None, max_retries: int | None):
+    """Not a VCR test: construction-time validation makes no model request."""
+    toolset = FunctionToolset(timeout=timeout, max_retries=max_retries)
+    assert (toolset.timeout, toolset.max_retries) == (timeout, max_retries)

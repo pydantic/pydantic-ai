@@ -103,8 +103,10 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         return await entered.__aexit__(*args) if entered is not None else None
 
     def _is_active(self, ctx: RunContext[AgentDepsT]) -> bool:
-        # The ids dispatch authorizes from, so a load the provider saw but a conservative window dropped counts.
-        return resolve_capability_id(ctx, self.capability) in ctx._dispatch_active_capability_ids  # pyright: ignore[reportPrivateUsage]
+        # Asked only about a deferred capability, the one kind with a gate. Answered from the ids dispatch authorizes
+        # from, so a load the provider saw but a conservative window dropped counts.
+        capability_id = resolve_capability_id(ctx, self.capability)
+        return ctx._is_deferred_capability_dispatch_active(capability_id)  # pyright: ignore[reportPrivateUsage]
 
     async def _activate(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Prepare and enter the toolset if it hasn't been, returning whether this call did.

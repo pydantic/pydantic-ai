@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from pytest_mock import MockerFixture
 
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
@@ -30,10 +31,36 @@ pytestmark = pytest.mark.skipif(not imports_successful(), reason='huggingface_hu
 
 def test_huggingface_provider():
     hf_client = AsyncInferenceClient(api_key='api-key')
-    provider = HuggingFaceProvider(api_key='api-key', hf_client=hf_client)
+    provider = HuggingFaceProvider(hf_client=hf_client)
     assert provider.name == 'huggingface'
     assert isinstance(provider.client, AsyncInferenceClient)
     assert provider.client.token == 'api-key'
+
+
+@pytest.mark.parametrize('hf_token', [None, 'env-key'])
+def test_huggingface_provider_hf_client_without_api_key(hf_token: str | None, env: TestEnv) -> None:
+    """A passed-in client needs no API key, and `HF_TOKEN` neither is required nor conflicts with it.
+
+    A unit test, as constructing the provider sends no request.
+    """
+    env.remove('HF_TOKEN')
+    if hf_token is not None:
+        env.set('HF_TOKEN', hf_token)
+    hf_client = AsyncInferenceClient(api_key='client-key', provider='fireworks-ai')
+    provider = HuggingFaceProvider(hf_client=hf_client)
+    assert provider.client is hf_client
+    assert provider.client.token == 'client-key'
+
+
+@pytest.mark.parametrize('api_key', ['api-key', '', SecretStr('api-key')])
+def test_huggingface_provider_hf_client_with_api_key(api_key: str | SecretStr) -> None:
+    """An explicit `api_key`, even an empty one, is rejected, as the client carries its own.
+
+    A unit test, as constructing the provider sends no request.
+    """
+    hf_client = AsyncInferenceClient(api_key='client-key')
+    with pytest.raises(UserError, match=re.escape('Cannot provide both `hf_client` and `api_key`')):
+        HuggingFaceProvider(hf_client=hf_client, api_key=api_key)  # pyright: ignore[reportArgumentType]
 
 
 def test_huggingface_provider_need_api_key(env: TestEnv) -> None:
@@ -59,22 +86,20 @@ def test_huggingface_provider_pass_http_client() -> None:
 
 def test_huggingface_provider_pass_hf_client() -> None:
     hf_client = AsyncInferenceClient(api_key='api-key')
-    provider = HuggingFaceProvider(hf_client=hf_client, api_key='api-key')
+    provider = HuggingFaceProvider(hf_client=hf_client)
     assert provider.client == hf_client
 
 
 def test_hf_provider_with_base_url() -> None:
     # Test with environment variable for base_url
-    provider = HuggingFaceProvider(
-        hf_client=AsyncInferenceClient(base_url='https://router.huggingface.co/nebius/v1'), api_key='test-api-key'
-    )
+    provider = HuggingFaceProvider(hf_client=AsyncInferenceClient(base_url='https://router.huggingface.co/nebius/v1'))
     assert provider.base_url == 'https://router.huggingface.co/nebius/v1'
 
 
 def test_huggingface_provider_properties():
     mock_client = Mock(spec=AsyncInferenceClient)
     mock_client.model = 'test-model'
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
+    provider = HuggingFaceProvider(hf_client=mock_client)
     assert provider.name == 'huggingface'
     assert provider.client is mock_client
 
@@ -115,7 +140,7 @@ def test_huggingface_provider_init_base_url_and_provider_name_error():
 
 def test_huggingface_provider_init_with_hf_client():
     mock_client = Mock(spec=AsyncInferenceClient)
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='key')
+    provider = HuggingFaceProvider(hf_client=mock_client)
     assert provider.client is mock_client
 
 
@@ -147,7 +172,7 @@ def test_huggingface_provider_init_api_key_is_none(monkeypatch: pytest.MonkeyPat
 def test_huggingface_provider_base_url():
     mock_client = Mock(spec=AsyncInferenceClient)
     mock_client.model = 'test-model'
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
+    provider = HuggingFaceProvider(hf_client=mock_client)
     assert provider.base_url == 'test-model'
 
 
@@ -166,24 +191,19 @@ def test_huggingface_provider_base_url_from_the_routed_provider(
 
     A unit test, because it pins the mapping for each routing mode without sending a request.
     """
-    provider = HuggingFaceProvider(
-        hf_client=AsyncInferenceClient(provider=provider_name, api_key='test-api-key'),
-        api_key='test-api-key',
-    )
+    provider = HuggingFaceProvider(hf_client=AsyncInferenceClient(provider=provider_name, api_key='test-api-key'))
     assert provider.base_url == base_url
 
 
 def test_huggingface_model_profile_without_base_url():
     mock_client = Mock(spec=AsyncInferenceClient, model=None, provider=None)
-    model = HuggingFaceModel(
-        'unknown-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
-    )
+    model = HuggingFaceModel('unknown-model', provider=HuggingFaceProvider(hf_client=mock_client))
     assert model.profile.get('context_window') is None
 
 
 def test_huggingface_provider_model_profile(mocker: MockerFixture):
     mock_client = Mock(spec=AsyncInferenceClient)
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
+    provider = HuggingFaceProvider(hf_client=mock_client)
 
     ns = 'pydantic_ai.providers.huggingface'
     deepseek_model_profile_mock = mocker.patch(f'{ns}.deepseek_model_profile', wraps=deepseek_model_profile)
