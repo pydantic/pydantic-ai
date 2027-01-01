@@ -1,11 +1,13 @@
 """The review areas: one table for the area labeler, the path floor and, later, the area gate.
 
 A pull request carries `area-review:<id>` for every area whose owner should sign off on it. The labeler adds the
-labels, and nothing removes them. The path floor below is the part of the claim that needs no model.
+labels from its judgment of which areas the change materially affects, and nothing removes them. The path floor
+below adds no label: it records which paths an area owns, and nothing in the publisher reads it.
 
 One rule shapes every floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
-subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed. Where an
-area's tests sit flat in `tests/` (MCP, UI adapters, Temporal helpers), the floor names those files.
+subtrees, so a change to any of them lies inside the area (and adds no label). Only directories that exist are
+listed. Where an area's tests sit flat in `tests/` (MCP, UI adapters, Temporal helpers), the floor names those
+files.
 """
 
 from __future__ import annotations
@@ -35,11 +37,11 @@ class Area:
 
     id: str
     scope: str
-    """One paragraph the labeler reads to decide whether a pull request touches the area."""
+    """One paragraph the labeler reads to decide whether a pull request materially affects the area."""
     doc: str
     """The area's agent doc, or a note when it has none yet."""
     floor: re.Pattern[str]
-    """A changed file whose path or previous path fully matches this puts the pull request in the area."""
+    """A changed file whose path or previous path fully matches this lies inside the area. It adds no label."""
 
 
 AREAS: tuple[Area, ...] = (
@@ -217,7 +219,7 @@ AREA_IDS = frozenset(area.id for area in AREAS)
 
 
 def floor_areas(paths: Iterable[str]) -> dict[str, str]:
-    """Map each area a changed path puts a pull request in to the first such path, in table order."""
+    """Map each area a changed path lies inside to the first such path, in table order."""
     found: dict[str, str] = {}
     for path in paths:
         if not path:

@@ -402,9 +402,24 @@ def set_default_judge_model(model: models.Model | models.KnownModelName | str) -
     _default_model = model
 
 
+def _is_byte_buffer(value: object) -> bool:
+    """Whether `value` is binary data as bytes. A `memoryview` of any other format holds elements, not bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        return True
+    if not isinstance(value, memoryview):
+        return False
+    try:
+        return value.format in ('B', 'c')
+    except ValueError:  # A released `memoryview` raises on every attribute access.
+        return False
+
+
 def _stringify(value: Any) -> str:
     if isinstance(value, str):
         return value
+    if _is_byte_buffer(value) and isinstance(value, memoryview):
+        # A `memoryview` that holds bytes: `to_json` raises on it, and its `repr` is only an address.
+        value = value.tobytes()
     try:
         # If the value can be serialized to JSON, use that.
         # If that behavior is undesirable, the user could manually call repr on the arguments to the judge_* functions
@@ -427,6 +442,9 @@ _NUMBERED_SECTION_NAME = re.compile(rf'(?:{_SECTION_NAMES})_([0-9]+)', re.IGNORE
 
 def _section_items(content: Any) -> list[str | UserContent]:
     """The content of a section as a list of strings or UserContent, handling different content types."""
+    # A byte buffer is a `Sequence`, so it would otherwise become one item per byte.
+    if _is_byte_buffer(content):
+        return [_stringify(content)]
     items: Sequence[str | UserContent] = (  # pyright: ignore[reportUnknownVariableType]
         content if isinstance(content, Sequence) and not isinstance(content, str) else [content]
     )

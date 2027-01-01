@@ -21,7 +21,7 @@ from anthropic import NotGiven, Omit
 from anthropic.types.beta import BetaMessageTokensCount
 from pydantic_core import to_json
 
-from ..._utils import is_str_dict
+from ..._utils import is_body_mapping, is_str_dict
 from ...exceptions import UnexpectedModelBehavior
 
 BEDROCK_ANTHROPIC_VERSION = 'bedrock-2023-05-31'
@@ -93,7 +93,7 @@ async def count_tokens_via_bedrock(
             body[key] = value
     if not isinstance(betas, Omit):
         body['anthropic_beta'] = betas
-    if is_str_dict(extra_body):
+    if is_body_mapping(extra_body):
         body.update(extra_body)
 
     options: RequestOptions = {'headers': {**extra_headers, 'Content-Type': 'application/json'}}

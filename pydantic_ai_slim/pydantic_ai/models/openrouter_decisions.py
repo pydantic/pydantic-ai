@@ -8,6 +8,7 @@ import httpx2
 from pydantic import Field, TypeAdapter, ValidationError
 
 from .._http import to_httpx2_timeout
+from .._utils import is_str_mapping
 from ..exceptions import ContentFilterError, UnexpectedModelBehavior, UserError
 from ..profiles import ModelProfile, ModelProfileSpec
 from ..profiles.decision import decision_model_profile
@@ -159,7 +160,7 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
             options['timeout'] = to_httpx2_timeout(timeout)
         if (extra_body := model_settings.get('extra_body')) is not None:
             try:
-                json.dumps(extra_body)
+                json.dumps(dict(extra_body) if is_str_mapping(extra_body) else extra_body)
             except (TypeError, ValueError) as e:
                 # An `extra_body` that will not encode as JSON is the caller's to fix, not the model's.
                 raise UserError(f'Could not send this request to OpenRouter: {e}') from e
