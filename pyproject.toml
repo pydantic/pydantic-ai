@@ -83,6 +83,7 @@ hatchet = ["pydantic-ai-slim[hatchet]=={{ version }}"]
 spec = ["pydantic-ai-slim[spec]=={{ version }}"]
 jsonschema = ["pydantic-ai-slim[jsonschema]=={{ version }}"]
 mcp-tasks = ["pydantic-ai-slim[mcp-tasks]=={{ version }}"]
+mcp-skills = ["pydantic-ai-slim[mcp-skills]=={{ version }}"]
 realtime = ["pydantic-ai-slim[realtime]=={{ version }}"]
 openai-realtime = ["pydantic-ai-slim[openai-realtime]=={{ version }}"]
 google-realtime = ["pydantic-ai-slim[google-realtime]=={{ version }}"]
@@ -108,6 +109,15 @@ pydantic-graph = { workspace = true }
 pydantic-ai-examples = { workspace = true }
 pydantic-ai-harness = { workspace = true }
 pydantic-ai-pax = { workspace = true }
+# The CPU build of PyTorch: PyPI's Linux wheels pull in about 2.6 GB of CUDA packages. `torch` is only a
+# transitive dependency (of `sentence-transformers`), so this source applies through the `torch` entry in
+# `constraint-dependencies` below and needs that entry. Lock-only: published packages keep requiring plain `torch`.
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.uv.workspace]
 members = [
@@ -145,7 +155,7 @@ constraint-dependencies = [
     "lxml>=6.1.0",
     "mako>=1.4.2",
     "pillow>=13.0.0",
-    "pyarrow>=23.0.1",
+    "pyarrow>=26.0.1",
     "pyasn1>=0.6.4",
     "pymdown-extensions>=10.21.3",
     "python-dotenv>=1.2.2",
@@ -161,6 +171,7 @@ constraint-dependencies = [
     "aiohttp>=3.14.1",
     "python-multipart>=0.0.31",
     "pyjwt>=2.15.0",
+    # Also what makes the `torch` entry in `tool.uv.sources` apply.
     "torch>=2.13.0",
     # GHSA-x9r9-c232-4q39's affected range ends at 5.8.1, but its fix
     # (huggingface/transformers#48620) first shipped in 5.17.0.
@@ -175,6 +186,9 @@ constraint-dependencies = [
     "oauthlib>=4.0.0",
     "soupsieve>=4.0.0",
     "certifi>=2026.10.19",
+    "docutils>=0.23.1",
+    # GHSA-5fhc-4v76-7q52 is in `wcmatch`, which `e2b` 2.68.1 no longer depends on.
+    "e2b>=2.68.1",
 ]
 # `gradio` (an examples dependency) caps `pillow<13`, even in its latest release, so without
 # this override the `pillow>=13.0.0` security floor above leaves `uv lock` unsatisfiable.
@@ -290,6 +304,8 @@ dev = [
     # Validates walked schemas, `TestModel` arguments, and the agent spec and dataset instances
     # `tests/spec_conformance.py` builds against their schemas.
     "jsonschema>=4.25.1",
+    # Runs the `socks5://` and `socks5h://` egress proxy tests; 1.0.0 is its first stable release.
+    "socksio>=1.0.0",
 ]
 # `strict-no-cover` is only invoked by the final coverage audit, which runs on a GitHub-hosted
 # runner. Keeping it out of `dev` means the test matrix -- twenty cells of which run on Ubicloud --
@@ -613,11 +629,13 @@ strict = true
 [tool.pytest.ini_options]
 # Every `async def` test runs via anyio; no `@pytest.mark.anyio` needed.
 anyio_mode = "auto"
-testpaths = ["tests", ".github/scripts/test_ci_duration.py"]
+testpaths = ["tests"]
 xfail_strict = true
 # Print every thread's stack once a test has run this long, so a shard that hangs until its job times out shows
 # where it hung. The test keeps running.
 faulthandler_timeout = 120
+# Skip cassette fixture directories (3,000+ YAML files) during test collection alongside pytest's defaults.
+norecursedirs = [".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv", "node_modules", "cassettes"]
 markers = [
     "eval: `pydantic_evals.pytest` marker, used in the docs examples, which this suite does not load the plugin for",
     "modal_live: runs against a real Modal control plane; needs credentials",
@@ -628,6 +646,7 @@ markers = [
     "boxd_live: runs against a real boxd control plane; needs credentials",
     "agent37_live: runs against a real Agent37 instance; needs credentials",
     "bedrock_agentcore_live: runs against a real AgentCore Code Interpreter session; needs AWS credentials",
+    "azure_container_apps_live: runs against a real Azure Container Apps sandbox group; needs Azure credentials",
     "opensandbox_live: runs against a real OpenSandbox server; needs one running",
     "smol_live: boots real smolvm VMs; needs a host that can run them",
     "boxlite_live: boots real BoxLite VMs; needs a host that can run them",

@@ -44,7 +44,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from ...computer_fakes import FAKE_DISPLAY_SIZE, FakeComputer
 from ...conftest import try_import
 from ...workspace_fakes import InMemoryProvider
-from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
     from anthropic import Omit

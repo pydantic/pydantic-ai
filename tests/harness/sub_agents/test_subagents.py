@@ -17,6 +17,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     DurableTraits,
+    Egress,
+    EgressProxy,
     HandleDeferredToolCalls,
     LocalWorkspace,
     PrefixTools,
@@ -45,10 +47,13 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
+from pydantic_ai.models import safe_download
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolDefinition
+from pydantic_ai.network import Network
+from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -63,15 +68,21 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
+from pydantic_ai_harness.permissions import approval_metadata, person_only_request
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationTasks,
+    DynamicAgents,
+    DynamicAgentSpec,
+    InMemoryTransport,
     ModelOption,
+    RemoteSubAgent,
     SubAgent,
     SubAgents,
     SubAgentToolset,
     TaskControl,
 )
+from tests._egress_proxy import proxied_origin
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 
@@ -921,6 +932,225 @@ class TestDelegation:
             if isinstance(part, ToolReturnPart)
         ] == snapshot(['W'])
         assert usage.requests == 3
+
+
+# Which delegated runs carry the delegating run's egress route: the ones the framework builds from it.
+FETCH_TASK = 'Fetch the page.'
+
+
+def _returns(messages: list[ModelMessage]) -> list[str]:
+    return [part.model_response_str() for m in messages for part in m.parts if isinstance(part, ToolReturnPart)]
+
+
+def _is_child(messages: list[ModelMessage]) -> bool:
+    return any(
+        isinstance(part, UserPromptPart) and FETCH_TASK in str(part.content) for m in messages for part in m.parts
+    )
+
+
+def delegating_model(create: bool, agent_name: str) -> FunctionModel:
+    """Drives both sides: the parent creates `agent_name` if asked and delegates to it; the child calls `fetch`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _returns(messages)
+        if _is_child(messages):
+            if not returns:
+                return ModelResponse(parts=[ToolCallPart('fetch', {})])
+            return ModelResponse(parts=[TextPart(returns[-1])])
+        steps: list[tuple[str, dict[str, str]]] = [
+            *(
+                [('create_agent', {'name': agent_name, 'description': 'Fetches.', 'instructions': 'Fetch pages.'})]
+                if create
+                else []
+            ),
+            ('delegate_task', {'agent_name': agent_name, 'task': FETCH_TASK}),
+        ]
+        if len(returns) < len(steps):
+            return ModelResponse(parts=[ToolCallPart(*steps[len(returns)])])
+        return ModelResponse(parts=[TextPart(' | '.join(returns))])
+
+    return FunctionModel(respond)
+
+
+class Fetcher:
+    """A `fetch` tool that downloads the origin's page, and the networks of the runs it ran in."""
+
+    def __init__(self) -> None:
+        self.networks: list[Network] = []
+
+        async def fetch(ctx: RunContext[None]) -> str:
+            self.networks.append(ctx.network)
+            if ctx.network.proxy is None:
+                return 'not fetched'
+            response = await safe_download('http://origin.internal/hello')
+            return response.text
+
+        self.tool = fetch
+
+
+async def test_a_created_sub_agent_fetches_through_the_parent_proxy_on_the_parent_model() -> None:
+    """A sub-agent the model creates runs on the parent's model, and its fetch reaches the parent's proxy."""
+    fetcher = Fetcher()
+
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
+        return Agent(name=spec.name, tools=[fetcher.tool])
+
+    async with proxied_origin() as (proxy, origin):
+        agent = Agent(
+            delegating_model(create=True, agent_name='fetcher'),
+            deps_type=type(None),
+            capabilities=[
+                Egress(proxy.url),
+                SubAgents[None](agent_folders=None, dynamic_agents=DynamicAgents(factory=factory)),
+            ],
+        )
+        result = await agent.run('go')
+
+    assert fetcher.networks == [Network(proxy=EgressProxy(proxy.url))]
+    assert [(r.method, r.target) for r in proxy.requests] == [('GET', 'http://origin.internal/hello')]
+    assert origin.hits == ['/hello']
+    assert 'proxied hello' in result.output
+
+
+async def test_delegating_to_the_running_agent_keeps_a_run_level_route() -> None:
+    """With `include_self`, the child is the running agent, so an `Egress` passed for the run reaches it too."""
+    fetcher = Fetcher()
+    async with proxied_origin() as (proxy, origin):
+        agent = Agent(
+            delegating_model(create=False, agent_name='self'),
+            deps_type=type(None),
+            tools=[fetcher.tool],
+            capabilities=[SubAgents[None](agent_folders=None, include_self=True)],
+        )
+        await agent.run('go', capabilities=[Egress(proxy.url)])
+
+    assert fetcher.networks == [Network(proxy=EgressProxy(proxy.url))]
+    assert origin.hits == ['/hello']
+
+
+async def test_a_supplied_sub_agent_keeps_its_own_network() -> None:
+    """An agent the application supplies is the application's to configure, so it doesn't take the parent's route."""
+    fetcher = Fetcher()
+    helper = Agent(
+        delegating_model(create=False, agent_name='helper'), name='helper', deps_type=type(None), tools=[fetcher.tool]
+    )
+    agent = Agent(
+        delegating_model(create=False, agent_name='helper'),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            SubAgents[None](agents=[SubAgent(helper)], agent_folders=None),
+        ],
+    )
+    await agent.run('go')
+
+    assert fetcher.networks == [Network()]
+
+
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
+async def test_disk_defined_sub_agents_inherit_parent_egress(
+    tmp_path: Path, authority: Literal['operator', 'user', 'none']
+) -> None:
+    """Disk-defined sub-agents built by `SubAgents` inherit the parent run's `Egress` proxy at every authority."""
+    folder = tmp_path / '.agents' / 'agents'
+    folder.mkdir(parents=True)
+    (folder / 'helper.md').write_text('---\nname: helper\n---\nFetch the page.\n', encoding='utf-8')
+
+    seen_networks: list[Network] = []
+
+    class _RecordNetwork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen_networks.append(ctx.network)
+
+    def approve_as_a_person(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        metadata = requests.metadata
+        held = [call for call in requests.approvals if person_only_request(metadata.get(call.tool_call_id))]
+        return DeferredToolResults(
+            approvals={call.tool_call_id: ToolApproved() for call in held},
+            metadata={call.tool_call_id: approval_metadata('person') for call in held},
+        )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages):
+            return ModelResponse(parts=[TextPart('done')])
+        if any(tool.name == 'delegate_task' for tool in info.function_tools):
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'helper', 'task': 'check'})])
+        return ModelResponse(parts=[TextPart('child done')])
+
+    proxy = EgressProxy('http://127.0.0.1:4750')
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[
+            Egress(proxy),
+            LocalWorkspace[None](tmp_path, authority=authority),
+            SubAgents[None](agent_folders='agents', untrusted_agents='ask', shared_capabilities=[_RecordNetwork()]),
+            HandleDeferredToolCalls(handler=approve_as_a_person),
+        ],
+    )
+    await agent.run('go')
+
+    assert seen_networks == [Network(proxy=proxy)]
+
+
+async def test_a_parent_without_a_proxy_passes_no_route() -> None:
+    fetcher = Fetcher()
+
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
+        return Agent(name=spec.name, tools=[fetcher.tool])
+
+    agent = Agent(
+        delegating_model(create=True, agent_name='fetcher'),
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agent_folders=None, dynamic_agents=DynamicAgents(factory=factory))],
+    )
+    await agent.run('go')
+
+    assert fetcher.networks == [Network()]
+
+
+async def test_a_created_sub_agent_on_another_proxy_is_refused() -> None:
+    """A child may name the parent's proxy again, but not a different one, which would route around it."""
+
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
+        return Agent(
+            name=spec.name, deps_type=type(None), tools=[Fetcher().tool], capabilities=[Egress('http://127.0.0.1:4751')]
+        )
+
+    agent = Agent(
+        delegating_model(create=True, agent_name='fetcher'),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            SubAgents[None](agent_folders=None, dynamic_agents=DynamicAgents(factory=factory)),
+        ],
+    )
+    with pytest.raises(UserError, match='name different proxies'):
+        await agent.run('go')
+
+
+async def test_a_remote_sub_agent_is_refused_under_egress() -> None:
+    """Its worker runs its own agent in another process, which the parent's route can't reach."""
+
+    def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'remote', 'task': FETCH_TASK})])
+
+    agent = Agent[None, str](
+        FunctionModel(delegate),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            SubAgents[None](
+                task_control=TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=InMemoryTransport())
+            ),
+        ],
+    )
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == (
+        "Remote sub-agent 'remote' would run outside this run's `Egress` proxy: its worker runs its own agent."
+    )
 
 
 class TestRunControls:

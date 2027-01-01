@@ -14,7 +14,7 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Egress, EgressProxy, LocalWorkspace
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -27,11 +27,12 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.network import Network
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
 from pydantic_ai_harness.file_system import FileSystem
-from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesPart
+from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesState
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
 from pydantic_ai_pax import Session
@@ -44,9 +45,9 @@ from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.tasks import specialists
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow_async
-from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
 
@@ -256,6 +257,7 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
         capability for capability in cast(Coder[None], coder).capabilities if isinstance(capability, SubAgents)
     ]
     assert delegation.agent_folders == (CoderSettings(agent_folders=folders).folders(home=Path.home()) or None)
+    assert delegation.untrusted_agents == 'ask'
     assert store.plugins() == [declaration]
     await loader.unload('coder')
 
@@ -349,11 +351,7 @@ async def test_coder_plugin_combines_with_plain_wrap_up_at_limits(tmp_path: Path
     assert [(part.content, part.limit) for part in overridden_parts] == [('Run override.', 'request_limit')]
 
 
-CHANGED = (
-    'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. '
-    'Read them again before relying on them or editing them:\n'
-    '- `notes.txt`'
-)
+CHANGED = 'Changed:\n- `notes.txt`'
 
 
 def coder_capabilities(**settings: JsonValue) -> list[AgentCapability[None]]:
@@ -366,14 +364,14 @@ def coder_capabilities(**settings: JsonValue) -> list[AgentCapability[None]]:
     return list(collect(CoderPlugin[None].from_host(host)).capabilities)
 
 
-def notices(messages: list[ModelMessage]) -> list[list[str]]:
-    """The stale-file notices each model request carried, one list per request."""
-    requests: list[list[str]] = [[]]
+def notices(messages: list[ModelMessage]) -> list[list[str | None]]:
+    """The stale-file statements each model request carried, one list per request: `None` for a withdrawal."""
+    requests: list[list[str | None]] = [[]]
     for message in messages:
         if isinstance(message, ModelResponse):
             requests.append([])
         else:
-            requests[-1].extend(part.content for part in message.parts if isinstance(part, StaleFilesPart))
+            requests[-1].extend(part.text for part in message.parts if isinstance(part, StaleFilesState))
     return requests[:-1]
 
 
@@ -396,7 +394,6 @@ def test_report_stale_files_is_off_by_default() -> None:
     assert sum(isinstance(capability, ReportStaleFiles) for capability in on) == 1
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 @pytest.mark.parametrize('enabled', [False, True])
 async def test_a_stale_file_edited_between_prompts_is_named_on_the_next_request(tmp_path: Path, enabled: bool) -> None:
     """The user edits a file the model read; the next prompt's request says so, only with the setting on."""
@@ -411,11 +408,11 @@ async def test_a_stale_file_edited_between_prompts_is_named_on_the_next_request(
     await session.prompt('read the notes')
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
-    # Each prompt makes two requests: one that reads, one after the read that answers.
-    assert notices(session.messages) == ([[], [], [CHANGED], []] if enabled else [[], [], [], []])
+    # Each prompt makes a request that reads and one that answers. On the second prompt, the re-read withdraws the
+    # statement, which reaches the model in the user turn, so the model reads once more before it answers.
+    assert notices(session.messages) == ([[], [], [CHANGED], [None], []] if enabled else [[], [], [], []])
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_a_stale_file_edited_during_a_run_is_named_until_read_again(tmp_path: Path) -> None:
     notes = tmp_path / 'notes.txt'
     notes.write_text('first draft\n')
@@ -439,10 +436,9 @@ async def test_a_stale_file_edited_during_a_run_is_named_until_read_again(tmp_pa
         plugins=coder_capabilities(report_stale_files=True),
     )
     await session.prompt('read the notes')
-    assert notices(session.messages) == [[], [], [CHANGED], []]
+    assert notices(session.messages) == [[], [], [CHANGED], [None]]
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_stale_file_reads_inside_run_code_are_recorded(tmp_path: Path) -> None:
     """With code mode, `read_file` called from `run_code` is recorded like a direct call."""
     pytest.importorskip('pydantic_monty')
@@ -462,7 +458,7 @@ async def test_stale_file_reads_inside_run_code_are_recorded(tmp_path: Path) -> 
     await session.prompt('read the notes')
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
-    assert notices(session.messages) == [[], [], [CHANGED], []]
+    assert notices(session.messages) == [[], [], [CHANGED], [None], []]
 
 
 def test_a_delegate_model_saves_only_the_fields_chosen() -> None:
@@ -579,6 +575,55 @@ def test_review_downsizes_images_like_the_other_specialists() -> None:
     (review,) = delegation.agents
     (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
     assert file_system.max_image_side == MAX_IMAGE_SIDE
+
+
+async def test_pax_specialists_and_review_inherit_parent_egress(tmp_path: Path) -> None:
+    """Pax's built-in `Explore`, `Plan`, and `Review` sub-agents inherit the parent run's `Egress` proxy."""
+    plugin = CoderPlugin[object].from_host(coder_host(review_agent=True, skill_folders=[]))
+    coder, *_ = plugin.get_capabilities()
+    assert isinstance(coder, Coder)
+    capabilities = cast(Coder[object], coder).capabilities
+    (delegation,) = [capability for capability in capabilities if isinstance(capability, SubAgents)]
+    (review,) = delegation.agents
+    built_ins = [*specialists().values(), review]
+    names = [sub_agent.resolved_name for sub_agent in built_ins]
+    assert names == ['Explore', 'Plan', 'Review']
+
+    seen_networks: list[Network] = []
+
+    class _RecordNetwork(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            seen_networks.append(ctx.network)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages):
+            return ModelResponse(parts=[TextPart('done')])
+        if not any(tool.name == 'delegate_task' for tool in info.function_tools):
+            return ModelResponse(parts=[TextPart('ok')])
+        return ModelResponse(
+            parts=[ToolCallPart('delegate_task', {'agent_name': name, 'task': 'check'}) for name in names]
+        )
+
+    async def stream_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'ok'
+
+    proxy = EgressProxy('http://127.0.0.1:4750')
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream_respond),
+        deps_type=object,
+        capabilities=[
+            Egress(proxy),
+            LocalWorkspace[object](tmp_path),
+            SubAgents[object](agents=built_ins, agent_folders=None, shared_capabilities=[_RecordNetwork()]),
+        ],
+    )
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    all_parts = [part for msg in result.all_messages() for part in msg.parts]
+    tool_returns = [part for part in all_parts if isinstance(part, ToolReturnPart)]
+    assert [(part.tool_name, part.outcome) for part in tool_returns] == [('delegate_task', 'success')] * 3
+    assert seen_networks == [Network(proxy=proxy)] * 3
 
 
 async def test_instructions_are_edited_over_several_lines() -> None:

@@ -672,7 +672,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if (
                 # The socket can't run a background response, or retrieve a suspended one.
                 settings.get('openai_background')
-                or (_is_str_dict(extra_body) and extra_body.get('background'))
+                or (_utils.is_body_mapping(extra_body) and extra_body.get('background'))
                 or self._get_continuation_info(messages, settings) is not None
             ):
                 yield None
@@ -978,6 +978,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # after the run stopped using it. The SDK's `compact` method has no `tools` argument.
         has_computer_call_output = any(item.get('type') == 'computer_call_output' for item in openai_messages)
         computer_tool_body = {'tools': [{'type': 'computer'}]} if has_computer_call_output else None
+        # The run's `extra_body` is left out: it's written for `/responses`, and this endpoint takes fewer parameters.
+        extra_headers, timeout = self._build_request_options(model_settings)
 
         try:
             with map_decode_errors(self.model_name):
@@ -986,7 +988,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     model=self.model_name,
                     instructions=instructions,
                     previous_response_id=previous_response_id or OMIT,
+                    extra_headers=extra_headers,
                     extra_body=computer_tool_body,
+                    timeout=timeout,
                 )
         except APIStatusError as e:  # pragma: lax no cover
             if model_response := check_azure_content_filter(e, self.client, self.system, self.model_name):
@@ -2109,7 +2113,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         if model_settings.get('openai_transport') == 'websocket' and (span := current_model_request_span()) is not None:
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(
+                self.model_name,
+                self._provider.model_id_namespace,
+                tool_defs=model_request_parameters.tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 return await with_max_retries(self.client, model_settings).responses.create(
                     **create_params,
@@ -2170,7 +2182,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> dict[str, object]:
         body: dict[str, object] = dict(create_params)
         if (extra_body := model_settings.get('extra_body')) is not None:
-            if not _is_str_dict(extra_body):
+            if not _utils.is_body_mapping(extra_body):
                 raise UserError('Responses WebSocket `extra_body` must have string keys.')
             body.update(extra_body)
         if any(key in body for key in ('stream', 'stream_id', 'type')):
@@ -3410,6 +3422,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return break_special_tokens(text)
         return text
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A part whose server-side items this endpoint can look up, which `_map_response_part` sends back by their IDs
+        # or leaves out on purpose, as it does without item IDs or for an image generated in an unstored response.
+        return self._from_same_provider(response, part, same_endpoint=self._same_endpoint(response))
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # Asked only for a part this model doesn't own, whose server-side items this endpoint can't look up: it goes
+        # back where its state travels inline, as a web search with its results or a call a subclass replays itself,
+        # and a result goes back with its call. A subclass's replay that sends nothing for the call doesn't count.
+        if isinstance(part, NativeToolReturnPart):
+            return any(
+                isinstance(call, NativeToolCallPart)
+                and call.tool_call_id == part.tool_call_id
+                and self._replays_native_tool_part(response, call)
+                for call in response.parts
+            )
+        return bool(self._map_native_tool_call_replay(part, response)) or bool(
+            self._web_search_results_sent_back(part, response, from_same_provider=False)
+        )
+
     def _map_response_part(
         self,
         item: ModelResponsePart,
@@ -3701,7 +3735,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # its ID, so send it as a function call and its output instead (live, 2026-12-21,
             # gpt-5.6-luna and gpt-6.2-sol).
             self._map_code_execution_as_function_call(item, code, response_context, context)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             self._map_stateful_native_tool_call(item, response_context, context)
 
     def _map_web_search_with_results(
@@ -3882,7 +3916,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and isinstance(output_id, str):
                 tool_search_output['id'] = output_id
             context.openai_messages.append(tool_search_output)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             status = item.content.get('status') if _is_str_dict(item.content) else None
             kind_to_item = {
                 CodeExecutionTool.kind: response_context.code_interpreter_item,

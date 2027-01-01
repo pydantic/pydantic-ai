@@ -63,6 +63,9 @@ class FakeBoxLite:
         """When set, `create` raises it; a `CancelledError` stands in for the SDK cancelling its own call."""
         self.start_error: boxlite.BoxliteError | None = None
         self.remove_error: boxlite.BoxliteError | None = None
+        self.remove_refusals = 0
+        """How many more `remove` calls are refused, like the real SDK's while another operation on the box runs."""
+        self.remove_refused = asyncio.Event()
         self.get_info_error: boxlite.BoxliteError | None = None
         self.exec_error: boxlite.BoxliteError | None = None
         """When set, every exec raises it, like the SDK failing to start a command."""
@@ -95,6 +98,7 @@ class FakeBoxLite:
             BoxliteError=boxlite.BoxliteError,
             NotFoundError=boxlite.NotFoundError,
             StoppedError=boxlite.StoppedError,
+            InvalidStateError=boxlite.InvalidStateError,
             ConfigError=boxlite.ConfigError,
         )
 
@@ -162,6 +166,10 @@ class FakeRuntime:
         box = self.control.find(id_or_name)
         if box is None:
             raise boxlite.NotFoundError(f'box not found: {id_or_name}')
+        if self.control.remove_refusals:
+            self.control.remove_refusals -= 1
+            self.control.remove_refused.set()
+            raise boxlite.InvalidStateError(f'invalid state: box {box.id} has an operation in progress; retry removal')
         # Like the real box, it reports itself running while its commands end, and refuses new ones.
         box.removing = True
         _end(box)

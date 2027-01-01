@@ -26,7 +26,7 @@ from ._durable_agent import judge_calls, judge_respond, respond, steering, traje
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-trajectory-judge'),
     skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]

@@ -29,6 +29,7 @@ from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPBrowserToolset, CDPDriver, _driver as driver_module
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._nested_settings import nested
 from tests.harness.cdp_browser._driver_helpers import (
     base_snapshot,
     choice_model,
@@ -585,7 +586,7 @@ class TestDriveModels:
             )
         )
         assert 'Typed \'shoes\' into "Search"' in report
-        assert text_settings == [{'timeout': 30.0, 'extra_headers': {'x-tenant': 'acme'}}]
+        assert text_settings == [nested({'timeout': 30.0, 'extra_headers': {'x-tenant': 'acme'}})]
 
 
 class TestDrivePrompts:

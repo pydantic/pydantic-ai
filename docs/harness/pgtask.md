@@ -106,6 +106,9 @@ result and skips the call.
   as before.
 - A tool that raises any other exception has nothing saved, so it runs again when pgtask retries the
   task.
+- A tool or durable operation that enqueued messages with `ctx.enqueue()` or emitted events with `ctx.emit()` before
+  it raised leaves them, as outside durable execution, when the run recovers from the error, such as with an
+  `on_tool_execute_error` hook: a saved failure keeps them, so a retried task delivers them again.
 - An MCP server is only connected when a call needs it. If every call to it already has a saved
   result, the server isn't contacted.
 

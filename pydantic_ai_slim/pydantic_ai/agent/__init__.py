@@ -90,6 +90,7 @@ from .._capability_loads import deferred_capability_ids, keep_revocations_after_
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
+from .._egress import check_same_proxy
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -149,6 +150,7 @@ from ..capabilities.abstract import (
 )
 from ..capabilities.combined import (
     _gating_deferred_wrappers,  # pyright: ignore[reportPrivateUsage]
+    _keeping_run_history,  # pyright: ignore[reportPrivateUsage]
     _wraps_toolset_while_deferred,  # pyright: ignore[reportPrivateUsage]
     bind_capabilities_tier,
     is_deferred_group,
@@ -163,6 +165,7 @@ from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
 from ..native_tools._tool_search import ToolSearchTool
+from ..network import Network
 from ..output import OutputDataT, OutputSpec, StructuredDict
 from ..run import AgentRun, AgentRunResult, CompactionRunResult
 from ..settings import ModelSettings, merge_model_settings
@@ -385,6 +388,8 @@ class _WrapRunHandoff:
     result_ready: Callable[[], bool] | None
     outer_context: contextvars.Context
     """The caller's context as `wrap_run` is entered, which `wrap_context` is measured against."""
+    kept_history: Callable[[], list[_messages.ModelMessage] | None] | None = None
+    """The history the run keeps, so `on_run_error` holds what its hooks append to it (see `_keeping_run_history`)."""
     run_ready: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_done: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_error: BaseException | None = None
@@ -440,7 +445,7 @@ class _WrapRunHandoff:
             if isinstance(error, _SHUTDOWN_EXCEPTIONS):
                 raise error
             try:
-                result = await self.run_capability.on_run_error(self.run_ctx, error=error)
+                result = await self.on_run_error(error)
             except BaseException as exc:
                 self.handler_errors.append(exc)
                 raise
@@ -462,6 +467,11 @@ class _WrapRunHandoff:
         except BaseException as exc:
             self.handler_errors.append(exc)
             raise
+
+    async def on_run_error(self, error: BaseException) -> AgentRunResult[Any]:
+        """Run `on_run_error`, its hooks holding what they append to the history the run keeps, if any."""
+        with _keeping_run_history(self.kept_history() if self.kept_history is not None else None):
+            return await self.run_capability.on_run_error(self.run_ctx, error=error)
 
     def extract(self, error: BaseException) -> BaseException:
         return self.extract_error(error) if self.extract_error is not None else error
@@ -541,6 +551,7 @@ async def _run_lifecycle_hooks(
     finalize: Callable[[AgentRunResult[Any]], Awaitable[None]],
     extract_error: Callable[[BaseException], BaseException] | None = None,
     result_ready: Callable[[], bool] | None = None,
+    kept_history: Callable[[], list[_messages.ModelMessage] | None] | None = None,
     restore_context_on: AsyncExitStack | None = None,
 ) -> AsyncGenerator[_RunLifecycle]:
     """Dispatch run hooks around a caller-owned run body.
@@ -562,6 +573,7 @@ async def _run_lifecycle_hooks(
         extract_error=extract_error,
         result_ready=result_ready,
         outer_context=contextvars.copy_context(),
+        kept_history=kept_history,
     )
     # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
     # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
@@ -872,6 +884,19 @@ def _select_pre_run_workspace(
             )
         initial_ctx.root_capability = pre_run_root
     return selected, pre_run_root
+
+
+def _run_network(ctx: RunContext[AgentDepsT], resolved: _ResolvedRunCapabilities[AgentDepsT]) -> Network:
+    """The run's `Network`, refusing an `Egress` passed for the run that would replace the agent's with another proxy.
+
+    A capability passed for a run replaces its agent-level namesake whole, so the two never meet in `combine`. The
+    agent's side is read after `for_run`, so an `Egress` a capability function returns counts too.
+    """
+    network = resolved.run_capability._configure_network(ctx, ctx.network)  # pyright: ignore[reportPrivateUsage]
+    agent_proxy = resolved.agent_layer._configure_network(ctx, Network()).proxy  # pyright: ignore[reportPrivateUsage]
+    if agent_proxy is not None:
+        check_same_proxy(network.proxy, agent_proxy)
+    return network
 
 
 def _workspace_ref(workspace: Workspace | None) -> WorkspaceRef | None:
@@ -2511,6 +2536,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         initial_ctx.root_capability = run_capability
+        initial_ctx.network = _run_network(initial_ctx, resolved_caps)
         _select_post_for_run_workspace(
             initial_ctx,
             resolved_caps,
@@ -2667,6 +2693,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             loaded_capability_ids=loaded_capability_ids,
             discovered_tool_names=discovered_tool_names,
             workspace=initial_ctx.workspace,
+            network=initial_ctx.network,
             # `'new'` asked to leave the conversation's workspace, so its ref isn't carried forward.
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
@@ -4744,6 +4771,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             toolsets=toolsets,
             resolved_layers=resolved_layers,
             run_layer=run_layer,
+            agent_layer=agent_layer,
             gates_deferred_wrappers=gates_deferred_wrappers,
         )
 
@@ -5100,6 +5128,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
+        run_context.network = _run_network(run_context, resolved_caps)
         if run_capability._has_get_workspace or self._has_workspace_override():  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
             run_context.workspace = Workspace(UnavailableWorkspace('Realtime sessions do not support workspaces yet.'))
@@ -5199,6 +5228,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         run_context,
                         build_result=run_edge.build_result,
                         finalize=run_edge.finalize,
+                        kept_history=run_edge.kept_history,
                     )
                 )
                 context_values = lifecycle.context_values
@@ -6075,6 +6105,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 finalize=_finalize_result,
                 extract_error=_extract_error,
                 result_ready=lambda: agent_run.result is not None,
+                kept_history=agent_run.all_messages,
                 # Restore on `stack` in LIFO order (after toolset exit, before graph run exit).
                 restore_context_on=stack,
             ) as lifecycle:
@@ -6115,7 +6146,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             try:
                 # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
                 # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
-                await graph_deps.in_flight._aclose(raise_callback_errors=run_error is None)  # pyright: ignore[reportPrivateUsage]
+                await graph_deps.in_flight._aclose(run_error=run_error)  # pyright: ignore[reportPrivateUsage]
             finally:
                 if agent_run.result is not None:
                     self.resolve_metadata(agent_run.ctx)
@@ -6129,13 +6160,17 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
+                if run_error is not None and ending_error is not None and not isinstance(ending_error, Exception):
+                    # A cancellation while a failed run ends is what it leaves with, not the run's failure.
+                    run_error = ending_error
                 if run_error is not None:
-                    # The node's own error, as `on_run_error` gets it, not what the graph's exit turned it into.
-                    node_error = agent_run._node_error  # pyright: ignore[reportPrivateUsage]
-                    teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
+                    # The error `on_run_error` gets: the node's own, unless the run is leaving with a cancellation.
+                    teardown_ctx._run_error = _run_error(run_error, agent_run, [])  # pyright: ignore[reportPrivateUsage]
                 else:
                     teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
-                await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
+                # A run abandoned without a result can be cancelled while the close waits for its in-flight work: the
+                # cancellation is then what it leaves with, so a failing `on_deactivate` mustn't replace it either.
+                await _deactivate_recording_failure(teardown_ctx, run_error or ending_error, deactivation_errors)
 
 
 async def _deactivate_recording_failure(
@@ -6144,14 +6179,15 @@ async def _deactivate_recording_failure(
     """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it.
 
     When the run is leaving with a cancellation, or another error that isn't an `Exception`, that stays what it leaves
-    with and what `on_deactivate` raised isn't raised, as when `CombinedCapability` rolls back a cancelled activation:
-    raising it would hide the cancellation from the scope that cancelled the run, and let `on_run_error` recover a
-    cancelled run.
+    with and what `on_deactivate` raised is added to its notes instead, as when `CombinedCapability` rolls back a
+    cancelled activation: raising it would hide the cancellation from the scope that cancelled the run, and let
+    `on_run_error` recover a cancelled run.
     """
     try:
         await deactivate_capabilities(run_context)
     except Exception as error:
         if run_error is not None and not isinstance(run_error, Exception):
+            _utils.note_dropped_errors(run_error, 'Deactivating the capabilities', [error])
             return
         failures.append(error)
         raise
@@ -6165,8 +6201,11 @@ def _run_error(
     # error mustn't hide it.
     if any(error is failure for failure in deactivation_errors):
         return error
-    # Use the original node error if available, since context manager __aexit__ chains
-    # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
+    # A cancellation, or another error that isn't an `Exception`, is what the run leaves with even when a node failed
+    # before it: handing on the node error would hide it from the scope that cancelled the run.
+    if not isinstance(error, Exception):
+        return error
+    # Otherwise the node's own error, even when the body raised another error in its place.
     return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
 
 
@@ -6350,6 +6389,14 @@ class _RealtimeRunEdge:
             self.lifecycle_state.short_result = result
         else:
             self.lifecycle_state.session._result = result  # pyright: ignore[reportPrivateUsage]
+
+    def kept_history(self) -> list[_messages.ModelMessage] | None:
+        """The history the run keeps: before the session opens, the seed a cancellation hands back.
+
+        So does the closed session a recovery yields then, whichever capability recovers, so it's kept for any error.
+        Once it opens, the session's own history is the one kept, and nothing appended to the run's context is stored.
+        """
+        return self.run_context.messages if self.lifecycle_state.session is None else None
 
     def _run_cancelled(self, message: str) -> exceptions.RunCancelled:
         session = self.lifecycle_state.session
@@ -6829,6 +6876,23 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _check_deferrable(cap: AbstractCapability[Any]) -> None:
+    """Raise `UserError` for a capability that sets up something for the whole run and so can't be deferred."""
+    if cap.defer_loading is not True:
+        return
+    if cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        raise exceptions.UserError(
+            f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
+            "can't be deferred. Remove `defer_loading=True`."
+        )
+    for leaf in collect_leaves(cap):
+        if (inner := _innermost_capability(leaf))._has_configure_network:  # pyright: ignore[reportPrivateUsage]
+            raise exceptions.UserError(
+                f"`{type(inner).__name__}` configures the run's network, which applies for the whole run, so it can't "
+                'be deferred. Remove `defer_loading=True`.'
+            )
+
+
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6846,11 +6910,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
-        if cap.defer_loading is True and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
-            raise exceptions.UserError(
-                f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
-                "can't be deferred. Remove `defer_loading=True`."
-            )
+        _check_deferrable(cap)
         if cap.defer_loading is True and cap.id is None:
             raise exceptions.UserError(
                 'Deferred capabilities must use stable explicit `id` values. '
@@ -6959,6 +7019,8 @@ class _ResolvedRunCapabilities(Generic[AgentDepsT]):
     capability changed the model contribution during resolution (`model_layers_unchanged`)."""
     run_layer: AbstractCapability[AgentDepsT] | None
     """The run's own capabilities after `for_run`, combined, or `None` when the run passed none."""
+    agent_layer: AbstractCapability[AgentDepsT]
+    """The agent's capabilities after `for_run`, combined."""
     gates_deferred_wrappers: bool
     """Whether a deferred capability's wrapper toolset is gated on its load: see `DEFERRED_WRAPPER_GATE_PATCH`."""
 

@@ -5,7 +5,17 @@ import socket
 import threading
 import typing
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+    Set as AbstractSet,
+)
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -78,7 +88,12 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES, file_input_feature
+from pydantic_ai._file_input import (
+    KNOWN_DOCUMENT_MEDIA_TYPES,
+    KNOWN_IMAGE_MEDIA_TYPES,
+    KNOWN_VIDEO_MEDIA_TYPES,
+    file_input_feature,
+)
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
@@ -95,6 +110,7 @@ from pydantic_ai.messages import (
     ERROR_OUTCOMES,
     RETURN_VALUE_KEY,
     InstructionPart,
+    _document_format,  # pyright: ignore[reportPrivateUsage]
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
@@ -219,7 +235,12 @@ _DATA_RETENTION_HINT = (
 
 @contextmanager
 def _map_api_errors(
-    model_name: str, model_id_namespace: str = 'bedrock', *, strict_schema_limits: bool = False
+    model_name: str,
+    model_id_namespace: str = 'bedrock',
+    *,
+    strict_schema_limits: bool = False,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> Generator[None]:
     """Map Bedrock errors to Pydantic AI exceptions.
 
@@ -229,7 +250,14 @@ def _map_api_errors(
     try:
         yield
     except ClientError as e:
-        raise _map_client_error(e, model_name, model_id_namespace, strict_schema_limits=strict_schema_limits) from e
+        raise _map_client_error(
+            e,
+            model_name,
+            model_id_namespace,
+            strict_schema_limits=strict_schema_limits,
+            tool_defs=tool_defs,
+            url_derived_toolset_ids=url_derived_toolset_ids,
+        ) from e
     except (HTTPClientError, BotocoreConnectionError) as e:
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
@@ -259,7 +287,13 @@ def _model_error_category(e: ClientError, message: str | None) -> _model_errors.
 
 
 def _map_client_error(
-    e: ClientError, model_name: str, model_id_namespace: str, *, strict_schema_limits: bool
+    e: ClientError,
+    model_name: str,
+    model_id_namespace: str,
+    *,
+    strict_schema_limits: bool,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> ModelAPIError:
     metadata = e.response.get('ResponseMetadata', {})
     status_code = metadata.get('HTTPStatusCode')
@@ -273,7 +307,7 @@ def _map_client_error(
     # exception has before the stream opens.
     in_stream = not isinstance(status_code, int)
     if in_stream:
-        status_code = _STREAM_EXCEPTION_STATUS_CODES.get((provider_error_code or '').lower())
+        status_code = _model_errors.BEDROCK_STREAM_EXCEPTION_STATUS_CODES.get((provider_error_code or '').lower())
     if isinstance(status_code, int):
         suggested_model_id = None
         if message == 'The provided model identifier is invalid.':
@@ -283,6 +317,8 @@ def _map_client_error(
         hint = _DATA_RETENTION_HINT if isinstance(message, str) and 'data retention mode' in message.lower() else None
         if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
             category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
+        elif hint is None:
+            hint = _model_errors.invalid_tool_name_hint(status_code, message, tool_defs, url_derived_toolset_ids)
         return ModelHTTPError.for_category(
             category or _model_errors.http_status_category(status_code, message),
             status_code=status_code,
@@ -302,22 +338,6 @@ def _map_client_error(
         provider_error_code=provider_error_code,
         in_stream=in_stream,
     )
-
-
-_STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {
-    'throttlingexception': 429,
-    'serviceunavailableexception': 503,
-    'internalserverexception': 500,
-    'validationexception': 400,
-    'modelstreamerrorexception': 424,
-    'modeltimeoutexception': 408,
-}
-"""The HTTP status Bedrock documents for each exception event in a response stream.
-
-See https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStreamOutput.html and
-https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ResponseStream.html. A
-`modelStreamErrorException` also has an `originalStatusCode`, but botocore leaves it out of the error it raises.
-"""
 
 
 class _BotocoreRequestParams(TypedDict):
@@ -579,6 +599,7 @@ LatestBedrockModelNames = Literal[
     'global.anthropic.claude-sonnet-4-6',
     'global.anthropic.claude-haiku-4-5-20251001-v1:0',
     # OpenAI
+    'global.openai.gpt-6.3-astra',
     'global.openai.gpt-6.2-sol',
     'global.openai.gpt-6.2-astra',
     'global.openai.gpt-6.1-sol',
@@ -950,9 +971,28 @@ class BedrockConverseModel(Model[BaseClient]):
     # The Converse API has no audio content block, and names each image's and video's format, which only the media
     # types core knows have.
     _unsupported_file_inputs = frozenset({'audio'})
-    _supported_media_types = {'image': KNOWN_IMAGE_MEDIA_TYPES, 'video': KNOWN_VIDEO_MEDIA_TYPES}
+    _supported_media_types = {
+        'image': KNOWN_IMAGE_MEDIA_TYPES,
+        'video': KNOWN_VIDEO_MEDIA_TYPES,
+        # The documents `_make_document_block` sends: Converse's `DocumentBlock.format` has no `pptx`
+        # (`DocumentFormatType` in `mypy_boto3_bedrock_runtime.literals`), and the file-format probe in
+        # `tests/models/test_file_format_support.py` recorded the refusal. Derived from the adapter's own formats, so a
+        # new `DocumentMediaType` member isn't claimed until Converse takes it.
+        'document': frozenset(
+            media_type
+            for media_type in KNOWN_DOCUMENT_MEDIA_TYPES
+            if _document_format(media_type) in _SUPPORTED_DOCUMENT_FORMATS
+        ),
+    }
     # A tool's files that a tool result can't carry here go on the user channel, framed.
     _relocates_tool_files = True
+    # Only Nova's own code interpreter goes back as a server tool block, so another provider's native tool parts go as
+    # function tool calls.
+    _replays_foreign_native_tool_parts = False
+    # Converse rejects `toolUse` and `toolResult` blocks without a `toolConfig`, so each request goes through
+    # `Model._with_history_tool_stubs`, which on a request without tools declares a stub for each tool its history
+    # calls, such as another provider's native tools. Claude also gets a native `tool_choice: {'type': 'none'}`
+    # (`_build_additional_model_request_fields`).
 
     unsupported_settings = frozenset(
         {
@@ -1446,6 +1486,9 @@ class BedrockConverseModel(Model[BaseClient]):
             model_settings,
             model_request_parameters,
         )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
+        )
         settings = cast(BedrockModelSettings, model_settings or {})
         if self._default_max_tokens(settings) is None:
             response = await self._messages_create(messages, False, settings, model_request_parameters)
@@ -1470,6 +1513,9 @@ class BedrockConverseModel(Model[BaseClient]):
         """
         check_allow_model_requests()
         model_settings, model_request_parameters = self.prepare_request(model_settings, model_request_parameters)
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
+        )
         settings = cast(BedrockModelSettings, model_settings or {})
         system_prompt, bedrock_messages = await self._map_messages(messages, model_request_parameters, settings)
         converse: ConverseTokensRequestTypeDef = {
@@ -1514,6 +1560,9 @@ class BedrockConverseModel(Model[BaseClient]):
         model_settings, model_request_parameters = self.prepare_request(
             model_settings,
             model_request_parameters,
+        )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
         )
         settings = cast(BedrockModelSettings, model_settings or {})
         async with self._open_stream(messages, settings, model_request_parameters) as streamed_response:
@@ -1758,6 +1807,8 @@ class BedrockConverseModel(Model[BaseClient]):
             self.model_name,
             self._provider.model_id_namespace,
             strict_schema_limits=self._classifies_schema_too_complex(),
+            tool_defs=model_request_parameters.tool_defs,
+            url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
         ):
             if stream:
                 model_response = await _call_bedrock(
