@@ -404,6 +404,15 @@ def _assert_skipped_openai_for_video(result: AgentRunResult[str], seen: list[Mod
     assert 'VideoUrl is not supported in OpenAI Chat Completions' in attempt.error
 
 
+def _assert_received(seen: list[ModelMessage], file: UploadedFile):
+    assert any(
+        isinstance(part, UserPromptPart) and not isinstance(part.content, str) and file in part.content
+        for message in seen
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+
+
 VIDEO_URL = 'http://localhost/video.mp4'
 LOCAL_BASE_URL = 'http://localhost/v1'
 
@@ -507,11 +516,11 @@ async def test_fallback_model_moves_past_a_bedrock_uploaded_file_with_an_unsuppo
     )
     first = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=provider)
     model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
-    result = await Agent(model).run(
-        ['Analyze this file', UploadedFile(file_id='s3://bucket/file', provider_name='bedrock')]
-    )
+    file = UploadedFile(file_id='s3://bucket/file', provider_name='bedrock')
+    result = await Agent(model).run(['Analyze this file', file])
 
     assert result.output == 'saw the file'
+    _assert_received(seen, file)
     response = result.all_messages()[-1]
     assert isinstance(response, ModelResponse)
     assert response.failed_attempts is not None
@@ -538,14 +547,11 @@ async def test_fallback_model_moves_past_a_bedrock_uploaded_audio_file():
     )
     first = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=provider)
     model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
-    result = await Agent(model).run(
-        [
-            'Listen to this file',
-            UploadedFile(file_id='s3://bucket/clip.mp3', provider_name='bedrock', media_type='audio/mpeg'),
-        ]
-    )
+    file = UploadedFile(file_id='s3://bucket/clip.mp3', provider_name='bedrock', media_type='audio/mpeg')
+    result = await Agent(model).run(['Listen to this file', file])
 
     assert result.output == 'saw the file'
+    _assert_received(seen, file)
     response = result.all_messages()[-1]
     assert isinstance(response, ModelResponse)
     assert response.failed_attempts is not None
@@ -568,11 +574,11 @@ async def test_fallback_model_moves_past_a_chat_model_that_cannot_reference_an_u
         return ModelResponse(parts=[TextPart('saw the image')])
 
     model = FallbackModel(_chat_model(), FunctionModel(answer, model_name='backup'))
-    result = await Agent(model).run(
-        ['Describe this image', UploadedFile(file_id='file-123', provider_name='openai', media_type='image/png')]
-    )
+    file = UploadedFile(file_id='file-123', provider_name='openai', media_type='image/png')
+    result = await Agent(model).run(['Describe this image', file])
 
     assert result.output == 'saw the image'
+    _assert_received(seen, file)
     response = result.all_messages()[-1]
     assert isinstance(response, ModelResponse)
     assert response.failed_attempts is not None
@@ -596,11 +602,11 @@ async def test_fallback_model_moves_past_an_anthropic_uploaded_file_with_an_unsu
 
     first = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', base_url=LOCAL_BASE_URL))
     model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
-    result = await Agent(model).run(
-        ['Listen to this file', UploadedFile(file_id='file-123', provider_name='anthropic', media_type='audio/mpeg')]
-    )
+    file = UploadedFile(file_id='file-123', provider_name='anthropic', media_type='audio/mpeg')
+    result = await Agent(model).run(['Listen to this file', file])
 
     assert result.output == 'saw the file'
+    _assert_received(seen, file)
     response = result.all_messages()[-1]
     assert isinstance(response, ModelResponse)
     assert response.failed_attempts is not None
@@ -628,11 +634,11 @@ async def test_fallback_model_moves_past_an_anthropic_client_that_cannot_take_a_
         profile=AnthropicModelProfile(anthropic_accepts_file_and_container_ids=False),
     )
     model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
-    result = await Agent(model).run(
-        ['Analyze this file', UploadedFile(file_id='file-123', provider_name='anthropic', media_type='image/png')]
-    )
+    file = UploadedFile(file_id='file-123', provider_name='anthropic', media_type='image/png')
+    result = await Agent(model).run(['Analyze this file', file])
 
     assert result.output == 'saw the file'
+    _assert_received(seen, file)
     response = result.all_messages()[-1]
     assert isinstance(response, ModelResponse)
     assert response.failed_attempts is not None
