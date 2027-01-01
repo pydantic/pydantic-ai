@@ -16,7 +16,7 @@ import pytest
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from pydantic_ai.durable_exec.dbos import DBOSAgent, DBOSDurability  # pyright: ignore[reportDeprecated]
     from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
@@ -219,6 +219,28 @@ async def test_dbos_warns_once_for_the_count_when_it_declines_the_record_request
     # One warning, for the count: the record request is never made.
     assert len(recorded) == 1
     assert [kind for kind, _ in sent] == ['count_tokens']
+
+
+@pytest.mark.filterwarnings('ignore:`DBOSAgent` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning')
+async def test_legacy_dbos_agent_warns_before_compact_history_sends_the_record_request(dbos: DBOS) -> None:
+    """The deprecated `DBOSAgent` sends the record request in a step, which records its settings.
+
+    Not a VCR test: the warning is about what DBOS records, not what a provider is sent.
+    """
+    _record_requests.clear()
+    agent = DBOSAgent(  # pyright: ignore[reportDeprecated]
+        Agent(FunctionModel(_respond), name='legacy_in_context_credentials', capabilities=[InContextCompaction()])
+    )
+
+    @DBOS.workflow(name='legacy_in_context_credentials_workflow')
+    async def run_workflow() -> None:
+        await agent.compact_history(_history('explore'), model_settings={'extra_headers': {'Authorization': 'x'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', PydanticAIDeprecationWarning)
+        with pytest.raises(PydanticAIDeprecationWarning, match="The 'Authorization' header"):
+            await run_workflow()
+    assert _record_requests == []
 
 
 async def test_dbos_records_the_cancellation_of_a_suspended_record(dbos: DBOS) -> None:
