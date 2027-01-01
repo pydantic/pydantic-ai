@@ -291,14 +291,15 @@ def removal_command(monkeypatch: pytest.MonkeyPatch) -> RemovalCommand:
         capture_output: bool = False,
         text: bool = False,
         encoding: str | None = None,
+        env: dict[str, str] | None = None,
         stderr: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if args[0] == 'git':
             return original_run(
-                args, check=check, capture_output=capture_output, text=text, encoding=encoding, stderr=stderr
+                args, check=check, capture_output=capture_output, text=text, encoding=encoding, env=env, stderr=stderr
             )
         # The narrow signature also rejects pipes, stdin overrides, shell=True, and timeouts.
-        assert check and not capture_output and not text and encoding is None
+        assert check and not capture_output and not text and encoding is None and env is None
         command.calls.append((args, Path.cwd(), stderr))
         command.action()
         return subprocess.CompletedProcess(args, 0)
@@ -383,6 +384,20 @@ def test_custom_removal_from_repository_layout(
     offer_worktree_cleanup(worktree=worktree, read_remove_commands=lambda: {str(common): ['remove', '{repo}']})
     assert removal_command.calls == [(['remove', str(expected_repo)], expected_repo, terminal_stderr())]
     assert Path.cwd() == expected_repo
+
+
+def test_exit_removes_an_unchanged_worktree_of_a_bare_repository(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    common = repo.parent / 'bare.git'
+    git(repo, 'clone', '--bare', str(repo), str(common))
+    path = repo.parent / 'linked'
+    git(common, 'worktree', 'add', '-b', 'task', str(path))
+    monkeypatch.chdir(path)
+    launched = current_worktree()
+    assert launched is not None
+
+    offer_worktree_cleanup(worktree=replace(launched, remove_if_unchanged=True))
+
+    assert not path.exists()
 
 
 def test_custom_removal_command_decline_keeps_checkout(

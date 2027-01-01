@@ -111,6 +111,8 @@ When you ask for thinking explicitly on an `anthropic/` model, an explicit `tool
 
 `qwen/qwen3.8-flash` rejects a forced `tool_choice` with an error while it reasons, which it does unless you pass `thinking=False`. On it, whenever the request reasons, including without a thinking setting, a choice that Pydantic AI resolved on your behalf falls back to `'auto'`, and an explicit `tool_choice='required'` (or a list of tool names) raises a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before the request is sent, which [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] falls back on as it would on the route's 400.
 
+On other models, the host OpenRouter routes to can reject a forced `tool_choice` too, as Meta does for Muse Ember. A choice that Pydantic AI resolved on your behalf is then [sent once more with `'auto'`](../tools-advanced.md#tool-choice), and an explicit one raises [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError], which [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] falls back on.
+
 If a resolved choice named a single tool, the available tool list is filtered to that tool while `tool_choice` remains `'auto'`. The model may therefore answer with text instead of calling it; when an output tool is required, Pydantic AI retries with a prompt to call a tool.
 
 ## Mid-conversation system prompts

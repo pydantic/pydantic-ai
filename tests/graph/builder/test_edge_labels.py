@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
+
+import pytest
 
 from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.join import reduce_list_append
@@ -215,3 +218,41 @@ async def test_complex_labeled_path():
     graph = g.build()
     result = await graph.run(state=LabelState())
     assert sorted(result) == ['value=2', 'value=4', 'value=6']
+
+
+@pytest.mark.parametrize('builder', ['edge', 'decision'])
+async def test_label_before_callback_broadcast(builder: Literal['edge', 'decision']):
+    """A label before a callback broadcast stays on the fork's incoming edge, as with `.to(a, b)`.
+
+    Not a VCR test: `pydantic_graph` makes no provider requests.
+    """
+    diagrams: list[str] = []
+    for use_callback in (True, False):
+        g = GraphBuilder(input_type=int, output_type=list[int])
+
+        @g.step
+        async def left(ctx: StepContext[None, None, int]) -> int:
+            return ctx.inputs
+
+        @g.step
+        async def right(ctx: StepContext[None, None, int]) -> int:
+            return ctx.inputs
+
+        collect = g.join(reduce_list_append, initial_factory=list[int])
+        if builder == 'edge':
+            labeled = g.edge_from(g.start_node).label('pre')
+            entry = labeled.broadcast(lambda b: [b.to(left), b.to(right)]) if use_callback else labeled.to(left, right)
+        else:
+            branch = g.match(int).label('pre')
+            entry = g.edge_from(g.start_node).to(
+                g.decision().branch(
+                    branch.broadcast(lambda b: [b.to(left), b.to(right)]) if use_callback else branch.to(left, right)
+                )
+            )
+        g.add(entry, g.edge_from(left, right).to(collect), g.edge_from(collect).to(g.end_node))
+        graph = g.build()
+        assert await graph.run(inputs=1) == [1, 1]
+        diagrams.append(graph.render())
+
+    assert diagrams[0] == diagrams[1]
+    assert diagrams[0].count(': pre') == 1
