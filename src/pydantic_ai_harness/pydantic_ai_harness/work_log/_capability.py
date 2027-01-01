@@ -11,7 +11,10 @@ from typing import Any
 import anyio.to_thread
 from pydantic_core import PydanticSerializationError
 
-from pydantic_ai._instrumentation import safe_to_json, serialize_tool_args  # Private core waiver, #18151.
+from pydantic_ai._instrumentation import (  # Private core waiver, #21044: no public encoding of tool-call args with no JSON form.
+    safe_to_json,
+    serialize_tool_args,
+)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
