@@ -21,7 +21,9 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
+    RawOutput,
     ToolSearch,
+    WrapOutputValidateHandler,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.hooks import Hooks
@@ -1439,6 +1441,54 @@ class TestWrapOutputValidate:
         async with stream_agent.run_stream('hello') as stream:
             outputs = [output async for output in stream.stream_output(debounce_by=None)]
         assert outputs[-1] == expected
+
+    async def test_wrap_recovered_handler_call_keeps_previous_member_pick(self):
+        """A handler call recovered by `on_output_validate_error` picks no member, so the previous pick stays.
+
+        Not a VCR test: which member processes the value is in-memory framework behavior.
+        """
+        first_json = '{"result":{"kind":"first","data":{"x":1}}}'
+        second_json = '{"result":{"kind":"second","data":{"x":2}}}'
+
+        def first(x: int) -> str:
+            return f'first:{x}'
+
+        def second(x: int) -> str:
+            return f'second:{x}'
+
+        @dataclass
+        class RecoveredCallCap(AbstractCapability[object]):
+            async def wrap_output_validate(
+                self,
+                ctx: RunContext[object],
+                *,
+                output_context: OutputContext,
+                output: RawOutput,
+                handler: WrapOutputValidateHandler,
+            ) -> object:
+                result = await handler(output)
+                await handler(second_json)
+                await handler('not json')
+                return result
+
+            async def on_output_validate_error(
+                self,
+                ctx: RunContext[object],
+                *,
+                output_context: OutputContext,
+                output: RawOutput,
+                error: ValidationError | ModelRetry,
+            ) -> object:
+                return 3
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content=first_json)])
+
+        agent = Agent(
+            FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[RecoveredCallCap()]
+        )
+        result = await agent.run('hello')
+        assert result.output == 'second:1'
 
 
 class TestAfterOutputProcess:
