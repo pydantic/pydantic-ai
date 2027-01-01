@@ -14408,7 +14408,10 @@ async def test_run_with_deferred_tool_results_errors():
 
 
 async def test_deferred_tool_results_resolving_nothing_record_empty_request():
-    """Empty results on a history whose calls are all answered carry on to the model, so resuming with them finishes."""
+    """Empty results on a history whose calls are all answered carry on to the model, so resuming with them finishes.
+
+    Not a VCR test: the empty `ModelRequest` is built before the model is called, so no provider response shapes it.
+    """
 
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('done')])
