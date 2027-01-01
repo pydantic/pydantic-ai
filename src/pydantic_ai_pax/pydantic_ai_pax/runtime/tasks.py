@@ -69,6 +69,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_harness.sub_agents._errors import error_summary_line
+from pydantic_ai_harness.sub_agents._toolset import FrameworkSubAgent
 from pydantic_ai_pax.plugins import BackgroundWork, TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
@@ -104,7 +105,7 @@ TOOL_HINT_DELAY = 1.5
 def specialists() -> dict[str, SubAgent[object]]:
     """Read-only agents have neither parent plugin tools nor an executable-code escape."""
     return {
-        name: SubAgent(
+        name: FrameworkSubAgent(
             Agent(
                 deps_type=object,
                 name=name,

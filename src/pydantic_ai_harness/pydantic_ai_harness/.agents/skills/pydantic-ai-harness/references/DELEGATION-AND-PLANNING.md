@@ -335,7 +335,7 @@ orchestrator = Agent(
   `veto()` the ones sent to a task, and answer a `TaskQuestionAskedEvent` by setting `answer`.
 - Remote agents: `TaskControl(remote_agents=[RemoteSubAgent(name=...)], transport=...)` (`SubAgentTransport`;
   `InMemoryTransport` in process), served by `SubAgentWorker(agents={name: agent}, transport=..., deps=...)`
-  in the other process. `accept_timeout=30.0` fails a task no worker picks up. A task goes only to a worker that
+  in the other process. `accept_timeout=30.0` fails a task no worker picks up. While the parent run has `Egress`, a delegation to a remote agent raises `UserError`. A task goes only to a worker that
   applies task authority unless its `task_authority` and `steering_authority` are both `'user'`, so upgrade workers
   before the delegating side: an older worker leaves every other task unaccepted.
 - `dynamic_agents=DynamicAgents(models=['fast'])` adds `create_agent`, with a vetoable
@@ -456,9 +456,17 @@ assistant = Agent(
 
 Always pass both `allow_discover` and `allow_send` whenever one built-in network is shared across tenants; without them, every registered address can discover and message every other registered address. Call `await network.register(addr)` to make a dynamic conversation discoverable, or `await network.deliver(...)` to queue host messages directly without registering it.
 
-**3. Receive-only agent (Slack, webhooks, or CLI steering without peer tools):**
+**3. Receive-only agent (accepting peer messages without peer tools):**
 
-Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions. Add `priority='when_idle'` so a run already in progress reads the message only once it would otherwise end.
+Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes agent-authored peer messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions. Add `priority='when_idle'` so a run already in progress reads the message only once it would otherwise end. Keep non-agent sources (such as human Slack messages or webhooks) on a distinct capability part.
+
+**4. Defer peer tool definitions without pausing incoming messages:**
+
+Pair `Peers` with `ToolSearch(tools=PEER_TOOL_NAMES)` to keep `list_peers` and `send_message` tool definitions out of cold prompts while still receiving incoming peer messages on every turn (if wrapping `Peers` with `PrefixTools`, select the prefixed names; do not combine with `Peers(..., defer_loading=True)`, which defers inbox hooks until loaded).
+
+**5. Deliver from a custom host inbox:**
+
+If a host drains peer messages from its own inbox rather than `Peers`, pass each agent-authored message into the run as `PeerMessagePart.from_message(message)` (for example via `ctx.enqueue(...)` or a `ModelRequest` part), enforcing `MAX_MESSAGE_BYTES` and unique `message.id` values, acknowledging only after the model request succeeds, and recording inbox reads with `@durable_operation` on durable engines.
 
 ### Implementing a custom `PeerNetwork` (e.g. Postgres)
 
