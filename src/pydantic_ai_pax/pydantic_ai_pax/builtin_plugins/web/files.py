@@ -13,7 +13,7 @@ from anyio import to_thread
 
 from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
-from pydantic_ai_pax.runtime.git_command import git_command
+from pydantic_ai_pax.runtime.git_command import git_command, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 
 FILE_LIMIT = 20_000
@@ -78,6 +78,7 @@ async def _git_files(folder: Path) -> list[str] | None:
             git_command(git, '-C', str(folder), 'ls-files', '--cached', '--others', '--exclude-standard', '-z'),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=without_api_keys(os.environ),
         )
     except OSError:  # No Git installed.
         return None

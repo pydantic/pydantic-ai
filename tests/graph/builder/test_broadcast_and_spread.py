@@ -646,3 +646,112 @@ async def test_broadcast_with_different_outputs():
     result = await graph.run(state=CounterState())
     # Order may vary
     assert set(result) == {42, '42'}
+
+
+@pytest.mark.parametrize('builder', ['edge', 'decision'])
+async def test_steps_before_callback_broadcast_run_once(builder: Literal['edge', 'decision']):
+    """Steps before a callback broadcast run once, before the fork, as with `.to(a, b)`.
+
+    The transform changes the value's type, so running it again inside a branch would raise. The callback
+    also nests a second broadcast, which must not repeat the transform either.
+
+    Not a VCR test: `pydantic_graph` makes no provider requests.
+    """
+    g = GraphBuilder(input_type=int, output_type=list[str])
+    calls: list[int] = []
+
+    def shared(ctx: StepContext[None, None, int]) -> str:
+        calls.append(ctx.inputs)
+        return str(ctx.inputs + 1)
+
+    @g.step
+    async def left(ctx: StepContext[None, None, str]) -> str:
+        return f'left {ctx.inputs}'
+
+    @g.step
+    async def right(ctx: StepContext[None, None, str]) -> str:
+        return f'right {ctx.inputs}'
+
+    @g.step
+    async def other(ctx: StepContext[None, None, str]) -> str:
+        return f'other {ctx.inputs}'
+
+    collect = g.join(reduce_list_append, initial_factory=list[str])
+    if builder == 'edge':
+        entry = (
+            g.edge_from(g.start_node)
+            .transform(shared)
+            .broadcast(
+                lambda b: [
+                    b.transform(lambda ctx: f'{ctx.inputs}!').to(left),
+                    b.broadcast(lambda c: [c.to(right), c.to(other)]),
+                ]
+            )
+        )
+    else:
+        entry = g.edge_from(g.start_node).to(
+            g.decision().branch(
+                g.match(int)
+                .transform(shared)
+                .broadcast(
+                    lambda b: [
+                        b.transform(lambda ctx: f'{ctx.inputs}!').to(left),
+                        b.broadcast(lambda c: [c.to(right), c.to(other)]),
+                    ]
+                )
+            )
+        )
+    g.add(entry, g.edge_from(left, right, other).to(collect), g.edge_from(collect).to(g.end_node))
+
+    result = await g.build().run(inputs=10)
+
+    assert sorted(result) == ['left 11!', 'other 11', 'right 11']
+    assert calls == [10]
+
+
+@pytest.mark.parametrize(
+    'inputs,downstream_join,expected',
+    [
+        ([1, 2], False, ['left 1', 'left 2', 'right 1', 'right 2']),
+        ([1, 2], True, ['left 1', 'left 2', 'right 1', 'right 2']),
+        ([], True, []),
+    ],
+)
+@pytest.mark.parametrize('builder', ['edge', 'decision'])
+async def test_map_then_callback_broadcast(
+    builder: Literal['edge', 'decision'], inputs: list[int], downstream_join: bool, expected: list[str]
+):
+    """`.map().broadcast(callback)` maps once and then forks each item, like `.map().to(a, b)`.
+
+    Not a VCR test: `pydantic_graph` makes no provider requests.
+    """
+    results: list[list[str]] = []
+    for use_callback in (True, False):
+        g = GraphBuilder(input_type=list[int], output_type=list[str])
+
+        @g.step
+        async def left(ctx: StepContext[None, None, int]) -> str:
+            return f'left {ctx.inputs}'
+
+        @g.step
+        async def right(ctx: StepContext[None, None, int]) -> str:
+            return f'right {ctx.inputs}'
+
+        collect = g.join(reduce_list_append, initial_factory=list[str])
+        join_id = collect.id if downstream_join else None
+        if builder == 'edge':
+            mapped = g.edge_from(g.start_node).map(downstream_join_id=join_id)
+            entry = mapped.broadcast(lambda b: [b.to(left), b.to(right)]) if use_callback else mapped.to(left, right)
+        else:
+            branch = g.match(TypeExpression[list[int]], matches=lambda _: True).map(downstream_join_id=join_id)
+            entry = g.edge_from(g.start_node).to(
+                g.decision().branch(
+                    branch.broadcast(lambda b: [b.to(left), b.to(right)]) if use_callback else branch.to(left, right)
+                )
+            )
+        g.add(entry, g.edge_from(left, right).to(collect), g.edge_from(collect).to(g.end_node))
+
+        results.append(await g.build().run(inputs=inputs))
+
+    assert results[0] == results[1]
+    assert sorted(results[0]) == expected

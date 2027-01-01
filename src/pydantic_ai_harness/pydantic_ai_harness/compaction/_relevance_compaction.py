@@ -26,6 +26,7 @@ from pydantic_ai._history_data import drop_replaced_context_prompts
 from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.framing import close_tag, open_tag, register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import (
@@ -48,6 +49,8 @@ from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text,
 from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
+    CLEARED_NOTE_METADATA,
+    NOTE_METADATA,
     check_uncounted_usage,
     context_for_compaction,
     count_failed_nested_usage,
@@ -61,6 +64,7 @@ from pydantic_ai_harness.compaction._handler import (
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
+    split_note,
     split_standing_prompt,
     sum_usage,
     traced_compaction,
@@ -98,7 +102,13 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     record_summary_calls,
     write_summary,
 )
-from pydantic_ai_harness.compaction._summary import WrittenSummary, is_legacy_summary, is_summary_part, summary_request
+from pydantic_ai_harness.compaction._summary import (
+    MigratesLegacySummaries,
+    WrittenSummary,
+    is_legacy_summary,
+    is_summary_part,
+    summary_request,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -175,7 +185,7 @@ class _Judged:
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @dataclass
-class RelevanceCompaction(AbstractCapability[AgentDepsT]):
+class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compact by judging each older step of the history: keep it verbatim, reduce it, or drop it.
 
     A *step* is a model response together with the requests that answer it (its tool results, retry
@@ -641,15 +651,17 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 notes.append(f'The tool results of {truncated} earlier steps were cut short.')
             note = ' '.join(notes)
         # Every model is sent the history from the new part on, so an earlier summary in the head goes into it. An
-        # earlier note is replaced: what it said was left out is before this point too.
+        # earlier note is replaced, its count too: what it said was left out is before this point too.
         earlier = [
             part
             for message in head
             for part in message.parts
             if isinstance(part, CompactionPart) and is_summary_part(part)
         ]
-        texts = [part.content for part in earlier if part.content]
-        metadata = earlier[-1].metadata if earlier else None
+        texts = [text for part in earlier if (text := split_note(part)[0])]
+        kept = earlier[-1].metadata if texts else None
+        metadata = {**(kept or {}), NOTE_METADATA: note}
+        metadata.pop(CLEARED_NOTE_METADATA, None)
         return CompactionPart(
             content='\n\n'.join([*texts, note]), kind='summary' if texts else 'truncation', metadata=metadata
         )
@@ -748,6 +760,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                             usage=own,
                             # The run's own limits are checked around the whole set, not `Agent.run`'s default.
                             usage_limits=UsageLimits(request_limit=None),
+                            capabilities=parent_egress(ctx),
                         )
             except Exception as exc:
                 # Stop the other requests and raise this error itself, not an exception group around it.

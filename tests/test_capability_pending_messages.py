@@ -19,7 +19,7 @@ import anyio
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
-from pydantic_ai import _agent_graph
+from pydantic_ai import _agent_graph, capture_run_messages
 from pydantic_ai._enqueue import EnqueueGuard, PendingMessage, PendingMessagePriority, PendingMessageQueue
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._run_durability import RunDurability
@@ -44,6 +44,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
+    CapabilitySource,
     DataCapabilityPart,
     EnqueuedMessagesEvent,
     ImageUrl,
@@ -114,6 +115,23 @@ def test_pending_message_queue_state_and_copy_round_trip():
     for queue in queues:
         assert isinstance(queue, PendingMessageQueue)
         assert queue == [pending]
+
+
+@pytest.mark.parametrize(
+    'held_at_start',
+    [None, [UserPromptPart(content='held')], []],
+    ids=['not-read-yet', 'none-matched-yet', 'all-matched'],
+)
+def test_pickling_a_queue_keeps_its_held_parts(held_at_start: list[ModelRequestPart] | None):
+    """A run resumed at a step boundary doesn't match a held copy again that a copy matched before it.
+
+    Not a VCR test: this pins how a queue serializes its held parts, which no provider exchange observes. A queue whose
+    held parts were all matched keeps the empty list rather than `None`, which would read the history again.
+    """
+    queue = PendingMessageQueue(held_at_start=held_at_start)
+    for restored in (pickle.loads(pickle.dumps(queue)), copy.deepcopy(queue)):
+        assert restored._held_at_start == held_at_start  # pyright: ignore[reportPrivateUsage]
+        assert (restored._held_at_start is None) == (held_at_start is None)  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize('at_end', [False, True], ids=['between-nodes', 'run-ending'])
@@ -4074,3 +4092,319 @@ def test_pending_message_queue_watch_append() -> None:
     queue.append(_msg('after-exit'))
     assert events == [1, 3]
     assert len(queue) == 4
+
+
+# ===== Content a failed run already took into its request =====
+# Not VCR tests: what's delivered depends only on the queue and the history the run starts from, with a hook failing
+# before any request is sent, which a recorded provider exchange can't pin.
+
+
+@dataclass(kw_only=True)
+class _WakeUpPart(DataCapabilityPart[str], namespace='test_redelivery', name='wake_up', tag='wake_up'):
+    pass
+
+
+class _WakeUpOwner(AbstractCapability[object]):
+    """Enqueues a wake-up for each run, and records what the run says about its delivery.
+
+    It enqueues `copies` wake-ups when the run starts, or, with `at_end`, one at that priority as the run would end or
+    pause. With `again`, it enqueues one more after the first model response, once the first copy was delivered.
+    """
+
+    def __init__(
+        self,
+        *,
+        copies: int = 1,
+        at_end: PendingMessagePriority | None = None,
+        again: bool = False,
+        fail: bool = False,
+        content: str = 'The timer fired.',
+    ) -> None:
+        self.copies = copies
+        self.content = content
+        self.at_end: PendingMessagePriority | None = at_end
+        self.again = again
+        self.fail = fail
+        self.events: list[EnqueuedMessagesEvent] = []
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost', wraps=[AbstractCapability])
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        if self.at_end is None:
+            for _ in range(self.copies):
+                ctx.enqueue(_wake_up(self.content))
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.fail:
+            raise RuntimeError('a later hook failed')
+        return request_context
+
+    async def after_model_request(
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if self.again:
+            self.again = False
+            ctx.enqueue(_wake_up(self.content))
+        return response
+
+    async def after_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+    ) -> NodeResult[object]:
+        priority = self.at_end
+        if priority is not None and isinstance(result, End):
+            self.at_end = None
+            ctx.enqueue(_wake_up(self.content), priority=priority)
+        return result
+
+    @on_event(EnqueuedMessagesEvent)
+    async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+        self.events.append(event)
+
+
+def _wake_up(content: str) -> _WakeUpPart:
+    return _WakeUpPart(content=content, source=OperatorSource())
+
+
+def _wake_ups(messages: Sequence[ModelMessage]) -> list[_WakeUpPart]:
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, _WakeUpPart)
+    ]
+
+
+class _UntrustedWakeUpOwner(_WakeUpOwner):
+    """A wake-up owner without authority, whose wake-ups `ctx.enqueue` gives a `CapabilitySource` naming it."""
+
+    authority = 'none'
+
+
+async def _failed_run_history(
+    content: str = 'The timer fired.', owner_type: type[_WakeUpOwner] = _WakeUpOwner
+) -> list[ModelMessage]:
+    """The messages a host saves from a run that failed after taking a wake-up into its request."""
+    owner = owner_type(fail=True, content=content)
+    with capture_run_messages() as saved:
+        with pytest.raises(RuntimeError, match='a later hook failed'):
+            await Agent(TestModel(), capabilities=[owner]).run('Hello')
+    assert len(_wake_ups(saved)) == 1
+    assert owner.events == []
+    return list(saved)
+
+
+async def test_content_a_failed_run_took_into_its_request_is_not_delivered_again():
+    """A run continuing from a failed run's saved request doesn't get the content its owner enqueues again.
+
+    The owner never saw the delivery, so it enqueues the wake-up again, from a new agent as a host builds one per turn.
+    """
+    history = await _failed_run_history()
+    owner = _WakeUpOwner()
+    result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
+
+    assert len(_wake_ups(result.all_messages())) == 1
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_content_held_is_settled_when_the_run_fails_before_its_model_request():
+    """The event settling held content reaches listeners and the handler even when the run fails before its request.
+
+    No model request streams it then, so without this a host retrying a failing run would see its owner hand the content
+    back on every retry.
+    """
+    history = await _failed_run_history()
+    owner = _WakeUpOwner(fail=True)
+    handled: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        handled.extend([event async for event in stream])
+
+    with pytest.raises(RuntimeError, match='a later hook failed'):
+        await Agent(TestModel(), capabilities=[owner]).run(message_history=history, event_stream_handler=handler)
+
+    settled = EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)
+    assert owner.events == [settled]
+    assert [event for event in handled if isinstance(event, EnqueuedMessagesEvent)] == [settled]
+
+
+async def test_content_held_is_settled_when_a_streamed_run_fails_before_its_model_request():
+    """`run_stream` delivers the event settling held content as the run fails, as `run` does."""
+    history = await _failed_run_history()
+    owner = _WakeUpOwner(fail=True)
+
+    with pytest.raises(RuntimeError, match='a later hook failed'):
+        async with Agent(TestModel(), capabilities=[owner]).run_stream(message_history=history):
+            pass  # pragma: no cover
+
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_content_a_failed_run_took_in_is_not_settled_with_the_held_content():
+    """As the run fails, only held content is settled: content its failed request took in stays unacknowledged."""
+    history = await _failed_run_history()
+    owner = _WakeUpOwner(copies=2, fail=True)
+
+    with capture_run_messages() as saved:
+        with pytest.raises(RuntimeError, match='a later hook failed'):
+            await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
+
+    assert len(_wake_ups(saved)) == 2
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_content_from_a_capability_without_authority_matches_from_a_new_instance():
+    """The `CapabilitySource` naming a capability without an `id` matches whatever its per-instance suffix."""
+    history = await _failed_run_history(owner_type=_UntrustedWakeUpOwner)
+    [held] = _wake_ups(history)
+    assert isinstance(held.source, CapabilitySource)
+
+    owner = _UntrustedWakeUpOwner()
+    result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
+
+    assert len(_wake_ups(result.all_messages())) == 1
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_content_a_model_already_answered_is_delivered_again():
+    """The same content in history that a model response follows was answered, so a new copy is delivered."""
+    history = [*await _failed_run_history(), ModelResponse(parts=[TextPart(content='noted')])]
+    owner = _WakeUpOwner()
+    result = await Agent(TestModel(), capabilities=[owner]).run('Again', message_history=history)
+
+    assert len(_wake_ups(result.all_messages())) == 2
+    assert [event.already_in_history for event in owner.events] == [False]
+
+
+async def test_each_held_copy_settles_one_enqueue_and_the_rest_is_delivered():
+    """Each copy the starting history holds matches one enqueued message; identical content beyond that is delivered."""
+    history = await _failed_run_history()
+    owner = _WakeUpOwner(copies=2)
+    result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
+
+    assert len(_wake_ups(result.all_messages())) == 2
+    assert [event.already_in_history for event in owner.events] == [True, False]
+
+
+async def test_identical_content_enqueued_twice_in_one_run_is_delivered_twice():
+    """Only the history a run started from counts: content it delivered itself never makes a copy skipped."""
+    owner = _WakeUpOwner(copies=2)
+    result = await Agent(TestModel(), capabilities=[owner]).run('Hello')
+
+    assert len(_wake_ups(result.all_messages())) == 2
+    assert [event.already_in_history for event in owner.events] == [False, False]
+
+
+async def test_content_enqueued_again_after_the_run_delivered_it_is_delivered():
+    """A later drain doesn't read the run's current history: a copy of content the run delivered itself still goes."""
+    owner = _WakeUpOwner(again=True)
+    result = await Agent(TestModel(), capabilities=[owner]).run('Hello')
+
+    assert len(_wake_ups(result.all_messages())) == 2
+    assert [event.already_in_history for event in owner.events] == [False, False]
+
+
+@pytest.mark.parametrize('priority', ['asap', 'when_idle'])
+async def test_content_held_when_the_run_would_end_does_not_continue_it(priority: PendingMessagePriority):
+    """Content queued as the run ends that the starting history holds is settled, and the run ends."""
+    history = await _failed_run_history()
+    calls = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'done'
+
+    owner = _WakeUpOwner(at_end=priority)
+    result = await Agent(FunctionModel(stream_function=stream_fn), capabilities=[owner]).run(message_history=history)
+
+    assert calls == 1
+    assert len(_wake_ups(result.all_messages())) == 1
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_a_run_recorded_redirecting_on_held_content_at_the_end_replays_that_way(monkeypatch: pytest.MonkeyPatch):
+    """A durable run recorded before the final drain skipped held content redirected with it, and replays that way.
+
+    Its next recorded unit is that model request, so the patch is asked, and on `False` the run redirects with the
+    content rather than ending, delivering it as it did then.
+    """
+    asked: list[str] = []
+
+    async def patched(durability: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return False
+
+    history = await _failed_run_history()
+    monkeypatch.setattr(RunDurability, '_patched', patched)
+    calls = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'done'
+
+    owner = _WakeUpOwner(at_end='when_idle')
+    result = await Agent(FunctionModel(stream_function=stream_fn), capabilities=[owner]).run(message_history=history)
+
+    assert asked == ['pydantic_ai:skip_already_held_at_end']
+    assert calls == 2
+    assert len(_wake_ups(result.all_messages())) == 2
+    assert [event.already_in_history for event in owner.events] == [False]
+
+
+async def test_content_held_at_a_deferred_tool_pause_is_not_recorded_again():
+    """Content queued as a run pauses for deferred tools that the starting history holds is settled, not recorded."""
+    history = await _failed_run_history()
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='approve_me', json_args='{}')}
+
+    owner = _WakeUpOwner(at_end='asap')
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn), output_type=[str, DeferredToolRequests], capabilities=[owner]
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def approve_me() -> str:
+        # The run pauses for approval before the tool is called.
+        return 'approved'  # pragma: no cover
+
+    result = await agent.run(message_history=history)
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert len(_wake_ups(result.all_messages())) == 1
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_text_shaped_like_a_capability_id_is_compared_as_written():
+    """Only capability ids lose their per-instance suffix: content that looks like one must match exactly."""
+    history = await _failed_run_history(content='<job:abc123>')
+    owner = _WakeUpOwner(content='<job:def456>')
+    result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
+
+    assert [part.content for part in _wake_ups(result.all_messages())] == ['<job:abc123>', '<job:def456>']
+    assert [event.already_in_history for event in owner.events] == [False]
+
+
+async def test_a_prompt_repeating_the_resumed_request_is_delivered():
+    """Only capability parts are matched: text repeating an unanswered request's prompt is a message of its own."""
+
+    class _PromptOwner(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            ctx.enqueue('Q')
+
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Q')])]
+    result = await Agent(TestModel(), capabilities=[_PromptOwner()]).run(message_history=history)
+
+    prompts = [
+        part.content
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert prompts == ['Q', 'Q']

@@ -11,7 +11,7 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -46,6 +46,7 @@ from ._context_size import context_input_tokens
 from ._enqueue import held_part
 from ._genai_prices import fill_response_cost
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
+from ._json_schema_keywords import Subschema, iter_subschemas
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets._capability_owned import CapabilityOwnedToolset, resolve_capability_id
@@ -733,7 +734,8 @@ TOOL_SCHEMA_VALIDATOR = pydantic_core.SchemaValidator(
 # Supports both ${VAR_NAME} and ${VAR_NAME:-default} syntax
 # Group 1: variable name
 # Group 2: the ':-' separator (to detect if default syntax is used)
-# Group 3: the default value (can be empty)
+# Group 3: the default value (can be empty), up to its first '}'. When the variable is set,
+# `_expand_env_references` skips on past a default that opens braces of its own
 # Group 4: the closing '}', empty when the reference is never closed. Matching an unclosed reference
 # (left unexpanded) consumes it, so a later `${` inside it isn't rescanned to the end of the string;
 # requiring the '}' makes expansion quadratic in the string's length.
@@ -1067,7 +1069,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     include_return_schema: bool | None
-    """Whether to include each tool's `outputSchema` in the schema sent to the model.
+    """Whether to include each tool's [`return_schema`][pydantic_ai.tools.ToolDefinition.return_schema] in the tool definition sent to the model.
+
+    It's the tool's `outputSchema`, without the `{"result": ...}` wrapper that a call's result also loses.
 
     When `None` (the default), defaults to `False` unless the
     [`IncludeToolReturnSchemas`][pydantic_ai.capabilities.IncludeToolReturnSchemas] capability is
@@ -1121,8 +1125,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
     # The lowest authority of a capability below `'operator'` that has contributed this toolset, which only ever
-    # lowers. A sampling request served outside any run, in a durable execution activity, or in a run that doesn't
-    # connect this toolset can't find the capability to hold its system prompt to, so with this set it's refused (see
+    # lowers. A sampling request that can't be attributed to the run that sent it — outside any run, in a durable
+    # execution activity, in a run that doesn't connect this toolset, or on a kept-alive connection amid several
+    # callers — can't find a capability to hold its system prompt to, so with this set it's refused (see
     # `_sampling_request`).
     _lowest_owner_authority: messages.Authority | None = None
     _client_options: _ClientOptions | None = None
@@ -1510,7 +1515,12 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             init_timeout=options['init_timeout'],
             timeout=options['read_timeout'],
             roots=options['roots'],
+            **({'extensions': extensions} if (extensions := self._client_extensions()) else {}),
         )
+
+    def _client_extensions(self) -> list[Any]:
+        """The FastMCP client extensions the client built here declares when it connects; a subclass adds its own."""
+        return []
 
     @property
     def _resolves_per_run(self) -> bool:
@@ -1778,14 +1788,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         `__aexit__`.
         """
         if self.cache_tools and self._cached_tools is not None:
-            return self._cached_tools
+            return list(self._cached_tools)
         async with self._connected():
             generation = self._tools_cache_generation
             tools = await self.client.list_tools()
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_tools and generation == self._tools_cache_generation:
                 self._cached_tools = tools
-            return tools
+            return list(tools)
+
+    def _lists_without_user_functions(self) -> bool:
+        # A subclass may override `get_tools`, or a method it calls. Client callbacks, such as `log_handler`,
+        # can run during a listing and are deliberately not counted.
+        return type(self) is MCPToolset
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         # A kept tool list is built from as it is, without connecting.
@@ -1816,7 +1831,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         and (task_support == 'required' or (task_support == 'optional' and self.prefer_tasks)),
                     },
                     annotations=_map_tool_annotations(mcp_tool.annotations),
-                    return_schema=output_schema or None,
+                    return_schema=_call_return_schema(output_schema) if output_schema else None,
                     include_return_schema=self.include_return_schema,
                 ),
                 ctx=ctx,
@@ -1961,31 +1976,33 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         return result
 
-    def _sampling_run_context(self) -> RunContext[object] | None:
-        """The run a sampling request on a kept-alive stdio session is served in.
+    def _sampling_run_context(self) -> tuple[RunContext[object] | None, bool]:
+        """The run a sampling request on a kept-alive stdio session is served in, and whether that pick was ambiguous.
 
         stdio doesn't link a server's sampling request to the request it was sent during, so this is the run making
         requests when it's the only caller with requests in flight, and otherwise the run that opened the session.
-        When requests from several callers are in flight, that may not be the caller whose request sent it, so the
-        first time it happens the toolset warns.
+        The second element is `True` whenever that pick may be the wrong run: no caller had a request in flight, the
+        only caller was outside a run, or several callers did. The first time several callers are in flight, the
+        toolset warns.
         """
         calling = self._calling_run_contexts or []
         # A run's requests can each carry their own `RunContext`, all with the run's `run_id`.
         calling_runs = {run_context.run_id for run_context in calling if run_context is not None}
         callers = len(calling_runs) + any(run_context is None for run_context in calling)
         if callers == 1 and calling_runs:
-            return calling[-1]
+            return calling[-1], False
         if callers > 1 and not self._warned_ambiguous_sampling_run:
             self._warned_ambiguous_sampling_run = True
             warnings.warn(
                 f'{self.label} got a sampling request while more than one agent run, or an agent run and code outside '
                 "any run, had requests in flight over one kept-alive stdio connection, which doesn't say which "
-                'request sent it, so it was served in the run that opened the connection. Give each concurrent run '
-                'its own stdio `MCPToolset`, or connect over Streamable HTTP.',
+                'request sent it, so it may be served in the run that opened the connection, or refused if it '
+                "carries a system prompt and a capability below `'operator'` connects to the server. Give each "
+                'concurrent run its own stdio `MCPToolset`, or connect over Streamable HTTP.',
                 UserWarning,
                 stacklevel=2,
             )
-        return self._session_run_context
+        return self._session_run_context, True
 
     def _note_lowered_owner(self, authority: messages.Authority) -> None:
         lowest = self._lowest_owner_authority
@@ -2002,7 +2019,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         capability or none: a run that doesn't, such as another agent's run whose tool calls it directly, has no
         capability to hold the system prompt to. Nor does a durable unit's run context, such as a Temporal activity's,
         which has no `tool_manager` to look in. `_sampling_request` refuses a request in either case once a capability
-        below `'operator'` has connected this toolset.
+        below `'operator'` has connected this toolset — as it does a request on a kept-alive connection that the
+        fallback couldn't attribute to the run that sent it.
         """
         if (tool_manager := run_context.tool_manager) is None:
             return False, None
@@ -2124,7 +2142,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             MCPError: If the server returns an error.
         """
         if self.cache_prompts and self._cached_prompts is not None:
-            return self._cached_prompts
+            return list(self._cached_prompts)
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
@@ -2137,7 +2155,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
-            return prompts
+            return list(prompts)
 
     async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> PromptResult:
         """Retrieve a specific prompt from the server, optionally parameterized.
@@ -2181,7 +2199,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             MCPError: If the server returns an error.
         """
         if self.cache_resources and self._cached_resources is not None:
-            return self._cached_resources
+            return list(self._cached_resources)
         async with self._connected():
             if not self.capabilities.resources:
                 return []
@@ -2194,7 +2212,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
             if self.cache_resources and generation == self._resources_cache_generation:
                 self._cached_resources = resources
-            return resources
+            return list(resources)
 
     async def list_resource_templates(self) -> list[ResourceTemplate]:
         """Retrieve the resource templates currently exposed by the server.
@@ -2620,40 +2638,70 @@ def _sampling_request(
     holds. The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
     """
     run_context = get_current_run_context()
+    ambiguous = False
     if run_context is None and toolset is not None:
-        run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-    # Outside any run, in a durable execution activity, whose run context has no `tool_manager`, or in a run that
-    # doesn't connect this toolset, there's no capability to hold the server's system prompt to, so a request with one
-    # from a server that a capability below `'operator'` connects to isn't served at all. One without a system prompt
-    # has nothing to hold: its messages go out as the server wrote them, as they do in a run. FastMCP sends the error to
-    # the server.
+        run_context, ambiguous = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
+    # Refused only where the request couldn't be attributed to the run that sent it and a capability below
+    # `'operator'` connects to the server, so no authority can be found to hold the server's system prompt to:
+    # outside any run, in a durable execution activity whose run context has no `tool_manager`, or in a run that
+    # doesn't connect this toolset, where there's no capability to hold it to, and on a kept-alive connection where
+    # the fallback above picked the run that opened the session amid several callers, where even that run's lowered
+    # owner may not be the sender's — unless that owner is already at the lowest authority any capability on this
+    # toolset has, in which case holding it there is safe whoever sent it. A request attributed to its own run, even
+    # one connecting only at `'operator'`, is served as before, and one without a system prompt has nothing to hold:
+    # its messages go out as the server wrote them either way. FastMCP sends the error to the server.
     connected = False
     owner: tuple[str, messages.Authority] | None = None
     if run_context is not None and toolset is not None:
         connected, owner = toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
-    if (
-        toolset is not None
-        and mcp_optional_field(params, 'system_prompt', str)
-        and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
-        and not connected
-    ):
-        where = (
-            "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
-            'attached to'
-            if run_context is None or run_context.tool_manager is None
-            else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
-        )
-        raise exceptions.UserError(
-            f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
-            f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run that connects to it, without durable execution or under DBOS or "
-            "Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the capability at "
-            "`'operator'` if you trust the server."
-        )
+    if refusal := _sampling_refusal(toolset, params, run_context, ambiguous, connected, owner):
+        raise exceptions.UserError(refusal)
     pai_messages = _mcp.map_from_mcp_params(params)
     if owner is not None:
         pai_messages = _held_system_prompts(pai_messages, *owner)
     return run_context, pai_messages
+
+
+def _sampling_refusal(
+    toolset: MCPToolset[Any] | None,
+    params: mcp_types.CreateMessageRequestParams,
+    run_context: RunContext[object] | None,
+    ambiguous: bool,
+    connected: bool,
+    owner: tuple[str, messages.Authority] | None,
+) -> str | None:
+    """The refusal for a sampling request that can't be attributed to its run, with the remedy for its case, or `None` to serve it."""
+    if toolset is None or not mcp_optional_field(params, 'system_prompt', str):
+        return None
+    if (authority := toolset._lowest_owner_authority) is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    # Attributed to its own run, or picked by the fallback from a run already held at the lowest authority any
+    # capability on this toolset has: holding it there is safe whoever sent it, so it's served.
+    if connected and (not ambiguous or (owner is not None and owner[1] == authority)):
+        return None
+    kept_alive = ambiguous and run_context is not None
+    where = (
+        "it arrived on a kept-alive connection where the run that sent it couldn't be told apart from the run "
+        'that opened it'
+        if kept_alive
+        else "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
+        'attached to'
+        if run_context is None or run_context.tool_manager is None
+        else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
+    )
+    remedy = (
+        'Give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over '
+        "Streamable HTTP, or keep the capability at `'operator'` if you trust the server."
+        if kept_alive
+        else "Call the server's tools from an agent run that connects to it, without durable execution or under "
+        "DBOS or Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the "
+        "capability at `'operator'` if you trust the server."
+    )
+    return (
+        f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
+        f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
+        f'{remedy}'
+    )
 
 
 def _held_system_prompts(
@@ -2876,6 +2924,42 @@ def _partition_mcp_content(
     return assistant_parts, user_parts
 
 
+def _is_result_wrapper(keys: Collection[object]) -> bool:
+    """Whether an object with these keys wraps a return value, which a call result and its schema then both drop."""
+    return len(keys) == 1 and 'result' in keys
+
+
+def _call_return_schema(output_schema: dict[str, Any]) -> dict[str, Any]:
+    """The schema of what a call returns, given the tool's `outputSchema`.
+
+    The wrapper stays when the result may carry other keys, which the call side doesn't unwrap, and when dropping
+    it would leave a `$ref` pointing into it. A schema without `additionalProperties` counts as allowing no other
+    keys, as FastMCP and the MCP SDK publish their wrappers that way.
+    """
+    properties = output_schema.get('properties')
+    if not (
+        output_schema.get('type') == 'object'
+        and _utils.is_str_dict(properties)
+        and _is_result_wrapper(properties)
+        and output_schema.get('additionalProperties', False) is False
+    ):
+        return output_schema
+    result = properties['result']
+    if not _utils.is_str_dict(result):
+        return output_schema
+
+    pending: list[Subschema] = [output_schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if isinstance(ref := node.get('$ref'), str) and not ref.startswith(('#/$defs/', '#/definitions/')):
+                return output_schema
+            pending.extend(iter_subschemas(node))
+
+    definitions = {key: output_schema[key] for key in ('$defs', 'definitions') if key in output_schema}
+    return {**result, **definitions}
+
+
 def _select_mcp_return_value(
     result: CallToolResult,
     assistant_parts: Sequence[mcp_types.ContentBlock],
@@ -2894,7 +2978,7 @@ def _select_mcp_return_value(
     ):
         # The MCP SDK wraps primitives and generic types like list in a `result` key, but we want
         # the raw value returned by the tool function.
-        if isinstance(structured, dict) and len(structured) == 1 and 'result' in structured:
+        if isinstance(structured, dict) and _is_result_wrapper(structured):
             return structured['result']
         return structured
 
@@ -3064,23 +3148,51 @@ def _resource_content_to_pai(
         assert_never(resource)
 
 
-def _substitute_env_var(match: re.Match[str]) -> str:
-    """The replacement for one `_ENV_VAR_PATTERN` match: an unclosed reference stays as written."""
-    if not match.group(4):
-        return match.group(0)
-    var_name = match.group(1)
-    has_default = match.group(2) is not None
-    default_value = match.group(3) if has_default else None
+def _closing_braces(value: str) -> dict[int, int]:
+    """Map the index of each `{` in `value` to the index of the `}` that balances it, if one does.
 
-    # Check if variable exists in environment
-    if var_name in os.environ:
-        return os.environ[var_name]
-    elif has_default:
-        # Use default value if the :- syntax was present (even if empty string)
-        return default_value or ''
-    else:
-        # No default value and variable not set - raise error
-        raise ValueError(f'Environment variable ${{{var_name}}} is not defined')
+    It pairs them all in one pass, so that expanding a string stays linear in its length.
+    """
+    closing_braces: dict[int, int] = {}
+    open_braces: list[int] = []
+    for index, char in enumerate(value):
+        if char == '{':
+            open_braces.append(index)
+        elif char == '}' and open_braces:
+            closing_braces[open_braces.pop()] = index
+    return closing_braces
+
+
+def _expand_env_references(value: str) -> str:
+    """Replace each `${VAR}` and `${VAR:-default}` reference in `value`; an unclosed one stays as written.
+
+    A default ends at its first `}`. When the variable is set and the default has braces of its own, as in
+    `${URL:-http://host/{id}}`, the reference instead ends at the `}` that balances the `{` of its `${`, if one does,
+    so that none of the default is left behind. When the variable is unset, what follows that first `}` is read as
+    the rest of the string, which keeps a default's own braces in the result.
+    """
+    closing_braces = _closing_braces(value)
+    parts: list[str] = []
+    copied = 0
+    for match in _ENV_VAR_PATTERN.finditer(value):
+        name, separator, default, closing = match.groups()
+        # A match before `copied` is a reference inside the skipped default of the previous one.
+        if match.start() < copied or not closing:
+            continue
+        end = match.end()
+        if name in os.environ:
+            replacement = os.environ[name]
+            if separator and '{' in default and (closing_brace := closing_braces.get(match.start() + 1)) is not None:
+                end = closing_brace + 1
+        elif separator:
+            # Use the default if the `:-` syntax was present, even if it's an empty string
+            replacement = default
+        else:
+            raise ValueError(f'Environment variable ${{{name}}} is not defined')
+        parts += value[copied : match.start()], replacement
+        copied = end
+    parts.append(value[copied:])
+    return ''.join(parts)
 
 
 def _expand_env_vars(value: Any) -> Any:
@@ -3099,11 +3211,7 @@ def _expand_env_vars(value: Any) -> Any:
         ValueError: If an environment variable is not defined and no default value is provided.
     """
     if isinstance(value, str):
-        # Find all environment variable references in the string
-        # Supports both ${VAR_NAME} and ${VAR_NAME:-default} syntax
-        value = _ENV_VAR_PATTERN.sub(_substitute_env_var, value)
-
-        return value
+        return _expand_env_references(value)
     elif isinstance(value, dict):
         return {k: _expand_env_vars(v) for k, v in value.items()}  # type: ignore[misc]
     elif isinstance(value, list):

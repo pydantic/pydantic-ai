@@ -34,7 +34,7 @@ from pydantic_ai.settings import ModelSettings
 
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
-from ..test_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
 from .conftest import reject_request
 
 with try_import() as imports_successful:
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
     ANTHROPIC_MODEL_FIXTURE = Callable[..., AnthropicModel]
 
-from ..test_anthropic import completion_message
+from ..mock_anthropic import completion_message
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),

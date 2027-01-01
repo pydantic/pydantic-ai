@@ -28,7 +28,7 @@ from ._editing_agent import attempts, editing_model, tools
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-require-verification'),
     skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]

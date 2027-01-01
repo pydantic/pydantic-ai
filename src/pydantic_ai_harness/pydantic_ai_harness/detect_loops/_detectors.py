@@ -10,10 +10,12 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.framing import register_tag, second_model_prompt, wrap
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 
 __all__ = ['LoopDetector', 'LoopJudge', 'Repetition', 'RepetitionDetector', 'StreamChannel', 'StreamSample']
 
@@ -277,12 +279,17 @@ class LoopJudge(LoopDetector[AgentDepsT]):
         prompt = wrap(_SAMPLE_TAG, text, channel=sample.channel, tool_name=sample.tool_name)
         try:
             with anyio.fail_after(self.timeout), second_model_prompt():
-                result = await self._judge.run(
-                    prompt,
-                    output_type=_Verdict,
-                    instructions=_JUDGE_INSTRUCTIONS,
-                    usage=ctx.usage,
-                    usage_limits=ctx.usage_limits,
+                result = await run_with_count_tokens_fallback(
+                    lambda limits: self._judge.run(
+                        prompt,
+                        output_type=_Verdict,
+                        instructions=_JUDGE_INSTRUCTIONS,
+                        usage=ctx.usage,
+                        usage_limits=limits,
+                        capabilities=parent_egress(ctx) if self.agent is None else None,
+                    ),
+                    ctx.usage_limits,
+                    ctx.usage,
                 )
             verdict = result.output
         except UsageLimitExceeded:

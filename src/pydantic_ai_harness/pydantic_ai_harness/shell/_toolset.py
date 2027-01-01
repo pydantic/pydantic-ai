@@ -50,7 +50,14 @@ from pydantic_ai_harness.shell._persistent import (
     stop_failed_call,
 )
 from pydantic_ai_harness.shell._policy import is_interactive_command, recoverable, run_model_command
-from pydantic_ai_harness.shell._temporal import unit_abandoned
+from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
+
+_RUN_COMMAND_UNIT_RESERVE = 5.0
+"""Seconds a `run_command` in a Temporal activity leaves before the activity times out, to stop the command and return.
+
+An activity that outlives its timeout is retried, which runs the command again; `run_command` has no job a retry
+could attach to, as the `shell` tool does.
+"""
 
 RUN_SCOPED_TOOL_NAMES: tuple[str, ...] = ('run_command', 'start_command', 'check_command', 'stop_command')
 """The default tools. Background commands keep running until they exit, `stop_command` stops them, or the workspace ends."""
@@ -555,13 +562,18 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: The current agent run context.
             command: The shell command to run.
-            timeout: Maximum seconds to wait (default: 30).
+            timeout: Maximum seconds to wait (default: the configured timeout).
 
         Returns:
             Labeled stdout/stderr output with exit code on non-zero exit.
         """
         self._check_command(command)
         timeout = timeout if timeout is not None else self._default_timeout
+        if (time_left := unit_time_left(ctx)) is not None:
+            # In a Temporal activity, stop the command before the activity times out: Temporal would run it again.
+            # Rounded so the timeout trailer reads `1.0s`, not `0.9987s`. The floor bounds only the activity's share,
+            # so a shorter timeout the caller asked for is kept.
+            timeout = min(timeout, max(0.1, round(time_left - _RUN_COMMAND_UNIT_RESERVE, 1)))
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
         interrupted = False

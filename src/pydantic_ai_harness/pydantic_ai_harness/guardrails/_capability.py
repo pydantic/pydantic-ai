@@ -37,7 +37,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard, assert_never
+from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, TypeGuard, assert_never
 
 import anyio
 from pydantic import TypeAdapter, ValidationError
@@ -49,6 +49,7 @@ from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    CapabilityState,
     DurableTraits,
     Instrumentation,
     WrapModelRequestHandler,
@@ -491,6 +492,26 @@ _SeenHistory: TypeAlias = dict[int, ModelRequestPart | ModelResponsePart]
 """The parts of a run's history the guard has seen, by identity."""
 
 
+@dataclass
+class _Screening:
+    """What a run's `InputGuardrail` has screened, and the verdict of a parallel guard still deciding."""
+
+    parallel_verdict: asyncio.Task[None] | None = None
+    """The parallel guard racing the first model request, which work running tools during it waits for."""
+
+    screened: set[_ScreeningKey] = field(default_factory=set[_ScreeningKey])
+    """The parts screened so far, by key, so each is screened once."""
+
+    prompt_timestamps: set[datetime] = field(default_factory=set[datetime])
+    """The timestamps of the screened prompt's parts, which a copy an outer capability made of it keeps."""
+
+    seen_history: _SeenHistory | None = None
+    """The run's history as of the last request screened, or `None` before the first."""
+
+    replacements: dict[_ScreeningKey, str] = field(default_factory=dict[_ScreeningKey, str])
+    """The redaction of each part a guard replaced, for a fresh copy of it entering a later request."""
+
+
 def _screening_key(part: _Screened | _PromptPart) -> _ScreeningKey:
     timestamp = getattr(part, 'timestamp', None)
     digest = hashlib.sha256(_screened_text(part).encode()).hexdigest()[:24]
@@ -819,11 +840,11 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     parallel: bool = False
     """Run the guard concurrently with the model request and cancel the model call on failure."""
 
-    _parallel_verdict: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
-    _screened: set[_ScreeningKey] = field(default_factory=set[_ScreeningKey], init=False, repr=False)
-    _prompt_texts: set[tuple[datetime, str]] = field(default_factory=set[tuple[datetime, str]], init=False, repr=False)
-    _seen_history: _SeenHistory | None = field(default=None, init=False, repr=False)
-    _replacements: dict[_ScreeningKey, str] = field(default_factory=dict[_ScreeningKey, str], init=False, repr=False)
+    # Hooks read and change it in the run's own code, which a durable engine replays, and so does
+    # `input_guardrails_allow`, which a nested `CodeMode` call awaits there before its own durable unit. So the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload; the pending verdict is a live task,
+    # which `'copy'` couldn't serialize anyway.
+    _screening: ClassVar[CapabilityState[_Screening]] = CapabilityState(_Screening)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -845,7 +866,12 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         return True
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> InputGuardrail[AgentDepsT]:
-        """Return a fresh instance, so concurrent runs share neither a pending verdict nor the parts screened."""
+        """Return a fresh instance, so each registration of one instance screens on its own.
+
+        What a guardrail has screened is per-run capability state, which is kept per instance: without a copy for
+        each registration, two registrations of one instance would share it, and the inner one would skip every part
+        the outer one already screened.
+        """
         return replace(self)
 
     async def _run_guard(
@@ -977,11 +1003,12 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         prompt_parts: list[_PromptPart] = [*parts, *([original] if original else [])]
         if ctx.prompt is not None and _history_prompt_parts(ctx) > 1:
             prompt_parts.extend(_latest_request_prompt_parts(ctx.messages))
-        self._screened.update(_screening_key(part) for part in prompt_parts)
+        screening = self._screening(ctx)
+        screening.screened.update(_screening_key(part) for part in prompt_parts)
         # A copy an outer capability made of the prompt for this request keeps its timestamp, and is not a new input.
-        self._prompt_texts.update((part.timestamp, _screened_text(part)) for part in prompt_parts)
+        screening.prompt_timestamps.update(part.timestamp for part in prompt_parts)
 
-    def _is_prompt_copy(self, part: _Screened, held: set[int]) -> bool:
+    def _is_prompt_copy(self, ctx: RunContext[AgentDepsT], part: _Screened, held: set[int]) -> bool:
         """Whether `part` is a copy of the prompt an outer capability made for this request only.
 
         Such a copy keeps the prompt's timestamp but isn't in the run's history (`held` holds the identities of
@@ -991,7 +1018,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         return (
             isinstance(part, UserPromptPart)
             and id(part) not in held
-            and any(part.timestamp == stamp for stamp, _ in self._prompt_texts)
+            and part.timestamp in self._screening(ctx).prompt_timestamps
         )
 
     async def _screen_entering_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
@@ -1002,13 +1029,14 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         of it that the request or the history holds, found once for the request.
         """
         owner = self._record_owner()
+        screened = self._screening(ctx).screened
         # A lowered system prompt an earlier run of this guard screened is in every request the history sends.
         if owner is not None:
-            self._screened.update(_recorded_screened(ctx.messages, owner))
+            screened.update(_recorded_screened(ctx.messages, owner))
         try:
             await self._screen_new_parts(ctx, request_context)
         finally:
-            _record_screened(ctx, owner, self._screened)
+            _record_screened(ctx, owner, screened)
 
     def _record_owner(self) -> str | None:
         """Whose record of screened lowered prompts this guard reads and writes, or `None` to keep none.
@@ -1030,24 +1058,25 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
 
     async def _screen_new_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
         """Screen the parts of this request the guard hasn't screened, for `_screen_entering_parts`."""
+        screening = self._screening(ctx)
         history: _SeenHistory = {id(part): part for message in ctx.messages for part in message.parts}
         held = set(history)
         # What the run held before this request is not new, except what was added since the guard last looked: the
         # history the run started with is the client's, and screened only as far as it enters at `'user'` authority.
-        known = held if self._seen_history is None else set(self._seen_history)
-        self._seen_history = history
+        known = held if screening.seen_history is None else set(screening.seen_history)
+        screening.seen_history = history
         entering = [
             (part, _screening_key(part))
             for part in _entering_parts(request_context.messages, held, known)
-            if not self._is_prompt_copy(part, held)
+            if not self._is_prompt_copy(ctx, part, held)
         ]
         for part, key in entering:
-            if key in self._replacements:
+            if key in screening.replacements:
                 # A fresh copy of text the guard already redacted gets the same redaction, without asking again.
-                _rewrite_part(part, self._replacements[key])
-            elif key in self._screened:
+                _rewrite_part(part, screening.replacements[key])
+            elif key in screening.screened:
                 _keep_only_transcript(part)
-        unscreened = {key: part for part, key in entering if key not in self._screened}
+        unscreened = {key: part for part, key in entering if key not in screening.screened}
         if not unscreened:
             return
         copies = _copies_by_key(request_context.messages, ctx.messages)
@@ -1070,8 +1099,9 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
                 # but not seen as screened, so a request that continues the run screens them as it would a new part.
                 _forget_seen(history, [later for _, later in groups[index + 1 :]])
                 raise
-            self._screened.update(parts)
-            self._screened.update(_screening_key(part) for part in parts.values())
+            screened = self._screening(ctx).screened
+            screened.update(parts)
+            screened.update(_screening_key(part) for part in parts.values())
 
     async def _screen_parts(
         self,
@@ -1086,23 +1116,24 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         replayed to the model by a later request in the run, or by a run that continues the history.
         """
         targets = {id(screened): screened for key, part in parts.items() for screened in (part, *copies.get(key, ()))}
+        screening = self._screening(ctx)
         try:
             verdict, position = await self._screen(ctx, text)
         except SkipModelRequest:
             for screened in targets.values():
                 _withhold_part(screened)
-                self._screened.add(_screening_key(screened))
+                screening.screened.add(_screening_key(screened))
             raise
         if verdict.action != 'replace':
             for screened in targets.values():
                 _keep_only_transcript(screened)
-                self._screened.add(_screening_key(screened))
+                screening.screened.add(_screening_key(screened))
             return
         replacement = _require_prompt_text(verdict.replacement, position)
-        self._replacements.update(dict.fromkeys(parts, replacement))
+        screening.replacements.update(dict.fromkeys(parts, replacement))
         for screened in targets.values():
             _rewrite_part(screened, replacement)
-            self._screened.add(_screening_key(screened))
+            screening.screened.add(_screening_key(screened))
         trace_redaction(ctx, direction='input', replacement=replacement)
 
     async def _screen_delegated(
@@ -1202,7 +1233,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         guard_task: asyncio.Task[None] = asyncio.create_task(
             self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts, evaluate=evaluate)
         )
-        self._parallel_verdict = guard_task
+        self._screening(ctx).parallel_verdict = guard_task
         handler_task: asyncio.Task[ModelResponse] = asyncio.create_task(run_handler())
         try:
             # The verdict comes first, even when the handler finished or raised before it: a
@@ -1249,7 +1280,7 @@ async def input_guardrails_allow(ctx: RunContext[object]) -> bool:
         # A guard returned from a `CapabilityFunc` or given `prefix_tools()` is registered as its wrapper.
         while isinstance(capability, WrapperCapability):
             capability = capability.wrapped
-        verdict = capability._parallel_verdict if isinstance(capability, InputGuardrail) else None  # pyright: ignore[reportPrivateUsage]
+        verdict = capability._screening(ctx).parallel_verdict if isinstance(capability, InputGuardrail) else None  # pyright: ignore[reportPrivateUsage]
         if verdict is None:
             continue
         if not verdict.done():

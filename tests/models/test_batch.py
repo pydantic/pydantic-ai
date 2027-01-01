@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import itertools
+import time
 from collections.abc import AsyncIterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -593,6 +596,30 @@ async def test_a_streamed_run_can_end_pending_and_be_collected_later() -> None:
     async with agent.run_stream(message_history=history) as result:
         assert await result.get_output() == 'success (no tool calls)'
     assert (len(wrapped.created), wrapped.canceled) == (1, [])
+
+
+async def test_the_status_check_throttle_does_not_depend_on_a_coarse_monotonic_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows `time.monotonic()` ticks every ~15.6ms, so two readings within one tick are equal.
+
+    A throttle on that clock skipped the next status check under a 1ms `poll_interval`, and the run stayed pending.
+    """
+    frozen = SimpleNamespace(monotonic=itertools.repeat(0.0).__next__, perf_counter=time.perf_counter)
+    monkeypatch.setattr('pydantic_ai.models._batch_model.time', frozen)
+    wrapped = SlowBatchTestModel(pending_checks=1)
+    agent = Agent(
+        wrapped, output_type=[str, PendingModelResponse], capabilities=[BatchModelRequests(**FAST_BATCH_SETTINGS)]
+    )
+    async with agent.run_stream('Hello') as result:
+        assert isinstance(await result.get_output(), PendingModelResponse)
+        history = result.all_messages()
+
+    async with agent.run_stream(message_history=history) as result:
+        assert isinstance(await result.get_output(), PendingModelResponse)
+        history = result.all_messages()
+    async with agent.run_stream(message_history=history) as result:
+        assert await result.get_output() == 'success (no tool calls)'
 
 
 async def test_model_request_batch_returns_responses_and_errors_in_request_order() -> None:

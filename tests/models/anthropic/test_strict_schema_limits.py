@@ -31,7 +31,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
 from ..conftest import message_shape
-from ..test_anthropic import MockAnthropic, completion_message
+from ..mock_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic import (
@@ -296,7 +296,8 @@ async def test_default_output_over_limits_doesnt_warn_about_strict_mode(allow_mo
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        # `claude-sonnet-4-5` is deprecated, which `replay_deprecated_models` ignores until `simplefilter` overrides it.
+        # `claude-sonnet-4-5` is deprecated, which the session-level `filterwarnings` lines from
+        # `_configure_deprecated_model_warning_filters` ignore until `simplefilter` overrides them.
         warnings.filterwarnings('ignore', category=DeprecatedModelWarning)
         result = await Agent(model, output_type=inventory).run('Count.', model_settings={'thinking': True})
 
@@ -363,13 +364,19 @@ def test_strict_schema_limits_per_client(client: Callable[[], Any], enforced: bo
             (20, 24, 16),
             id='claude-platform-aws',
         ),
+        pytest.param(
+            lambda: AsyncAnthropicVertex(project_id='test', region='us-east5', access_token='test'),
+            (20, 24, 16),
+            id='vertex',
+        ),
+        pytest.param(lambda: AsyncAnthropicFoundry(api_key='test', resource='test'), (20, 24, 16), id='foundry'),
     ],
 )
 def test_raised_strict_schema_limits_per_client(client: Callable[[], Any], limits: tuple[int, int | None, int | None]):
     """Claude 5.6's raised limits are kept only on the plain client they were verified live on.
 
-    The Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits
-    until theirs are verified. A unit test, as it checks profile resolution, which sends no request.
+    The Google Cloud, Bedrock, Bedrock Mantle, Claude Platform on AWS, Vertex, and Foundry clients keep the
+    standard limits until theirs are verified. A unit test, as it checks profile resolution, which sends no request.
     """
     model = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client()))
 
@@ -393,6 +400,63 @@ def test_unverified_client_can_opt_in_to_strict_schema_limits():
     )
 
     assert model.profile.get('anthropic_enforces_strict_schema_limits') is True
+
+
+@pytest.mark.parametrize(
+    'client',
+    [
+        pytest.param(
+            lambda: AsyncAnthropicVertex(project_id='test', region='us-east5', access_token='test'), id='vertex'
+        ),
+        pytest.param(lambda: AsyncAnthropicFoundry(api_key='test', resource='test'), id='foundry'),
+    ],
+)
+def test_raised_strict_schema_limits_enforced_on_opt_in_per_client(client: Callable[[], Any]):
+    """A Vertex or Foundry user who opts in gets the standard limits checked on a 5.6 model, not the raised ones.
+
+    An over-standard-limit strict request raises before it is sent, instead of going to the API under the raised
+    limits. A unit test, as it checks profile resolution and `prepare_request`, which sends no request.
+    """
+    model = AnthropicModel(
+        'claude-opus-5-6',
+        provider=AnthropicProvider(anthropic_client=client()),
+        profile=AnthropicModelProfile(anthropic_enforces_strict_schema_limits=True),
+    )
+    params = ModelRequestParameters(
+        output_mode='native', output_object=OutputObjectDefinition(json_schema=Survey.model_json_schema())
+    )
+
+    assert model.profile.get('anthropic_enforces_strict_schema_limits') is True
+    assert (
+        model.profile.get('anthropic_max_strict_tools'),
+        model.profile.get('anthropic_max_strict_optional_parameters'),
+        model.profile.get('anthropic_max_strict_union_parameters'),
+    ) == (20, 24, 16)
+    with pytest.raises(ModelRequestRejectedError, match='17 parameters with union types'):
+        model.prepare_request(None, params)
+
+
+def test_user_profile_can_raise_strict_schema_limits_on_unverified_client():
+    """A user's own `profile=` can still raise the limits on a client that keeps the standard ones by default.
+
+    A unit test, as it checks profile resolution, which sends no request.
+    """
+    client = AsyncAnthropicVertex(project_id='test', region='us-east5', access_token='test')
+    model = AnthropicModel(
+        'claude-opus-5-6',
+        provider=AnthropicProvider(anthropic_client=client),
+        profile=AnthropicModelProfile(
+            anthropic_max_strict_tools=256,
+            anthropic_max_strict_optional_parameters=None,
+            anthropic_max_strict_union_parameters=None,
+        ),
+    )
+
+    assert (
+        model.profile.get('anthropic_max_strict_tools'),
+        model.profile.get('anthropic_max_strict_optional_parameters'),
+        model.profile.get('anthropic_max_strict_union_parameters'),
+    ) == (256, None, None)
 
 
 async def test_schema_too_complex_error_has_hint(allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE):
@@ -698,7 +762,7 @@ async def test_claude_sonnet_5_6_raised_strict_tool_limit_live(allow_model_reque
 async def test_claude_sonnet_5_6_raised_optional_parameter_limit_live(
     allow_model_requests: None, anthropic_api_key: str
 ):
-    """30 optional parameters fit Claude Sonnet 5.6's raised limits, where Sonnet 5.5 rejects over 16.
+    """30 optional parameters fit Claude Sonnet 5.6's raised limits, where Sonnet 5.5 rejects over 24.
 
     Recorded against the live API; the raised limit is wired through the provider's profile.
     """

@@ -155,9 +155,8 @@ _IANA_ROWS_DECODED: frozenset[_IanaNetwork] = frozenset(
 class TestIsPrivateIp:
     """Tests for is_private_ip function."""
 
-    @pytest.mark.parametrize(
-        'ip',
-        [
+    def test_private_ips_detected(self) -> None:
+        ips = (
             # IPv4 loopback
             '127.0.0.1',
             '127.0.0.2',
@@ -248,14 +247,12 @@ class TestIsPrivateIp:
             '2606:4700::200:5efe:169.254.169.254',
             # ISATAP in a globally reachable row of 2001::/23 (AMT), embedding a private IPv4
             '2001:3::5efe:192.168.1.1',
-        ],
-    )
-    def test_private_ips_detected(self, ip: str) -> None:
-        assert is_private_ip(ip) is True
+        )
+        for ip in ips:
+            assert is_private_ip(ip) is True, ip
 
-    @pytest.mark.parametrize(
-        'ip',
-        [
+    def test_public_ips_allowed(self) -> None:
+        ips = (
             # Public IPv4
             '8.8.8.8',
             '1.1.1.1',
@@ -274,47 +271,22 @@ class TestIsPrivateIp:
             '2001:db9::',  # Documentation (RFC 3849)
             '3fff:1000::',  # Documentation (RFC 9637)
             '5f01::',  # Segment Routing (SRv6) SIDs
-        ],
-    )
-    def test_public_ips_allowed(self, ip: str) -> None:
-        assert is_private_ip(ip) is False
+        )
+        for ip in ips:
+            assert is_private_ip(ip) is False, ip
 
-    @pytest.mark.parametrize(
-        'ip',
-        [
-            # IPv4-mapped IPv6 private addresses
-            '::ffff:127.0.0.1',
-            '::ffff:10.0.0.1',
-            '::ffff:192.168.1.1',
-            '::ffff:172.16.0.1',
-        ],
-    )
-    def test_ipv4_mapped_ipv6_private(self, ip: str) -> None:
-        assert is_private_ip(ip) is True
+    def test_ipv4_mapped_ipv6_private(self) -> None:
+        for ip in ('::ffff:127.0.0.1', '::ffff:10.0.0.1', '::ffff:192.168.1.1', '::ffff:172.16.0.1'):
+            assert is_private_ip(ip) is True, ip
 
-    @pytest.mark.parametrize(
-        'ip',
-        [
-            # IPv4-mapped IPv6 public addresses
-            '::ffff:8.8.8.8',
-            '::ffff:1.1.1.1',
-        ],
-    )
-    def test_ipv4_mapped_ipv6_public(self, ip: str) -> None:
-        assert is_private_ip(ip) is False
+    def test_ipv4_mapped_ipv6_public(self) -> None:
+        for ip in ('::ffff:8.8.8.8', '::ffff:1.1.1.1'):
+            assert is_private_ip(ip) is False, ip
 
-    @pytest.mark.parametrize(
-        'ip',
-        [
-            '::1%1',  # loopback
-            'fe80::1%eth0',  # link-local, where a zone is actually meaningful
-            'fd00:ec2::254%251',  # unique local
-            '::ffff:192.168.1.1%1',  # IPv4-mapped private address
-        ],
-    )
-    def test_zone_scoped_private_ips(self, ip: str) -> None:
+    def test_zone_scoped_private_ips(self) -> None:
         """A zone identifier must not change how an address is classified."""
-        assert is_private_ip(ip) is True
+        for ip in ('::1%1', 'fe80::1%eth0', 'fd00:ec2::254%251', '::ffff:192.168.1.1%1'):
+            assert is_private_ip(ip) is True, ip
 
     def test_zone_scoped_public_ip(self) -> None:
         assert is_private_ip('2606:4700:4700::1111%1') is False
@@ -366,28 +338,23 @@ class TestIsPrivateIp:
         assert is_private_ip('not-an-ip') is True
         assert is_private_ip('') is True
 
-    @pytest.mark.parametrize(
-        'address',
-        dict.fromkeys(
-            address
-            for row in _IANA_ROWS
-            if row not in _IANA_ROWS_DECODED
-            for address in (row[0], row[row.num_addresses // 2], row[-1])
-        ),
-        ids=str,
-    )
-    def test_matches_iana_special_purpose_registries(
-        self, address: ipaddress.IPv4Address | ipaddress.IPv6Address
-    ) -> None:
+    def test_matches_iana_special_purpose_registries(self) -> None:
         """An address is blocked exactly when the most specific IANA row holding it is not globally reachable.
 
         A row in `_IANA_ROW_OVERRIDES` is judged by its override instead, and the rows in `_IANA_ROWS_DECODED`
         are left to the embedded-IPv4 cases. The first, middle and last address of every row outside
         `_IANA_ROWS_DECODED` are checked, so a wrong prefix length fails.
         """
-        row = max((row for row in _IANA_ROWS if address in row), key=lambda row: row.prefixlen)
-        blocked = _IANA_ROW_OVERRIDES.get(row, not _IANA_ROWS[row])
-        assert is_private_ip(str(address)) is blocked, f'IANA row {row}'
+        addresses = dict.fromkeys(
+            address
+            for row in _IANA_ROWS
+            if row not in _IANA_ROWS_DECODED
+            for address in (row[0], row[row.num_addresses // 2], row[-1])
+        )
+        for address in addresses:
+            row = max((row for row in _IANA_ROWS if address in row), key=lambda row: row.prefixlen)
+            blocked = _IANA_ROW_OVERRIDES.get(row, not _IANA_ROWS[row])
+            assert is_private_ip(str(address)) is blocked, f'{address} (IANA row {row})'
 
     def test_iana_rows_without_a_verdict_are_explicit(self) -> None:
         """Every IANA row with no `Globally Reachable` value is judged explicitly, and every explicit row is in IANA's registries."""
@@ -399,9 +366,8 @@ class TestIsPrivateIp:
 class TestIsCloudMetadataIp:
     """Tests for is_cloud_metadata_ip function."""
 
-    @pytest.mark.parametrize(
-        'ip',
-        [
+    def test_cloud_metadata_ips_detected(self) -> None:
+        ips = (
             '169.254.169.254',  # AWS IMDS, GCP, Azure, OCI, DigitalOcean, Hetzner, IBM, OpenStack
             '169.254.170.2',  # AWS ECS task IAM role credentials
             '169.254.170.23',  # AWS EKS Pod Identity Agent
@@ -418,14 +384,12 @@ class TestIsCloudMetadataIp:
             'fd00:c1::a9fe:a9fe',  # Oracle Cloud IPv6-only VNICs
             'fd00:a9fe:a9fe::1',  # Akamai (Linode) IPv6
             'fe80::a9fe:a9fe',  # OpenStack IPv6
-        ],
-    )
-    def test_cloud_metadata_ips_detected(self, ip: str) -> None:
-        assert is_cloud_metadata_ip(ip) is True
+        )
+        for ip in ips:
+            assert is_cloud_metadata_ip(ip) is True, ip
 
-    @pytest.mark.parametrize(
-        'ip',
-        [
+    def test_non_metadata_ips(self) -> None:
+        ips = (
             '8.8.8.8',
             '127.0.0.1',
             '169.254.169.253',  # Close but not the metadata IP
@@ -436,10 +400,9 @@ class TestIsCloudMetadataIp:
             '168.63.129.17',
             '100.100.100.199',  # Close but not Alibaba metadata
             '100.100.100.201',
-        ],
-    )
-    def test_non_metadata_ips(self, ip: str) -> None:
-        assert is_cloud_metadata_ip(ip) is False
+        )
+        for ip in ips:
+            assert is_cloud_metadata_ip(ip) is False, ip
 
     @pytest.mark.parametrize(
         'ip',

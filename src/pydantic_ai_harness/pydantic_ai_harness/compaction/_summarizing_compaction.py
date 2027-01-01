@@ -20,6 +20,7 @@ from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -52,7 +53,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._inherited_settings import (
     inherit_run_model_settings,
-    inherited_settings_adapter,
+    nested_run_settings,
 )
 from pydantic_ai_harness._message_text import with_text
 from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
@@ -71,6 +72,7 @@ from pydantic_ai_harness.compaction._handler import (
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
+    split_note,
     split_standing_prompt,
     traced_compaction,
     with_receipts,
@@ -105,6 +107,7 @@ from pydantic_ai_harness.compaction._shared import (
 )
 from pydantic_ai_harness.compaction._summary import (
     SUMMARY_PREFIX,
+    MigratesLegacySummaries,
     WrittenSummary,
     is_legacy_summary,
     is_summary_part,
@@ -379,14 +382,16 @@ def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
 
     A summary is a `CompactionPart` marked as this capability's own (see `is_summary_part`); the last
     one in the history is the newest. A `CompactionPart` an application wrote itself is not one.
-    Failing that, a history saved by an earlier release holds its summary as a `SystemPromptPart`
-    opening with `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
+    The notes a later handler put after it, such as cleared tool results, are left off: they aren't
+    part of the summary, and a summary updated with them would carry them on. Failing that, a history
+    saved by an earlier release holds its summary as a `SystemPromptPart` opening with
+    `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
     first one is the newest.
     """
     for message in reversed(messages):
         for part in reversed(message.parts):
-            if is_summary_part(part) and part.content:
-                return _without_bridge_prefix(part.content)
+            if is_summary_part(part) and (summary := split_note(part)[0]):
+                return _without_bridge_prefix(summary)
     for message in messages:
         for part in message.parts:
             # A request-scoped prompt (such as a `SystemReminders` reminder) is never a summary, whatever its text.
@@ -527,7 +532,7 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
     },
 )
 @dataclass
-class SummarizingCompaction(AbstractCapability[AgentDepsT]):
+class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compact the conversation by summarizing older messages with a model call.
 
     When compaction is requested, older messages are replaced with a structured summary,
@@ -576,7 +581,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     compacted (such as `openai_store=False` and `extra_headers`, plus explicit tools-off
     `tool_choice` normalized to `'none'`), scoped to the originating model. Output-shaping,
     timeout, retry, reasoning, enabled tool, and server-side conversation settings are not
-    inherited.
+    inherited, and the model's own provider-side continuation and provider-native tools are
+    turned off.
     """
 
     max_summary_tokens: int | None = field(default=None, kw_only=True)
@@ -1092,10 +1098,10 @@ async def write_summary(
             'to a language model to summarize with.'
         )
     # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
-    if summarizer.model is None and inherited_settings:
+    if summarizer.model is None:
         model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
             ctx.model,
-            inherited_settings_adapter().validate_python(inherited_settings),
+            nested_run_settings(inherited_settings),
             summarizer.model_settings,
         )
     else:
@@ -1150,6 +1156,7 @@ async def write_summary(
                         usage=usage.usage,
                         usage_limits=limits,
                         event_stream_handler=summarizer.event_stream_handler,
+                        capabilities=parent_egress(ctx),
                     ),
                     request_step_usage_limits(ctx),
                     usage.usage,

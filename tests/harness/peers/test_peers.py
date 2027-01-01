@@ -5,9 +5,9 @@ from __future__ import annotations
 import gc
 import re
 import weakref
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -19,7 +19,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities import AbstractCapability, ToolSearch, WrapRunHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import wrap
 from pydantic_ai.messages import (
@@ -37,12 +37,15 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import EnqueueContent
+from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness import InputGuardrail, Peers
 from pydantic_ai_harness.guardrails import GuardrailResult
 from pydantic_ai_harness.peers import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
+    PEER_TOOL_NAMES,
     InMemoryPeerNetwork,
     PeerDelivery,
     PeerEndpoint,
@@ -55,6 +58,7 @@ from pydantic_ai_harness.peers import (
     read_peer_message,
 )
 from pydantic_ai_harness.peers._inbox import InMemoryInbox
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -101,6 +105,21 @@ def text_model(
     return FunctionModel(respond, stream_function=stream)
 
 
+def stream_from(
+    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse],
+) -> Callable[[list[ModelMessage], AgentInfo], AsyncIterator[str | dict[int, DeltaToolCall]]]:
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        part = respond(messages, info).parts[0]
+        if isinstance(part, ToolCallPart):
+            yield {
+                0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id)
+            }
+        else:
+            yield 'done'
+
+    return stream
+
+
 def tool_model(name: str, args: dict[str, str], *, requests: list[list[ModelMessage]] | None = None) -> FunctionModel:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if requests is not None:
@@ -109,14 +128,7 @@ def tool_model(name: str, args: dict[str, str], *, requests: list[list[ModelMess
             return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id='call')])
         return ModelResponse(parts=[TextPart('done')])
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        (part,) = respond(messages, info).parts
-        if isinstance(part, ToolCallPart):
-            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id='call')}
-        else:
-            yield 'done'
-
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(respond, stream_function=stream_from(respond))
 
 
 def sequence_model(calls: list[tuple[str, dict[str, str]]]) -> FunctionModel:
@@ -127,16 +139,7 @@ def sequence_model(calls: list[tuple[str, dict[str, str]]]) -> FunctionModel:
         name, args = calls[attempt]
         return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call-{attempt}')])
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        part = respond(messages, info).parts[0]
-        if isinstance(part, ToolCallPart):
-            yield {
-                0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id)
-            }
-        else:
-            yield 'done'
-
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(respond, stream_function=stream_from(respond))
 
 
 def peer_parts(messages: Sequence[ModelMessage]) -> list[PeerMessagePart]:
@@ -785,7 +788,8 @@ class TestPeers:
           "recipient": "<id>",
           "text": "while tool runs",
           "sent_at": "<datetime>",
-          "reply_to": null
+          "reply_to": null,
+          "priority": "asap"
         },
         "sender_id": "<id>",
         "reply_to": null
@@ -1267,6 +1271,167 @@ class TestPeers:
         ] == [None, message('from the host store')]
         assert network.calls == ['take', 'acknowledge first', 'take', 'release']
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_loaded_mid_run_releases_its_mailbox_when_the_run_ends(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # It misses `wrap_run`, but claims the mailbox at the request after the load, and `on_deactivate` releases it.
+        calls = _record_endpoint_calls(monkeypatch)
+        network = InMemoryPeerNetwork()
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
+        agent = Agent(
+            tool_model('load_capability', {'id': 'peers'}), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+        assert (await agent.run('work')).output == 'done'
+        assert calls[-1] == 'release' and calls.count('release') == 1 and 'take' in calls
+        assert await _mailbox_is_free(network)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_loaded_mid_run_resolves_its_address_as_it_loads(self) -> None:
+        """`on_activate` resolves a per-run address in the step that loads the copy, as `wrap_run` does at the start."""
+        resolved_at: list[int] = []
+
+        def address(ctx: RunContext[None]) -> str:
+            resolved_at.append(ctx.run_step)
+            return 'receiver'
+
+        peers = Peers[None](
+            InMemoryPeerNetwork(), address=address, defer_loading=True, description='Message other sessions.'
+        )
+        agent = Agent(
+            tool_model('load_capability', {'id': 'peers'}), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+        assert (await agent.run('work')).output == 'done'
+        # Resolved once, in the step whose tool call loaded the copy, not at the next request's mailbox read.
+        assert resolved_at == [1]
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_unloading_a_copy_loaded_mid_run_releases_its_mailbox_then(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = _record_endpoint_calls(monkeypatch)
+        at_check: list[tuple[list[str], bool]] = []
+        script = [
+            ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load'),
+            ToolCallPart('stop_messaging', {}, tool_call_id='stop'),
+            ToolCallPart('check', {}, tool_call_id='check'),
+        ]
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(script):
+                call = script[step]
+                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+            else:
+                yield 'done'
+
+        network = InMemoryPeerNetwork()
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
+        agent = Agent(
+            FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+
+        @agent.tool
+        def stop_messaging(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('peers')
+            return 'unloaded'
+
+        @agent.tool_plain
+        async def check() -> str:
+            seen = list(calls)
+            at_check.append((seen, await _mailbox_is_free(network)))
+            return 'checked'
+
+        assert (await agent.run('work')).output == 'done'
+        # Released at the step after the unload, while the run goes on, and not again when the run ends.
+        [(seen, free)] = at_check
+        assert seen[-1] == 'release' and free and calls.count('release') == 1
+
+    @pytest.mark.parametrize('deferred', [True, False], ids=['deferred', 'always-on'])
+    async def test_the_release_patch_is_asked_as_the_run_starts_only_for_a_deferred_copy(
+        self, monkeypatch: pytest.MonkeyPatch, deferred: bool
+    ) -> None:
+        """A durable engine answers a patch first asked after a resume with the old path, so it's asked up front."""
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        asked_before_the_first_request: list[str] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            asked_before_the_first_request.extend(asked)
+            yield 'done'
+
+        peers = (
+            Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+            if deferred
+            else Peers[None](InMemoryPeerNetwork())
+        )
+        agent = Agent(
+            FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+        await agent.run('hi')
+
+        expected = ['pydantic_ai_harness:peers_release_on_deactivate'] if deferred else []
+        assert asked == asked_before_the_first_request == expected
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    @pytest.mark.parametrize(
+        ('run_fails', 'release_fails', 'patched'),
+        [(True, False, True), (False, True, True), (True, True, True), (False, False, False)],
+        ids=['run-fails', 'release-fails', 'both-fail', 'recorded-before-the-patch'],
+    )
+    async def test_a_copy_loaded_mid_run_releases_like_wrap_run(
+        self, monkeypatch: pytest.MonkeyPatch, run_fails: bool, release_fails: bool, patched: bool
+    ) -> None:
+        """A release failure surfaces only when the run itself succeeded, and an older recorded run releases nothing."""
+        calls = _record_endpoint_calls(monkeypatch, fail_release=release_fails)
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            return patched
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        script = [ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load')]
+        if run_fails:
+            script.append(ToolCallPart('fail', {}, tool_call_id='fail'))
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(script):
+                call = script[step]
+                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+            else:
+                yield 'done'
+
+        network = InMemoryPeerNetwork()
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
+        agent = Agent(
+            FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise LookupError('run failed')
+
+        if run_fails:
+            with pytest.raises(LookupError, match='run failed'):
+                await agent.run('work')
+        elif release_fails:
+            with pytest.raises(RuntimeError, match='release failed'):
+                await agent.run('work')
+        else:
+            assert (await agent.run('work')).output == 'done'
+        assert calls.count('release') == (1 if patched else 0)
+        # An older recorded run keeps the claim, for `claim_ttl_seconds` to reap.
+        assert await _mailbox_is_free(network) == patched
+
     async def test_network_address_and_handle_errors(self) -> None:
         network = InMemoryPeerNetwork()
         _, sender = await join(network, 'a')
@@ -1344,3 +1509,130 @@ class TestPeers:
             Peers(network, max_listed=limit)
         with pytest.raises(UserError, match='positive'):
             Peers(network, max_message_bytes=limit)
+
+
+async def _mailbox_is_free(network: InMemoryPeerNetwork, address: str = 'receiver') -> bool:
+    """Whether another run can claim `address`'s mailbox, so the run that claimed it last released it."""
+    batch = await network.endpoint(address).take('another-run', read_key='check')
+    return batch.claim_token is not None
+
+
+@dataclass
+class _RecordingEndpoint:
+    """A `PeerEndpoint` that records each `take` and `release` it forwards, and can fail the release."""
+
+    endpoint: PeerEndpoint
+    calls: list[str]
+    fail_release: bool
+
+    # Forwarded only to satisfy the protocol.
+    async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
+        return await self.endpoint.list_peers()
+
+    # Forwarded only to satisfy the protocol.
+    async def send(  # pragma: no cover
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        return await self.endpoint.send(recipient, text, idempotency_key=idempotency_key, reply_to=reply_to)
+
+    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
+        self.calls.append('take')
+        return await self.endpoint.take(run_id, read_key=read_key, limit=limit)
+
+    # Forwarded only to satisfy the protocol.
+    async def acknowledge(  # pragma: no cover
+        self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None
+    ) -> None:
+        await self.endpoint.acknowledge(run_id, message_ids, claim_token=claim_token)
+
+    async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
+        self.calls.append('release')
+        await self.endpoint.release(run_id, claim_token=claim_token)
+        if self.fail_release:
+            raise RuntimeError('release failed')
+
+
+def _record_endpoint_calls(monkeypatch: pytest.MonkeyPatch, *, fail_release: bool = False) -> list[str]:
+    """Record each `take` and `release` an `InMemoryPeerNetwork` endpoint gets, in order, through its public API."""
+    calls: list[str] = []
+    endpoint = InMemoryPeerNetwork.endpoint
+
+    def recording_endpoint(self: InMemoryPeerNetwork, address: str) -> PeerEndpoint:
+        return _RecordingEndpoint(endpoint(self, address), calls, fail_release)
+
+    monkeypatch.setattr(InMemoryPeerNetwork, 'endpoint', recording_endpoint)
+    return calls
+
+
+async def test_peer_message_part_from_message_and_round_trip() -> None:
+    """`PeerMessagePart.from_message` builds the same untrusted part `Peers` delivers and survives a JSON round trip.
+
+    Pure data-construction and serialization test with no model request to record as VCR.
+    """
+    msg = PeerMessage(
+        id='m1',
+        sender=PeerSender(id='alice-id', handle='alice'),
+        recipient='bob',
+        text='hello from custom inbox',
+        sent_at=datetime(2026, 12, 23, tzinfo=UTC),
+        reply_to='m0',
+    )
+    part = PeerMessagePart.from_message(msg)
+    assert part.content == msg.text
+    assert part.source == ModelSource('peer `alice`')
+    assert part.sender == 'alice'
+    assert part.sender_id == 'alice-id'
+    assert part.id == 'm1'
+    assert part.reply_to == 'm0'
+    assert read_peer_message(part) == msg
+
+    same_id_msg = replace(msg, id='m2', sender=PeerSender(id='alice', handle='alice'), reply_to=None)
+    assert PeerMessagePart.from_message(same_id_msg).sender_id is None
+
+    raw = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+    reloaded = ModelMessagesTypeAdapter.validate_json(raw)
+    assert isinstance(reloaded[0], ModelRequest)
+    assert read_peer_message(reloaded[0].parts[0]) == msg
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_tool_search_defers_peer_tools_while_receiving_messages() -> None:
+    net = InMemoryPeerNetwork()
+    await net.register('bob')
+    await net.deliver(
+        sender=PeerSender(id='bob', handle='bob'),
+        recipient='alice',
+        text='incoming while deferred',
+        idempotency_key='k0',
+    )
+
+    seen_tools: list[set[str]] = []
+    first_request_frames: list[UserPromptPart] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.append({t.name for t in info.function_tools})
+        step = len(seen_tools)
+        if step == 1:
+            first_request_frames.extend(sent_peer_frames(messages))
+            return ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['send_message']}, tool_call_id='c1')])
+        if step == 2:
+            return ModelResponse(
+                parts=[ToolCallPart('send_message', {'to': 'bob', 'text': 'got it'}, tool_call_id='c2')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    alice = Agent(
+        FunctionModel(
+            model_fn,
+            stream_function=stream_from(model_fn),
+            profile=ModelProfile(supported_native_tools=frozenset()),
+        ),
+        name='alice',
+        capabilities=[Peers(net), ToolSearch(tools=PEER_TOOL_NAMES)],
+    )
+    res = await alice.run('go')
+    assert res.output == 'done'
+    assert seen_tools[0] == {'search_tools'}
+    assert len(first_request_frames) == 1 and 'incoming while deferred' in str(first_request_frames[0].content)
+    assert 'send_message' in seen_tools[1]
+    assert [m.text for m in await net.list_pending('bob')] == ['got it']

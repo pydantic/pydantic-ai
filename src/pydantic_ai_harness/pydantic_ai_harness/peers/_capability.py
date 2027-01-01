@@ -14,20 +14,29 @@ from anyio import CancelScope
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai._agent_graph import AgentNode, SetFinalResult
 from pydantic_ai._enqueue import resumes_suspended_response
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapRunHandler, durable_operation, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    DurableTraits,
+    WrapRunHandler,
+    durable_operation,
+    on_event,
+)
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset, ToolsetTool
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness.peers._message import make_peer_message, read_peer_message
+from pydantic_ai_harness.peers._message import PeerMessagePart, read_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
+    PeerMessage,
     PeerMessageBatch,
     PeerNetwork,
 )
@@ -43,6 +52,10 @@ PEER_TOOL_NAMES: tuple[str, ...] = ('list_peers', 'send_message')
 """Tool names registered by `Peers` by default."""
 
 _ALL_TOOLS: frozenset[str] = frozenset(PEER_TOOL_NAMES)
+
+_RELEASE_ON_DEACTIVATE_PATCH = 'pydantic_ai_harness:peers_release_on_deactivate'
+"""The durable replay patch for releasing a copy loaded mid-run's mailbox in `on_deactivate`, a new durable step at its
+deactivation: a run a durable engine recorded before it replays without the release, as it ran then."""
 
 _INSTRUCTIONS = (
     'Other agent sessions can be found with `list_peers` and messaged with `send_message`. '
@@ -83,6 +96,10 @@ class _ReadState:
     """Enqueue IDs of taken messages awaiting delivery into history, mapped to their message IDs."""
     pending_ack: list[str] = field(default_factory=list[str])
     """Message IDs delivered into a model request and awaiting acknowledgement once the node completes."""
+    when_idle: list[PeerMessage] = field(default_factory=list[PeerMessage])
+    """Taken `'when_idle'` messages, held until the run would otherwise end."""
+    held_by_run: bool = False
+    """Whether `wrap_run` holds this run, and releases the mailbox at its end, as for a copy active from the start."""
 
 
 def _history_peer_message_ids(messages: Sequence[ModelMessage]) -> set[str]:
@@ -253,6 +270,10 @@ class Peers(AbstractCapability[AgentDepsT]):
             return None
         return _PeerTools(self)
 
+    def durable_traits(self) -> DurableTraits:
+        # A copy loaded mid-run first asks the patch in `on_deactivate`; the run asks it as it starts instead.
+        return DurableTraits(deferred_replay_patches=(_RELEASE_ON_DEACTIVATE_PATCH,))
+
     @durable_operation(name='list_peers')
     async def _list_peers(self, ctx: RunContext[AgentDepsT], address: str) -> list[PeerInfo]:
         return list(await self._get_endpoint(address).list_peers())
@@ -301,6 +322,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         # Resolve and cache the run's address once in hook code so resumed parallel tool calls
         # (e.g. two concurrent `list_peers` calls before the first model request) only read it.
         self._resolve_address(ctx)
+        self._read_state(ctx).held_by_run = True
         run_exc: BaseException | None = None
         try:
             return await handler()
@@ -325,6 +347,38 @@ class Peers(AbstractCapability[AgentDepsT]):
                         # recovers the claim if a cancelled durable engine refused to start the release step.
                         if run_exc is None:
                             raise
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Resolve the run's address for a copy loaded mid-run with `defer_loading=True`, as `wrap_run` does."""
+        if not self._read_state(ctx).held_by_run:
+            self._resolve_address(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Release the mailbox a copy loaded mid-run claimed, when the run ends or the copy is unloaded.
+
+        A copy active from the start is released by `wrap_run` instead. Like it, this skips a durable suspension and
+        doesn't let a release failure replace the error the run is ending with. A run a durable engine recorded before
+        this releases nothing here (see `_RELEASE_ON_DEACTIVATE_PATCH`), as it didn't then: `claim_ttl_seconds`
+        recovers the claim.
+        """
+        state = self._read_state(ctx)
+        run_error = ctx.run_error
+        if state.held_by_run or not state.reading or ctx.run_id is None:
+            return
+        if run_error is not None and _is_durable_suspension(ctx, run_error):
+            return
+        if not await replay_patched(ctx, _RELEASE_ON_DEACTIVATE_PATCH):
+            return
+        try:
+            await self._release_inbox(ctx, self._resolve_address(ctx), ctx.run_id, state.claim_token)
+        except Exception:
+            if run_error is None:
+                raise
+        finally:
+            # Loaded again in the same run, it claims the mailbox afresh at its next request.
+            state.reading = False
+            state.claim_token = None
+            state.when_idle.clear()
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
@@ -363,28 +417,47 @@ class Peers(AbstractCapability[AgentDepsT]):
     async def _take(self, ctx: RunContext[AgentDepsT], *, phase: str, attempt: int) -> None:
         assert ctx.run_id is not None
         state = self._read_state(ctx)
-        limit = self.max_received_per_request
-        if limit is not None:
-            remaining = limit - len(state.delivering)
-            if remaining <= 0:
-                return
-            limit = remaining
+        cap = self.max_received_per_request
+        run_started = state.reading
         address = self._resolve_address(ctx)
-        state.read_seq += 1
-        read_key = f'{state.read_seq}:{phase}:{ctx.run_step}:{attempt}'
-        batch = await self._take_batch(ctx, address, ctx.run_id, read_key, limit)
-        # Track read lifecycle independently of optional fencing tokens so tokenless endpoints still release cleanly.
-        state.reading = True
-        if batch.claim_token is not None:
-            state.claim_token = batch.claim_token
+        while cap is None or len(state.delivering) < cap:
+            state.read_seq += 1
+            read_key = f'{state.read_seq}:{phase}:{ctx.run_step}:{attempt}'
+            limit = None if cap is None else cap - len(state.delivering)
+            batch = await self._take_batch(ctx, address, ctx.run_id, read_key, limit)
+            # Track read lifecycle independently of optional fencing tokens so tokenless endpoints still release cleanly.
+            state.reading = True
+            if batch.claim_token is not None:
+                state.claim_token = batch.claim_token
+            held = self._receive(ctx, batch.messages, hold_when_idle=run_started)
+            # Held messages used up places in a limited batch, so read on for ones to deliver now.
+            if limit is None or not held:
+                break
+        if phase == 'after':
+            while state.when_idle and (cap is None or len(state.delivering) < cap):
+                self._deliver(ctx, state.when_idle.pop(0))
+
+    def _receive(
+        self, ctx: RunContext[AgentDepsT], messages: Sequence[PeerMessage], *, hold_when_idle: bool
+    ) -> list[PeerMessage]:
+        """Deliver taken `messages` the history lacks, and return the `'when_idle'` ones held instead."""
+        state = self._read_state(ctx)
         seen_in_history = _history_peer_message_ids(ctx.messages)
-        for message in batch.messages:
+        held: list[PeerMessage] = []
+        for message in messages:
             if message.id in seen_in_history:
                 state.pending_ack.append(message.id)
-                continue
-            enqueue_id = ctx.enqueue(make_peer_message(message), priority='asap')
-            assert enqueue_id is not None
-            state.delivering[enqueue_id] = message.id
+            elif hold_when_idle and message.priority == 'when_idle':
+                held.append(message)
+            else:
+                self._deliver(ctx, message)
+        state.when_idle.extend(held)
+        return held
+
+    def _deliver(self, ctx: RunContext[AgentDepsT], message: PeerMessage) -> None:
+        enqueue_id = ctx.enqueue(PeerMessagePart.from_message(message), priority='asap')
+        assert enqueue_id is not None
+        self._read_state(ctx).delivering[enqueue_id] = message.id
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:

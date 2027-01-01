@@ -73,6 +73,18 @@ def _tool_turns(count: int) -> list[ModelMessage]:
     return [*messages, _reply('done')]
 
 
+def _reads(start: int, stop: int) -> list[ModelMessage]:
+    """Reads of `b.py` with large results, their call ids numbered from `start` up to `stop`."""
+    return [
+        message
+        for n in range(start, stop)
+        for message in (
+            ModelResponse(parts=[ToolCallPart('read', {'path': 'b.py'}, tool_call_id=f'r{n}')]),
+            ModelRequest(parts=[ToolReturnPart('read', f'more {n} ' * 200, tool_call_id=f'r{n}')]),
+        )
+    ]
+
+
 def read(path: str) -> str:
     """The `read` tool `_tool_turns` calls, so a run of an agent with it doesn't record it as withdrawn."""
     return f'contents of {path}'  # pragma: no cover
@@ -654,6 +666,35 @@ class TestIncrementalSummary:
         assert _UPDATE_INSTRUCTION not in prompts[0]
         assert _UPDATE_INSTRUCTION in prompts[1]
         assert '<previous-summary>\nSummary 1.\n</previous-summary>' in prompts[1]
+
+    async def test_a_cleared_note_after_the_summary_is_not_updated_into_it(self) -> None:
+        """The note `ClearToolResults` puts after a summary isn't part of it, so the update isn't asked to keep it."""
+        prompts: list[str] = []
+        summarize = Agent(TestModel(), capabilities=[SummarizingCompaction(_summarizer(prompts), keep_messages=1)])
+        first = await summarize.compact_history(_tool_turns(2))
+        clear = Agent(TestModel(), capabilities=[ClearToolResults(keep_pairs=1)])
+        cleared = await clear.compact_history([*first.all_messages(), _user('next'), *_reads(0, 3), _reply('done')])
+        [record] = cleared.compactions
+        assert record.part.content == snapshot("""\
+Summary 1.
+
+2 earlier tool results were cleared to save context. Call the tool again if you need its result.\
+""")
+        # A later clear replaces the note, still after the summary.
+        again = await clear.compact_history([*cleared.all_messages(), _user('more'), *_reads(3, 5), _reply('done')])
+        [record] = again.compactions
+        assert record.part.content == snapshot("""\
+Summary 1.
+
+4 earlier tool results were cleared to save context. Call the tool again if you need its result.\
+""")
+
+        updated = await summarize.compact_history([*again.all_messages(), _user('more'), _reply('ok ' * 300)])
+
+        assert '<previous-summary>\nSummary 1.\n</previous-summary>' in prompts[1]
+        assert 'cleared to save context' not in prompts[1]
+        [record] = updated.compactions
+        assert record.part.content == 'Summary 2.'
 
     async def test_the_summary_prompt_asks_to_carry_the_original_request(self) -> None:
         prompts: list[str] = []

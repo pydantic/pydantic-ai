@@ -96,7 +96,6 @@ This page lists open source projects that use Pydantic AI, [Pydantic AI Harness]
 - [Prompt Siren](https://github.com/facebookresearch/prompt-siren) by **Meta**: a research workbench for developing and testing prompt injection attacks against LLM agents. The agents it attacks are built on Pydantic AI models and toolsets.
 - [ALE-Bench](https://github.com/SakanaAI/ALE-Bench) by **Sakana AI**: a benchmark for long-horizon algorithm engineering. Its LLM evaluation tool runs models through Pydantic AI agents.
 - [dbt LLM Semantic Layer Benchmark](https://github.com/dbt-labs/dbt-llm-sl-bench) by **dbt Labs**: a benchmark of LLM query generation against the dbt Semantic Layer. It runs the models through Pydantic AI agents, with the dbt MCP server as a toolset.
-- [Consult](https://github.com/i-dot-ai/consult) by **i.AI**, the UK government's AI incubator: an application for analysing public consultation responses. Its evaluation framework uses Pydantic Evals as its runner.
 - [Open Food Facts AI](https://github.com/openfoodfacts/openfoodfacts-ai) by **Open Food Facts**: its AI projects. Its `llm-evals` framework evaluates models with Pydantic AI and Pydantic Evals.
 - [Defra RAG evaluation runtime](https://github.com/DEFRA/ai-uc-rag-evaluation-runtime) by the **UK Department for Environment, Food and Rural Affairs**: a service that evaluates retrieval-augmented answers. Its judge is a Pydantic Evals `LLMJudge` scoring a dataset of cases on Bedrock models.
 

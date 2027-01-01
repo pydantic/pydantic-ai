@@ -496,6 +496,8 @@ except HookTimeoutError as e:
 
 Timeouts are set via the decorator parameter (`@hooks.on.before_model_request(timeout=5.0)`) or via the constructor when using kwargs.
 
+On a [wrap hook](#wrap-hooks), the timeout bounds only the hook's own work, before and after it calls `handler`: the deadline is paused while the handler runs, so a slow model request, tool call or run doesn't count against it. A `TimeoutError` the handler raises, such as an inner wrap hook's `HookTimeoutError`, propagates unchanged instead of being reported as this hook's timeout. To bound the wrapped stage itself, use the timeouts in [Timeouts](timeouts.md), such as `request_timeout` for a model request or `tool_timeout` for a tool call.
+
 ## Wrap hooks
 
 Wrap hooks are the outermost layer of a stage, so they can surround the complete lifecycle with setup and teardown logic. Calling the supplied `handler` runs the `before_*` chain, the core operation with `on_*_error` recovery, and the `after_*` chain. Returning without calling the handler skips that inner lifecycle.

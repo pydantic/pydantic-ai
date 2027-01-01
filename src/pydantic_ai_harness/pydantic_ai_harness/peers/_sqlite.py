@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, uuid5
 from anyio.to_thread import run_sync
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS peer_messages (
     taken_by TEXT,
     taken_key TEXT,
     acked_at TEXT,
+    priority TEXT NOT NULL DEFAULT 'asap',
     UNIQUE(recipient, message_id)
 );
 CREATE INDEX IF NOT EXISTS peer_messages_pending
@@ -106,17 +108,21 @@ def _check_parent_dir(parent: Path) -> None:
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(parent, 0o700)
-        return
     geteuid = getattr(os, 'geteuid', None)
     if geteuid is None:  # pragma: no cover
         return
     st = parent.lstat()
-    if (stat.S_IMODE(st.st_mode) & 0o022) and not (st.st_mode & stat.S_ISVTX):
+    # A directory's owner can rename or replace the files in it. Root can do that in any directory, so a root-owned
+    # one is accepted, as OpenSSH's `StrictModes` does.
+    if st.st_uid not in (geteuid(), 0):
+        raise UserError(f'Refusing directory not owned by current user or root for SqlitePeerNetwork: {parent}')
+    # A sticky bit doesn't make a shared directory private: other users can still create files in it.
+    if stat.S_IMODE(st.st_mode) & 0o022:
         raise UserError(f'Refusing group- or world-writable directory for SqlitePeerNetwork: {parent}')
 
 
 def _ensure_private_file(path: Path) -> None:
-    """Create parent directory (`0o700`) and file (`0o600`, refusing symlinks and foreign owners)."""
+    """Create parent directory (`0o700`) and file (`0o600`), refusing a symlink path or parent and a file another user owns."""
     if path.is_symlink():
         raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
     _check_parent_dir(path.parent)
@@ -139,36 +145,61 @@ def _ensure_private_file(path: Path) -> None:
         os.close(fd)
 
 
-def _verify_private_file(path: Path) -> None:
-    """Re-verify symlink, ownership, and `0o600` permissions before reopening the database."""
+def _verify_private_file(path: Path) -> os.stat_result:
+    """Refuse a symlink path or parent, a non-regular file, a file another user owns, and group or other access."""
     if path.is_symlink() or path.parent.is_symlink():
         raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise UserError(f'Refusing SqlitePeerNetwork database that is not a regular file: {path}')
     geteuid = getattr(os, 'geteuid', None)
     if geteuid is None:  # pragma: no cover
-        return
-    st = path.lstat()
+        return st
     if st.st_uid != geteuid():
         raise UserError(f'Refusing SqlitePeerNetwork database not owned by current user: {path}')
     if stat.S_IMODE(st.st_mode) & 0o077:
         raise UserError(f'Refusing SqlitePeerNetwork database accessible to other users: {path}')
+    return st
 
 
 def _chmod_sidecars(path: Path) -> None:
-    """Restrict WAL/SHM sidecar files to `0o600` if SQLite created them."""
+    """Restrict WAL/SHM sidecar files to `0o600` if SQLite created them, refusing ones another user owns."""
+    geteuid = getattr(os, 'geteuid', None)
     for suffix in ('-wal', '-shm'):
         sidecar = Path(f'{path}{suffix}')
-        if sidecar.exists() and not sidecar.is_symlink():  # pragma: no branch
-            os.chmod(sidecar, 0o600)
+        # SQLite creates both in WAL mode, as regular files.
+        if not sidecar.exists() or sidecar.is_symlink():  # pragma: no cover
+            continue
+        if geteuid is not None and os.lstat(sidecar).st_uid != geteuid():
+            raise UserError(f'Refusing SqlitePeerNetwork file not owned by current user: {sidecar}')
+        os.chmod(sidecar, 0o600)
 
 
 def _connect(path: Path, *, init_wal: bool = False) -> sqlite3.Connection:
+    checked = _verify_private_file(path)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    # SQLite opens the path itself and follows symlinks, and `sqlite3` does not expose the file it holds. Comparing the
+    # path's device and inode before and after the open is a best-effort check: it can't catch every replacement.
+    try:
+        if not os.path.samestat(checked, _verify_private_file(path)):
+            raise UserError(f'SqlitePeerNetwork database was replaced while it was being opened: {path}')
+    except BaseException:
+        conn.close()
+        raise
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=5000')
     if init_wal:
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=NORMAL')
     return conn
+
+
+def _add_priority_column(conn: sqlite3.Connection) -> None:
+    """Upgrade a 1.0 database in place; the default keeps it usable by 1.0 processes, so the version stays 1."""
+    conn.execute('BEGIN IMMEDIATE')
+    if 'priority' not in {row['name'] for row in conn.execute('PRAGMA table_info(peer_messages)')}:
+        conn.execute("ALTER TABLE peer_messages ADD COLUMN priority TEXT NOT NULL DEFAULT 'asap'")
+    conn.execute('COMMIT')
 
 
 def _row_to_message(row: sqlite3.Row) -> PeerMessage:
@@ -183,6 +214,7 @@ def _row_to_message(row: sqlite3.Row) -> PeerMessage:
         text=str(row['text']),
         sent_at=datetime.fromisoformat(str(row['sent_at'])),
         reply_to=None if row['reply_to'] is None else str(row['reply_to']),
+        priority=row['priority'],
     )
 
 
@@ -220,13 +252,17 @@ class SqlitePeerNetwork:
     """Multi-process local `PeerNetwork` backed by a SQLite WAL database.
 
     Safe for concurrent processes on one machine (such as separate Pax CLI sessions). Creates a
-    `0700` parent directory and `0600` database file (refusing symlinks and writable shared
-    directories), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
-    recovery, monotonic epoch fencing on `acknowledge` and `release`, automatic `claim_ttl_seconds`
-    claim reaping for crashed workers, and scrubs acknowledged message bodies while keeping a
-    bounded dedup window (`max_pending * 4` recent IDs per recipient). Once an unregistered address
-    is unclaimed and has no pending messages, its address row, batch rows, and acknowledged message
-    rows are deleted so dynamic per-conversation addresses stay bounded on disk.
+    `0700` parent directory and `0600` database file (refusing a symlink path or parent directory, writable shared
+    directories, a directory owned by a user other than the current one or root, a database path that is not a regular
+    file, and a file another user owns), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
+    recovery, monotonic epoch fencing on `acknowledge` and `release`, automatic `claim_ttl_seconds` claim reaping for
+    crashed workers, and scrubs acknowledged message bodies while keeping a bounded dedup window (`max_pending * 4`
+    recent IDs per recipient). Once an unregistered address is unclaimed and has no pending messages, its address row,
+    batch rows, and acknowledged message rows are deleted so dynamic per-conversation addresses stay bounded on disk.
+
+    Each open also checks that the path still names the same file once SQLite has opened it. This is a best-effort
+    check: it can't catch every replacement. Put the database in a directory that only you can write to, under parent
+    directories that no other user can change.
 
     `claim_ttl_seconds` defaults to `300.0` seconds (5 minutes) and is refreshed on `take()`. If a
     durable run suspends or a single active step (such as a slow tool call) runs for longer than
@@ -274,6 +310,7 @@ class SqlitePeerNetwork:
                         f'Unsupported SqlitePeerNetwork schema version {version}; upgrade pydantic-ai-harness.'
                     )
                 conn.executescript(_SCHEMA)
+                _add_priority_column(conn)
                 if version == 0:
                     conn.execute('PRAGMA user_version=1')
                 _chmod_sidecars(self._path)
@@ -284,7 +321,6 @@ class SqlitePeerNetwork:
     @contextmanager
     def _open_conn(self) -> Generator[sqlite3.Connection]:
         self._ensure_initialized()
-        _verify_private_file(self._path)
         conn = _connect(self._path, init_wal=False)
         try:
             yield conn
@@ -577,6 +613,7 @@ class SqlitePeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
 
@@ -584,7 +621,7 @@ class SqlitePeerNetwork:
         can queue messages before the recipient's first run without exposing unregistered addresses
         in `list_peers`.
         """
-        return await run_sync(self._deliver_sync, sender, recipient, text, idempotency_key, reply_to)
+        return await run_sync(self._deliver_sync, sender, recipient, text, idempotency_key, reply_to, priority)
 
     def _deliver_sync(
         self,
@@ -593,6 +630,7 @@ class SqlitePeerNetwork:
         text: str,
         key: str,
         reply_to: str | None,
+        priority: PendingMessagePriority,
     ) -> PeerDelivery:
         msg_id = _message_id(sender.id, key)
         sent_at = datetime.now(UTC).isoformat()
@@ -609,6 +647,7 @@ class SqlitePeerNetwork:
                 text=text,
                 sent_at=sent_at,
                 reply_to=reply_to,
+                priority=priority,
             )
             if delivery.status == 'refused':
                 self._prune_idle_unregistered_locked(conn, recipient)
@@ -624,6 +663,7 @@ class SqlitePeerNetwork:
         text: str,
         sent_at: str,
         reply_to: str | None,
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         state = conn.execute(
             'SELECT accepting, owner_run_id FROM peer_addresses WHERE address = ?',
@@ -660,10 +700,10 @@ class SqlitePeerNetwork:
         conn.execute(
             """
             INSERT INTO peer_messages
-                (recipient, message_id, sender_id, sender_handle, sender_workspace, text, sent_at, reply_to)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (recipient, message_id, sender_id, sender_handle, sender_workspace, text, sent_at, reply_to, priority)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (recipient, msg_id, sender.id, sender.handle, sender.workspace, text, sent_at, reply_to),
+            (recipient, msg_id, sender.id, sender.handle, sender.workspace, text, sent_at, reply_to, priority),
         )
         status = 'delivered' if state['owner_run_id'] is not None else 'queued'
         return PeerDelivery(message_id=msg_id, status=status, pending=pending_count + 1)

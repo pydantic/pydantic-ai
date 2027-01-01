@@ -258,11 +258,11 @@ async def record(ctx, event):
     print(event.text)
 ```
 
-Per-run state (the request counter and per-reminder fire counts) is isolated via `for_run`, so concurrent runs on the same agent never share fire state.
+The request counter and per-reminder fire counts live on the run, in a run-scoped [`CapabilityState`](../capabilities/custom.md#per-run-state-isolation), so concurrent runs on the same agent never share fire state. Under [durable execution](../durable_execution/overview.md) the hook that counts them (`before_model_request`) runs in workflow code, so when Temporal, DBOS, or Prefect replays a run, it runs again in the same order over the journaled responses and fires the same reminders.
 
 ## Telemetry
 
-An `LLMReminder`'s generation is an agent run named `system_reminders`, traced under the reminded run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the generation follows the worker's own instrumentation, recording content only if the run allowed it. `SystemReminders` adds no spans of its own: see [Observing reminders](#observing-reminders) for `ReminderFiredEvent`.
+An `LLMReminder`'s generation is an agent run named `system_reminders`, traced under the reminded run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the generation follows the worker's own instrumentation, recording content only if the run allowed it. `SystemReminders` adds no spans of its own: see [Observing reminders](#observing-reminders) for `ReminderFiredEvent`. In a [trace](../capabilities/custom.md#reading-a-capabilitys-trace), a plain reminder shows in the `gen_ai.input.messages` of the model request span it fired on, as a system message or, on a model without one, a `<system>` block; with `scope='conversation'`, it shows in every later request's too. An `LLMReminder`'s text is a `<pyai:data kind="system_reminders.generated_reminder">` frame with a note saying the reminder model wrote it, and shows in every later request's.
 
 ## Caching
 

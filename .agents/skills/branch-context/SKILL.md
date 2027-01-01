@@ -76,9 +76,12 @@ Append whenever you make a decision the issue didn't already spell out:
 ```
 
 Cite a decision that reached you in chat, with no URL, as `relay:<sender>@<YYYY-MM-DDTHH:MMZ>`: who made the decision, and when it reached you, in UTC.
-Make `<sender>` the GitHub login of the person who made the decision. Use the role `maintainer` only when no login is available.
+Make `<sender>` the GitHub login of the person who made the decision. Cite a decision made in design review, with no single person to name, as `relay:design-review@<YYYY-MM-DDTHH:MMZ>`. Use the role `maintainer` only when neither applies.
 Never make `<sender>` an internal agent or session name: the PR body publishes it.
 Never cite a local path in any field: the PR body publishes this log.
+
+A decisions-log entry that grants an exception until a time stops applying at that time. Then follow the
+skill's default, and ask whoever granted it before you extend it.
 
 Entry shape (script writes this):
 
