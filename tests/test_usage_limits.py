@@ -7,13 +7,13 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 from genai_prices import Usage as GenaiPricesUsage, calc_price
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai import (
@@ -54,7 +54,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.durable_exec import replay_scope
 from pydantic_ai.durable_exec._run_context import DurableRunContext
-from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
+from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning, UserError
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -2608,3 +2608,32 @@ async def test_in_flight_request_stays_out_of_usage_and_the_serialized_run_conte
     assert serialized_usage == RunUsage()
     assert serialized_limits == UsageLimits(request_limit=4)
     assert reserved_requests(usage) == 0
+
+
+@pytest.mark.parametrize('value', ['NaN', 'sNaN'])
+def test_nan_cost_limit_rejected_at_construction(value: str) -> None:
+    """Not a VCR test: construction fails before any model request."""
+    message = re.escape(f"`cost_limit` must not be NaN, got Decimal('{value}').")
+    with pytest.raises(UserError, match=message):
+        UsageLimits(cost_limit=Decimal(value))
+    with pytest.raises(UserError, match=message):
+        replace(UsageLimits(), cost_limit=Decimal(value))
+    with pytest.raises(ValidationError, match='Input should be a finite number'):
+        TypeAdapter(UsageLimits).validate_python({'cost_limit': value})
+
+
+def test_infinite_and_non_decimal_cost_limits() -> None:
+    """Not a VCR test: the comparison with a locally reported cost is what's under test."""
+
+    def priced(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], model_name='gpt-4o', provider_name='openai')
+
+    agent = Agent(FunctionModel(priced, model_name='gpt-4o'))
+
+    assert agent.run_sync('Hello', usage_limits=UsageLimits(cost_limit=Decimal('Infinity'))).output == 'ok'
+    with pytest.raises(UsageLimitExceeded, match='Exceeded the `cost_limit` of -Infinity'):
+        agent.run_sync('Hello', usage_limits=UsageLimits(cost_limit=Decimal('-Infinity')))
+    # An untyped caller can pass an `int` or `float`, which compares with a `Decimal` cost.
+    for limit in (1, 1.5):
+        limits = UsageLimits(cost_limit=limit)  # pyright: ignore[reportArgumentType]
+        assert agent.run_sync('Hello', usage_limits=limits).output == 'ok'
