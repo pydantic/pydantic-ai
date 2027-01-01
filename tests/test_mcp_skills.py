@@ -565,9 +565,10 @@ async def test_dynamic_skill_files_are_read_from_its_folder(
         'references/100%2525252525.md',
         'a%252Fb/%2e%2e/%252e%252e/other/SKILL.md',
         '%2E/%252Fother/SKILL.md',
+        '%2Fother/SKILL.md',
     )
     reads = [read(path) for path in paths]
-    agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=13)
+    agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=14)
     result = await agent.run('Fill in the form.')
     assert skill_instructions(result.all_messages()) == [ORIGIN + SKILL_MD.removesuffix('\n')]
     assert read_results(result.all_messages()) == [
@@ -584,6 +585,7 @@ async def test_dynamic_skill_files_are_read_from_its_folder(
         "`path` must be a file inside the skill, relative to it; got 'references/100%2525252525.md'.",
         "`path` must be a file inside the skill, relative to it; got 'a%252Fb/%2e%2e/%252e%252e/other/SKILL.md'.",
         "`path` must be a file inside the skill, relative to it; got '%2E/%252Fother/SKILL.md'.",
+        "`path` must be a file inside the skill, relative to it; got '%2Fother/SKILL.md'.",
     ]
     assert any(uri.endswith('references/100%2525.md') for uri in uris)
     assert not any('other' in uri for uri in uris)
