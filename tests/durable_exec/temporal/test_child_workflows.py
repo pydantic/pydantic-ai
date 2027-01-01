@@ -1188,11 +1188,7 @@ async def test_parent_cancellation_reaches_child_without_livelock(
         parent_history = await handle.fetch_history()
 
     assert not [
-        event
-        for event in parent_history.events
-        if event.event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED
-        # Temporal's deadlock detector (`TMPRL1101`) also trips on a merely overloaded runner.
-        and 'TMPRL1101' not in event.workflow_task_failed_event_attributes.failure.message
+        event for event in parent_history.events if event.event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED
     ]
     assert any(
         event.HasField('request_cancel_external_workflow_execution_initiated_event_attributes')
