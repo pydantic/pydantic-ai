@@ -24,8 +24,10 @@ from itertools import chain, count
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, assert_never, cast, overload
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakKeyDictionary
 
 import anyio.to_thread
+from anyio.lowlevel import RunVar
 from pydantic_core import to_json
 from typing_extensions import ParamSpec, TypedDict
 
@@ -411,6 +413,44 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
             )
 
 
+_THREAD_LIMITERS: RunVar[WeakKeyDictionary[BedrockRuntimeClient, anyio.CapacityLimiter]] = RunVar(
+    '_bedrock_thread_limiters'
+)
+
+
+def _thread_limiter(client: BedrockRuntimeClient) -> anyio.CapacityLimiter | None:
+    """What limits `client`'s worker threads on this event loop, or `None` for AnyIO's default limiter.
+
+    A call and each stream read take their token from this limiter, replacing the default; closing a stream or an
+    abandoned result still takes one from the default. A client gets a limiter of size `max_pool_connections` when
+    that is above 40 and above the default limiter's size. The default's size is read on
+    every call, so lowering it below 40, or raising it to the pool size, puts the client back on the shared limiter
+    from the next request; a stream keeps the limiter it opened with. Limiters are kept per client and per event loop.
+    A stand-in client with no `meta.config` to read a pool size from, or one that can't be hashed or weakly
+    referenced to keep a limiter for, stays on the default limiter.
+    """
+    # The installed `Config` stub declares `max_pool_connections` only as a constructor parameter, not an attribute.
+    config: object = getattr(getattr(client, 'meta', None), 'config', None)
+    pool_size: object = getattr(config, 'max_pool_connections', None)
+    if (
+        not isinstance(pool_size, int)
+        or not 40 <= anyio.to_thread.current_default_thread_limiter().total_tokens < pool_size
+    ):
+        return None
+    try:
+        limiters = _THREAD_LIMITERS.get()
+    except LookupError:
+        limiters: WeakKeyDictionary[BedrockRuntimeClient, anyio.CapacityLimiter] = WeakKeyDictionary()
+        _THREAD_LIMITERS.set(limiters)
+    try:
+        limiter = limiters.get(client)
+    except TypeError:
+        return None
+    if limiter is None:
+        limiter = limiters[client] = anyio.CapacityLimiter(pool_size)
+    return limiter
+
+
 async def _call_bedrock(
     client: BedrockRuntimeClient,
     method: Callable[..., _BedrockCallResult],
@@ -447,7 +487,7 @@ async def _call_bedrock(
         return result
 
     try:
-        return await anyio.to_thread.run_sync(call, abandon_on_cancel=True)
+        return await anyio.to_thread.run_sync(call, abandon_on_cancel=True, limiter=_thread_limiter(client))
     except anyio.get_cancelled_exc_class():
         abandoned.set()
         # Only when the thread finished just as the request was cancelled, which a test can't arrange reliably.
@@ -1583,6 +1623,7 @@ class BedrockConverseModel(Model[BaseClient]):
             _model_name=self.model_name,
             _model_profile=cast(BedrockModelProfile, self.profile),
             _event_stream=response['stream'],
+            _limiter=_thread_limiter(self.client),
             _provider_name=self._provider.name,
             _model_id_namespace=self._provider.model_id_namespace,
             _provider_url=self.base_url,
@@ -2751,6 +2792,7 @@ class BedrockStreamedResponse(StreamedResponse):
     _provider_url: str
     _timestamp: datetime = field(default_factory=_utils.now_utc)
     _provider_response_id: str | None = None
+    _limiter: anyio.CapacityLimiter | None = None
     _usage_received: bool | None = field(default=False, init=False)
     _tool_ids: dict[int, str] = field(default_factory=dict[int, str], init=False)
     # Bedrock streams native tool returns as deltas, which the parts manager doesn't support, so each is built up here
@@ -2784,7 +2826,7 @@ class BedrockStreamedResponse(StreamedResponse):
                 self.provider_response_id = self._provider_response_id
 
             chunk: ConverseStreamOutputTypeDef
-            async for chunk in _AsyncIteratorWrapper(self._event_stream):
+            async for chunk in _AsyncIteratorWrapper(self._event_stream, self._limiter):
                 for event in self._map_chunk(chunk):
                     yield event
 
@@ -2979,8 +3021,9 @@ def _map_usage(usage_data: TokenUsageTypeDef, provider: str, provider_url: str, 
 class _AsyncIteratorWrapper(Generic[T]):
     """Wrap a synchronous iterator in an async iterator."""
 
-    def __init__(self, sync_iterator: Iterable[T]):
+    def __init__(self, sync_iterator: Iterable[T], limiter: anyio.CapacityLimiter | None = None):
         self.sync_iterator = iter(sync_iterator)
+        self.limiter = limiter
 
     def __aiter__(self):
         return self
@@ -2989,7 +3032,9 @@ class _AsyncIteratorWrapper(Generic[T]):
         try:
             # Given up on when the read is cancelled, rather than waited for until botocore's `read_timeout` passes;
             # closing the stream, as `BedrockStreamedResponse.close_stream` does on the way out, ends the read.
-            return await anyio.to_thread.run_sync(next, self.sync_iterator, abandon_on_cancel=True)
+            return await anyio.to_thread.run_sync(
+                next, self.sync_iterator, abandon_on_cancel=True, limiter=self.limiter
+            )
         except RuntimeError as e:
             if type(e.__cause__) is StopIteration:
                 raise StopAsyncIteration
