@@ -375,6 +375,7 @@ CIRCULAR_REFERENCE_PLACEHOLDER = '<circular reference>'
 
 _PLAIN_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
 _PLAIN_CONTAINER_TYPES = frozenset({list, tuple, dict})
+_LEAF_TYPES: frozenset[type] = _PLAIN_SCALAR_TYPES | {bytes}
 
 
 def redact_binary_content(value: Any, settings: InstrumentationSettings) -> object:
@@ -595,6 +596,8 @@ def _holds_excluded_field(value: object) -> bool:
     declaring: dict[type, bool] = {}
     while pending:
         item = pending.pop()
+        if type(item) in _LEAF_TYPES:
+            continue
         if id(item) in seen:
             continue
         seen.add(id(item))
