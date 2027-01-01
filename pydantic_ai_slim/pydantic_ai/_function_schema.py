@@ -351,6 +351,7 @@ def function_schema(
     require_parameter_descriptions: bool = False,
     attribute_docstrings: bool = True,
     resets_file_url_force_download: bool = True,
+    wraps_root_models: bool = True,
 ) -> FunctionSchema:
     """Build a Pydantic validator and JSON schema from a tool function.
 
@@ -366,6 +367,8 @@ def function_schema(
             arguments to `False`, at any depth, as `sanitize_messages` does. On by default, for a function tool's
             arguments and an output function's, which the model chooses; other callers whose files should keep it pass
             `False`.
+        wraps_root_models: Whether a single `RootModel` argument whose JSON schema isn't an object is wrapped like any
+            other type, rather than rejected.
 
     Returns:
         A `FunctionSchema` instance.
@@ -416,18 +419,24 @@ def function_schema(
 
     core_config = config_wrapper.core_config(None)
 
-    schema, schema_validator, json_schema, single_field_name, single_arg_name, single_arg_keys = (
-        _build_parameters_schema(
-            function,
-            sig.parameters,
-            schema_context,
-            schema_generator,
-            config_wrapper,
-            core_config,
-            resets_file_url_force_download=resets_file_url_force_download,
-        )
+    (
+        schema,
+        (parameter_fields, definitions),
+        schema_validator,
+        json_schema,
+        single_field_name,
+        single_arg_name,
+        single_arg_keys,
+    ) = _build_parameters_schema(
+        function,
+        sig.parameters,
+        schema_context,
+        schema_generator,
+        config_wrapper,
+        core_config,
+        resets_file_url_force_download=resets_file_url_force_download,
+        wraps_root_models=wraps_root_models,
     )
-    parameter_fields, definitions = _cleaned_fields(schema)
     revalidator = _by_name_revalidator(
         schema,
         function,
@@ -1261,22 +1270,33 @@ def _build_parameters_schema(
     core_config: core_schema.CoreConfig,
     *,
     resets_file_url_force_download: bool,
-) -> tuple[core_schema.CoreSchema, SchemaValidator, dict[str, Any], str | None, str | None, set[str] | None]:
+    wraps_root_models: bool,
+) -> tuple[
+    core_schema.CoreSchema,
+    tuple[dict[str, core_schema.TypedDictField], list[core_schema.CoreSchema]],
+    SchemaValidator,
+    dict[str, Any],
+    str | None,
+    str | None,
+    set[str] | None,
+]:
     """Build the parameters' core schema, their validator, and the JSON schema `schema_generator` makes of them.
 
-    The validator is compiled first, as a custom `schema_generator` may edit the core schema it is given.
+    The fields are read and the validator is compiled first, as a custom `schema_generator` may edit the core schema it
+    is given.
 
     A `RootModel` generates its root's schema, which needn't be an object. Only the generated schema can tell, so a
     single `RootModel` argument whose schema isn't one is built again, wrapped like any other type.
 
     Returns:
-        The core schema, validator and JSON schema, followed by the single field name, single arg name and single arg
-        model keys that `_build_schema` returns.
+        The core schema, its `_cleaned_fields`, the validator and the JSON schema, followed by the single field name,
+        single arg name and single arg model keys that `_build_schema` returns.
     """
     schema, single_field_name, single_arg_name, single_arg_keys = _build_schema(
         schema_context.fields, schema_context.var_kwargs_schema, core_config
     )
     schema = schema_context.gen_schema.clean_schema(schema)
+    cleaned_fields = _cleaned_fields(schema)
     validator = _schema_validator(
         schema,
         function,
@@ -1287,7 +1307,8 @@ def _build_parameters_schema(
     json_schema = schema_generator().generate(schema)
 
     if (
-        single_arg_name is not None
+        wraps_root_models
+        and single_arg_name is not None
         and issubclass(schema_context.type_hints[single_arg_name], RootModel)
         and not is_object_json_schema(json_schema)
     ):
@@ -1308,9 +1329,10 @@ def _build_parameters_schema(
             config_wrapper,
             core_config,
             resets_file_url_force_download=resets_file_url_force_download,
+            wraps_root_models=wraps_root_models,
         )
 
-    return schema, validator, json_schema, single_field_name, single_arg_name, single_arg_keys
+    return schema, cleaned_fields, validator, json_schema, single_field_name, single_arg_name, single_arg_keys
 
 
 @dataclass

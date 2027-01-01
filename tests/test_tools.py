@@ -30,6 +30,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    Json,
     RootModel,
     TypeAdapter,
     ValidationError,
@@ -1461,6 +1462,29 @@ def test_wrapped_root_model_parameter_keeps_docstring_description():
     json_schema = Tool(takes_values).function_schema.json_schema
 
     assert json_schema['properties']['values']['description'] == snapshot('The values.')
+
+
+def test_field_replacing_schema_generator_keeps_kwargs_classification():
+    """`**kwargs` stay `**kwargs` when a `schema_generator` replaces the typed dict's `fields` mapping.
+
+    Not a VCR test: the classification only shows when validated arguments are dumped to cross a durable boundary.
+    """
+
+    class AdvertisesValue(GenerateToolJsonSchema):
+        def typed_dict_schema(self, schema: core_schema.TypedDictSchema) -> JsonSchemaValue:
+            schema['fields'] = {'value': core_schema.typed_dict_field(core_schema.str_schema(), required=False)}
+            return super().typed_dict_schema(schema)
+
+    def takes_json_kwargs(**kwargs: Json[int]) -> None:
+        pass
+
+    function_schema = Tool(takes_json_kwargs, schema_generator=AdvertisesValue).function_schema
+
+    args = function_schema.validator.validate_python({'value': '1'})
+    assert args == snapshot({'value': 1})
+    dumped = function_schema.dump_json_parameters(args, by_alias=None, round_trip=False)
+    assert dumped == snapshot({'value': '1'})
+    assert function_schema.revalidate(dumped) == args
 
 
 def test_takes_just_model():

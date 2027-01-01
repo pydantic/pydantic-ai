@@ -1664,7 +1664,10 @@ class TextFunctionOutputProcessor(TextOutputProcessor[OutputDataT]):
         self,
         output_function: TextOutputFunc[OutputDataT],
     ):
-        self._function_schema = _function_schema.function_schema(output_function, GenerateToolJsonSchema)
+        # A wrapped `RootModel` arg could pass the `str` check below, but the function would be handed the raw text.
+        self._function_schema = _function_schema.function_schema(
+            output_function, GenerateToolJsonSchema, wraps_root_models=False
+        )
 
         # A model-like arg takes the model's own JSON schema, so a model with one `str` field would pass the
         # property check below, but the function would be handed the raw text instead of the model.
