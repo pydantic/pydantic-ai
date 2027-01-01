@@ -244,7 +244,7 @@ is for, and it means the working directory and every directory the walk-up reach
 instruction files you would put in your own instructions.
 
 Whatever the workspace's
-[authority](https://pydantic.dev/docs/ai/core-concepts/workspace/#workspace-authority),
+[authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority),
 the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A
 file above the working directory gets the level of the `authority` mapping entry
 covering it, or else the workspace's own level, so a plain workspace loads its
