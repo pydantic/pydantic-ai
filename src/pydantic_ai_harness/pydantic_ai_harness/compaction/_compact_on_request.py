@@ -254,11 +254,12 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         can run in an activity that sees neither the message history nor this run's state, while
         hooks run with the run itself.
 
-        Inside a durable unit the request is left to `wrap_tool_execute`, which runs in the run's own code. Calls
-        run in units of their own are decided by the order the model made them. The calls of one response share a
-        compaction, so they count once: when only one request is left, the first of them gets it, and otherwise all
-        are accepted. The first keeps that place even if it never completes, such as with invalid arguments, so the
-        model's retry of it gets its turn.
+        Inside a durable unit the request is left to `wrap_tool_execute`, which runs in the run's own code. If the
+        unit raises after that, as when a later `after_tool_execute` hook raises `ModelRetry`, the request is
+        dropped. Calls run in units of their own are decided by the order the model made them. The calls of one
+        response share a compaction, so they count once: when only one request is left, the first of them gets it,
+        and otherwise all are accepted. The first keeps that place even if it never completes, such as with invalid
+        arguments, so the model's retry of it gets its turn.
         """
         if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
             return result
