@@ -942,14 +942,14 @@ def _type_list_to_expr(
     path: str,
 ) -> TypeExpr:
     """Handle type lists like ['string', 'null']."""
-    # Check if this is object with properties + null
-    if 'object' in schema_type and 'properties' in schema:
-        base_expr = _type_to_expr('object', schema, defs, referenced_types, tool_name, path)
-        if 'null' in schema_type:
-            return UnionTypeExpr(members=[base_expr, _NONE])
-        return base_expr
-
-    type_exprs: list[TypeExpr] = [_json_type_to_python(t) for t in schema_type]
+    # JSON Schema forbids repeated members, but schemas with them reach us. Drop them before converting: converting a
+    # repeated `array` or `object` member walks its subschema again, which is exponential in the nesting depth.
+    type_exprs: list[TypeExpr] = [
+        _type_to_expr(t, schema, defs, referenced_types, tool_name, path)
+        if t in ('array', 'object')
+        else _json_type_to_python(t)
+        for t in dict.fromkeys(schema_type)
+    ]
     type_exprs = [t for t in type_exprs if str(t)]
     if len(type_exprs) == 2 and any(str(t) == 'None' for t in type_exprs):
         non_none = [t for t in type_exprs if str(t) != 'None'][0]

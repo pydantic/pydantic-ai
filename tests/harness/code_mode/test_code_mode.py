@@ -425,6 +425,28 @@ class TestCodeMode:
         # The base description must tell the model to await tool calls.
         assert 'await' in description
 
+    async def test_repeated_null_type_list_keeps_the_catalog(self) -> None:
+        """A tool with a `['null', 'null']` type list leaves every tool's signature in the catalog.
+
+        Not a VCR test: the catalog is built before any provider call.
+        """
+        noop = Tool.from_schema(
+            lambda **kwargs: None,
+            name='noop',
+            description=None,
+            json_schema={'type': 'object', 'properties': {'nothing': {'type': ['null', 'null']}}},
+        )
+        toolset = FunctionToolset[object](tools=[Tool(add), noop])
+        wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(toolset)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+        description = tools['run_code'].tool_def.description
+
+        assert description is not None
+        assert 'async def add(*, a: int, b: int) -> int' in description
+        assert 'noop(*, nothing: None = None)' in description
+
     async def test_run_code_description_explains_final_expression_return(self) -> None:
         """The model is told how to return a value after assigning it."""
         wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))

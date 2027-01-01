@@ -21,6 +21,7 @@ from pydantic_ai.function_signature import (
     GenericTypeExpr,
     LiteralTypeExpr,
     SimpleTypeExpr,
+    TypeExpr,
     TypeFieldSignature,
     TypeSignature,
     UnionTypeExpr,
@@ -1354,6 +1355,103 @@ class T7Config(TypedDict):
 """
         ]
     )
+
+
+def _rendered_property(prop: dict[str, object]) -> str:
+    schema: dict[str, object] = {'type': 'object', 'properties': {'x': prop}, 'required': ['x']}
+    return FunctionSignature.from_schema(name='f', parameters_schema=schema).render('...')
+
+
+def test_type_list_array_and_object_members_keep_their_shape():
+    """`array` and `object` members of a type list are typed from `items` and `additionalProperties`.
+
+    Not a VCR test: the conversion from JSON schema to signature makes no provider call.
+    """
+    sig = FunctionSignature.from_schema(
+        name='query',
+        parameters_schema={
+            'type': 'object',
+            'properties': {
+                'tags': {'type': ['array', 'null'], 'items': {'type': 'string'}},
+                'flags': {'type': ['object', 'null']},
+                'counts': {'type': ['object', 'null'], 'additionalProperties': {'type': 'integer'}},
+                'ids': {'type': ['string', 'array'], 'items': {'type': 'integer'}},
+            },
+            'required': ['tags', 'flags', 'counts', 'ids'],
+        },
+    )
+    assert sig.render('...') == snapshot("""\
+def query(*, tags: list[str] | None, flags: dict[str, Any] | None, counts: dict[str, int] | None, ids: str | list[int]) -> Any:
+    ...\
+""")
+
+
+def test_type_list_object_with_properties_keeps_sibling_members():
+    """An `object` member with `properties` renders as a `TypedDict` next to the other members.
+
+    Not a VCR test: the conversion from JSON schema to signature makes no provider call.
+    """
+    sig = FunctionSignature.from_schema(
+        name='query',
+        parameters_schema={
+            'type': 'object',
+            'properties': {
+                'target': {
+                    'type': ['object', 'string', 'null'],
+                    'properties': {'id': {'type': 'integer'}},
+                    'required': ['id'],
+                }
+            },
+            'required': ['target'],
+        },
+    )
+    assert sig.render('...') == snapshot("""\
+def query(*, target: QueryTarget | str | None) -> Any:
+    ...\
+""")
+    assert [t.render_definition() for t in sig.referenced_types] == snapshot(
+        [
+            """\
+class QueryTarget(TypedDict):
+    id: int\
+"""
+        ]
+    )
+
+
+def test_type_list_of_repeated_null_renders_none():
+    """A type list with no member but `null` renders as `None`, as `['null']` does.
+
+    Not a VCR test: the conversion from JSON schema to signature makes no provider call.
+    """
+    assert _rendered_property({'type': ['null', 'null']}) == snapshot("""\
+def f(*, x: None) -> Any:
+    ...\
+""")
+
+
+def test_type_list_converts_a_repeated_member_once(monkeypatch: pytest.MonkeyPatch):
+    """Converting each repeat of an `array` member would double the work at every level of nesting.
+
+    Not a VCR test: it counts the type expressions built, which no provider exchange shows.
+    """
+    built: list[GenericTypeExpr] = []
+    init = GenericTypeExpr.__init__
+
+    def counting_init(self: GenericTypeExpr, base: str, args: list[TypeExpr]) -> None:
+        built.append(self)
+        init(self, base=base, args=args)
+
+    monkeypatch.setattr(GenericTypeExpr, '__init__', counting_init)
+    prop: dict[str, object] = {'type': 'string'}
+    for _ in range(3):
+        prop = {'type': ['array', 'array'], 'items': prop}
+
+    assert _rendered_property(prop) == snapshot("""\
+def f(*, x: list[list[list[str]]]) -> Any:
+    ...\
+""")
+    assert len(built) == 3
 
 
 def test_schema_signature_optional_params_and_return():
