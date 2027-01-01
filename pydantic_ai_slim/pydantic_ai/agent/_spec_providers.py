@@ -971,6 +971,27 @@ SPEC_PROVIDERS: tuple[SpecProvider, ...] = (
         ),
     ),
     SpecProvider(
+        class_key='Sarvam',
+        names=('sarvam',),
+        module='pydantic_ai.providers.sarvam',
+        attribute='SarvamProvider',
+        packages=('openai',),
+        arguments=(
+            SpecProviderArgument(
+                name='api_key',
+                json_schema={'anyOf': [{'$ref': '#/$defs/EnvVar'}, {'type': 'null'}]},
+                required=False,
+                secret=True,
+            ),
+            SpecProviderArgument(
+                name='base_url',
+                json_schema={'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Base Url'},
+                required=False,
+                secret=False,
+            ),
+        ),
+    ),
+    SpecProvider(
         class_key='Snowflake',
         names=('snowflake',),
         module='pydantic_ai.providers.snowflake',

@@ -318,6 +318,14 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
 - A port read from a socket bound to port 0 and used after that socket closes. Take one from `reserve_loopback_port()` in `tests/_ports.py`, or hand the bound socket to the server
 - A wait on the real clock whose delay or timeout is a number written in the test module, or a loop that sleeps. When the real wait is what the test proves, mark the line with `# real-wait: <reason>`, at its end or on the line above
 
+### Rewriting `assert`s before the workers start
+
+In CI, `tests/assert_prewarm.py` writes pytest's rewritten `.pyc` files before the `pytest-xdist` workers start, so
+that the workers don't each rewrite the same modules. The `assert prewarm:` line in the job log gives its duration,
+which the `worker startup and collection` time includes. If it fails, the run is unchanged and the job gets an
+`assert prewarm failed` warning: a pytest upgrade that changes the private functions it uses shows up there, and in
+`tests/test_assert_prewarm.py`.
+
 ### Reading the session telemetry
 
 `tests/session_telemetry.py` reports where each CI test run spent its time and memory, at the end of the job log and in the step summary. Read it before you optimize the suite, instead of guessing from `--durations`:
