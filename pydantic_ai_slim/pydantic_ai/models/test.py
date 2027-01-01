@@ -672,13 +672,16 @@ class _JsonSchemaTestData:
         """Whether a key generated for a member's `required` could break `schema`, which `TestModel` can't check.
 
         A `oneOf` of two or more members can't have a second one match too, even when a sibling `type` drives
-        generation. An `anyOf` member is generated without the keywords beside it that constrain an object's keys.
+        generation. An `anyOf` member is generated without what else constrains the object, which another of its
+        non-null members may not be subject to.
         """
         if _utils.is_list(one_of := schema.get('oneOf')) and len(one_of) > 1:
             return True
-        keywords = ('properties', 'patternProperties', 'additionalProperties', 'propertyNames', 'maxProperties')
         any_of = schema.get('anyOf')
-        return _utils.is_list(any_of) and len(any_of) > 1 and any(keyword in schema for keyword in keywords)
+        return (
+            _utils.is_list(any_of)
+            and sum(not (_utils.is_str_dict(member) and member.get('type') == 'null') for member in any_of) > 1
+        )
 
     def _resolve_ref(self, ref: str) -> dict[str, Any] | bool:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""

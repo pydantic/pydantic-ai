@@ -2587,17 +2587,60 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
     assert _JsonSchemaTestData(schema).generate() == {'field': {'additionalProperty': 0}}
 
 
-def test_test_model_multi_member_any_of_beside_object_keywords_leaves_out_undeclared_required_key():
-    """A key declared beside a multi-member `anyOf` isn't generated as an undeclared required key of its member.
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'id': {'type': 'integer'}},
+                'anyOf': [{'type': 'object', 'required': ['id']}, {'type': 'object'}],
+            },
+            id='declared-beside-any-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'anyOf': [
+                    {'type': 'object', 'required': ['x', 'a'], 'propertyNames': {'const': 'x'}},
+                    {'type': 'object', 'maxProperties': 0},
+                ],
+            },
+            id='member-forbids-its-own-required-key',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'unevaluatedProperties': False,
+                'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}],
+            },
+            id='unevaluated-properties-beside-any-of',
+        ),
+        pytest.param(
+            {
+                '$defs': {'U': {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}},
+                '$ref': '#/$defs/U',
+                'properties': {'x': {'type': 'integer'}},
+            },
+            id='declared-beside-ref-to-any-of',
+        ),
+    ],
+)
+def test_test_model_multi_member_any_of_leaves_out_undeclared_required_key(schema: JsonSchema):
+    """Under an `anyOf` of two or more non-null members, a required key `properties` doesn't declare stays absent.
 
     Not a VCR test: `TestModel` talks to no provider.
     """
-    schema: JsonSchema = {
-        'type': 'object',
-        'properties': {'id': {'type': 'integer'}},
-        'anyOf': [{'type': 'object', 'required': ['id']}, {'type': 'object'}],
-    }
     assert _JsonSchemaTestData(schema).generate() == {}
+
+
+def test_test_model_nullable_any_of_generates_undeclared_required_key():
+    """A nullable object is a single non-null `anyOf` member, so its undeclared required key is still generated.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    schema: JsonSchema = {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'null'}]}
+    assert _JsonSchemaTestData(schema).generate() == {'x': 'a'}
 
 
 @pytest.mark.parametrize('node_type', ['object', ['object', 'null']])
