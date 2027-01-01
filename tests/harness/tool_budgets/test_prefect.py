@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturn
+from pydantic_ai import Agent, RunContext, ToolDenied
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness import ToolBudgets
 from tests.conftest import try_import
@@ -56,7 +56,7 @@ async def test_calls_a_task_makes_through_the_tool_manager_count(prefect_test_se
             result = await ctx.tool_manager.handle_call(
                 ToolCallPart('search', {'query': f'nested-{index}'}, tool_call_id=f'nested-{index}')
             )
-            nested.append(result.metadata if isinstance(result, ToolReturn) else result)
+            nested.append(result.metadata if isinstance(result, ToolDenied) else result)
         return 'bridged'
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

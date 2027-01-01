@@ -406,8 +406,8 @@ def tool_result_otel_value(value: Any, settings: InstrumentationSettings) -> obj
     messages renders it here too. The part honors `include_binary_content` itself, so the result needs no
     separate redaction.
 
-    Walked to the depth `redact_binary_content` walks: containers, `ToolReturn` and tool return parts, not a user's
-    own model. A tool return part keeps its own serialization, with its binary content redacted as
+    Walked to the depth `redact_binary_content` walks: containers, `ToolReturn`, `ToolDenied` and tool return parts,
+    not a user's own model. A tool return part keeps its own serialization, with its binary content redacted as
     `redact_binary_content` does when binary content is excluded.
     """
     from pydantic_ai.messages import multi_modal_otel_part
@@ -447,14 +447,14 @@ def _replace_binary_content(
     if type(value) in _PLAIN_CONTAINER_TYPES:
         return _replace_in_container(value, active, media_part, redact)
 
-    from pydantic_ai._deferred import DeferredToolRequests
+    from pydantic_ai._deferred import DeferredToolRequests, ToolDenied
     from pydantic_ai._mcp_apps import redact_mcp_metadata_binary
     from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
 
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
     identity = id(value)
-    if not isinstance(value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests)):
+    if not isinstance(value, (BinaryContent, BaseToolReturnPart, ToolReturn, ToolDenied, DeferredToolRequests)):
         if isinstance(value, list | tuple | Mapping):
             return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
         return value
@@ -486,6 +486,10 @@ def _replace_binary_content(
                     'tools': value.tools,
                     'kind': value.kind,
                 }
+            case ToolDenied():
+                return replace(
+                    value, metadata=walk(redact_mcp_metadata_binary(value.metadata) if redact else value.metadata)
+                )
             case BaseToolReturnPart():
                 # A capability that runs tools itself, like `CodeMode`, keeps their return parts in its own
                 # `ToolReturn.metadata`, MCP Apps records included. A part keeps its own serialization, so

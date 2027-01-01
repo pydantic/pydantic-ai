@@ -250,7 +250,7 @@ Each run, whether it succeeds or fails, ends with a `tool_call_judge coverage` s
 
 The internal judge agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage.
 
-A blocked call's `ToolReturnPart` carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see. An `on_uncertain='ask'` escalation records the same three under the same key in `DeferredToolRequests.metadata`, keyed by the call's `tool_call_id`, so an approval UI or handler can tell a judge escalation from a routine approval and show the question. `answer` is `None` when the judge failed.
+A blocked call's `ToolReturnPart` has `outcome='denied'` and carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see. In [`CodeMode`](code-mode.md) code, a blocked call raises an error carrying the message, as a `Permissions` denial does. An `on_uncertain='ask'` escalation records the same three under the same key in `DeferredToolRequests.metadata`, keyed by the call's `tool_call_id`, so an approval UI or handler can tell a judge escalation from a routine approval and show the question. `answer` is `None` when the judge failed.
 
 Pass `on_verdict` to observe the same decisions from application code:
 

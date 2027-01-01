@@ -16,6 +16,7 @@ from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipToolExecu
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
@@ -27,10 +28,10 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness import SummarizingCompaction, ToolBudgets
+from pydantic_ai_harness import CodeMode, SummarizingCompaction, ToolBudgets
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
-from ._search_agent import refusal
+from ._search_agent import refusal, refusals
 
 
 def _scripted(*responses: Sequence[ModelResponsePart]) -> FunctionModel:
@@ -108,6 +109,32 @@ class TestToolBudgets:
                 ),
             ]
         )
+
+    async def test_refusal_is_recorded_as_denied_and_survives_a_json_round_trip(self):
+        agent = _agent(_scripted([_search('a')], [_search('b')]), ToolBudgets(per_tool={'search': 1}))
+
+        messages = (await agent.run('Research it')).all_messages()
+
+        restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+        assert refusals(messages) == refusals(restored) == [refusal('per_tool')]
+
+    async def test_refusal_of_a_code_mode_call_is_recorded_as_denied(self):
+        pytest.importorskip('pydantic_monty')
+        ran: list[str] = []
+        code = "await search(query='a')\ntry:\n    await search(query='b')\nexcept Exception as e:\n    print(e)"
+        model = _scripted([ToolCallPart('run_code', {'code': code}, tool_call_id='run')])
+        agent = _agent(model, ToolBudgets(per_tool={'search': 1}), CodeMode(), ran=ran)
+
+        messages = (await agent.run('Research it')).all_messages()
+        [cell] = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+
+        assert ran == ['search:a']
+        assert "Tool 'search' call denied: 1 of 1 `search` calls used" in str(cell.content)
+        nested: dict[str, ToolReturnPart] = cell.metadata['tool_returns']
+        assert [(part.outcome, part.metadata) for part in nested.values()] == [
+            ('success', None),
+            ('denied', refusal('per_tool')),
+        ]
 
     async def test_total_budget_spans_tools(self):
         ran: list[str] = []

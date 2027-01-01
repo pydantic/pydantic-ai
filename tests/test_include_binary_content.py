@@ -38,11 +38,12 @@ from pydantic_ai import (
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import RunContext, ToolDefinition, ToolDenied
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
@@ -142,6 +143,34 @@ def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str
     def gen_image() -> ToolReturn:
         part = ToolReturnPart('draw', IMAGE, tool_call_id='nested', metadata={'thumbnail': IMAGE})
         return ToolReturn(return_value='stored', metadata={'tool_returns': {'nested': part}})
+
+    return agent
+
+
+def denied_agent(settings: InstrumentationSettings) -> Agent[None, str]:
+    """An agent whose tool call a hook denies, with an image in `ToolDenied.metadata`."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gen_image', {})])
+        return ModelResponse(parts=[TextPart('a kiwi')])
+
+    class Deny(AbstractCapability[None]):
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            raise SkipToolExecution(ToolDenied('No.', metadata={'img': IMAGE}))
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[Instrumentation(settings=settings), Deny()],
+        name='agent',
+    )
+
+    @agent.tool_plain
+    def gen_image() -> str:
+        return 'unused'  # pragma: no cover
 
     return agent
 
@@ -315,6 +344,13 @@ CASES = [
                 'kind': 'tool-return',
             }
         ),
+    ),
+    Case(
+        id='tool_denied_metadata',
+        build=denied_agent,
+        span_name='execute_tool gen_image',
+        attribute='gen_ai.tool.call.result',
+        redacted=snapshot({'message': 'No.', 'metadata': {'img': REDACTED_IMAGE_PART}, 'kind': 'tool-denied'}),
     ),
     Case(
         id='tool_return_part_in_tool_return_metadata',

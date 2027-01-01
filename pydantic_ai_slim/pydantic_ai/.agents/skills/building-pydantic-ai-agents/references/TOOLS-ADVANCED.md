@@ -31,7 +31,7 @@ for call in result.output.approvals:
     # Your decision logic (ask a human, check a policy) on the validated args the tool will receive;
     # here an exact-match allowlist
     allowed = result.output.validated_args[call.tool_call_id]['path'] in {'tmp/cache.txt'}
-    # True approves; ToolDenied(message) denies and tells the model why
+    # True approves; ToolDenied(message) denies and tells the model why (metadata= is kept on the ToolReturnPart, unseen by the model)
     results.approvals[call.tool_call_id] = allowed or ToolDenied('That file may not be deleted')
 
 # Resume from the history plus the decisions; no new prompt is needed

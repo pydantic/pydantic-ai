@@ -1145,7 +1145,13 @@ import json
 
 from pydantic import BaseModel, Field
 
-from pydantic_ai import Agent, RunContext, SkipToolExecution, ToolDefinition
+from pydantic_ai import (
+    Agent,
+    RunContext,
+    SkipToolExecution,
+    ToolDefinition,
+    ToolDenied,
+)
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import ToolCallPart
 
@@ -1170,7 +1176,9 @@ async def judge_tool_call(
 ) -> dict[str, object]:
     verdict = await judge.run(json.dumps({'tool': tool_def.name, 'args': args}))
     if verdict.output.irreversible:
-        raise SkipToolExecution('That command destroys data or leaks secrets.')
+        raise SkipToolExecution(
+            ToolDenied('That command destroys data or leaks secrets.')
+        )
     return args
 
 
@@ -1194,7 +1202,7 @@ async def main():
     """
 ```
 
-[`SkipToolExecution`][pydantic_ai.exceptions.SkipToolExecution] stops the call and sends its message back as the tool's result, so the model learns what was refused and can try something else. Nothing is marked `requires_approval` and no tool opts in, so the hook sits on every *function tool* the agent can call, including ones added later.
+[`SkipToolExecution`][pydantic_ai.exceptions.SkipToolExecution] with a [`ToolDenied`][pydantic_ai.tools.ToolDenied] stops the call, records it as denied and sends the message back as the tool's result, so the model learns what was refused and can try something else. Nothing is marked `requires_approval` and no tool opts in, so the hook sits on every *function tool* the agent can call, including ones added later.
 
 !!! warning "Output functions and actions do not fire tool hooks"
     An [output function](../output.md#output-functions) is an internal tool, and tool-execution hooks are

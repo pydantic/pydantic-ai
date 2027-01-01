@@ -522,7 +522,7 @@ async def test_approval_is_asked_for_the_servers_tool(approved: bool):
     assert [tool.kind for tool in received.tools[0]] == ['function']
     (bridge_return,) = tool_returns(result.all_messages())
     assert (bridge_return.outcome, bridge_return.content) == (
-        ('success', 3) if approved else ('failed', 'The tool call was denied.')
+        ('success', 3) if approved else ('denied', 'The tool call was denied.')
     )
 
 
@@ -2212,9 +2212,9 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
 
     assert asked == [('add', {'a': 1, 'b': 2})]
     last_return = tool_returns(result.all_messages())[-1]
-    # A denied server call fails the gate call, which has no approval of its own to deny.
-    denied = ('failed' if lowered else 'denied', 'The tool call was denied.')
-    assert (last_return.outcome, last_return.content) == (('success', 3) if approved else denied)
+    assert (last_return.outcome, last_return.content) == (
+        ('success', 3) if approved else ('denied', 'The tool call was denied.')
+    )
 
 
 def deletes_server(deleted: list[str]) -> FastMCP:

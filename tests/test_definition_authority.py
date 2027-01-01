@@ -11,7 +11,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Annotated, ClassVar, TypeGuard, TypeVar
 
 import pytest
 from dirty_equals import IsStr
@@ -21,6 +21,7 @@ from pydantic_ai import Agent, RunContext, Tool, ToolKind, ToolOutput
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CapabilityState,
     CombinedCapability,
     DynamicCapability,
     PrefixTools,
@@ -33,7 +34,7 @@ from pydantic_ai.capabilities import (
     WebSearch,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
+from pydantic_ai.exceptions import ModelRetry, SkipToolExecution, ToolFailed, UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityLoadDeltaPart,
@@ -55,7 +56,8 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
+from pydantic_ai.run import AgentRunResult
+from pydantic_ai.tools import DeferredToolRequests, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets import (
     AbstractToolset,
     CombinedToolset,
@@ -476,6 +478,57 @@ async def test_a_wrapper_toolsets_metadata_reaches_a_gated_tool_before_its_deny_
     assert (gate_return.outcome, str(gate_return.content)) == ('failed', 'Sensitive tools are not allowed.')
     # Hooks see the real tool by its own name, around the gate tool's own call.
     assert deny.seen == [DOCS_GATE, 'lookup']
+
+
+@dataclass
+class Denials:
+    count: int = 0
+
+
+async def test_a_denied_gated_call_is_recorded_as_denied_with_its_metadata() -> None:
+    """No result hook sees the denial, and what the hook that denied it changed of its state is kept."""
+    counted: list[int] = []
+
+    class DenyLookup(AbstractCapability[None]):
+        denials: ClassVar[CapabilityState[Denials]] = CapabilityState(Denials, tool_access='copy')
+
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            counted.append(self.denials(ctx).count)
+            return result
+
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'lookup':
+                self.denials(ctx).count += 1
+                raise SkipToolExecution(ToolDenied('Not allowed.', metadata={'rule': 'r1'}))
+            return args
+
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: object,
+        ) -> object:
+            raise AssertionError('a denied call has no result')  # pragma: no cover
+
+    agent = Agent(
+        model(Seen(), gate_call('lookup', '{"query": "x"}')),
+        deps_type=type(None),
+        toolsets=[docs_toolset('user')],
+        capabilities=[DenyLookup()],
+    )
+
+    result = await agent.run('Hi')
+
+    returns = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.content, part.outcome, part.metadata) for part in returns] == [
+        ('Not allowed.', 'denied', {'rule': 'r1'})
+    ]
+    assert counted == [1]
 
 
 async def test_tool_search_leaves_a_deferred_gated_tool_in_the_catalog() -> None:

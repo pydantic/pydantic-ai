@@ -273,7 +273,7 @@ Execution hooks fire when the tool function runs. `args` is always the validated
 
 Execution gets its own copy of the dicts, lists and tuples in the validated arguments, so an edit made in place there reaches only the execution hooks and tool function that run after it. Values inside other objects, such as models and dataclasses, are not copied.
 
-To skip execution, raise [`SkipToolExecution(result)`][pydantic_ai.exceptions.SkipToolExecution] from `before_tool_execute` or `tool_execute` (wrap).
+To skip execution, raise [`SkipToolExecution(result)`][pydantic_ai.exceptions.SkipToolExecution] from `before_tool_execute` or `tool_execute` (wrap). To refuse a call, pass a [`ToolDenied`][pydantic_ai.tools.ToolDenied], as in `SkipToolExecution(ToolDenied(message, metadata=...))`: the model gets the message, and the [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] is recorded with `outcome='denied'` and the metadata, which the model doesn't see. Any other result is recorded as a success.
 
 Every execution hook can [defer](deferred-tools.md) the call — the arguments are validated by this point — but raise `ApprovalRequired`/`CallDeferred` from `before_tool_execute` (or from `tool_execute` before it calls `handler()`). A deferral from `after_tool_execute`, or from `tool_execute` after `handler()` has returned, is accepted but happens too late to be useful: the tool function already ran, so its side effects happened and its result is discarded.
 
