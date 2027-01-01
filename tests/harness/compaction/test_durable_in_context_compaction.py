@@ -196,7 +196,7 @@ async def test_dbos_warns_about_a_credential_header_before_the_record_request_is
     assert sent == []
 
 
-async def test_dbos_does_not_warn_for_a_record_request_declined_over_its_count(dbos: DBOS) -> None:
+async def test_dbos_warns_once_for_the_count_when_it_declines_the_record_request(dbos: DBOS) -> None:
     """Not a VCR test: the warning is about what DBOS records, not what a provider is sent."""
     sent: list[tuple[str, ModelSettings | None]] = []
     agent = Agent(
