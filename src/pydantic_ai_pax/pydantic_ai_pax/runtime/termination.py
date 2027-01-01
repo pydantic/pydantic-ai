@@ -73,8 +73,8 @@ def end_on_signals() -> Generator[Termination]:
     first signal, a `SIGTERM` ends the process at once. A repeated `SIGHUP` does not: closing one terminal sends
     several, from the kernel and from the shell. On Windows, and outside the main thread, this does nothing.
 
-    After `SIGHUP`, a body that raises only `EIO` errors, as a write to a closed terminal does, exits with
-    `128 + SIGHUP`.
+    When `SIGHUP` is the first signal, a body that raises only `EIO` errors, as a write to a closed terminal does,
+    exits with `128 + SIGHUP`.
     """
     termination = Termination()
     # Windows has no `SIGHUP`, and nothing there sends `SIGTERM`.
