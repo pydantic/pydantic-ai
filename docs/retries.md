@@ -702,7 +702,9 @@ A retried result also records why the call has to be made again and how far into
 
 With [instrumentation](logfire.md) on, the tool's span carries the same facts as the `pydantic_ai.tool.retry.cause`, `pydantic_ai.tool.retry.attempt` and `pydantic_ai.tool.retry.max_retries` attributes, and an [output function](output.md#output-functions)'s span carries `pydantic_ai.output.retry.*` for a retry of output that answers no tool call.
 
-A capability can collect them from each request the run builds in [`after_node_run`](capabilities/custom.md#hooking-into-the-lifecycle), which doesn't move the run onto the streaming path the way [`on_event`][pydantic_ai.capabilities.AbstractCapability.on_event] does:
+When validation raised a `ValidationError` (from the tool's schema, or from an args validator), the span also says how: `pydantic_ai.tool.validation_failure.kind` is `'unknown_keys_only'` (a payload that is correct apart from keys the schema doesn't have), `'type_mismatch_only'`, `'missing_required_only'`, `'not_json'` or `'mixed'`. With content capture on, `pydantic_ai.tool.validation_failure.unknown_keys` lists up to five of the unexpected key names. Grouping these spans by model and tool shows which calls fail on extra keys rather than on wrong values.
+
+A capability can collect the retried results from each request the run builds in [`after_node_run`](capabilities/custom.md#hooking-into-the-lifecycle), which doesn't move the run onto the streaming path the way [`on_event`][pydantic_ai.capabilities.AbstractCapability.on_event] does:
 
 ```python {title="audit_rejected_calls.py"}
 from __future__ import annotations
