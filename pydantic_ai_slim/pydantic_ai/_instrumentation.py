@@ -4,11 +4,12 @@ import itertools
 import json
 import sys
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from decimal import Decimal
 from functools import lru_cache, partial
+from inspect import getattr_static, ismemberdescriptor
 from types import MethodType, ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
 from urllib.parse import urlparse
@@ -26,15 +27,17 @@ from opentelemetry.trace import (
     get_current_span,
 )
 from opentelemetry.util.types import AttributeValue
-from pydantic import ConfigDict, JsonValue, PydanticUserError, TypeAdapter
+from pydantic import BaseModel, ConfigDict, JsonValue, PydanticUserError, TypeAdapter
+from pydantic.dataclasses import is_pydantic_dataclass
 from pydantic_core import PydanticSerializationError, to_json
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_graph._utils import get_traceparent
 
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from ._utils import own_annotations
 from .exceptions import ModelHTTPError
 
 if TYPE_CHECKING:
@@ -372,6 +375,7 @@ CIRCULAR_REFERENCE_PLACEHOLDER = '<circular reference>'
 
 _PLAIN_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
 _PLAIN_CONTAINER_TYPES = frozenset({list, tuple, dict})
+_LEAF_TYPES: frozenset[type] = _PLAIN_SCALAR_TYPES | {bytes}
 
 
 def redact_binary_content(value: Any, settings: InstrumentationSettings) -> object:
@@ -550,10 +554,117 @@ def serialize_any(value: Any) -> str:
         except UnicodeDecodeError:
             return _BASE64_ANY_ADAPTER.dump_python(value, mode='json')
     except Exception:
-        try:
-            return str(value)
-        except Exception as e:
-            return f'Unable to serialize: {e}'
+        return serialize_unserializable(value)
+
+
+def serialize_unserializable(value: object) -> str:
+    """The text recorded for a value that can't be dumped as JSON: its `str()`, or only its type.
+
+    `str(value)` prints the fields a model or dataclass leaves out of its own dump, so a value holding one is recorded
+    as its type. Pydantic AI's own excluded fields only shape the wire format, so they don't count. The value is never
+    dumped again: a dump can drain iterators and run serializers.
+
+    Excluded fields are read from Pydantic models and dataclasses, not from standard library dataclasses. Dicts, lists,
+    tuples, sets, models and dataclasses of both kinds are looked into. What an object of any other class holds, or what
+    a computed field returns, is still recorded as its `str()`.
+    """
+    try:
+        if _holds_excluded_field(value):
+            return f'Unable to serialize: {type(value).__name__}'
+    except Exception:
+        return f'Unable to serialize: {type(value).__name__}'
+    try:
+        return str(value)
+    except Exception as e:
+        return f'Unable to serialize: {e}'
+
+
+_Container: TypeAlias = 'dict[object, object] | list[object] | tuple[object, ...] | set[object] | frozenset[object]'
+
+
+def _is_container(value: object) -> TypeIs[_Container]:
+    return isinstance(value, dict | list | tuple | set | frozenset)
+
+
+def _holds_excluded_field(value: object) -> bool:
+    """Whether `value` holds a model or dataclass with an excluded field that isn't Pydantic AI's own.
+
+    Reads only stored values, so no iterator is advanced and no property, serializer, `__str__` or `__repr__` runs.
+    """
+    pending: list[object] = [value]
+    seen: set[int] = set()
+    declaring: dict[type, bool] = {}
+    while pending:
+        item = pending.pop()
+        if type(item) in _LEAF_TYPES:
+            continue
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        cls = type(item)
+        if isinstance(item, BaseModel) or is_dataclass(cls):
+            if cls not in declaring:
+                declaring[cls] = _declares_excluded_field(cls)
+            if declaring[cls]:
+                return True
+        pending += _stored_values(item)
+    return False
+
+
+def _stored_values(value: object) -> list[object]:
+    """The objects `value` stores, if it's a container, a model or a dataclass.
+
+    Every one of them stays alive with `value`, so their ids stay unique while it's walked.
+    """
+    if isinstance(value, BaseModel):
+        return [
+            object.__getattribute__(value, '__dict__'),
+            object.__getattribute__(value, '__pydantic_extra__'),
+        ]
+    cls = type(value)
+    if is_dataclass(cls):
+        stored: list[object] = []
+        for field in fields(cls):
+            item = getattr_static(value, field.name, None)
+            # Raises for a slot nothing was assigned to, which stores nothing.
+            with suppress(AttributeError):
+                stored.append(item.__get__(value) if ismemberdescriptor(item) else item)
+        return stored
+    if not _is_container(value):
+        return []
+    # The base classes' methods, so that a subclass's own `__iter__` or `items` doesn't run.
+    if isinstance(value, dict):
+        return [*dict[object, object].keys(value), *dict[object, object].values(value)]
+    if isinstance(value, list):
+        return [*list[object].__iter__(value)]
+    if isinstance(value, tuple):
+        return [*tuple[object, ...].__iter__(value)]
+    if isinstance(value, set):
+        return [*set[object].__iter__(value)]
+    return [*frozenset[object].__iter__(value)]
+
+
+def _declares_excluded_field(cls: type[object]) -> bool:
+    """Whether the Pydantic model or dataclass `cls` has an excluded field declared outside Pydantic AI."""
+    declared: list[tuple[str, object]] = []
+    if issubclass(cls, BaseModel):
+        declared += cls.__pydantic_fields__.items()
+        declared += cls.__pydantic_computed_fields__.items()
+    elif is_pydantic_dataclass(cls):
+        declared += cls.__pydantic_fields__.items()
+    return any(
+        (getattr(info, 'exclude', None) is True or getattr(info, 'exclude_if', None) is not None)
+        and _declaring_class(cls, name).__module__.split('.', 1)[0] != 'pydantic_ai'
+        for name, info in declared
+    )
+
+
+def _declaring_class(cls: type, name: str) -> type:
+    return next(
+        (base for base in cls.__mro__ if name in own_annotations(base)),
+        # A computed field is a method, which no class annotates.
+        next((base for base in cls.__mro__ if name in base.__dict__), cls),
+    )
 
 
 def serialize_tool_args(args: Mapping[str, object]) -> dict[str, JsonValue]:
