@@ -452,7 +452,7 @@ class FunctionStreamedResponse(StreamedResponse):
         return self._timestamp
 
 
-def _check_instruction_deltas_projected(messages: Iterable[ModelMessage]) -> None:
+def _check_instruction_deltas_projected(messages: Sequence[ModelMessage]) -> None:
     """Reject canonical instruction changes before they reach the user's callback, like any adapter would."""
     if _has_instruction_state(messages):
         raise _unprojected_instruction_delta_error()

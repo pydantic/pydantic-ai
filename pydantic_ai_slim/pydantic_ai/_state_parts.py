@@ -55,6 +55,7 @@ from .messages import (
     UnknownCapabilityPart,
     UserPromptPart,
     _held_text_origin,  # pyright: ignore[reportPrivateUsage]
+    _holds_part,  # pyright: ignore[reportPrivateUsage]
     _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -859,12 +860,7 @@ def _take_enqueued(targets: Sequence[ModelRequest], *, keep: Collection[str] = (
 
 def has_state_parts(messages: Sequence[ModelMessage]) -> bool:
     """Whether any request in `messages` holds a `StatePart`."""
-    return any(
-        isinstance(part, StatePart)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    )
+    return _holds_part(messages, StatePart)
 
 
 def may_hold_state(messages: Sequence[ModelMessage]) -> bool:
@@ -872,12 +868,7 @@ def may_hold_state(messages: Sequence[ModelMessage]) -> bool:
 
     An unknown part may be a statement of a kind this process hasn't imported, which `_revive_unknown_state` reads back.
     """
-    return any(
-        isinstance(part, StatePart | UnknownCapabilityPart)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    )
+    return _holds_part(messages, StatePart | UnknownCapabilityPart)
 
 
 def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -1031,12 +1022,7 @@ def _revive_unknown_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     Read back from their stored fields, they're projected and rendered as the original statements were: a replaced
     value of an `on_change='rewrite'` key is left out, and each is framed with its `key`.
     """
-    if not any(
-        isinstance(part, UnknownCapabilityPart)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    ):
+    if not _holds_part(messages, UnknownCapabilityPart):
         return messages
     return [
         replace(message, parts=[_revived(part) for part in message.parts])
