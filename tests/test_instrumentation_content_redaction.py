@@ -25,7 +25,7 @@ import base64
 import inspect
 import json
 import os
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -38,10 +38,10 @@ from opentelemetry.context import Context
 from pydantic import (
     BaseModel,
     Field,
+    PlainSerializer,
     TypeAdapter,
     ValidationInfo,
     computed_field,
-    field_serializer,
     field_validator,
     model_serializer,
 )
@@ -385,13 +385,9 @@ class _HidesFieldDataclass:
     hidden: str = Field(default='SENTINEL-excluded', exclude=True)
 
 
-class _MasksInJson(BaseModel):
+class _HidesFromRepr(BaseModel):
     data: object = int
     token: str = Field(default='SENTINEL-token', repr=False)
-
-    @field_serializer('token', when_used='json')
-    def mask(self, token: str) -> str:
-        return '***'
 
 
 class _RefersToItself(BaseModel):
@@ -507,11 +503,7 @@ _EvaluatesAnnotation.__annotations__['data'] = '_annotation_evaluations.append(N
 
 class _ReadsInSerializer(BaseModel):
     data: object = int
-    items: object
-
-    @field_serializer('items')
-    def read(self, items: Iterable[object]) -> list[object]:
-        return list(items)
+    items: Annotated[object, PlainSerializer(list)]
 
 
 def _traced() -> tuple[InstrumentationSettings, InMemorySpanExporter]:
@@ -588,7 +580,8 @@ async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type
         pytest.param([ValueError('boom')], id='exception-in-list'),
         pytest.param(_Holds(data=int), id='model-holding-type'),
         pytest.param(_Holds(data=b'\xff'), id='non-utf8-bytes-in-model'),
-        pytest.param(_MasksInJson(), id='repr-false-field'),
+        pytest.param(_HidesFromRepr(), id='repr-false-field'),
+        pytest.param([_Holds(data=int), _Holds(data=int)], id='same-class-twice'),
         pytest.param(_circular_dict(), id='circular-dict'),
         pytest.param([int, iter([1, 2])], id='iterator-after-type'),
         pytest.param([_HoldsOptions(), int], id='default-with-exclude-attribute'),
@@ -635,6 +628,14 @@ async def test_unserializable_value_without_excluded_fields_is_recorded_as_its_s
 )
 async def test_unserializable_value_keeps_exclusions_the_fallback_does_not_read(value: object) -> None:
     assert await _recorded_run_metadata(value) == str({'value': value})
+
+
+async def test_unserializable_value_that_cannot_be_checked_is_recorded_as_its_type() -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    # Built without validation, so it has no `__pydantic_extra__` to read.
+    unbuilt = _Holds.__new__(_Holds)
+
+    assert await _recorded_run_metadata([int, unbuilt]) == 'Unable to serialize: dict'
 
 
 async def test_recording_an_unserializable_value_does_not_evaluate_annotations() -> None:
