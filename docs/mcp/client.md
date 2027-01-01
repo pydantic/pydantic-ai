@@ -381,7 +381,7 @@ The [`MCP` capability](../capabilities/mcp.md#tool-names) does the same with `to
 
 By default an `MCPToolset` connects to its server when an agent run starts, and lists its tools, once per run. With many servers, or slow ones, that costs a connection and a listing per server on every run, even when the model uses none of them, as with [deferred](../tools-advanced.md#tool-search) tools that are never loaded.
 
-If you already know the server's tools, pass them as `tools=` to build the agent's tools from that list without connecting. The session then opens lazily, at the first request that needs it, such as a tool call, and stays open until the toolset is exited, so a run that never calls the server never connects to it.
+If you already know the server's tools, pass them as `tools=` to build the agent's tools from that list without connecting. The session then opens lazily, at the first request that needs it, such as a tool call, and stays open until the toolset is exited, or is replaced once its connection is found to be lost, so a run that never calls the server never connects to it.
 
 Get the list from [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], once and ahead of time, for example when you deploy, and keep it wherever suits your app. The tools are Pydantic models, so a [`TypeAdapter`][pydantic.TypeAdapter] can store them as JSON and load them back:
 
@@ -670,7 +670,7 @@ async def app_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
             raise MCPError(message=f'Method {method!r} is not supported', code=METHOD_NOT_FOUND)
 ```
 
-Use one `MCPToolset` per server, and keep it entered (`async with weather:`) while pages are open so requests don't reconnect.
+Use one `MCPToolset` per server, and keep it entered (`async with weather:`) while pages are open so requests don't reconnect. If the client reports the connection as closed, the next call opens a new one, without sending the failed call again. With `mcp` 2.4 or newer, the next call also does so after a stdio server crashed, an SSE server restarted, or a Streamable HTTP server forgot the session. With `mcp` 1.x and 2.0 to 2.3, those three can go unnoticed: exit the toolset and enter it again.
 
 [`capabilities.extensions`][pydantic_ai.mcp.ServerCapabilities.extensions] lists the extensions a server supports; MCP Apps servers list `'io.modelcontextprotocol/ui'`. Some servers only offer app tools to clients that advertise the matching client extension. `MCPToolset` doesn't by default. On FastMCP 4, pass a client that does; FastMCP 3 clients can't:
 
