@@ -21,6 +21,7 @@ from typing import Generic, Literal, NoReturn
 import anyio
 
 from pydantic_ai import ModelRetry, RunContext
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
@@ -66,23 +67,43 @@ and at least `_UNIT_RESERVE_MIN` seconds."""
 _EVENT_CHUNK_BYTES = 4096
 _PROGRESS_INTERVAL = 5.0
 """Seconds between a call's log-size checks for `CommandProgressEvent` once its output events are spent."""
-_LINE_COUNT_LIMIT = 1_048_576
+_HELD_LOG_LIMIT = 1_048_576
+"""Largest log read whole once the wait is over, which its line count needs."""
+
+SINGLE_LOG_READ_PATCH = 'pydantic_ai_harness:shell_single_log_read'
+"""The replay patch for reading a `shell` call's log once after the wait.
+
+An engine that runs the tool in workflow code records each workspace call: a run recorded before this replays the
+separate size checks and reads it made then.
+"""
 
 CommandMode = Literal['foreground', 'background']
 
 
-async def _count_lines(job: Job) -> int | None:
-    """Logical lines in the log, or `None` when it is over `_LINE_COUNT_LIMIT` and not scanned."""
+async def _read_log(job: Job, *, log_limited: bool) -> bytes | None:
+    """The whole log, or `None` when it is over `_HELD_LOG_LIMIT` or `max_log_bytes` has emptied it."""
     size = await job.size(job.output_path)
-    if size > _LINE_COUNT_LIMIT:
+    if size > _HELD_LOG_LIMIT:
         return None
-    data = await job.read(job.output_path, 0, size)
-    return data.count(b'\n') + int(bool(data) and not data.endswith(b'\n'))
+    log = await job.read(job.output_path, 0, size)
+    # Counted after the read: when no clear has begun by then, the log still holds all the output so far.
+    if log_limited and await job.size(job.clears_path):
+        return None
+    return log
 
 
-async def _output_tail(job: Job, secrets: Sequence[bytes]) -> str:
+def _count_lines(log: bytes) -> int:
+    """Logical lines in `log`, counting a last one without a newline."""
+    return log.count(b'\n') + int(bool(log) and not log.endswith(b'\n'))
+
+
+async def _output_tail(job: Job, log: bytes | None, secrets: Sequence[bytes]) -> str:
     """The last `_OUTPUT_TAIL_BYTES` of the log, from a line start and marked when earlier output is left out."""
-    start, data = await job.read_tail(job.output_path, _OUTPUT_TAIL_BYTES, secrets=secrets)
+    if log is None:
+        start, data = await job.read_tail(job.output_path, _OUTPUT_TAIL_BYTES, secrets=secrets)
+    else:
+        start = past_secrets(log, max(0, len(log) - _OUTPUT_TAIL_BYTES), secrets)
+        data = log[start:]
     if not start:
         return data.decode('utf-8', errors='replace')
     # Drop the cut first line, unless it is the only one.
@@ -140,6 +161,10 @@ class _CommandOutput(Generic[AgentDepsT]):
         """The `(clears, size)` of the log the last `CommandProgressEvent` reported."""
         self.checked = -math.inf
         """When the log's size was last checked for progress."""
+        self.log: bytes | None = None
+        """The whole log as `hold_log` read it, which the rest of the call's output then comes from."""
+        self.reads_apart = False
+        """Whether the log is read as it was before `SINGLE_LOG_READ_PATCH`, for a run recorded then."""
 
     def _masked(self, text: str, *, final: bool) -> str:
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
@@ -154,12 +179,17 @@ class _CommandOutput(Generic[AgentDepsT]):
         return self.redact(text[:cut])
 
     async def _clears(self) -> int:
-        return await self.job.size(self.job.clears_path) if self.log_limited else 0
+        # A held log is one that was never emptied.
+        return await self.job.size(self.job.clears_path) if self.log_limited and self.log is None else 0
+
+    async def _size(self) -> int:
+        return await self.job.size(self.job.output_path) if self.log is None else len(self.log)
 
     async def _read(self) -> bytes:
-        return await self.job.read(
-            self.job.output_path, self.offset, min(_EVENT_CHUNK_BYTES, _OUTPUT_TAIL_BYTES - self.emitted)
-        )
+        length = min(_EVENT_CHUNK_BYTES, _OUTPUT_TAIL_BYTES - self.emitted)
+        if self.log is not None:
+            return self.log[self.offset : self.offset + length]
+        return await self.job.read(self.job.output_path, self.offset, length)
 
     async def emit(self) -> bool:
         """Emit the next chunk of the log, returning whether there was one; past the budget, report its growth."""
@@ -170,7 +200,7 @@ class _CommandOutput(Generic[AgentDepsT]):
                 return False
             self.checked = now
             # Only output the events did not cover counts, and a clear that leaves the same size still counts.
-            log = (await self._clears(), await self.job.size(self.job.output_path))
+            log = (await self._clears(), await self._size())
             if log not in (self.reported, (self.clears, self.offset)):
                 self.reported = log
                 await self.ctx.emit(CommandProgressEvent(log_bytes=log[1]))
@@ -201,20 +231,41 @@ class _CommandOutput(Generic[AgentDepsT]):
         if self.ctx is not None:
             await self.ctx.emit(CommandStartedEvent(tool_call_id=tool_call_id, command=command, pid=self.job.pid))
 
+    async def hold_log(self) -> None:
+        """Read the log once, after the wait: the last events, the finish event and the result all come from this copy."""
+        if self.ctx is None:
+            return
+        if not await replay_patched(self.ctx, SINGLE_LOG_READ_PATCH):
+            self.reads_apart = True
+        elif not self.clears:
+            self.log = await _read_log(self.job, log_limited=self.log_limited)
+
     async def drain(self) -> None:
         while await self.emit():
             pass
+
+    async def _summary(self) -> tuple[bool, int | None]:
+        """Whether the events leave out some of the log, and its line count when known."""
+        if self.reads_apart:
+            return await self._summary_read_apart()
+        # A log that is not held was emptied, or is far longer than the events cover.
+        return (True, None) if self.log is None else (len(self.log) > self.offset, _count_lines(self.log))
+
+    async def _summary_read_apart(self) -> tuple[bool, int | None]:
+        """`_summary` with the workspace calls made before `SINGLE_LOG_READ_PATCH`, which must not change."""
+        clears = await self._clears()
+        size = await self._size()
+        line_count = None
+        if not clears and (count_size := await self._size()) <= _HELD_LOG_LIMIT:
+            line_count = _count_lines(await self.job.read(self.job.output_path, 0, count_size))
+        cleared = clears > 0 or await self._clears() != clears
+        return cleared or size > self.offset, None if cleared else line_count
 
     async def finish(self, *, exit_code: int | None) -> None:
         if self.ctx is None:
             return
         running = exit_code is None
-        clears = await self._clears()
-        size = await self.job.size(self.job.output_path)
-        line_count = None if clears else await _count_lines(self.job)
-        # Counted again afterwards: a clear that began meanwhile leaves a size and count from two different logs.
-        cleared = clears > 0 or await self._clears() != clears
-        truncated = cleared or size > self.offset
+        truncated, line_count = await self._summary()
         # The held text is flushed only when the whole log was read: otherwise it may be the start of a secret
         # whose rest is unread, so it is dropped, which `truncated` tells consumers.
         tail = self._masked(self.decoder.decode(b'', final=True), final=not running and not truncated)
@@ -227,8 +278,7 @@ class _CommandOutput(Generic[AgentDepsT]):
                 status_path=self.job.status_path,
                 exit_code=exit_code,
                 truncated=truncated,
-                # An emptied log no longer holds the earlier lines, so their count is unknown.
-                line_count=None if cleared else line_count,
+                line_count=line_count,
             )
         )
 
@@ -367,13 +417,15 @@ async def _launch(
         raise
 
 
-async def _result_text(job: Job, status: str | None, secrets: Sequence[bytes], *, foreground: bool) -> str:
+async def _result_text(
+    job: Job, log: bytes | None, status: str | None, secrets: Sequence[bytes], *, foreground: bool
+) -> str:
     """The `shell` tool's result: a foreground call's output tail, then the handles and the status line."""
     # Handles last: `ShellToolset.call_tool` keeps the tail of an over-long
     # result, and the PID and paths are what the model must not lose.
     result = ''
     if foreground:
-        result = await _output_tail(job, secrets)
+        result = await _output_tail(job, log, secrets)
         if result and not result.endswith('\n'):
             result += '\n'
     result += (
@@ -466,6 +518,7 @@ async def run_persistent_command(
         if foreground:
             if job.claimed:
                 retry_exited = await _wait_for_claimed(ctx, job, output, timeout)
+            await output.hold_log()
             await output.drain()
         # The exit status, then the output tail: once the job has exited, reads after it are final,
         # and the event, result text, and return metadata all report the same snapshot. A foreground call reports
@@ -476,9 +529,10 @@ async def run_persistent_command(
             status = f'{{"pid": {job.pid}, "exit_code": {"null" if exit_code is None else exit_code}}}'
         else:
             status, exit_code = await job.read_status()
+            await output.hold_log()
         await output.finish(exit_code=exit_code)
 
-        result = await _result_text(job, status, secrets, foreground=foreground)
+        result = await _result_text(job, output.log, status, secrets, foreground=foreground)
         # Settled from the exit code above rather than from a poll of its own, so a call makes the same workspace
         # calls whether or not it settles: a durable engine records each one. A retry's wait read the status that
         # ended it, though it reports no code.

@@ -143,6 +143,8 @@ class _WindowsWorkspaceBackend:
         if isinstance(command, str) and command.startswith('$started = 134000000000000000'):
             self.liveness_at.append(self.status_reads)
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
+        if isinstance(command, str) and 'ToBase64String' in command:
+            return CommandResult(stdout='', stderr='', exit_code=0)  # the job's log, which is empty
         return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
 
 

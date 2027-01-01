@@ -882,6 +882,13 @@ class TestCompletedRunCwd:
         )
         assert Shell[None]().durable_traits().deferred_replay_patches == ()
 
+    def test_the_shell_tool_declares_its_replay_patch_for_the_run_to_ask_as_it_starts(self) -> None:
+        """Parallel `shell` calls would race to ask it first. Not a VCR test: it checks a declared durable trait."""
+        assert Shell[None](tools=['shell']).durable_traits().replay_patches == (
+            'pydantic_ai_harness:shell_single_log_read',
+        )
+        assert Shell[None]().durable_traits().replay_patches == ()
+
     async def test_a_failed_run_keeps_the_saved_directory_of_a_copy_loaded_mid_run(self, shell_dir: Path) -> None:
         """As for an always-on copy, a worker taking over the run may still need it. Not a VCR test: scripted model."""
         agent = Agent(

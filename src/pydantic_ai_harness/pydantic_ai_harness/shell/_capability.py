@@ -24,7 +24,8 @@ from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspac
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.announce_working_directory._capability import LoadedWorkingDirectory
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT
-from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, ShellToolset
+from pydantic_ai_harness.shell._persistent import SINGLE_LOG_READ_PATCH
+from pydantic_ai_harness.shell._toolset import PERSISTENT_TOOL_NAME, RUN_SCOPED_TOOL_NAMES, ShellToolset
 
 _CLEAR_CWD_ON_DEACTIVATE_PATCH = 'pydantic_ai_harness:shell_clear_cwd_on_deactivate'
 """The durable replay patch for removing a copy loaded mid-run's saved directory in `on_deactivate`, a new durable
@@ -197,10 +198,13 @@ class Shell(AbstractCapability[AgentDepsT]):
             self.denied_commands = [] if self.allowed_commands else list(_DEFAULT_DENIED_COMMANDS)
 
     def durable_traits(self) -> DurableTraits:
-        # A copy loaded mid-run first asks the patch in `on_deactivate`; the run asks it as it starts instead.
-        if not self.persist_cwd:
-            return DurableTraits()
-        return DurableTraits(deferred_replay_patches=(_CLEAR_CWD_ON_DEACTIVATE_PATCH,))
+        # The run asks both as it starts: `shell` calls that run side by side would otherwise race to ask the first,
+        # and a copy loaded mid-run would first ask the second in `on_deactivate`. Any engine can run the tool in
+        # workflow code, when it's set to `durable=False`.
+        return DurableTraits(
+            replay_patches=(SINGLE_LOG_READ_PATCH,) if PERSISTENT_TOOL_NAME in self.tools else (),
+            deferred_replay_patches=(_CLEAR_CWD_ON_DEACTIVATE_PATCH,) if self.persist_cwd else (),
+        )
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         self._run_wrap(ctx).wrapped = True

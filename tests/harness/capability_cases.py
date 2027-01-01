@@ -248,6 +248,11 @@ LAMBDA_COMPACTED_SIZE_STEP = 'pydantic_ai:patch:pydantic_ai:compacted_size'
 LAMBDA_SKILLS_NAME_CLASH_STEP = 'pydantic_ai:patch:pydantic_ai_harness.skills.operator_wins_name_clash'
 """`SKILLS_NAME_CLASH_STEP` as AWS Lambda, Absurd and pgtask record it."""
 
+SHELL_LOG_READ_STEP = 'DBOS.patch-pydantic_ai_harness:shell_single_log_read'
+"""The DBOS patch step that gates how the `shell` tool reads a finished command's log, asked as the run starts."""
+SHELL_LOG_READ_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:shell_single_log_read'
+"""`SHELL_LOG_READ_STEP` as AWS Lambda, Absurd and pgtask record it."""
+
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
     """The DBOS steps of `calls` workspace calls, the run's `ensure` included."""
@@ -1516,6 +1521,7 @@ CASES: dict[str, CapabilityCase] = {
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
             dbos=(
+                SHELL_LOG_READ_STEP,
                 'DBOS.patch-pydantic_ai_harness.coder.bundled_skills',
                 SKILLS_NAME_CLASH_STEP,
                 *_workspace_steps(3),
@@ -1523,7 +1529,7 @@ CASES: dict[str, CapabilityCase] = {
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
                 _STATE_PATCH_STEP,
-                *_workspace_steps(51),
+                *_workspace_steps(43),
             ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
@@ -1543,6 +1549,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: shell',
             ),
             aws_lambda=(
+                SHELL_LOG_READ_UNIT,
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
@@ -1560,6 +1567,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
             ),
             absurd=(
+                SHELL_LOG_READ_UNIT,
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
@@ -1577,6 +1585,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
             ),
             pgtask=(
+                SHELL_LOG_READ_UNIT,
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
@@ -1636,9 +1645,10 @@ CASES: dict[str, CapabilityCase] = {
         ),
         durable_steps=DurableSteps(
             dbos=(
+                SHELL_LOG_READ_STEP,
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
-                *_workspace_steps(16),
+                *_workspace_steps(8),
                 'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
                 'capability__freehand_transcript.read_transcript',
@@ -1663,6 +1673,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: freehand_transcript.write_transcript',
             ),
             aws_lambda=(
+                SHELL_LOG_READ_UNIT,
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
                 'function_toolset__shell.call_tool:shell',
@@ -1672,6 +1683,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__freehand_transcript.write_transcript',
             ),
             absurd=(
+                SHELL_LOG_READ_UNIT,
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
                 'function_toolset__shell.call_tool:shell',
@@ -1681,6 +1693,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__freehand_transcript.write_transcript',
             ),
             pgtask=(
+                SHELL_LOG_READ_UNIT,
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
                 'function_toolset__shell.call_tool:shell',
