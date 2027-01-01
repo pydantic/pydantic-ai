@@ -61,6 +61,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     PLAIN_DELEGATION_PATCH,
     SELF_AGENT_NAME,
     CountedDelegations,
+    FrameworkSubAgent,
     RecordedDelegation,
     RepositoryAgentsToolset,
     RunDelegations,
@@ -651,7 +652,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             capabilities=capabilities or None,
         )
         if source is None:
-            return SubAgent(agent)
+            return FrameworkSubAgent(agent)
         return UntrustedSubAgent(agent, name=name) if authority == 'none' else UserSubAgent(agent, name=name)
 
     def _disk_toolsets(

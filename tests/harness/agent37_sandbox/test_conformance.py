@@ -16,11 +16,11 @@ from pathlib import Path
 import httpx2
 import pytest
 
-from pydantic_ai.workspaces import CommandResult, LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness import Agent37Sandbox, Agent37SandboxBackend
 
-from .test_agent37_sandbox import JSON_OBJECT, Agent37Wire, exec_result
+from .test_agent37_sandbox import JSON_OBJECT, Agent37Wire, run_locally
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
@@ -33,8 +33,7 @@ class TestFakeAgent37SandboxBackend(WorkspaceBackendSuite):
     async def sandbox(self, tmp_path: Path) -> AsyncIterator[Agent37Sandbox[None]]:
         root = tmp_path.resolve() / 'instance'
         wire = Agent37Wire()
-        local = Workspace(LocalWorkspaceBackend(tmp_path))
-        pending: list[asyncio.Task[CommandResult]] = []
+        pending: list[asyncio.Task[httpx2.Response]] = []
 
         async def serve(request: httpx2.Request) -> httpx2.Response:
             response = await wire.handle(request)
@@ -45,12 +44,12 @@ class TestFakeAgent37SandboxBackend(WorkspaceBackendSuite):
             # Cancelling an HTTP request doesn't kill the supervisor. The backend sends a separate stop.
             command = JSON_OBJECT.validate_json(request.content)['command']
             assert isinstance(command, str)
-            task = asyncio.create_task(local.run(command, shell=True, timeout=10))
+            task = asyncio.create_task(run_locally(command, tmp_path))
             pending.append(task)
             result = await asyncio.shield(task)
             if wire.instance is None:
                 return httpx2.Response(404)
-            return exec_result(result.stdout, result.stderr, result.exit_code)
+            return result
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(serve)) as client:
             yield Agent37Sandbox(api_key='control-secret', http_client=client, working_dir=str(root))

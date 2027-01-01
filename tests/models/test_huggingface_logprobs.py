@@ -94,7 +94,7 @@ async def test_huggingface_logprobs(
 async def test_huggingface_logprobs_not_requested(allow_model_requests: None):
     c = completion_message(ChatCompletionOutputMessage(content='hello', role='assistant'))
     mock_client = MockHuggingFace.create_mock(c)
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m)
 
     result = await agent.run('hello')
@@ -113,7 +113,7 @@ async def test_huggingface_logprobs_null_top_logprobs(allow_model_requests: None
     )
     c = completion_message(ChatCompletionOutputMessage(content='hello', role='assistant'), logprobs=logprobs)
     mock_client = MockHuggingFace.create_mock(c)
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m, model_settings=HuggingFaceModelSettings(huggingface_logprobs=True))
 
     result = await agent.run('hello')
@@ -181,7 +181,7 @@ async def test_huggingface_logprobs_streaming_accumulates(allow_model_requests: 
     """The streamed recording carries logprobs in one chunk only, so this pins collecting them across chunks."""
     stream = [logprobs_chunk('hello ', -0.25), logprobs_chunk('world', -1.5, finish_reason='stop')]
     mock_client = MockHuggingFace.create_stream_mock(stream)
-    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+    m = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client))
     agent = Agent(m, model_settings=HuggingFaceModelSettings(huggingface_logprobs=True, huggingface_top_logprobs=1))
 
     async with agent.run_stream('') as result:

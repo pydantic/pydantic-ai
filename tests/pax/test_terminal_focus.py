@@ -1334,14 +1334,15 @@ async def test_an_approval_whose_turn_comes_while_hidden_prints_its_command_once
             group.start_soon(approve, held('rm -rf second', 'second'))
             await settle(lambda: len(answerer.questions) == 2)
             assert await home.show_live(b.conversation.conversation_id) == ''
-            question = answerer.request('first').questions[0]
-            answerer.reply('first', [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
+            first, second = answerer.questions
+            question = answerer.request(first.id).questions[0]
+            answerer.reply(first.id, [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
             await settle(lambda: len(answerer.questions) == 1 and home.questions.menu is not None)
             assert 'rm -rf second' not in terminal.transcript.printed(width=100), 'its turn came while hidden'
             await terminal.show(home)
             await anyio.wait_all_tasks_blocked()
             assert f'{HELD}:\nrm -rf second' in terminal.transcript.printed(width=100)
-            answerer.reply('second', None)
+            answerer.reply(second.id, None)
         home.live_session.send_input('/exit')
 
     assert await desk.run(body) == 'exit'

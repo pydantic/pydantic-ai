@@ -30,7 +30,9 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
+    ModelResponse,
     TextContent,
+    TextPart,
     ToolResultSource,
     UserPromptPart,
 )
@@ -961,6 +963,38 @@ async def test_legacy_shell_context_user_prompt_still_resumes(tmp_path: Path, mo
     )
     assert '$ echo old' in text
     assert _sent_prompts(requests[0]) == [legacy, 'continue']
+
+
+async def test_the_shell_hint_names_an_unavailable_workspace(tmp_path: Path) -> None:
+    """Over a conversation that worked in a workspace nothing supplies, the hint says so instead of naming this folder."""
+    shell = create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=100, height=24),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        message_history=[ModelResponse(parts=[TextPart('done')], workspace_ref=WorkspaceRef(provider='fake', id='x'))],
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    assert shell.terminal is not None
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with shell.process:
+            drive = asyncio.create_task(shell.terminal.drive(shell))
+            while (editor := shell.terminal.editor) is None:
+                await anyio.wait_all_tasks_blocked()
+            for draft, head in (('!ls', 'shell mode'), ('!!ls', 'shell mode (terminal)')):
+                editor.buffer.replace(draft)
+                assert f"{head} · the 'fake' workspace is not available" in Text.from_ansi(editor.frame()[2]).plain
+            editor.buffer.replace('')
+            shell.send_input('/exit')
+            assert await asyncio.wait_for(drive, timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+    await shell.close('exit')
 
 
 async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None:
