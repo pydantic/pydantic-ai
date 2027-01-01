@@ -455,7 +455,7 @@ class _MeetingBedrockClient:
         self.call = threading.Barrier(parties, timeout=RELEASE_TIMEOUT)
         self.read = threading.Barrier(parties, timeout=RELEASE_TIMEOUT)
 
-    def converse(self, **_: Any) -> dict[str, Any]:
+    def converse(self, **_: object) -> dict[str, object]:
         self.call.wait()
         return {
             'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
@@ -464,11 +464,11 @@ class _MeetingBedrockClient:
             'ResponseMetadata': {},
         }
 
-    def converse_stream(self, **_: Any) -> dict[str, Any]:
+    def converse_stream(self, **_: object) -> dict[str, object]:
         self.call.wait()
         return {'stream': _MeetingEventStream(self.read), 'ResponseMetadata': {}}
 
-    def invoke_model(self, **_: Any) -> dict[str, Any]:
+    def invoke_model(self, **_: object) -> dict[str, object]:
         self.call.wait()
         return {'body': io.BytesIO(b'{"embedding": [0.1, 0.2]}'), 'ResponseMetadata': {}}
 
@@ -477,7 +477,7 @@ class _MeetingBedrockClient:
 class _MeetingEventStream:
     barrier: threading.Barrier
 
-    def __iter__(self) -> Iterator[dict[str, Any]]:
+    def __iter__(self) -> Iterator[dict[str, object]]:
         self.barrier.wait()
         yield {'messageStart': {'role': 'assistant'}}
         yield {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'hi'}}}
@@ -504,7 +504,7 @@ class _GatedBedrockClient:
         self.active = 0
         self.max_active = 0
 
-    def converse(self, **_: Any) -> dict[str, Any]:
+    def converse(self, **_: object) -> dict[str, object]:
         reached = False
         with self._lock:
             self.active += 1
@@ -521,6 +521,11 @@ class _GatedBedrockClient:
             'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
             'ResponseMetadata': {},
         }
+
+
+def _as_client(stand_in: object) -> BedrockRuntimeClient:
+    """Pass a stand-in, which has only the members its test uses, where a Bedrock client is expected."""
+    return stand_in  # pyright: ignore[reportReturnType]
 
 
 @contextmanager
@@ -554,7 +559,7 @@ async def test_thread_limiter_size(default_threads: int, max_pool_connections: i
 
     Not a VCR test: it reads the private sizing helper at limiter sizes no recording exercises."""
 
-    client = cast(Any, _MeetingBedrockClient(max_pool_connections, parties=1))
+    client = _as_client(_MeetingBedrockClient(max_pool_connections, parties=1))
     with _default_thread_tokens(default_threads):
         limiter = _thread_limiter(client)
     assert limiter is None if expected is None else limiter is not None and limiter.total_tokens == expected
@@ -565,8 +570,8 @@ def test_thread_limiter_is_per_client_and_cached():
 
     Not a VCR test: it reads the private sizing helper, which no recording reaches."""
 
-    first = cast(Any, _MeetingBedrockClient(100, parties=1))
-    second = cast(Any, _MeetingBedrockClient(100, parties=1))
+    first = _as_client(_MeetingBedrockClient(100, parties=1))
+    second = _as_client(_MeetingBedrockClient(100, parties=1))
 
     async def main() -> None:
         limiter = _thread_limiter(first)
@@ -583,7 +588,7 @@ def test_thread_limiter_is_per_event_loop():
 
     Not a VCR test: it reads the private sizing helper, which no recording reaches."""
 
-    client = cast(Any, _MeetingBedrockClient(100, parties=1))
+    client = _as_client(_MeetingBedrockClient(100, parties=1))
     limiters: list[object] = []
 
     async def main() -> None:
@@ -601,7 +606,7 @@ async def test_thread_limiter_created_after_default_is_raised():
     Not a VCR test: it reads the private sizing helper, which no recording reaches.
     """
 
-    client = cast(Any, _MeetingBedrockClient(100, parties=1))
+    client = _as_client(_MeetingBedrockClient(100, parties=1))
     with _default_thread_tokens(10):
         assert _thread_limiter(client) is None
     with _default_thread_tokens(40):
@@ -619,7 +624,7 @@ async def test_concurrent_requests_use_pool_sized_limiter(allow_model_requests: 
     parties = 41
     client = _MeetingBedrockClient(max_pool_connections=parties, parties=parties)
     model = BedrockConverseModel(
-        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=cast(Any, client))
+        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=_as_client(client))
     )
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
     texts: list[str | None] = []
@@ -647,7 +652,7 @@ async def test_concurrent_embeddings_use_pool_sized_limiter(allow_model_requests
     parties = 41
     client = _MeetingBedrockClient(max_pool_connections=parties, parties=parties)
     model = BedrockEmbeddingModel(
-        'amazon.titan-embed-text-v2:0', provider=BedrockProvider(bedrock_client=cast(Any, client))
+        'amazon.titan-embed-text-v2:0', provider=BedrockProvider(bedrock_client=_as_client(client))
     )
     embeddings: list[list[float]] = []
 
@@ -678,7 +683,7 @@ async def test_concurrent_requests_stay_on_default_limiter(
     Not a VCR test: it asserts how many stub calls block at once, which no recording holds."""
     client = _GatedBedrockClient(max_pool_connections, reached_target=expected_max_active)
     model = BedrockConverseModel(
-        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=cast(Any, client))
+        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=_as_client(client))
     )
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
 
