@@ -9,6 +9,7 @@ import sys
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -253,6 +254,141 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
             await turn_ended.wait()
         # The turn saved the held line as it ended.
         assert 'mid-turn-output' in str(runtime.session.messages)
+
+
+async def from_key_reader(callback: Callable[[], None]) -> None:
+    """Run `callback` as the terminal's input reader does: from the event loop, with no current task.
+
+    The empty context matters too: anyio's pytest plugin names the running library in the test's own, which hides
+    that a task group can't start a task there.
+    """
+    ran = anyio.Event()
+    failed: list[BaseException] = []
+
+    def read() -> None:
+        try:
+            callback()
+        # Only a regression gets here: caught, it fails the test at once instead of after its readiness timeout.
+        except BaseException as exc:  # pragma: no cover
+            failed.append(exc)
+        ran.set()
+
+    asyncio.get_running_loop().call_soon(read, context=Context())
+    await ran.wait()
+    assert failed == []
+
+
+@asynccontextmanager
+async def turn_running(tmp_path: Path) -> AsyncGenerator[tuple[SessionRuntime[None, str], LivePrompt, anyio.Event]]:
+    """A session in the middle of a turn, which ends once the event is set."""
+    answer = anyio.Event()
+
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        await answer.wait()
+        yield 'done'
+
+    async with (
+        live_shell(tmp_path, model=FunctionModel(stream_function=reply)) as (runtime, live),
+        anyio.create_task_group() as group,
+    ):
+        group.start_soon(runtime._dispatch_input, 'hello')  # pyright: ignore[reportPrivateUsage]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not runtime.session.running:
+                await anyio.wait_all_tasks_blocked()
+        yield runtime, live, answer
+        answer.set()
+
+
+async def test_a_line_typed_during_a_turn_starts_from_the_key_reader_and_outlives_the_turn(
+    tmp_path: Path, shown: dict[str, anyio.Event]
+) -> None:
+    """#20239: the line's task never started, so its row stayed at `resolving workspace` and could not be stopped."""
+    async with turn_running(tmp_path) as (runtime, live, answer):
+
+        def enter(text: str) -> None:
+            live.buffer.replace(text)
+            live.feed('enter')
+
+        def type_line() -> None:
+            enter('!echo started; exec sleep 30')
+            assert rows(runtime) == [
+                '⠦ ! echo started; exec sleep 30 [sh1] · 0s · resolving workspace · /tasks stop sh1'
+            ]
+
+        await from_key_reader(type_line)
+        line = await running_line(runtime, shown, 'started')
+        answer.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while runtime.session.running:
+                await anyio.wait_all_tasks_blocked()
+        assert runtime.bang_lines.lines == [line] and not line.done.is_set()
+        assert await runtime.tasks_command(['stop', line.id])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await line.done.wait()
+        assert runtime.bang_lines.lines == []
+
+
+async def test_tasks_stop_ends_a_line_before_it_starts(tmp_path: Path) -> None:
+    started = tmp_path / 'started'
+    async with turn_running(tmp_path) as (runtime, live, _):
+        lines: list[BangLine] = []
+
+        def type_line_and_stop() -> None:
+            assert runtime.run_now(f'!touch "{started}"')
+            lines.extend(runtime.bang_lines.lines)
+            assert runtime.run_now('/tasks stop sh1')
+
+        await from_key_reader(type_line_and_stop)
+        [line] = lines
+        assert live.notice.endswith('[sh1].')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await line.done.wait()
+        assert runtime.bang_lines.lines == []
+        assert not started.exists()
+
+
+async def test_esc_ends_a_line_before_it_starts(tmp_path: Path) -> None:
+    started = tmp_path / 'started'
+    async with live_shell(tmp_path) as (runtime, live):
+        waiting: list[bool] = []
+
+        def esc() -> None:
+            [line] = runtime.bang_lines.lines
+            waiting.append(runtime.interrupts.active and not line._interrupts.active)  # pyright: ignore[reportPrivateUsage]
+            live.feed('escape')
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as group:
+                group.start_soon(runtime._dispatch_input, f'!touch "{started}"')  # pyright: ignore[reportPrivateUsage]
+                # One loop step after the dispatch lists the line: the dispatch waits on it, and its own task has not run.
+                loop = asyncio.get_running_loop()
+                loop.call_soon(loop.call_soon, esc)
+        assert waiting == [True]
+        assert runtime.bang_lines.lines == []
+        assert not started.exists()
+
+
+async def test_a_line_that_cannot_start_is_not_listed() -> None:
+    lines = BangLines()
+    ran: list[BangLine] = []
+
+    async def execute(line: BangLine) -> None:
+        # Neither line starts.
+        ran.append(line)  # pragma: no cover
+
+    async with lines.opened():
+        # The session ends before the line's task starts.
+        lines.start('first', execute)
+        assert lines.busy()
+    assert not lines.busy()
+
+    async with lines.opened():
+        assert lines._starts is not None  # pyright: ignore[reportPrivateUsage]
+        lines._starts.close()  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(anyio.ClosedResourceError):
+            lines.start('second', execute)
+        assert not lines.busy()
+    assert ran == []
 
 
 async def test_workspace_resolution_shows_in_the_panel(tmp_path: Path) -> None:
