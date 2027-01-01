@@ -3223,8 +3223,7 @@ class _StopIterationHookCap(AbstractCapability[object]):
     async def on_node_run_error(
         self, ctx: RunContext[object], *, node: AgentNode[object], error: Exception
     ) -> NodeResult[object]:
-        self._raise_from('on_node_run_error')
-        raise error
+        raise self.stop
 
 
 @dataclass
