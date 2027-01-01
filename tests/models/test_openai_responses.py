@@ -21873,26 +21873,21 @@ async def test_openai_responses_web_search_empty_allowed_domains(allow_model_req
     assert not get_mock_responses_kwargs(mock_client)[0].get('tools')
 
 
-@pytest.mark.parametrize(
-    ('model_class', 'provider_class', 'model_name'),
-    [
-        pytest.param(OpenAIResponsesModel, OpenRouterProvider, 'openai/gpt-6-luna', id='openrouter'),
-        pytest.param(DeepSeekResponsesModel, DeepSeekProvider, 'deepseek-v4-pro', id='deepseek'),
-        pytest.param(OpenAIResponsesModel, TogetherProvider, 'openai/gpt-oss-120b', id='together'),
-    ],
-)
+@pytest.mark.parametrize('provider_name', ['openrouter', 'deepseek', 'together'])
 async def test_openai_responses_web_search_empty_allowed_domains_on_other_providers(
-    allow_model_requests: None,
-    model_class: type[OpenAIResponsesModel],
-    provider_class: type[OpenRouterProvider] | type[DeepSeekProvider] | type[TogetherProvider],
-    model_name: str,
+    allow_model_requests: None, provider_name: Literal['openrouter', 'deepseek', 'together']
 ) -> None:
     """Providers that reuse the Responses mapping refuse an empty allowlist instead of dropping the filter.
 
     Not a VCR test: cassette matching can ignore the request body, so the payload is asserted directly.
     """
     mock_client = MockOpenAIResponses.create_mock(_text_reply('empty', 'done'))
-    model = model_class(model_name, provider=provider_class(openai_client=mock_client))
+    if provider_name == 'openrouter':
+        model = OpenAIResponsesModel('openai/gpt-6-luna', provider=OpenRouterProvider(openai_client=mock_client))
+    elif provider_name == 'deepseek':
+        model = DeepSeekResponsesModel('deepseek-v4-pro', provider=DeepSeekProvider(openai_client=mock_client))
+    else:
+        model = OpenAIResponsesModel('openai/gpt-oss-120b', provider=TogetherProvider(openai_client=mock_client))
 
     with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
         await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))]).run('hello')
