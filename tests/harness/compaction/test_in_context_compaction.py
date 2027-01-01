@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
@@ -18,7 +17,6 @@ from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext, ToolRet
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import (
     ModelAPIError,
-    PydanticAIDeprecationWarning,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
 )
@@ -1340,8 +1338,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_framing_announcement_in_model_settings_warns_once_not_each_run(self):
         """Not a VCR test: the warning is raised when the capability is built, before any request."""
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always', UserWarning)
+        with pytest.warns(UserWarning) as caught:
             agent = Agent(
                 FunctionModel(Recorder(record='<summary>s</summary>')),
                 capabilities=[InContextCompaction(model_settings={'framing_announcement': 'never'})],
@@ -1394,9 +1391,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             capabilities=[InContextCompaction(model_settings={'extra_headers': {'Authorization': 'a'}})],
         )
 
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', PydanticAIDeprecationWarning)
-            await agent.run('next', message_history=history(), compact=True)
+        # The suite turns warnings into errors, so a deprecation warning here fails the test.
+        await agent.run('next', message_history=history(), compact=True)
 
         [(_, info)] = recorder.compactions
         assert info.model_settings == {'extra_headers': {'Authorization': 'a'}}

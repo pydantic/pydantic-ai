@@ -7,7 +7,6 @@ the request is recorded like the run's own, and the cancellation of a suspended 
 from __future__ import annotations
 
 import uuid
-import warnings
 from collections.abc import Generator
 from pathlib import Path
 
@@ -180,13 +179,13 @@ async def test_dbos_warns_once_about_a_credential_header_in_model_settings(dbos:
     async def run_without() -> str:
         return (await without.run('continue', message_history=_history('explore'))).output
 
-    with pytest.warns(PydanticAIDeprecationWarning) as recorded:
+    message = r"The 'Authorization' header .* Return it from a capability's `resolve_model_settings`"
+    with pytest.warns(PydanticAIDeprecationWarning, match=message) as recorded:
         assert await run_with_header() == 'done'
-    assert [str(warning.message).split("'")[1] for warning in recorded] == ['Authorization']
+    assert len(recorded) == 1
 
-    with warnings.catch_warnings():
-        warnings.simplefilter('error', PydanticAIDeprecationWarning)
-        assert await run_without() == 'done'
+    # The suite turns warnings into errors, so a deprecation warning here fails the test.
+    assert await run_without() == 'done'
 
 
 async def test_dbos_records_the_cancellation_of_a_suspended_record(dbos: DBOS) -> None:

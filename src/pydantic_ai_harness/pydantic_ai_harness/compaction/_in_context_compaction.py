@@ -286,11 +286,13 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
     stays the conversation's. The settings the run's capabilities add with `resolve_model_settings` still come last.
     On Anthropic, a `tool_choice` or thinking setting that differs from the conversation's leaves the cached message
     history unread. `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises
-    a `ValueError`, since the record is a text reply.
+    a `ValueError`, since the record is a text reply. With a durable engine, a credential header in
+    `extra_headers` warns, as one in the run's settings does.
     """
 
     id: str | None = 'in_context_compaction'
-    """Fixed by default, like the other compaction strategies': two resolve to one, the later's settings kept."""
+    """Fixed by default, like the other compaction strategies': two resolve to one, keeping the later's values,
+    with `model_settings` merged key by key."""
 
     def __post_init__(self) -> None:
         if self.max_quotes < 0:
