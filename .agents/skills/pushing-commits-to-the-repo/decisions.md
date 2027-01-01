@@ -55,18 +55,19 @@ Stage 2 lists, Stage 2 wins.
 
 ## How to ask the maintainer
 
-Keep the question visible until the maintainer answers it, and keep working on everything the answer does
-not block. When you ask in a PR comment, also raise the question as below, with a link to the comment.
+Keep the question visible until the maintainer answers it, and do everything that the answer does not
+block. When you ask in a PR comment, also raise the question as below, with a link to the comment.
 
-- **The answer does not block you, in Paxie:** use its question tool. The question appears on the
-  maintainer's **For you** page. Ask an admin to turn on `questions_stay_open` under
-  **Settings › Feature flags**. While the flag is off, which is the default, a question stops the run
-  until someone answers it. The flag applies only in a Paxie's Home: in any other thread, finish the work
-  that the answer does not block before you ask.
-- **The answer does not block you, in any other harness, Pax included:** use the waiting-on-you plugin. It
-  keeps each open question in a list beside the conversation and sends you the answer as a new prompt.
-  When your session lacks its tools, make the question the standalone last line of your message, and ask
-  the person driving you to install the plugin for your harness from
+- **The answer does not block you, in Paxie:** finish the work that the answer does not block, then use
+  Paxie's question tool. The question appears on the maintainer's **For you** page. Ask an admin to turn
+  on `questions_stay_open` under **Settings › Feature flags**. While the flag is off, which is the
+  default, the run waits at the question until someone answers it. With the flag on, the run ends, the
+  question stays open, and the answer starts your next turn. The flag applies only in a Paxie's Home.
+- **The answer does not block you, in any other harness, Pax included:** use the waiting-on-you plugin, and
+  keep working. The plugin keeps each open question in a list beside the conversation and sends you the
+  answer as a new prompt. When your session lacks its tools, finish the work that the answer does not
+  block, then make the question the standalone last line of your message, and ask the person driving you to
+  install the plugin for your harness from
   [davids-ai-toolset](https://github.com/dsfaccini/davids-ai-toolset).
 - **You cannot continue without the answer:** use your harness's structured question tool
   (`AskUserQuestion` in Claude Code).
