@@ -22,14 +22,16 @@ build it in the PR and raise it with the maintainer in the PR comment that step 
 `pushing-commits-to-the-repo` → "After you push — the loop" describes; do not park the PR for
 approval first. A change to an existing default stays Stage 2.
 
-Handle these without asking: every blocking finding; test placement within an existing file;
-commit, lint and push after agreed fixes; the wording of docs pages, once you checked it
-against the code; tearing down closed work; posting GitHub text other than the text Stage 2 lists; closing, with a reply that links the evidence, an issue that main already
-fixes (link the commit or PR) or one whose reported repro you ran on main without the reported
-failure (step 4 of `pushing-commits-to-the-repo` → "After you push — the loop" says what a repro you
-could not run proves); routing a verified follow-up issue on the maintainer's immediate route
-(`file-followup-issue` → "Maintainer routing mechanics"). When a blocking finding needs a call that
-Stage 2 lists, Stage 2 wins.
+Handle these without asking: every blocking finding; test placement within an existing file; commit,
+lint and push after agreed fixes; the wording of docs pages, once you checked it against the code,
+except a security claim ([open-the-pr.md](open-the-pr.md#write-the-title-and-body) and
+`THREAT_MODEL.md` → "Keeping this model current" say who confirms it); tearing down closed work;
+posting GitHub text other than the text Stage 2 lists; closing, with a reply that links the
+evidence, an issue that main already fixes (link the commit or PR) or one whose reported repro you
+ran on main without the reported failure (step 4 of `pushing-commits-to-the-repo` → "After you push
+— the loop" says what a repro you could not run proves); routing a verified follow-up issue on the
+maintainer's immediate route (`file-followup-issue` → "Maintainer routing mechanics"). When a
+blocking finding needs a call that Stage 2 lists, Stage 2 wins.
 
 ## Stage 2: ask the maintainer
 
