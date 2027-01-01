@@ -106,6 +106,7 @@ def _ctx(
     ctx._run_state = (run or _run())._run_state  # pyright: ignore[reportPrivateUsage]
     # A generated reminder's run carries it onto its messages, which must not reach back into this mock and its state.
     ctx.conversation_id = None
+    ctx.tool_call_id = None
     ctx.run_step = run_step
     ctx.messages = messages if messages is not None else []
     ctx.usage = usage if usage is not None else RunUsage()
@@ -1372,15 +1373,19 @@ class TestLLMReminder:
         await reminder(_ctx(messages=[]))
         assert store['prompt'] == 'No activity yet.'
 
-    async def test_caches_agent(self) -> None:
-        store: dict[str, str] = {}
-        reminder = LLMReminder(interval=1, model=_capture_model(store))
+    async def test_generation_stays_in_the_parents_conversation(self) -> None:
+        """Not a VCR test: it reads the messages the local model is given."""
+        seen: list[str | None] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(messages[-1].conversation_id)
+            return ModelResponse(parts=[TextPart('generated')])
+
+        reminder = LLMReminder(interval=1, model=FunctionModel(fn))
         ctx = _ctx(messages=[ModelRequest(parts=[UserPromptPart('g')])])
-        first = await reminder(ctx)
-        agent_after_first = reminder._agent  # pyright: ignore[reportPrivateUsage]
-        second = await reminder(ctx)
-        assert first == second == _generated('generated')
-        assert reminder._agent is agent_after_first  # pyright: ignore[reportPrivateUsage]
+        ctx.conversation_id = 'parent-conversation'
+        assert await reminder(ctx) == _generated('generated')
+        assert seen == ['parent-conversation']
 
     async def test_blank_output_returns_none(self) -> None:
         store: dict[str, str] = {}

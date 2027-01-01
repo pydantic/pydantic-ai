@@ -559,6 +559,16 @@ _LLM_REMINDER_NOTE = (
 
 
 @dataclass
+class _ParentConversation(AbstractCapability[object]):
+    """Keeps the generating run in its parent's conversation, which `run_side` doesn't pass on by itself."""
+
+    conversation_id: str | None
+
+    def get_default_conversation_id(self, run_id: str) -> str | None:
+        return self.conversation_id
+
+
+@dataclass
 class LLMReminder(Generic[AgentDepsT]):
     """Dynamic reminder whose text a model generates from a compact transcript.
 
@@ -586,7 +596,6 @@ class LLMReminder(Generic[AgentDepsT]):
     history for good, so a run of R requests gains `R // interval` parts. `interval=1` generates on every
     request.
     """
-    _agent: Agent[None, str] | None = field(default=None, init=False, repr=False, compare=False)
     _warned_runs: dict[str, None] = field(default_factory=dict[str, None], init=False, repr=False, compare=False)
     """Runs whose generation failure was already logged, oldest first (an ordered set, bounded)."""
 
@@ -637,18 +646,19 @@ class LLMReminder(Generic[AgentDepsT]):
         return await self._generate_from_transcript(ctx, transcript)
 
     async def _generate_from_transcript(self, ctx: RunContext[AgentDepsT], transcript: str) -> str | None:
-        agent = self._agent
-        if agent is None:
-            agent = Agent(self.model, name='system_reminders', instructions=self.instructions, output_type=str)
-            self._agent = agent
+        agent: Agent[object, str] = Agent(
+            self.model,
+            name='system_reminders',
+            instructions=self.instructions,
+            output_type=str,
+            capabilities=[
+                *parent_instrumentation(ctx),
+                *parent_egress(ctx),
+                _ParentConversation(ctx.conversation_id),
+            ],
+        )
         with second_model_prompt():
-            result = await agent.run(
-                transcript,
-                conversation_id=ctx.conversation_id,
-                usage=ctx.usage,
-                usage_limits=ctx.usage_limits,
-                capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)],
-            )
+            result = await agent.run_side(ctx, transcript)
         text = result.output.strip()
         return text or None
 
