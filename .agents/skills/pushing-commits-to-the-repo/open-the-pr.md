@@ -39,9 +39,10 @@ contents from the count. For a feature or behavior change, use this order:
    reproduce the behavior.
 5. **What changes for existing users** — State the effect in one sentence. `Nothing` is valid.
    When the PR changes what a model request or a tool call sends, or what a tool result stores, also say
-   what happens to a durable run that is in flight across the upgrade. Check Hatchet (it compares a child
-   task's recorded input on replay), Prefect (inputs are part of the cache key), and Temporal and DBOS
-   (the number, order and names of steps). Mark each statement you read in the code and did not run.
+   what happens to a durable run that is in flight across the upgrade. Check each engine that
+   `pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md` lists under "Where each engine stands", and start
+   with Hatchet and Prefect, which also compare recorded inputs. Mark each statement that you read in the
+   code and did not run.
 
 Use one collapsed `<details>` section per goal only when the PR has multiple independent goals.
 For a trivial PR, use the issue link, the opening explanation, and the test plan.

@@ -149,9 +149,10 @@ For detailed workflows see `.claude/skills/testing-skill/SKILL.md`.
 
 Every cassette must be recorded by its own test. A cassette at `tests/<dir>/cassettes/<file_stem>/<test>.yaml` comes from a `--record-mode=rewrite` run of `<test>` in `tests/<dir>/<file_stem>.py`. Never copy a cassette from another test, and never edit its requests or responses by hand: replay would then test the code against an exchange no provider produced. To replay one recording in several tests, name it with `@pytest.mark.vcr('<name>.yaml')` and say why in the docstring.
 
-When you record a durable-execution fixture, such as a Temporal history or a DBOS store, pass an explicit
-neutral identity, for example `WorkflowEnvironment.start_time_skipping(identity='<fixture-name>')`. The
-default identity is `<pid>@<hostname>`, and the fixture would publish your machine's name.
+When you record a Temporal history, pass an explicit neutral `identity` to both `Client.connect` and
+`Worker`, as `tests/harness/skills/temporal_main_recorded_name_clash.py` does. The default identity is
+`<pid>@<host>`, so the fixture would publish your machine's name. Check any other durable-execution
+recording for your host name before you commit it.
 
 ### Realtime WebSocket and LiveKit cassettes
 

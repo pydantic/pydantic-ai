@@ -55,21 +55,23 @@ Stage 2 lists, Stage 2 wins.
 
 ## How to ask the maintainer
 
-Ask so that the question stays visible until the maintainer answers it, and so that you keep working
-on everything the answer does not block. Never leave a question only in prose.
+Keep the question visible until the maintainer answers it, and keep working on everything the answer does
+not block. When you ask in a PR comment, also raise the question as below, with a link to the comment.
 
-- **In Paxie:** use its question tool. The question appears on the maintainer's **For you** page. Have an
-  admin turn on `questions_stay_open` under **Settings › Feature flags**: it is off by default, and a
-  question then stops the run until someone answers. It applies to a Paxie's Home only, so in any other
-  thread, finish the work that the answer does not block before you ask.
-- **In any other harness, Pax included:** use the waiting-on-you plugin. It keeps each open question in a
-  list beside the conversation and sends you the answer as a new prompt. When your session lacks its tools,
-  ask the person driving you to install the plugin for your harness from
+- **The answer does not block you, in Paxie:** use its question tool. The question appears on the
+  maintainer's **For you** page. Ask an admin to turn on `questions_stay_open` under
+  **Settings › Feature flags**. While the flag is off, which is the default, a question stops the run
+  until someone answers it. The flag applies only in a Paxie's Home: in any other thread, finish the work
+  that the answer does not block before you ask.
+- **The answer does not block you, in any other harness, Pax included:** use the waiting-on-you plugin. It
+  keeps each open question in a list beside the conversation and sends you the answer as a new prompt.
+  When your session lacks its tools, make the question the standalone last line of your message, and ask
+  the person driving you to install the plugin for your harness from
   [davids-ai-toolset](https://github.com/dsfaccini/davids-ai-toolset).
-- **When you cannot continue without the answer, or the plugin is missing:** use your harness's structured
-  question tool (`AskUserQuestion` in Claude Code).
+- **You cannot continue without the answer:** use your harness's structured question tool
+  (`AskUserQuestion` in Claude Code).
 
-When another agent drives you, put the question in your report to that agent instead.
+When a manager drives you, put the question in your report to the manager instead.
 
 ## Scope: fold, split or stop
 
