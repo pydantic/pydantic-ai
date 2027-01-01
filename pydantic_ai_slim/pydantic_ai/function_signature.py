@@ -619,9 +619,10 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
-# Set while converting an `array` member of a type list, or an `object` member without `properties`. Types are registered
-# by `title` or path and the first one wins, so such a member registers no type, which keeps it from taking a name from
-# an object elsewhere in the schema. An object inside it renders unnamed, except a `$ref` to a def that has its own name.
+# Set while converting an `array` member of a type list, or an `object` member without `properties`. Types are
+# registered by `title` or path and the first one wins, so such a member registers no type, which keeps it from taking
+# a name from an object elsewhere in the schema. An object inside it renders unnamed, except a `$ref` to a def that has
+# its own name.
 _unnamed_objects: ContextVar[bool] = ContextVar('_unnamed_objects', default=False)
 
 # The most inline `$ref` resolutions one `from_schema` call takes. A chain of defs that each refer to the next twice
@@ -836,7 +837,7 @@ def _ref_to_expr(
     ref_name = ref.split('/')[-1]
     if (expr := _unnamed_ref_to_expr(ref_name, defs, referenced_types)) is not None:
         return expr
-    # Only an inline def gets this far while objects render unnamed, and it is resolved whether or not its name is taken.
+    # Only an inline def gets this far while objects render unnamed, and it is resolved even when its name is taken.
     registered = {} if _unnamed_objects.get() else referenced_types
     # Ensure referenced def generates TypeSignature if needed
     if ref_name in defs and ref_name not in registered:
@@ -978,32 +979,29 @@ def _type_list_to_expr(
     """Handle type lists like ['string', 'null']."""
     # The annotation says every member is a string, but nothing has validated the schema.
     if not all(isinstance(t, str) for t in schema_type):
-        return _invalid_type_list_to_expr(schema_type, schema, defs, referenced_types, tool_name, path)
+        # With a non-string member, an object with `properties` stands alone, else each member goes by its type name.
+        if 'object' in schema_type and 'properties' in schema:
+            base_expr = _type_to_expr('object', schema, defs, referenced_types, tool_name, path)
+            if 'null' in schema_type:
+                return UnionTypeExpr(members=[base_expr, _NONE])
+            return base_expr
+        return _join_type_list([_json_type_to_python(t) for t in schema_type])
+    type_exprs: list[TypeExpr] = []
     # JSON Schema forbids repeated members, but schemas with them reach us. Drop them before converting: converting a
     # repeated `array` or `object` member walks its subschema again, which is exponential in the nesting depth.
-    return _join_type_list(
-        [
-            _type_list_member_to_expr(t, schema, defs, referenced_types, tool_name, path)
-            for t in dict.fromkeys(schema_type)
-        ]
-    )
-
-
-def _invalid_type_list_to_expr(
-    schema_type: list[str],
-    schema: dict[str, Any],
-    defs: dict[str, dict[str, Any]],
-    referenced_types: dict[str, TypeSignature],
-    tool_name: str,
-    path: str,
-) -> TypeExpr:
-    """Handle a type list with a non-string member: an object with `properties` stands alone, else each by type name."""
-    if 'object' in schema_type and 'properties' in schema:
-        base_expr = _type_to_expr('object', schema, defs, referenced_types, tool_name, path)
-        if 'null' in schema_type:
-            return UnionTypeExpr(members=[base_expr, _NONE])
-        return base_expr
-    return _join_type_list([_json_type_to_python(t) for t in schema_type])
+    for member in dict.fromkeys(schema_type):
+        # `items` and the like are read from the schema that holds the list.
+        if member == 'object' and 'properties' in schema:
+            type_exprs.append(_object_to_expr(schema, defs, referenced_types, tool_name, path))
+        elif member not in ('array', 'object'):
+            type_exprs.append(_json_type_to_python(member))
+        else:
+            token = _unnamed_objects.set(True)
+            try:
+                type_exprs.append(_type_to_expr(member, schema, defs, referenced_types, tool_name, path))
+            finally:
+                _unnamed_objects.reset(token)
+    return _join_type_list(type_exprs)
 
 
 def _join_type_list(type_exprs: list[TypeExpr]) -> TypeExpr:
@@ -1015,26 +1013,6 @@ def _join_type_list(type_exprs: list[TypeExpr]) -> TypeExpr:
     if type_exprs:
         return UnionTypeExpr(members=type_exprs) if len(type_exprs) > 1 else type_exprs[0]
     return _ANY
-
-
-def _type_list_member_to_expr(
-    member: str,
-    schema: dict[str, Any],
-    defs: dict[str, dict[str, Any]],
-    referenced_types: dict[str, TypeSignature],
-    tool_name: str,
-    path: str,
-) -> TypeExpr:
-    """Convert one member of a type list, reading `items` and the like from the schema that holds the list."""
-    if member == 'object' and 'properties' in schema:
-        return _object_to_expr(schema, defs, referenced_types, tool_name, path)
-    if member not in ('array', 'object'):
-        return _json_type_to_python(member)
-    token = _unnamed_objects.set(True)
-    try:
-        return _type_to_expr(member, schema, defs, referenced_types, tool_name, path)
-    finally:
-        _unnamed_objects.reset(token)
 
 
 def _render_expr(expr: TypeExpr) -> str:
