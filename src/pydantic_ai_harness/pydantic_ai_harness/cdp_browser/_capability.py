@@ -17,7 +17,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset
-from pydantic_ai_harness._browser_egress import EgressPolicy
+from pydantic_ai_harness._browser_egress import EgressPolicy, refuse_under_egress
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
 from pydantic_ai_harness.cdp_browser._toolset import (
@@ -294,6 +294,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         return toolset
 
     async def _build_for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
+        refuse_under_egress(ctx, 'CDPBrowser')
         user_data_dir: str | Path | None = (
             _validate_user_data_dir(await _call_resolver(self.user_data_dir, ctx))
             if callable(self.user_data_dir)
@@ -313,6 +314,10 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two under one `id` are one browser stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Refuse a run under `Egress`, which this browser does not go through."""
+        refuse_under_egress(ctx, 'CDPBrowser')
 
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
         """Refuse every durable engine: a live Chrome cannot be checkpointed across durable units or worker restarts.
