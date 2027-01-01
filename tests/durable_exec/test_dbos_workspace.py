@@ -1296,7 +1296,10 @@ async def test_dbos_after_run_after_a_recovery_reads_no_activation_state(dbos: D
     def change(ctx: RunContext[None], text: str) -> str:
         capability = ctx.capabilities['notes']
         assert isinstance(capability, ActivationNotes)
-        capability.notes(ctx).append(text)
+        # Only one of the calls writes: two writing at once would conflict.
+        notes = capability.notes(ctx)
+        if text == 'a':
+            notes.append(text)
         return text
 
     async def after_run(ctx: RunContext[None], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
