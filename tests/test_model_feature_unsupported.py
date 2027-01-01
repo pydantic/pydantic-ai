@@ -683,7 +683,7 @@ DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         (BinaryContent(b'x', media_type='audio/wav'), 'audio_input'),
         (BinaryContent(b'x', media_type=DOCX), 'document_input'),
         (DocumentUrl(url='http://localhost/a.docx', media_type=DOCX), 'document_input'),
-        (UploadedFile(file_id='file-1', provider_name='anthropic', media_type='audio/mpeg'), 'audio_input'),
+        (UploadedFile(file_id='file-1', provider_name='anthropic', media_type='audio/mpeg'), 'uploaded_file_input'),
         (UploadedFile(file_id='file-1', provider_name='anthropic', media_type='video/mp4'), 'uploaded_file_input'),
     ],
 )

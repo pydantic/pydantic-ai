@@ -280,10 +280,14 @@ ERROR_OVERRIDES: dict[tuple[ProviderName, FileType, ContentSource | None, Return
     ),
     # Bedrock UploadedFile audio raises ModelFeatureUnsupportedError (not NotImplementedError like binary/url)
     ('bedrock_nova', 'audio', 'uploaded_file', None): ExpectError(
-        ModelFeatureUnsupportedError, r'Audio files are not supported for Bedrock UploadedFile', feature='audio_input'
+        ModelFeatureUnsupportedError,
+        r'Audio files are not supported for Bedrock UploadedFile',
+        feature='uploaded_file_input',
     ),
     ('bedrock_claude', 'audio', 'uploaded_file', None): ExpectError(
-        ModelFeatureUnsupportedError, r'Audio files are not supported for Bedrock UploadedFile', feature='audio_input'
+        ModelFeatureUnsupportedError,
+        r'Audio files are not supported for Bedrock UploadedFile',
+        feature='uploaded_file_input',
     ),
     # Claude on Bedrock doesn't support s3Uri for images
     ('bedrock_claude', 'image', 'uploaded_file', None): ExpectError(ModelHTTPError, r"doesn't support the s3Uri field"),
