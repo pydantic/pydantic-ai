@@ -3765,6 +3765,34 @@ async def test_resume_repeating_a_recorded_denial_of_the_last_of_many_calls():
     assert isinstance(resumed.all_messages()[-1], ModelResponse)
 
 
+async def test_resume_repeating_two_recorded_denials_of_one_response():
+    """Not a VCR test: the recorded denials are checked against the supplied ones before any model request."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1'), ToolCallPart('denied', {}, 'c2')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('denied', 'not this one', 'c1', outcome='denied'),
+                ToolReturnPart('denied', 'not this one', 'c2', outcome='denied'),
+            ],
+            state='interrupted',
+        ),
+    ]
+
+    resumed = await _denial_agent().run(
+        message_history=history,
+        deferred_tool_results=DeferredToolResults(approvals={'c1': _DENIAL, 'c2': _DENIAL}),
+    )
+
+    assert [
+        (part.tool_call_id, part.outcome, part.content)
+        for message in resumed.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ] == [('c1', 'denied', 'not this one'), ('c2', 'denied', 'not this one')]
+    assert isinstance(resumed.all_messages()[-1], ModelResponse)
+
+
 async def test_resume_cancelled_after_recording_a_denial_takes_the_same_results_again():
     """Not a VCR test: the cancel has to land while an approved tool runs, which no recording controls."""
     running = asyncio.Event()
