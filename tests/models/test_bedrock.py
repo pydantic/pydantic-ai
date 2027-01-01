@@ -13,7 +13,6 @@ from threading import Barrier, Lock
 from time import sleep
 from types import SimpleNamespace
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock
 
 import anyio
 import anyio.from_thread
@@ -69,7 +68,6 @@ from pydantic_ai import (
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import AbstractCapability, NativeTool
-from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
@@ -210,71 +208,6 @@ async def test_bedrock_client_property_can_be_reassigned(bedrock_provider: Bedro
     model.client = new_client
     assert model.client is new_client
     assert model.base_url == 'https://bedrock-runtime.example.com'
-
-
-async def test_bedrock_stand_in_client_without_config(allow_model_requests: None):
-    """A request goes through a stand-in client whose `meta` has no `config`.
-
-    Not a VCR test: a recording needs a real boto3 client, which always has `meta.config`.
-    """
-    client = MagicMock()
-    client.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
-    client.converse.return_value = {
-        'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
-        'stopReason': 'end_turn',
-        'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
-        'ResponseMetadata': {},
-    }
-    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=client))
-
-    response = await model_request(model, [ModelRequest.user_text_prompt('hi')])
-
-    assert response.text == 'hi'
-
-
-class _StandInConverse:
-    __slots__ = ()
-
-    def converse(self, **_: object) -> dict[str, object]:
-        return {
-            'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
-            'stopReason': 'end_turn',
-            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
-            'ResponseMetadata': {},
-        }
-
-
-@dataclass
-class _UnhashableStandIn(_StandInConverse):
-    meta: SimpleNamespace
-
-
-@dataclass(slots=True, eq=False)
-class _NotWeakReferenceableStandIn(_StandInConverse):
-    meta: SimpleNamespace
-
-
-@pytest.mark.parametrize('client_type', [_UnhashableStandIn, _NotWeakReferenceableStandIn])
-async def test_bedrock_stand_in_client_without_limiter_key(
-    allow_model_requests: None, client_type: type[_UnhashableStandIn] | type[_NotWeakReferenceableStandIn]
-):
-    """A request goes through a large-pool stand-in client that can't be hashed or weakly referenced.
-
-    Not a VCR test: a recording needs a real boto3 client, which can be both.
-    """
-    client = client_type(
-        SimpleNamespace(
-            endpoint_url='https://bedrock.stub',
-            events=HierarchicalEmitter(),
-            config=SimpleNamespace(max_pool_connections=100),
-        )
-    )
-    provider = BedrockProvider(bedrock_client=client)  # pyright: ignore[reportArgumentType]
-    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=provider)
-
-    response = await model_request(model, [ModelRequest.user_text_prompt('hi')])
-
-    assert response.text == 'hi'
 
 
 async def test_bedrock_model_blocks_requests_when_disabled():

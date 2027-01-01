@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import MagicMock
 
 import anyio
 import anyio.from_thread
@@ -768,3 +769,133 @@ async def test_cancelled_large_pool_cleanup_runs_on_shared_limiter(allow_model_r
     assert blocked_count == parties
     assert len(client.streams) == parties + 1
     assert all(stream.closed.is_set() for stream in client.streams[1:])
+
+
+class _ObservedStreamClient(_MeetingBedrockClient):
+    """A large-pool client that calls `on_read` from the thread reading each event of its stream."""
+
+    def __init__(self) -> None:
+        super().__init__(max_pool_connections=100, parties=1)
+        self.on_read: Callable[[], None] | None = None
+
+    def converse_stream(self, **_: object) -> dict[str, object]:
+        return {'stream': _ObservedEventStream(self), 'ResponseMetadata': {}}
+
+
+@dataclass
+class _ObservedEventStream:
+    client: _ObservedStreamClient
+
+    def __iter__(self) -> Iterator[dict[str, object]]:
+        events: list[dict[str, object]] = [
+            {'messageStart': {'role': 'assistant'}},
+            {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'h'}}},
+            {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'i'}}},
+            {'messageStop': {'stopReason': 'end_turn'}},
+        ]
+        for event in events:
+            if self.client.on_read is not None:
+                anyio.from_thread.run_sync(self.client.on_read)
+            yield event
+
+    def close(self) -> None:
+        pass
+
+
+async def test_open_stream_keeps_its_limiter_when_default_is_lowered(allow_model_requests: None):
+    """Reads after the default is lowered below 40 still take their token from the limiter the stream opened with.
+
+    Not a VCR test: a recording cannot show which limiter a read takes its token from."""
+    client = _ObservedStreamClient()
+    model = BedrockConverseModel(
+        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=_as_client(client))
+    )
+    borrowed: list[tuple[float, float]] = []
+
+    with _default_thread_tokens(40):
+        own = _thread_limiter(_as_client(client))
+        assert own is not None
+        shared = anyio.to_thread.current_default_thread_limiter()
+
+        def record() -> None:
+            borrowed.append((own.borrowed_tokens, shared.borrowed_tokens))
+
+        client.on_read = record
+        async with model_request_stream(model, [ModelRequest.user_text_prompt('hi')]) as response:
+            reads_to_open = len(borrowed)
+            with _default_thread_tokens(10):
+                async for _ in response:
+                    pass
+
+    later_reads = borrowed[reads_to_open:]
+    assert later_reads
+    assert later_reads == [(1, 0)] * len(later_reads)
+    assert response.get().text == 'hi'
+
+
+async def test_bedrock_stand_in_client_without_config(allow_model_requests: None):
+    """A request goes through a stand-in client whose `meta` has no `config`.
+
+    Not a VCR test: a recording needs a real boto3 client, which always has `meta.config`.
+    """
+    client = MagicMock()
+    client.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+    client.converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
+        'stopReason': 'end_turn',
+        'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        'ResponseMetadata': {},
+    }
+    model = BedrockConverseModel(
+        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=_as_client(client))
+    )
+
+    response = await model_request(model, [ModelRequest.user_text_prompt('hi')])
+
+    assert response.text == 'hi'
+
+
+class _StandInConverse:
+    __slots__ = ()
+
+    def converse(self, **_: object) -> dict[str, object]:
+        return {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'ResponseMetadata': {},
+        }
+
+
+@dataclass
+class _UnhashableStandIn(_StandInConverse):
+    meta: SimpleNamespace
+
+
+@dataclass(slots=True, eq=False)
+class _NotWeakReferenceableStandIn(_StandInConverse):
+    meta: SimpleNamespace
+
+
+@pytest.mark.parametrize('client_type', [_UnhashableStandIn, _NotWeakReferenceableStandIn])
+async def test_bedrock_stand_in_client_without_limiter_key(
+    allow_model_requests: None, client_type: type[_UnhashableStandIn] | type[_NotWeakReferenceableStandIn]
+):
+    """A request goes through a large-pool stand-in client that can't be hashed or weakly referenced.
+
+    Not a VCR test: a recording needs a real boto3 client, which can be both.
+    """
+    client = client_type(
+        SimpleNamespace(
+            endpoint_url='https://bedrock.stub',
+            events=HierarchicalEmitter(),
+            config=SimpleNamespace(max_pool_connections=100),
+        )
+    )
+    model = BedrockConverseModel(
+        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=_as_client(client))
+    )
+
+    response = await model_request(model, [ModelRequest.user_text_prompt('hi')])
+
+    assert response.text == 'hi'
