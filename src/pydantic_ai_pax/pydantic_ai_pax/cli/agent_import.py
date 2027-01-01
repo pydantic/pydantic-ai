@@ -14,6 +14,7 @@ import yaml
 from pydantic import ValidationError
 
 from pydantic_ai import Agent, AgentSpec
+from pydantic_ai._utils import get_signature
 from pydantic_ai.agent import AbstractAgent, ModelSpec
 from pydantic_ai.exceptions import UserError
 
@@ -148,7 +149,7 @@ def _from_factory(path: str, attr: str, factory: Callable[[], object]) -> Import
 def _call_factory(path: str, attr: str, factory: Callable[[], object]) -> object:
     """Call the `--agent` factory, naming it in any error it raises, and refuse one that takes arguments or is async."""
     try:
-        inspect.signature(factory).bind()
+        get_signature(factory).bind()
     except TypeError as exc:
         raise TypeError(f'--agent {path}: {attr}() must take no arguments ({exc})') from None
     try:

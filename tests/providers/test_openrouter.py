@@ -6,7 +6,7 @@ import pytest
 from pytest_mock import MockerFixture
 from typing_extensions import TypeAliasType
 
-from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, JsonSchema
+from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.agent import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
@@ -33,6 +33,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.openrouter import (
         OpenRouterProvider,
         _OpenRouterGoogleJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+        _OpenRouterInlineDefsJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
 
 
@@ -187,7 +188,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     qwen_profile = provider.model_profile('qwen/qwen-2.5-coder-32b')
     qwen_model_profile_mock.assert_called_with('qwen-2.5-coder-32b')
     assert qwen_profile is not None
-    assert qwen_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
+    assert qwen_profile.get('json_schema_transformer', None) == _OpenRouterInlineDefsJsonSchemaTransformer
 
     grok_profile = provider.model_profile('x-ai/grok-3')
     grok_model_profile_mock.assert_called_with('grok-3')
@@ -202,7 +203,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     amazon_profile = provider.model_profile('amazon/titan-text-express-v1')
     amazon_model_profile_mock.assert_called_with('titan-text-express-v1')
     assert amazon_profile is not None
-    assert amazon_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
+    assert amazon_profile.get('json_schema_transformer', None) == _OpenRouterInlineDefsJsonSchemaTransformer
 
     deepseek_profile = provider.model_profile('deepseek/deepseek-r1')
     deepseek_model_profile_mock.assert_called_with('deepseek-r1')
@@ -212,7 +213,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     meta_profile = provider.model_profile('meta-llama/llama-4-maverick')
     meta_model_profile_mock.assert_called_with('llama-4-maverick')
     assert meta_profile is not None
-    assert meta_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
+    assert meta_profile.get('json_schema_transformer', None) == _OpenRouterInlineDefsJsonSchemaTransformer
 
     moonshotai_profile = provider.model_profile('moonshotai/kimi-k2')
     moonshotai_model_profile_mock.assert_called_with('kimi-k2')
