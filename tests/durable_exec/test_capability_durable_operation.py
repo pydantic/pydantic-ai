@@ -5132,7 +5132,7 @@ class _SideRunFromToolHook(AbstractCapability[None]):
         self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
         await self.consult(ctx)
-        return args
+        return args  # pragma: no cover  # the side run in `consult` is refused
 
 
 async def test_run_side_is_refused_in_a_tool_unit_before_any_request() -> None:

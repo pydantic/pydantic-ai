@@ -5,10 +5,14 @@ Not VCR tests: what is checked is usage accounting and what each local model is 
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterable
+
 import pytest
 
 from pydantic_ai import (
     Agent,
+    AgentStreamEvent,
+    FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -193,6 +197,46 @@ async def test_a_side_run_over_the_parents_history_starts_its_own_conversation()
     [(history_ids, side_id)] = ids
     assert history_ids == ['parent']
     assert side_id != 'parent'
+
+
+async def test_side_run_takes_its_own_deps_settings_and_event_handler() -> None:
+    seen: list[tuple[str, object]] = []
+    parent_calls: list[str] = []
+    child_calls: list[str] = []
+
+    async def parent_handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, FunctionToolCallEvent):
+                parent_calls.append(event.part.tool_name)
+
+    async def child_handler(ctx: RunContext[str], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, FunctionToolCallEvent):
+                child_calls.append(event.part.tool_name)
+
+    child = Agent(TestModel(), deps_type=str)
+    parent = Agent(TestModel(), deps_type=type(None), model_settings={'temperature': 0.5})
+
+    @child.tool
+    async def look(ctx: RunContext[str]) -> str:
+        seen.append((ctx.deps, ctx.model_settings))
+        return 'seen'
+
+    @parent.tool
+    async def ask(ctx: RunContext[None]) -> str:
+        result = await child.run_side(
+            ctx,
+            'question',
+            deps='child deps',
+            model_settings={'temperature': 0.1},
+            event_stream_handler=child_handler,
+        )
+        return result.output
+
+    await parent.run('go', event_stream_handler=parent_handler)
+
+    assert seen == snapshot([('child deps', {'temperature': 0.1})])
+    assert (parent_calls, child_calls) == (['ask'], ['look'])
 
 
 class _ThirdPartyAgent(WrapperAgent[None, str]):
