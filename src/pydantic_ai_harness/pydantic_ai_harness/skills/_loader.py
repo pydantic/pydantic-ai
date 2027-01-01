@@ -14,8 +14,8 @@ from typing import Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from pydantic_ai.messages import WorkspaceSource
-from pydantic_ai.workspaces import AuthorityWorkspace, FileEntry, SupportsCommands, SupportsRealpath, Workspace
-from pydantic_ai_harness._workspace import innermost_backend, stat_or_none, workspace_path
+from pydantic_ai.workspaces import AuthorityWorkspace, FileEntry, Workspace
+from pydantic_ai_harness._workspace import resolves_symlinks, stat_or_none, workspace_path
 from pydantic_ai_harness.artifact_scanning import ArtifactScanResult
 
 # Imported with the module rather than on first parse: a durable engine such as Temporal parses skills in
@@ -502,7 +502,7 @@ async def _read_library(
     if entry is None or not entry.is_dir:
         return entry, None, None, confined_root
     if confine_to_working_dir:
-        if not isinstance(innermost_backend(workspace), (SupportsRealpath, SupportsCommands)):
+        if not resolves_symlinks(workspace):
             message = f'Skipping {library}: the workspace cannot resolve symlinks, so it cannot confine skills to it.'
             return entry, None, SkippedSkill(path=library, reason='invalid', message=message), confined_root
         if confined_root is None:

@@ -780,16 +780,20 @@ class InFlightRegistry:
     def _is_in_wait(self, work: InFlightWork[Any]) -> bool:
         return any(work in started for started in self._in_wait)
 
-    async def _close_on_exit(self, exc_type: type[BaseException] | None, *_: object) -> None:
+    async def _close_on_exit(self, _exc_type: object, exc_val: BaseException | None, *_: object) -> None:
         """Close the registry as the run exits, raising a `cancel` callback's error only if the run itself didn't fail.
 
         A failure of the run, or its cancellation, stays what the caller gets, so a cancellation is still classified as
-        one.
+        one. The callback's error is added to its notes.
         """
-        await self._aclose(raise_callback_errors=exc_type is None)
+        await self._aclose(run_error=exc_val)
 
-    async def _aclose(self, *, raise_callback_errors: bool) -> None:
-        """Cancel the work that doesn't outlive the run, and wait for it to stop."""
+    async def _aclose(self, *, run_error: BaseException | None) -> None:
+        """Cancel the work that doesn't outlive the run, and wait for it to stop.
+
+        A failing `cancel` callback's error is raised if the run didn't fail. If it did, `run_error`, what it fails
+        with, stays what it raises, and the callbacks' errors are added to its notes.
+        """
         self._closed = True
         ending = [work for work in self._live.values() if work.on_end != 'detach']
         if not ending:
@@ -805,5 +809,7 @@ class InFlightRegistry:
         with anyio.CancelScope(shield=True):
             for work in ending:
                 await work.wait()
-        if errors and raise_callback_errors:
+        if run_error is not None:
+            _utils.note_dropped_errors(run_error, 'Cancelling in-flight work', errors)
+        elif errors:
             raise errors[0]

@@ -187,13 +187,25 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file at
-  `'none'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
-  can't shadow another one; read operator-owned ones through `workspace=`. One at `'user'` loads, with none of its
-  text in the application's voice: its name and description are listed in the parent's conversation as framed
-  data (the instructions' listing points there), and its body goes in the child's user turn, after the delegated
-  task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
-  `tool_resolver` (a warning when it names any), so the child has no tools of its own.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. Each definition takes its
+  file's workspace authority (`authority_of(path)`); on a name clash `'operator'` beats `'user'` beats `'none'`
+  (and explicit agents and `self` beat all), the lower one skipped with a warning. One at `'user'` loads, with none
+  of its text in the application's voice: its name and description are listed in the parent's conversation as
+  framed data (the instructions' listing points there), and its body goes in the child's user turn, after the
+  delegated task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never
+  reach `tool_resolver` (a warning when it names any), so the child has no tools of its own. One at `'none'` is
+  skipped unread with a warning by default; with `untrusted_agents='ask'` (only for a run that surfaces approvals:
+  `DeferredToolRequests` in `output_type`, or a `HandleDeferredToolCalls` handler that finds the call with
+  `person_only_request(...)` and approves it with `approval_metadata('person')`, not `approval_ask`, which answers
+  only `Permissions`' calls; else the first delegation raises `UserError`)
+  it is listed only by a `list_repository_agents` tool (tool output), and every `delegate_task` to it raises
+  `ApprovalRequired` with `{'reason': ..., 'permissions': {'person_only': True}}`: it runs only on an approval
+  recorded with `approval_metadata('person')` (an agent's approval re-holds it; one recording no one is refused;
+  a `message_task` resuming a finished task of it asks the same way, steering a running one doesn't; decided from
+  the call alone, so it works across processes, and any person's approval of the call counts, even one another
+  gate on it asked for),
+  then like a `'user'` one, its body framed at `'none'`; `agent_overrides` doesn't apply to it. Give the folder
+  `'operator'` authority (Pax: `/trust`) to give its definitions full authority.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child separate accounting for its own budget, added to the
   parent's usage when it ends; the parent's limits still apply while it runs, checked before each
@@ -323,7 +335,7 @@ orchestrator = Agent(
   `veto()` the ones sent to a task, and answer a `TaskQuestionAskedEvent` by setting `answer`.
 - Remote agents: `TaskControl(remote_agents=[RemoteSubAgent(name=...)], transport=...)` (`SubAgentTransport`;
   `InMemoryTransport` in process), served by `SubAgentWorker(agents={name: agent}, transport=..., deps=...)`
-  in the other process. `accept_timeout=30.0` fails a task no worker picks up. A task goes only to a worker that
+  in the other process. `accept_timeout=30.0` fails a task no worker picks up. While the parent run has `Egress`, a delegation to a remote agent raises `UserError`. A task goes only to a worker that
   applies task authority unless its `task_authority` and `steering_authority` are both `'user'`, so upgrade workers
   before the delegating side: an older worker leaves every other task unaccepted.
 - `dynamic_agents=DynamicAgents(models=['fast'])` adds `create_agent`, with a vetoable
@@ -444,9 +456,17 @@ assistant = Agent(
 
 Always pass both `allow_discover` and `allow_send` whenever one built-in network is shared across tenants; without them, every registered address can discover and message every other registered address. Call `await network.register(addr)` to make a dynamic conversation discoverable, or `await network.deliver(...)` to queue host messages directly without registering it.
 
-**3. Receive-only agent (Slack, webhooks, or CLI steering without peer tools):**
+**3. Receive-only agent (accepting peer messages without peer tools):**
 
-Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions.
+Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes agent-authored peer messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions. Add `priority='when_idle'` so a run already in progress reads the message only once it would otherwise end. Keep non-agent sources (such as human Slack messages or webhooks) on a distinct capability part.
+
+**4. Defer peer tool definitions without pausing incoming messages:**
+
+Pair `Peers` with `ToolSearch(tools=PEER_TOOL_NAMES)` to keep `list_peers` and `send_message` tool definitions out of cold prompts while still receiving incoming peer messages on every turn (if wrapping `Peers` with `PrefixTools`, select the prefixed names; do not combine with `Peers(..., defer_loading=True)`, which defers inbox hooks until loaded).
+
+**5. Deliver from a custom host inbox:**
+
+If a host drains peer messages from its own inbox rather than `Peers`, pass each agent-authored message into the run as `PeerMessagePart.from_message(message)` (for example via `ctx.enqueue(...)` or a `ModelRequest` part), enforcing `MAX_MESSAGE_BYTES` and unique `message.id` values, acknowledging only after the model request succeeds, and recording inbox reads with `@durable_operation` on durable engines.
 
 ### Implementing a custom `PeerNetwork` (e.g. Postgres)
 

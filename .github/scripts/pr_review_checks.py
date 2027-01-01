@@ -68,12 +68,12 @@ GENERAL = ReviewCheck(
 AREA_LABELER = ReviewCheck(
     name='area-labeler',
     title='Area labeler',
-    scope='which review areas the pull request touches, so that each area is reviewed by its own owner',
+    scope='which review areas the pull request materially affects, so that each area is reviewed by its own owner',
     security_rubric=False,
     max_steps=60,
     max_minutes=15,
 )
-"""Labels the pull request with `area-review:<id>` for every area it touches. It never reports findings or fails the status."""
+"""Labels the pull request with `area-review:<id>` for every area it materially affects. It never reports findings or fails the status."""
 
 SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
     SpecialistCheck(

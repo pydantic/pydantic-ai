@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import re
+import shlex
+import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
@@ -60,8 +62,15 @@ from pydantic_ai.messages import (
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.workspaces import Workspace, WorkspaceError
-from pydantic_ai_harness._workspace import is_inside_dir, metadata_dir, restrict_metadata_dir, stat_or_none
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace, WorkspaceError
+from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness._workspace import (
+    is_inside_dir,
+    metadata_dir,
+    restrict_metadata_dir,
+    stat_or_none,
+    supports_commands,
+)
 from pydantic_ai_harness.freehand._instructions import (
     DEFAULT_TRANSCRIPT_SUBDIR,
     TRANSCRIPT_FILENAME,
@@ -99,6 +108,11 @@ _MAX_EDITED_TRANSCRIPT_BYTES: Final = 16 * 1024 * 1024
 _MAX_EDITED_JSON_DEPTH: Final = 64
 _MAX_EDITED_MESSAGES: Final = 2_000
 _MAX_EDITED_PARTS: Final = 10_000
+_SANDBOX_COMMAND_TIMEOUT: Final = 60
+_MAX_SANDBOX_APPEND_BYTES: Final = 48 * 1024
+"""Keeps an append, as base64, at 64 KiB: half of what Linux allows in one environment variable."""
+_SHA256_FUNCTION: Final = 'h() { [ -f "$1" ] && { sha256sum < "$1" || shasum -a 256 < "$1"; } 2>/dev/null; }; '
+_SHA256_OUTPUT_RE: Final = re.compile(r'([0-9a-f]{64})\s')
 _TRUSTED_ONLY_REQUEST_PART_TYPES = (
     CapabilityPart,
     CompactionPart,
@@ -199,6 +213,11 @@ class _EarlierHistory:
     """One per message, `None` for a response."""
     part_count: int
     size_bytes: int
+
+    @property
+    def max_file_bytes(self) -> int:
+        """The file repeats what merging dropped, such as instructions, so it can be larger than this history."""
+        return max(_MAX_EDITED_TRANSCRIPT_BYTES, 2 * self.size_bytes)
 
 
 @dataclass
@@ -775,13 +794,16 @@ def _match_earlier_history(raw: bytes, earlier: _EarlierHistory) -> tuple[int, b
     Core merges adjacent requests in the history a run starts from, so the file is repaired the same way and given the
     merged requests' stamps. The hash then has to match exactly, so an edited file never does.
     """
+    if (sha := _sha256(raw)) in earlier.shas:
+        return earlier.shas.index(sha), raw
     # Merging keeps every part, so the file can't hold more messages or parts than the history has parts.
     on_disk, _, _ = _parse_bounded(raw, earlier.part_count, earlier.part_count)
-    if on_disk is None:
+    if on_disk is None or not all(message.parts for message in on_disk):
         return None
     merged = repair_messages(on_disk, repair_last_response=False)
     extra = len(merged) - earlier.start
-    if not 0 <= extra < len(earlier.shas):
+    repaired_more = sum(len(m.parts) for m in merged) != sum(len(m.parts) for m in on_disk)
+    if repaired_more or not 0 <= extra < len(earlier.shas):
         return None
     restamped = _dump_messages(
         [
@@ -925,6 +947,62 @@ async def _ensure_no_symlink_path(
         raise WorkspaceError(f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.')
 
 
+def _is_remote_shell(workspace: Workspace) -> bool:
+    """Whether to run a POSIX command in `workspace` instead of transferring a file.
+
+    Not on this machine, where reading it is cheaper, or past a wrapper, whose file methods can apply a policy.
+    """
+    *wrappers, backend = workspace_layers(workspace)
+    return (
+        supports_commands(workspace)
+        and workspace.platform == 'posix'
+        and not issubclass(backend, LocalWorkspaceBackend)
+        and all(wrapper is AuthorityWorkspace for wrapper in wrappers)
+    )
+
+
+async def _run_for_sha256(workspace: Workspace, script: str, env: Mapping[str, str] | None = None) -> str | None:
+    """The SHA-256 a POSIX `script` prints with `h`, or `None` when it fails and the caller has to read the file."""
+    try:
+        result = await workspace.run(_SHA256_FUNCTION + script, shell=True, env=env, timeout=_SANDBOX_COMMAND_TIMEOUT)
+    except WorkspaceError:
+        return None
+    match = _SHA256_OUTPUT_RE.match(result.stdout)
+    return match.group(1) if result.exit_code == 0 and match else None
+
+
+async def _append_in_sandbox(
+    workspace: Workspace, workspace_path: str, added: bytes, base_sha: str, base_bytes: int, label: str
+) -> _TranscriptWriteResult | None:
+    """Add `added` to the array in the file hashing to `base_sha` without transferring that file, or return `None`."""
+    closing = len(b'\n]\n')
+    if not _is_remote_shell(workspace) or len(added) > _MAX_SANDBOX_APPEND_BYTES or base_bytes <= closing:
+        return None
+    await _refuse_symlinks(workspace, workspace_path, label)
+    encoded = base64.b64encode(added).decode('ascii')
+    kept = base_bytes - closing
+    sha = await _run_for_sha256(
+        workspace,
+        f'f={shlex.quote(workspace_path)}; n="$f".{uuid.uuid4().hex}.tmp; trap \'rm -f "$n" "$n.new"\' EXIT; '
+        # Checked and read from a copy, so a concurrent edit can't slip in between; the second copy keeps the mode.
+        f'[ -w "$f" ] && cp "$f" "$n" || exit; case "$(h "$n")" in {base_sha}*) ;; *) exit 1 ;; esac; '
+        f'cp "$n" "$n.new" && {{ head -c {kept} "$n" && printf %s "$FREEHAND_ADDED" | base64 -d; }} > "$n.new" '
+        # The size check catches a sandbox that doesn't pass the environment on.
+        f'&& [ "$(wc -c < "$n.new")" -eq {kept + len(added)} ] && h "$n.new" && mv -f "$n.new" "$f"',
+        # Traces record a command but not its environment, and this is conversation content.
+        env={'FREEHAND_ADDED': encoded},
+    )
+    if sha is None:
+        return None
+    return _TranscriptWriteResult(workspace_path=workspace_path, sha256=sha, size_bytes=kept + len(added))
+
+
+async def _refuse_symlinks(workspace: Workspace, workspace_path: str, label: str) -> None:
+    """Refuse a transcript whose path, or a parent of it below the working directory, is a symbolic link."""
+    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, await workspace.working_dir())
+    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, label)
+
+
 async def _write_transcript_bytes(
     workspace: Workspace,
     workspace_path: str,
@@ -932,9 +1010,7 @@ async def _write_transcript_bytes(
     label: str,
 ) -> None:
     """Write `raw` to `workspace_path` through `workspace`, refusing symlink parents or targets."""
-    working_dir = await workspace.working_dir()
-    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
-    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, label)
+    await _refuse_symlinks(workspace, workspace_path, label)
     await workspace.make_dir(workspace.paths.dirname(workspace_path))
     await workspace.write_bytes(workspace_path, raw)
 
@@ -943,16 +1019,25 @@ async def _read_transcript_bytes(
     workspace: Workspace,
     workspace_path: str,
     max_bytes: int,
-) -> tuple[Literal['missing', 'oversized', 'ok'], bytes | None, int]:
-    """Read `workspace_path` through `workspace` up to `max_bytes`, refusing symlink parents or targets."""
+    *,
+    unless_sha: str | None = None,
+) -> tuple[Literal['missing', 'oversized', 'unchanged', 'ok'], bytes | None, int]:
+    """Read `workspace_path` through `workspace` up to `max_bytes`, refusing symlink parents or targets.
+
+    In a remote sandbox, a file hashing to `unless_sha` is `'unchanged'` and stays there.
+    """
     entry = await stat_or_none(workspace, workspace_path)
     if entry is None:
         return 'missing', None, 0
-    working_dir = await workspace.working_dir()
-    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
-    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, workspace_path)
+    await _refuse_symlinks(workspace, workspace_path, workspace_path)
     if entry.size is not None and entry.size > max_bytes:
         return 'oversized', None, entry.size
+    if (
+        unless_sha is not None
+        and _is_remote_shell(workspace)
+        and await _run_for_sha256(workspace, f'h {shlex.quote(workspace_path)}') == unless_sha
+    ):
+        return 'unchanged', None, entry.size or 0
     try:
         raw = await workspace.read_bytes(workspace_path)
     except FileNotFoundError:  # pragma: no cover
@@ -1000,7 +1085,7 @@ def _with_revert_note(
     return reverted
 
 
-async def _off_loop(ctx: RunContext[Any], func: Callable[[*_Ts], _T], *args: *_Ts) -> _T:
+async def _off_loop(ctx: RunContext[object], func: Callable[[*_Ts], _T], *args: *_Ts) -> _T:
     """Run `func` on a worker thread, so a large transcript doesn't hold up the event loop.
 
     Inline where the engine spec says the durable container's loop can't be woken from another thread, as Azure Durable
@@ -1073,7 +1158,15 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         Returns `None` without writing when the file isn't the one described.
         """
         workspace_path = await _prepare_transcript_path(ctx.workspace, configured_path, conversation_id)
+        label = (
+            resolve_transcript_path(configured_path, conversation_id) if configured_path is not None else workspace_path
+        )
         if append_to_sha is not None:
+            added = b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
+            if appended := await _append_in_sandbox(
+                ctx.workspace, workspace_path, added, append_to_sha, append_base_bytes, label
+            ):
+                return appended
             status, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, append_base_bytes)
             if (
                 status != 'ok'
@@ -1082,22 +1175,17 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                 or _sha256(existing) != append_to_sha
             ):
                 return None
-            raw = existing[:-3] + b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
+            raw = existing[:-3] + added
         elif earlier is not None:
-            # The file repeats what merging dropped, such as instructions, so it can be larger than this history.
-            max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, 2 * earlier.size_bytes)
-            _, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
+            _, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, earlier.max_file_bytes)
             matched = None if existing is None else await _off_loop(ctx, _match_earlier_history, existing, earlier)
             if matched is None:
                 return None
             extra, raw = matched
-            if added := messages[extra:]:
-                raw = raw[:-3] + b',\n' + _dump_message_lines(added) + b'\n]\n'
+            if messages[extra:]:
+                raw = raw[:-3] + b',\n' + _dump_message_lines(messages[extra:]) + b'\n]\n'
         else:
             raw = _dump_messages(messages)
-        label = (
-            resolve_transcript_path(configured_path, conversation_id) if configured_path is not None else workspace_path
-        )
         await _write_transcript_bytes(ctx.workspace, workspace_path, raw, label)
         return _TranscriptWriteResult(workspace_path=workspace_path, sha256=_sha256(raw), size_bytes=len(raw))
 
@@ -1108,13 +1196,21 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         workspace_path: str,
         max_bytes: int,
         expected_sha: str,
+        earlier: _EarlierHistory | None = None,
     ) -> _TranscriptReadResult:
-        """Read `transcript.json` up to `max_bytes`, returning bytes only when its hash differs from `expected_sha`."""
-        status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
+        """Read `transcript.json` up to `max_bytes`, returning bytes only when neither its hash nor `earlier` matches."""
+        read_limit = max_bytes if earlier is None else max(max_bytes, earlier.max_file_bytes)
+        status, raw, size_bytes = await _read_transcript_bytes(
+            ctx.workspace, workspace_path, read_limit, unless_sha=expected_sha
+        )
         if status != 'ok' or raw is None:
             return _TranscriptReadResult(status=status, size_bytes=size_bytes)
-        if _sha256(raw) == expected_sha:
+        if _sha256(raw) == expected_sha or (
+            earlier is not None and await _off_loop(ctx, _match_earlier_history, raw, earlier) is not None
+        ):
             return _TranscriptReadResult(status='unchanged', size_bytes=size_bytes)
+        if size_bytes > max_bytes:
+            return _TranscriptReadResult(status='oversized', size_bytes=size_bytes)
         return _TranscriptReadResult(
             status='ok',
             data_b64=base64.b64encode(raw).decode('ascii'),
@@ -1274,8 +1370,9 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         candidate_path = await ctx.workspace.resolve(resolve_transcript_path(self.transcript_path, ctx.conversation_id))
         prefix = _strip_request_scoped_parts(messages[:anchor])
         prefix_bytes = _dump_messages(prefix)
+        earlier = _describe_earlier_history(_strip_request_scoped_parts(messages))
         max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, len(prefix_bytes))
-        read = await self._read_transcript_op(ctx, candidate_path, max_bytes, _sha256(prefix_bytes))
+        read = await self._read_transcript_op(ctx, candidate_path, max_bytes, _sha256(prefix_bytes), earlier=earlier)
         if read.status == 'oversized':
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
             return await self._reject_edit(

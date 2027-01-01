@@ -48,6 +48,7 @@ from pydantic_ai.capabilities.abstract import (
     ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapNodeRunHandler,
+    WrapRunHandler,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.hooks import (
@@ -1712,6 +1713,52 @@ class TestHooksCapability:
         with pytest.raises(RuntimeError, match='model exploded'):
             async with agent.run_stream('hello'):
                 pass  # pragma: no cover
+
+    @pytest.mark.parametrize('recovery', ['on_run_error', 'wrap_run'])
+    async def test_run_error_recovery_does_not_swallow_an_error_raised_after_run_stream_yields(self, recovery: str):
+        """Once `run_stream` has yielded its result, a recovery can't hand the block a recovered result, so an error
+        raised in the block, by the stream failing mid-response or by the caller's own code, still reaches the caller
+        (#11573), as it does from `run_stream_sync`. The recovering hook still sees it.
+
+        Not a VCR test: the mid-stream failure and the caller's exception are raised in-process by the test's
+        `FunctionModel` and `async with` block, so there is no provider exchange to record."""
+        seen: list[str] = []
+        hooks = Hooks()
+        if recovery == 'on_run_error':
+
+            @hooks.on.run_error
+            async def recover(ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+                seen.append(str(error))
+                return AgentRunResult(output='recovered')
+
+        else:
+
+            @hooks.on.run
+            async def recover_around(ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+                try:
+                    return await handler()
+                except RuntimeError as exc:
+                    seen.append(str(exc))
+                    return AgentRunResult(output='recovered')
+
+        async def breaks_mid_response(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+            raise RuntimeError('stream broke mid-response')
+
+        agent = Agent(FunctionModel(stream_function=breaks_mid_response), capabilities=[hooks])
+        with pytest.raises(RuntimeError, match='stream broke mid-response'):
+            async with agent.run_stream('hello') as stream:
+                await stream.get_output()
+
+        async def streams(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+
+        agent = Agent(FunctionModel(stream_function=streams), capabilities=[hooks])
+        with pytest.raises(RuntimeError, match='caller bug'):
+            async with agent.run_stream('hello') as stream:
+                assert await stream.get_output() == 'hello'
+                raise RuntimeError('caller bug')
+        assert seen == ['stream broke mid-response', 'caller bug']
 
     async def test_on_run_error_chaining(self):
         hooks = Hooks()

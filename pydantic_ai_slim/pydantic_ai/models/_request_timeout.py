@@ -230,10 +230,17 @@ async def open_request_stream(
 
     They start when the stream is opened, not when this is called, and cover opening the stream and each pull of its
     next event.
+
+    Leaving it closes the stream's events, before its connection: an `async for` its consumer broke out of doesn't
+    close them, and would leave them to the garbage collector.
     """
     stream = model.request_stream(messages, model_settings, model_request_parameters)
     async with stream_under_deadline(start_request_deadline(model, model_settings, stream=True), stream) as response:
-        yield response
+        try:
+            yield response
+        finally:
+            if (events := response._event_iterator) is not None:  # pyright: ignore[reportPrivateUsage]
+                await aclose_if_supported(events)
 
 
 @asynccontextmanager

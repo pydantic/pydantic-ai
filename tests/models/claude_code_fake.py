@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import stat
 from collections.abc import AsyncIterator
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import anyio
+from anyio.streams.memory import MemoryObjectSendStream
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     CLIConnectionError,
@@ -553,6 +555,48 @@ class FakeSession(Transport):
                         additional := specific.get('additionalContext')
                     ):
                         self.post_tool_context.append((specific['hookEventName'], additional))
+
+
+class FakeClaudeCodeProcess:
+    """A `FakeSession` behind a subprocess's pipes, so the SDK's own transport reads what Claude Code writes.
+
+    Each message is a line of stdout. After a call to one of Pydantic AI's tools, it writes the result back as Claude
+    Code does, holding the content twice.
+    """
+
+    def __init__(self, session: FakeSession) -> None:
+        self.session = session
+        self.returncode: int | None = None
+        send, self.stdout = anyio.create_memory_object_stream[bytes](math.inf)
+        self.stdin = self
+        self.stderr = None
+        self._reader = asyncio.create_task(self._write_stdout(send))
+
+    async def _write_stdout(self, stdout: MemoryObjectSendStream[bytes]) -> None:
+        with stdout:
+            async for message in self.session.read_messages():
+                stdout.send_nowait(f'{json.dumps(message)}\n'.encode())
+
+    async def send(self, data: bytes) -> None:
+        message = json.loads(data)
+        if message['type'] == 'control_response':
+            content = message['response'].get('response', {}).get('mcp_response', {}).get('result', {}).get('content')
+            if content:
+                result = {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': content}
+                user = {'type': 'user', 'message': {'role': 'user', 'content': [result]}, 'parent_tool_use_id': None}
+                self.session._send({**user, 'tool_use_result': content})  # pyright: ignore[reportPrivateUsage]
+        await self.session.write(data.decode())
+
+    async def aclose(self) -> None:
+        pass
+
+    async def wait(self) -> int:
+        await self.session.close()
+        await self._reader
+        # The SDK leaves stdout for the process's exit to close.
+        self.stdout.close()
+        self.returncode = 0
+        return self.returncode
 
 
 def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
