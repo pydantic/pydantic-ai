@@ -2212,6 +2212,11 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
         'required': ['p'],
         'oneOf': [{'properties': {'p': {'required': ['x']}}}, {'properties': {'p': {'type': 'object'}}}],
     },
+    'required-outside-properties-in-anyOf-beside-properties': {
+        'type': 'object',
+        'properties': {'id': {'type': 'integer'}},
+        'anyOf': [{'type': 'object', 'required': ['id']}, {'type': 'object'}],
+    },
 }
 """Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
 
@@ -2580,6 +2585,19 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
     member: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
     schema = _arguments_schema({'oneOf': [member, {'type': 'string'}]}, {})
     assert _JsonSchemaTestData(schema).generate() == {'field': {'additionalProperty': 0}}
+
+
+def test_test_model_multi_member_any_of_beside_object_keywords_leaves_out_undeclared_required_key():
+    """A key declared beside a multi-member `anyOf` isn't generated as an undeclared required key of its member.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'id': {'type': 'integer'}},
+        'anyOf': [{'type': 'object', 'required': ['id']}, {'type': 'object'}],
+    }
+    assert _JsonSchemaTestData(schema).generate() == {}
 
 
 @pytest.mark.parametrize('node_type', ['object', ['object', 'null']])

@@ -569,7 +569,7 @@ class _JsonSchemaTestData:
         self._active_refs: set[str] = set()
         self._refs_as_written = False
         self._steps = 0
-        self._under_multi_one_of = False
+        self._omit_undeclared_required = False
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
@@ -618,14 +618,12 @@ class _JsonSchemaTestData:
         if isinstance(schema, bool):
             # a boolean schema has no structure to generate from
             return self._char()
-        elif (
-            not self._under_multi_one_of and _utils.is_list(one_of := schema.get('oneOf')) and len(one_of) > 1
-        ):  # whether `_one_of_gen` drives generation or a sibling `type` does
-            self._under_multi_one_of = True
+        elif not self._omit_undeclared_required and self._may_not_fit_undeclared_required(schema):
+            self._omit_undeclared_required = True
             try:
                 return self._gen_any(schema)
             finally:
-                self._under_multi_one_of = False
+                self._omit_undeclared_required = False
         elif 'const' in schema:
             return schema['const']
         elif enum := schema.get('enum'):
@@ -668,6 +666,19 @@ class _JsonSchemaTestData:
                 return None
             case type_:
                 raise NotImplementedError(f'Unknown type: {type_}, please submit a PR to extend JsonSchemaTestData!')
+
+    @staticmethod
+    def _may_not_fit_undeclared_required(schema: dict[str, Any]) -> bool:
+        """Whether a key generated for a member's `required` could break `schema`, which `TestModel` can't check.
+
+        A `oneOf` of two or more members can't have a second one match too, even when a sibling `type` drives
+        generation. An `anyOf` member is generated without the keywords beside it that constrain an object's keys.
+        """
+        if _utils.is_list(one_of := schema.get('oneOf')) and len(one_of) > 1:
+            return True
+        keywords = ('properties', 'patternProperties', 'additionalProperties', 'propertyNames', 'maxProperties')
+        any_of = schema.get('anyOf')
+        return _utils.is_list(any_of) and len(any_of) > 1 and any(keyword in schema for keyword in keywords)
 
     def _resolve_ref(self, ref: str) -> dict[str, Any] | bool:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
@@ -812,10 +823,8 @@ class _JsonSchemaTestData:
 
         properties: dict[str, Any] = schema.get('properties') or {}
         addition_props = schema.get('additionalProperties')
-        # Without validating, a required key `properties` doesn't declare could make a second `oneOf` member match
-        # too, so under a `oneOf` of two or more members it stays absent.
         required_schemas, undeclared_required = self._required_schemas(
-            required, properties, addition_props, generate_undeclared=not self._under_multi_one_of
+            required, properties, addition_props, generate_undeclared=not self._omit_undeclared_required
         )
 
         data: dict[str, Any] = {}
