@@ -66,7 +66,14 @@ from .._tool_execution import (
     tool_bound_retry_part,
     tool_user_parts,
 )
-from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
+from .._utils import (
+    abandon_realtime_tool_threads,
+    aclose_all,
+    cancel_and_drain,
+    dataclasses_no_defaults_repr,
+    fill_run_metadata,
+    now_utc,
+)
 from ..capabilities._dynamic import (
     has_per_step_capabilities,
     pinned_per_step_capabilities,
@@ -3107,7 +3114,7 @@ class RealtimeSession:
                 pinned = pinned_per_step_capabilities(ctx.capabilities.values() if ctx is not None else ())
 
             async with slot:
-                with pinned:
+                with pinned, abandon_realtime_tool_threads(True):
                     tool_result = await tool_manager.handle_call(
                         call_part,
                         on_validate=on_validate,
