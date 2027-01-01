@@ -799,8 +799,7 @@ class _JsonSchemaTestData:
     def _object_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema object, or the recursive sentinel when a required key is unproductive."""
         property_names = self._usable_property_names(schema.get('propertyNames'))
-        # A `dict` rather than a `set`, so the keys' order doesn't depend on the hash seed.
-        required: dict[str, None] = dict.fromkeys(schema.get('required', []))
+        required: list[str] = schema.get('required', [])
 
         properties: dict[str, Any] = schema.get('properties') or {}
         addition_props = schema.get('additionalProperties')
@@ -810,6 +809,9 @@ class _JsonSchemaTestData:
         for key, value in required_schemas.items():
             generated = self._gen_any(value)
             if generated is _RECURSIVE_REF:
+                if key not in properties:
+                    # Its `additionalProperties` value recurses: leave the key out rather than fail the run.
+                    continue
                 # Without this key the object cannot validate, so the object itself is unproductive and a
                 # surrounding `anyOf`/`oneOf` fallback gets to try another branch.
                 return _RECURSIVE_REF
@@ -834,17 +836,22 @@ class _JsonSchemaTestData:
 
     @staticmethod
     def _required_schemas(
-        required: dict[str, None], properties: dict[str, Any], addition_props: Any
+        required: list[str], properties: dict[str, Any], addition_props: Any
     ) -> tuple[dict[str, Any], bool]:
         """The schema of each required key, and whether `required` names any key `properties` doesn't declare.
 
         An undeclared required key is generated from `additionalProperties`, and stays absent when that is `false`.
         """
-        schemas = {key: value for key, value in properties.items() if key in required}
-        undeclared = [key for key in required if key not in properties and not isinstance(key, _DiscriminatorTag)]
+        names = set(required)
+        schemas = {key: value for key, value in properties.items() if key in names}
+        # Tags are filtered out before deduplicating, as `allOf` can list the schema's own `required` after the tag.
+        # A `dict` rather than a `set`, so the keys' order doesn't depend on the hash seed.
+        undeclared = dict.fromkeys(
+            key for key in required if key not in properties and not isinstance(key, _DiscriminatorTag)
+        )
         if addition_props is not False:
             # A missing `additionalProperties` allows any value, as `{}` does.
-            schemas.update(dict.fromkeys(undeclared, addition_props or {}))
+            schemas.update({key: addition_props or {} for key in undeclared})
         return schemas, bool(undeclared)
 
     def _allows_initial_additional_property(

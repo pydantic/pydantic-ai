@@ -2199,6 +2199,10 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
         ],
         'discriminator': {'propertyName': 'kind'},
     },
+    'discriminator-tag-required-by-allOf-member': {
+        'oneOf': [{'allOf': [{'type': 'object', 'required': ['kind'], 'additionalProperties': {'type': 'string'}}]}],
+        'discriminator': {'propertyName': 'kind'},
+    },
 }
 """Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
 
@@ -2557,6 +2561,17 @@ def test_test_model_schema_only_tool_required_key_outside_properties():
     tool = Tool.from_schema(f, name='f', description='f', json_schema=schema)
     Agent(TestModel(), tools=[tool]).run_sync('go')
     assert calls == [0]
+
+
+@pytest.mark.parametrize('node_type', ['object', ['object', 'null']])
+def test_test_model_recursive_undeclared_required_key_is_left_out(node_type: str | list[str]):
+    """A required key whose `additionalProperties` value recurses stays absent rather than failing the run.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    node: JsonSchema = {'type': node_type, 'required': ['child'], 'additionalProperties': {'$ref': '#/$defs/Node'}}
+    schema = _arguments_schema({'$ref': '#/$defs/Node'}, {'Node': node})
+    assert _JsonSchemaTestData(schema).generate() == {'field': {}}
 
 
 def test_test_model_required_keys_keep_schema_order():
