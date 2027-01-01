@@ -461,18 +461,21 @@ def _non_classvar_names(target: Callable[..., object]) -> set[str] | None:
 def _resolve_hints_one_at_a_time(target: Callable[..., object], cls: type[Any], names: list[str]) -> dict[str, Any]:
     """The type hints of `target`'s `names` that resolve, resolved one at a time."""
     hints: dict[str, Any] = {}
+    annotations: dict[str, object] = {}
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        with suppress(NameError, TypeError, AttributeError):
+            annotations = annotationlib.get_annotations(target, format=annotationlib.Format.FORWARDREF)
     for name in names:
         module = _declaring_module(target, cls, name)
         try:
             source = target
             if sys.version_info >= (3, 14):
-                import annotationlib
-
                 # Some supported Pydantic versions read `__annotations__`, which evaluates every lazy annotation, so
                 # one that doesn't resolve would fail each name. Hand over a stand-in that has only this one.
                 def stand_in() -> None: ...
 
-                annotations = annotationlib.get_annotations(target, format=annotationlib.Format.FORWARDREF)
                 stand_in.__annotations__ = {key: value for key, value in annotations.items() if key == name}
                 stand_in.__module__ = target.__module__
                 stand_in.__type_params__ = getattr(target, '__type_params__', ())
