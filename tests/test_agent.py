@@ -95,7 +95,12 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.durable_exec._base import construction_toolsets
 from pydantic_ai.exceptions import ContentFilterError, ToolRetryError
-from pydantic_ai.messages import AgentStreamEvent, FunctionToolResultEvent, ModelResponseStreamEvent
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    FunctionToolResultEvent,
+    ModelResponseStreamEvent,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
+)
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, BuiltinToolCallsReturns, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -14536,10 +14541,18 @@ async def test_resume_repeating_two_recorded_denials_of_one_response():
             'c2',
             id='result resent after a repeated denial',
         ),
+        pytest.param(
+            [legacy_retry_prompt_part(tool_name='denied', tool_call_id='c1', content='not this one')],
+            DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}),
+            'c1',
+            id='denial over a legacy retry prompt',
+        ),
     ],
 )
 async def test_resume_cannot_change_a_recorded_result(
-    recorded: list[ToolReturnPart], results: DeferredToolResults, rejected: str
+    recorded: list[ToolReturnPart | RetryPromptPart],  # pyright: ignore[reportDeprecated]
+    results: DeferredToolResults,
+    rejected: str,
 ):
     """Not a VCR test: the run is rejected before any model request."""
     history: list[ModelMessage] = [
