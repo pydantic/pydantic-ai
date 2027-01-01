@@ -107,9 +107,9 @@ def end_on_signals() -> Generator[Termination]:
         # `/update` raises one to restart Pax, but a signal that came since ends it.
         termination.exit_if_signalled()
         raise
-    except BaseException as error:
+    except BaseException as exc:
         # Wrapped, so that `split` judges a lone error and any nesting of groups alike.
-        other = BaseExceptionGroup('', [error]).split(
+        other = BaseExceptionGroup('', [exc]).split(
             lambda inner: isinstance(inner, OSError) and inner.errno == errno.EIO
         )[1]
         if termination.signum == signal.SIGHUP and other is None:
