@@ -415,6 +415,43 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
 
 
 @dataclass
+class _ConsumerError:
+    """Records an exception raised in the `async with` block `run_stream()` yielded its result to, and lets it through.
+
+    Once the result is yielded, `wrap_run` and `on_run_error` can no longer hand the block a recovered result, so their
+    recovery mustn't suppress the block's exception: `run_stream()` raises it again after the run ends (#11573).
+    """
+
+    error: BaseException | None = None
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        self.error = exc_value
+
+    @asynccontextmanager
+    async def raising(self, run: AbstractAsyncContextManager[T]) -> AsyncGenerator[T]:
+        """Enter `run`, and once it has exited without raising the block's exception, raise that exception again.
+
+        The exception is dropped from `self` either way: its traceback holds the `run_stream()` frame, which holds
+        `self`, so keeping it would keep the run's dependencies alive in a reference cycle.
+        """
+        try:
+            async with run as value:
+                yield value
+        finally:
+            error, self.error = self.error, None
+        if error is not None:
+            try:
+                raise error
+            finally:
+                del error
+
+
+@dataclass
 class _FinalResultCut:
     """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event.
 
@@ -1350,43 +1387,50 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler = event_stream_handler or self.event_stream_handler
 
         yielded = False
+        consumer = _ConsumerError()
         async with (
-            self.iter(
-                user_prompt,
-                output_type=output_type,
-                conversation=conversation,
-                message_history=message_history,
-                deferred_tool_results=deferred_tool_results,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                run_id=run_id,
-                model=model,
-                deps=deps,
-                instructions=instructions,
-                model_settings=model_settings,
-                usage_limits=usage_limits,
-                cancellation_token=cancellation_token,
-                timeout=timeout,
-                usage=usage,
-                metadata=metadata,
-                retries=retries,
-                infer_name=False,
-                toolsets=toolsets,
-                capabilities=capabilities,
-                workspace=workspace,
-                compact=compact,
-                spec=spec,
+            # A recovery that suppresses an exception raised in the caller's block can't hand it the recovered result
+            # any more, so the exception is raised again as it would be without the recovering capability, and as
+            # `run_stream_sync()` raises it.
+            consumer.raising(
+                self.iter(
+                    user_prompt,
+                    output_type=output_type,
+                    conversation=conversation,
+                    message_history=message_history,
+                    deferred_tool_results=deferred_tool_results,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    model=model,
+                    deps=deps,
+                    instructions=instructions,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                    cancellation_token=cancellation_token,
+                    timeout=timeout,
+                    usage=usage,
+                    metadata=metadata,
+                    retries=retries,
+                    infer_name=False,
+                    toolsets=toolsets,
+                    capabilities=capabilities,
+                    workspace=workspace,
+                    compact=compact,
+                    spec=spec,
+                )
             ) as agent_run,
             agent_run._deliver_settled_events_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
         ):
             # Handle wrap_run short-circuit: result is already available
             if agent_run.result is not None:
                 graph_ctx = agent_run.ctx
-                yield StreamedRunResult(
-                    graph_ctx.state.message_history,
-                    graph_ctx.deps.new_message_index,
-                    run_result=agent_run.result,
-                )
+                with consumer:
+                    yield StreamedRunResult(
+                        graph_ctx.state.message_history,
+                        graph_ctx.deps.new_message_index,
+                        run_result=agent_run.result,
+                    )
                 yielded = True
 
             first_node = agent_run.next_node  # start with the first node
@@ -1447,7 +1491,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                                 graph_ctx.state,
                                 len(messages),
                             )
-                            yield streamed_result
+                            with consumer:
+                                yield streamed_result
                             # Note: wrap_node_run/after_node_run are intentionally skipped here.
                             # before_node_run fired above; on_complete() later runs
                             # SetFinalResult(...) through the full node lifecycle, which fires it
@@ -1477,11 +1522,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         # A final output could have been produced by the CallToolsNode rather than the ModelRequestNode,
                         # if a tool function raised CallDeferred or ApprovalRequired.
                         # In this case there's no response to stream, but we still let the user access the output etc as normal.
-                        yield StreamedRunResult(
-                            graph_ctx.state.message_history,
-                            graph_ctx.deps.new_message_index,
-                            run_result=agent_run.result,
-                        )
+                        with consumer:
+                            yield StreamedRunResult(
+                                graph_ctx.state.message_history,
+                                graph_ctx.deps.new_message_index,
+                                run_result=agent_run.result,
+                            )
                         yielded = True
                         break
                     case _agent_graph.AgentNode():

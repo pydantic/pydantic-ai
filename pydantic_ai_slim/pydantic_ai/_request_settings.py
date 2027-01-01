@@ -19,6 +19,7 @@ __all__ = (
     'credential_header_names',
     'merge_request_settings',
     'resolve_request_settings',
+    'sent_request_settings',
     'warn_recorded_credential_headers',
 )
 
@@ -67,6 +68,19 @@ async def resolve_request_settings(run_context: RunContext[Any] | None, model: M
         resolved = await capability.resolve_model_settings(ModelResolutionContext(agent=agent, deps=deps), model=model)
         settings = merge_request_settings(settings, resolved)
     return settings
+
+
+async def sent_request_settings(
+    model: Model, model_settings: ModelSettings | None, run_context: RunContext[Any]
+) -> ModelSettings | None:
+    """The settings `model` is called with: `model_settings`, plus what capabilities add with `resolve_model_settings`.
+
+    A model that hands its requests to a durable unit is called with `model_settings` alone, which the unit records:
+    the unit adds the capabilities' settings itself, where the request is sent.
+    """
+    if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
+        return model_settings
+    return merge_request_settings(model_settings, await resolve_request_settings(run_context, model))
 
 
 def credential_header_names(model_settings: ModelSettings | None) -> list[str]:

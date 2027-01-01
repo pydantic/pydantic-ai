@@ -18,6 +18,7 @@ from anyio import CancelScope, fail_after, move_on_after, to_thread
 
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import canonical_plugin_id
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable, kill_process_tree
 
 ADD_USAGE = 'Usage: /plugins add GIT_URL or /plugins add ID MODULE[:ATTR] [JSON]'
@@ -25,7 +26,7 @@ CHECKOUTS_DIR = '_git'
 CANCEL_DRAIN_GRACE = 1.0
 """How long cancellation cleanup drains Git's stderr, which a descendant that survived the kill may hold open."""
 
-_SCP_URL = re.compile(r'[\w.-]+@[\w.-]+:[^:\s].*')
+_SCP_URL = re.compile(r'\A[\w.-]+@[\w.-]+:[^:\s].*')
 _PLUGIN_ID = re.compile(r'[A-Za-z][A-Za-z0-9_]*')
 
 
@@ -141,7 +142,7 @@ async def clone_repository(url: str, destination: Path) -> tuple[int, bytes]:
             '--',
             url,
             str(destination),
-            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
+            env={**without_api_keys(os.environ), 'GIT_TERMINAL_PROMPT': '0'},
             start_new_session=True,
             # Git must not mistake a workspace path resembling the URL for the trusted repository.
             cwd=destination,

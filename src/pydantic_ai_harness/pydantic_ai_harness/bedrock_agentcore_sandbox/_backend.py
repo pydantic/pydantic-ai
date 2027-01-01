@@ -222,7 +222,7 @@ def _pydantic_ai_workspace(encoded):
             with file:
                 return file.read(inline + 1), os.fstat(file.fileno()).st_size
 
-        reply = {'exit_code': None, 'size': 0, 'out': None, 'err': None, 'replaced': False}
+        reply = {'exit_code': None, 'size': 0, 'stdout': None, 'stderr': None, 'replaced': False}
         try:
             rc = captured(directory, 'rc')
             if rc is None:
@@ -233,16 +233,16 @@ def _pydantic_ai_workspace(encoded):
                 if len(status) == 32:
                     raise OSError('the exit status file is too long')
                 reply['exit_code'] = status.decode().strip()
-            (out, out_size), (err, err_size) = head('out'), head('err')
+            (stdout, stdout_size), (stderr, stderr_size) = head('out'), head('err')
         except OSError:
             # The command replaced an output file with something that is not a regular file, or made it unreadable.
             reply['replaced'] = True
             return reply
-        reply['size'] = out_size + err_size
+        reply['size'] = stdout_size + stderr_size
         # Most output is small: return it now and clean up, saving a round trip per stream. Decided on
         # what was read, as a process the command left in the background can still be writing.
-        if len(out) + len(err) <= inline:
-            reply.update(out=base64.b64encode(out).decode(), err=base64.b64encode(err).decode())
+        if len(stdout) + len(stderr) <= inline:
+            reply.update(stdout=base64.b64encode(stdout).decode(), stderr=base64.b64encode(stderr).decode())
             shutil.rmtree(directory, ignore_errors=True)
         return reply
 
@@ -295,8 +295,8 @@ class _Chunk(TypedDict):
 class _Finished(TypedDict):
     exit_code: str | None
     size: int
-    out: str | None
-    err: str | None
+    stdout: str | None
+    stderr: str | None
     replaced: bool
 
 
@@ -678,8 +678,8 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
                     # error; read what it wrote and clean up whatever the outcome.
                     logger.debug('Could not stop AgentCore task %s', task_id, exc_info=True)
             try:
-                out, err = await self._code(_TAIL, 'tail', directory=directory, limit=_PARTIAL_OUTPUT_BYTES)
-                partial = (_decode(out, _PARTIAL_OUTPUT_BYTES), _decode(err, _PARTIAL_OUTPUT_BYTES))
+                stdout, stderr = await self._code(_TAIL, 'tail', directory=directory, limit=_PARTIAL_OUTPUT_BYTES)
+                partial = (_decode(stdout, _PARTIAL_OUTPUT_BYTES), _decode(stderr, _PARTIAL_OUTPUT_BYTES))
             finally:
                 await self._code(_NONE, 'clean_up', directory=directory)
 
@@ -708,7 +708,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         cleaned_up = False
         try:
             finished = await self._code(_FINISHED_REPLY, 'finished', directory=directory, inline=_READ_CHUNK_BYTES)
-            cleaned_up = finished['out'] is not None
+            cleaned_up = finished['stdout'] is not None
             return await self._result(directory, finished)
         finally:
             if not cleaned_up:
@@ -734,18 +734,18 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             raise WorkspaceError(
                 f'The AgentCore command recorded an exit code that is not a number: {exit_code!r}'
             ) from None
-        if finished['out'] is not None and finished['err'] is not None:
-            stdout, stderr = base64.b64decode(finished['out']), base64.b64decode(finished['err'])
+        if finished['stdout'] is not None and finished['stderr'] is not None:
+            stdout, stderr = base64.b64decode(finished['stdout']), base64.b64decode(finished['stderr'])
             if len(stdout) + len(stderr) > _READ_CHUNK_BYTES:
                 raise WorkspaceError('AgentCore returned more inline command output than was asked for.')
             return CommandResult(
                 exit_code=code, stdout=stdout.decode(errors='replace'), stderr=stderr.decode(errors='replace')
             )
-        out, err = f'{directory}/out', f'{directory}/err'
+        stdout_path, stderr_path = f'{directory}/out', f'{directory}/err'
         if finished['size'] <= _MAX_OUTPUT_BYTES:
             # A process the command left in the background can still be writing, so the reads stop at the limit too.
-            stdout = await self._read(out, _MAX_OUTPUT_BYTES + 1)
-            stderr = await self._read(err, _MAX_OUTPUT_BYTES + 1 - len(stdout))
+            stdout = await self._read(stdout_path, _MAX_OUTPUT_BYTES + 1)
+            stderr = await self._read(stderr_path, _MAX_OUTPUT_BYTES + 1 - len(stdout))
             if len(stdout) + len(stderr) <= _MAX_OUTPUT_BYTES:
                 return CommandResult(
                     exit_code=code,
@@ -755,6 +755,6 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         raise WorkspaceOutputLimitError(
             'AgentCore command output exceeded the 4 MiB limit; redirect it to a file and read part of it instead',
             limit=_MAX_OUTPUT_BYTES,
-            stdout=(await self._read(out, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
-            stderr=(await self._read(err, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
+            stdout=(await self._read(stdout_path, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
+            stderr=(await self._read(stderr_path, _OUTPUT_PREVIEW_BYTES)).decode(errors='replace'),
         )

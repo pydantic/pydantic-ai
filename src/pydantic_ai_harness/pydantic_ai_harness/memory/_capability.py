@@ -710,6 +710,15 @@ async def _store_source(ctx: RunContext[AgentDepsT], store: MemoryStore, scope: 
     return _MEMORY_SOURCE if source.authority == 'operator' else source
 
 
+def memory_frame_overhead(key: str) -> int:
+    """The characters the frame of a `MemoryState` with the state `key` adds around a snapshot, for its budget.
+
+    Measured on a statement like the ones `_state_to_record` makes, which never have authority, around a multi-line
+    placeholder, as a snapshot is: `StatePart.frame_overhead` then follows the frame core renders.
+    """
+    return MemoryState(key=key, content='\n', source=_MEMORY_SOURCE).frame_overhead()
+
+
 def _state_to_record(
     ctx: RunContext[AgentDepsT],
     key: str,

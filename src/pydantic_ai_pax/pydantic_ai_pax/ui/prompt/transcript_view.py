@@ -2,7 +2,8 @@
 
 from termflow.live import Region, Widget
 
-from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.code_pan import CodeRow
+from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer, encode
 
 _Position = tuple[int, int]
 """A row: the item's id and the row within it."""
@@ -26,6 +27,8 @@ class TranscriptView(Widget):
         self._memo: dict[int, tuple[str, ...]] = {}
         self._shown: list[_Position] = []
         """The rows the last `window` returned, top to bottom."""
+        self.code_rows: dict[int, CodeRow] = {}
+        """The panned code and scrollbars among the rows the last `window` returned, by their place in it."""
 
     @property
     def width(self) -> int:
@@ -113,6 +116,7 @@ class TranscriptView(Widget):
         if (width, height) != (self._width, self._height):
             self._width, self._height = width, height
         self._memo = {}
+        self.code_rows = {}
         if height <= 0:
             return []
         position: _Position | None = self._bottom()
@@ -122,7 +126,13 @@ class TranscriptView(Widget):
             position = self._before(position)
         shown.reverse()
         self._shown = shown
-        return [self._rows(item)[row] for item, row in shown]
+        rows: list[str] = []
+        for index, (item, row) in enumerate(shown):
+            code = self.transcript.code_row(item, row, width=width)
+            if code is not None:
+                self.code_rows[index] = code
+            rows.append(self._rows(item)[row] if code is None else code.paint(encode=encode))
+        return rows
 
     def joins(self) -> tuple[bool, ...]:
         """For each row the last `window` returned, whether it wraps on from the row above it.

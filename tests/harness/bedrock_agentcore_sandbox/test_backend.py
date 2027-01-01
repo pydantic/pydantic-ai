@@ -455,8 +455,8 @@ async def test_inline_output_beyond_the_request_is_refused(
 
     async def forged(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
         if operation == 'finished':
-            out = base64.b64encode(b'01234').decode()
-            return {'exit_code': '0', 'size': 5, 'out': out, 'err': '', 'replaced': False}
+            stdout = base64.b64encode(b'01234').decode()
+            return {'exit_code': '0', 'size': 5, 'stdout': stdout, 'stderr': '', 'replaced': False}
         return await code(adapter, operation, **arguments)
 
     monkeypatch.setattr(backend, '_code', forged)
@@ -547,7 +547,7 @@ async def test_a_command_that_left_no_exit_code_fails(fake_agentcore: FakeAgentC
     backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     fake_agentcore.queue_code_reply(
-        '{"ok": {"exit_code": null, "size": 0, "out": null, "err": null, "replaced": false}}'
+        '{"ok": {"exit_code": null, "size": 0, "stdout": null, "stderr": null, "replaced": false}}'
     )
     with pytest.raises(WorkspaceError, match='ended without recording an exit code'):
         await backend.run(['true'])
@@ -557,7 +557,9 @@ async def test_an_exit_code_that_is_not_a_number_fails(fake_agentcore: FakeAgent
     backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
     # What a process the command left in the background leaves when it rewrites the status file.
-    fake_agentcore.queue_code_reply('{"ok": {"exit_code": "abc", "size": 0, "out": "", "err": "", "replaced": false}}')
+    fake_agentcore.queue_code_reply(
+        '{"ok": {"exit_code": "abc", "size": 0, "stdout": "", "stderr": "", "replaced": false}}'
+    )
     with pytest.raises(WorkspaceError, match="recorded an exit code that is not a number: 'abc'"):
         await backend.run(['true'])
 
