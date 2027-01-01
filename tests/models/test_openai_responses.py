@@ -189,10 +189,12 @@ with try_import() as imports_successful:
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTProvider
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
+    from pydantic_ai.providers.together import TogetherProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
@@ -21864,6 +21866,34 @@ async def test_openai_responses_web_search_empty_allowed_domains(allow_model_req
     ):
         with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
             await Agent(model, capabilities=[capability]).run('hello')
+    assert get_mock_responses_kwargs(mock_client) == []
+
+    await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))]).run('hello')
+    assert not get_mock_responses_kwargs(mock_client)[0].get('tools')
+
+
+@pytest.mark.parametrize(
+    ('provider_class', 'model_name'),
+    [
+        pytest.param(OpenRouterProvider, 'openai/gpt-6-luna', id='openrouter'),
+        pytest.param(DeepSeekProvider, 'deepseek-v4-pro', id='deepseek'),
+        pytest.param(TogetherProvider, 'openai/gpt-oss-120b', id='together'),
+    ],
+)
+async def test_openai_responses_web_search_empty_allowed_domains_on_other_providers(
+    allow_model_requests: None,
+    provider_class: type[OpenRouterProvider] | type[DeepSeekProvider] | type[TogetherProvider],
+    model_name: str,
+) -> None:
+    """Providers that reuse the Responses mapping refuse an empty allowlist instead of dropping the filter.
+
+    Not a VCR test: the claim is about what each provider's request would carry.
+    """
+    mock_client = MockOpenAIResponses.create_mock(_text_reply('empty', 'done'))
+    model = OpenAIResponsesModel(model_name, provider=provider_class(openai_client=mock_client))
+
+    with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
+        await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))]).run('hello')
     assert get_mock_responses_kwargs(mock_client) == []
 
     await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))]).run('hello')
