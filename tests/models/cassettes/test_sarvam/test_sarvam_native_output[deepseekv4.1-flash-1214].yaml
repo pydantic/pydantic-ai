@@ -1,0 +1,103 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "481"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: deepseekv4.1-flash-1214
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        response_format:
+          type: json_schema
+          json_schema:
+            name: Order
+            schema:
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+              required:
+              - item
+              type: object
+              additionalProperties: false
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "672"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_ca4fa0b4-768a-4b97-acce-84e36e5b6429
+        choices:
+        - index: 0
+          message:
+            content: "{\"item\":{\"name\":\"mangoes\",\"quantity\":3}}"
+            refusal: null
+            role: assistant
+            reasoning_content: >-
+              We need answer must adhere JSON schema. User asks order 3 mangoes. Need output
+              JSON object with item name mangoes quantity 3. Ensure valid.
+          finish_reason: stop
+          logprobs: null
+        created: 1798045823
+        model: deepseekv4.1-flash-1214
+        object: chat.completion
+        usage:
+          prompt_tokens: 165
+          completion_tokens: 47
+          total_tokens: 212
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 32
+  recorded_at: 2026-12-23T17:10:23.528801+00:00

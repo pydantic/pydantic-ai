@@ -27,24 +27,27 @@ flowchart TB
 
 ## Usage
 
-Save each conversation in a [`ConversationStore`](conversation-store.md) and pass `ConversationStoreHistorySource` with the owner's `conversation_scope`; see [Conversation store](#conversation-store) for what it searches.
+Save each conversation in a [`ConversationStore`](conversation-store.md) and pass it to `ConversationSearch` through `ConversationStoreHistorySource` with `conversation_scope`; see [Conversation store](#conversation-store) for what it searches. Enable `search_index=True` on `SqliteConversationStore` or `PostgresConversationStore` to query a [database index](#database-index) instead of loading conversations into Python.
 
 ```python
-from pydantic_ai import Agent, Conversation
+from pydantic_ai import Agent, Conversation, RunContext
 from pydantic_ai_harness import ConversationSearch
 from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
 from pydantic_ai_harness.conversation_store import SqliteConversationStore
 
-store = SqliteConversationStore(database='chats.db')
-agent = Agent('{{ openai:medium }}')
+
+def user_scope(ctx: RunContext[str]) -> str:
+    return ctx.deps
+
+
+store = SqliteConversationStore(database='chats.db', search_index=True)
+source = ConversationStoreHistorySource(store, conversation_scope=user_scope)
+agent = Agent('{{ openai:medium }}', deps_type=str, capabilities=[ConversationSearch(source, scope='all')])
 
 
 async def ask(question: str, user_id: str, chat_id: str) -> str:
     conversation = await store.load(chat_id, scope=user_id) or Conversation(conversation_id=chat_id)
-    source = ConversationStoreHistorySource(store, conversation_scope=user_id)
-    result = await agent.run(
-        question, conversation=conversation, capabilities=[ConversationSearch(source, scope='all')]
-    )
+    result = await agent.run(question, deps=user_id, conversation=conversation)
     await store.save(result, scope=user_id)
     return result.output
 ```
@@ -117,17 +120,26 @@ These stay out of the record:
 
 ## Conversation store
 
-`ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](conversation-store.md): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema. [Usage](#usage) shows it in use.
+`ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](conversation-store.md): the in-memory, SQLite, PostgreSQL, and MongoDB stores, or your own. [Usage](#usage) shows it in use.
 
-- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value: derive it from the authenticated user, never from an ID the client sends. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
+- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads under both `scope='all'` and `scope='conversation'`, and the store treats conversations with another scope as absent. Derive the value from the authenticated user, never from an ID the client sends. Pass a fixed scope string, or a sync or async callable `(ctx) -> str` to resolve the owner per run on a shared `Agent`. The source implements [`RunScopedHistorySource`][pydantic_ai_harness.conversation_search.RunScopedHistorySource] and fails closed with `UserError` if a callable returns `None`, a blank string, or a non-string. `None` searches every owner's conversations; use it only for a store holding one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
 - **Current history only.** The search covers the history `store.load` returns, not the [branches](conversation-store.md) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
 - **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
-- **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
+- **Fallback scan cost.** Without `search_index=True`, the source reads through the store's public methods and writes nothing. Under `scope='all'`, each search loads conversations from the most recently saved (breaking timestamp ties by conversation id) and stops once it has `max_scanned_messages` (2,000 by default) messages to rank. With `run_id`, only that run's messages count, so the search can reach older conversations. Set `max_scanned_messages` on `ConversationStoreHistorySource`, not on `ConversationSearch`. When older messages or conversations were left out, the tool result says so. Deleted conversations are not searched.
 - **Run ids.** A match names the run that added its message, and `run_id` searches only that run's messages.
+
+### Database index
+
+Pass `search_index=True` to `SqliteConversationStore` (SQLite FTS5) or `PostgresConversationStore` (PostgreSQL `GIN (tsv)`, no extensions required) to query an in-database index instead of scanning conversations in Python.
+
+- **Setup.** Indexing applies when `ConversationStoreHistorySource` is given the SQLite or PostgreSQL store itself; a custom `ConversationStore` that wraps one uses the scan path. Every `save` indexes its new entries in the same transaction (up to 32,768 rendered characters per entry, truncated at a word boundary, excluding compaction artifacts), and `delete` cleans up index rows automatically via triggers or `ON DELETE CASCADE`.
+- **Search and cost.** Each search queries the database index for live in-scope candidates (capped at 2,000 per search), ranks them with in-scope BM25, and loads only the winning conversations into Python. Resolving which entries are live walks the in-scope conversation tree inside the database, so per-search database work still grows with the number of live entries in scope: use a per-owner `conversation_scope` on large multi-tenant stores rather than `None`.
+- **Keeping the index current.** Call `await store.reindex_search()` to backfill a database written before `search_index=True` was enabled and again after upgrading: the index version covers how entries are rendered and tokenized, so a release that changes either marks existing rows stale (`reindex_search()` rewrites only missing or stale rows). Run every process sharing the database on the same release, and set `search_index=True` on every store that writes to it, or unindexed saves leave the index stale until the next `reindex_search()`. While the index is incomplete or stale, searches emit a `UserWarning` (and log a warning) and fall back to the scan path so unindexed history stays searchable.
+- **Removing the index.** Setting `search_index=False` later leaves existing index tables and triggers in place. To remove the index, drop the `conversation_entries_search_delete` trigger and the `conversation_entry_search_fts`, `conversation_entry_search_state_fts`, `conversation_entry_search_state`, and `conversation_entry_search` tables on SQLite, or drop `{table}_conv_entry_state` and `{table}_conv_entry_search` on PostgreSQL.
 
 ## Indexed search
 
-A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading and ranking all of it, pass a [`SearchableHistorySource`][pydantic_ai_harness.conversation_search.SearchableHistorySource] instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships one for a `SqliteStepStore`; for other storage, [write your own](#your-own-searchable-source).
+A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading and ranking all of it, pass a [`SearchableHistorySource`][pydantic_ai_harness.conversation_search.SearchableHistorySource] instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships built-in indexes for `SqliteStepStore` (below) and for `SqliteConversationStore(search_index=True)` / `PostgresConversationStore(search_index=True)` (see [Database index](#database-index)); for other storage, [write your own](#your-own-searchable-source).
 
 ### SQLite step store
 
