@@ -795,16 +795,11 @@ class _JsonSchemaTestData:
     def _object_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema object, or the recursive sentinel when a required key is unproductive."""
         property_names = self._usable_property_names(schema.get('propertyNames'))
-        required = set(schema.get('required', []))
+        required: set[str] = set(schema.get('required', []))
 
         properties: dict[str, Any] = schema.get('properties') or {}
         addition_props = schema.get('additionalProperties')
-        undeclared = [key for key in schema.get('required') or [] if key not in properties]
-        required_schemas = {key: value for key, value in properties.items() if key in required}
-        # `required` may name keys `properties` doesn't declare; `additionalProperties` is the only value source
-        # they get, so an undeclared required key stays absent when that is missing or `false`.
-        if addition_props:
-            required_schemas.update(dict.fromkeys(undeclared, addition_props))
+        required_schemas, undeclared_required = self._required_schemas(required, properties, addition_props)
 
         data: dict[str, Any] = {}
         for key, value in required_schemas.items():
@@ -815,10 +810,7 @@ class _JsonSchemaTestData:
                 return _RECURSIVE_REF
             data[key] = generated
 
-        max_properties = self._finite_bound(schema, 'maxProperties')
-        # An undeclared required key generated from `additionalProperties` already is one, so no synthetic
-        # additional property is added beside it.
-        if addition_props and not undeclared and (max_properties is None or max_properties > len(data)):
+        if self._allows_initial_additional_property(schema, addition_props, undeclared_required, data):
             self._add_initial_additional_property(data, properties, addition_props, property_names)
 
         if not self._add_min_properties(
@@ -834,6 +826,34 @@ class _JsonSchemaTestData:
         if property_names is None and 'propertyNames' in schema:
             return self._rename_keys(data, properties, schema['propertyNames'])
         return data
+
+    @staticmethod
+    def _required_schemas(
+        required: set[str], properties: dict[str, Any], addition_props: Any
+    ) -> tuple[dict[str, Any], bool]:
+        """The schema of each required key, and whether `required` names any key `properties` doesn't declare.
+
+        An undeclared required key is generated from `additionalProperties`, the only value source it has, so it
+        stays absent when that is missing or `false`.
+        """
+        schemas = {key: value for key, value in properties.items() if key in required}
+        undeclared = [key for key in required if key not in properties]
+        if addition_props:
+            schemas.update(dict.fromkeys(undeclared, addition_props))
+        return schemas, bool(undeclared)
+
+    def _allows_initial_additional_property(
+        self, schema: dict[str, Any], addition_props: Any, undeclared_required: bool, data: dict[str, Any]
+    ) -> bool:
+        """Whether `data` can take the one additional property an object starts with.
+
+        An undeclared required key generated from `additionalProperties` already is one, so no synthetic
+        additional property is added beside it.
+        """
+        if not addition_props or undeclared_required:
+            return False
+        max_properties = self._finite_bound(schema, 'maxProperties')
+        return max_properties is None or max_properties > len(data)
 
     def _add_initial_additional_property(
         self,
