@@ -1,9 +1,9 @@
 """C3, the role-site guard: every place the library builds a system or developer message is reviewed.
 
-`scan_role_site_lines` walks the library's parsed source (the `library_trees` fixture) and finds each place that creates model-visible text in the system or
-developer voice. `ROLE_SITES` lists them with the reason each is safe. A new site fails
-`test_role_sites_are_classified` until it is listed with a reason, which a reviewer checks. See "Voice and
-authority" in `agent_docs/capability-conformance.md`.
+`scan_role_site_lines` walks the library's parsed source (the `library_trees` fixture) and finds each place that
+creates model-visible text in the system or developer voice. `ROLE_SITES` lists them with the reason each is safe. A
+new site fails `test_role_sites_are_classified` until it is listed with a reason, which a reviewer checks. See "Voice
+and authority" in `agent_docs/capability-conformance.md`.
 
 These are unit tests: the scan reads the library's source, so no provider request and no VCR cassette is involved.
 """

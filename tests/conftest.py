@@ -614,6 +614,8 @@ def library_trees() -> Mapping[str, ast.Module]:
     # would free nothing and be charged for walking them all. Pause collection, then freeze them, as `gc_isolation`
     # does to the heap before each test.
     collecting = gc.isenabled()
+    # First finalize what this test has already left, so a leak of its own still fails it instead of being frozen.
+    gc.collect()
     gc.disable()
     try:
         trees = parse_roots((*role_sites.ROOTS, *decision_sites.ROOTS))
