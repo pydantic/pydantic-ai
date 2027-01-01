@@ -206,7 +206,9 @@ web = ["starlette>=1.3.1", "uvicorn>=0.38.0"]
 # TODO(v3): remove `httpx`, staged here only for the legacy retry helpers that v3 drops.
 retries = ["tenacity>=8.2.3", "httpx>=0.27"]
 # Temporal
-temporal = ["temporalio>=1.27.0"]
+# 1.30.0 is the first release that allows protobuf 7, which other extras (such as the harness's
+# `kubernetes`) require, so the lowest-resolution CI legs can install this floor.
+temporal = ["temporalio>=1.30.0"]
 # DBOS
 # 3.4.0 is the first DBOS with `DBOS.reserve_step`, and its `DBOS.patch_async` no longer requires `enable_patching`.
 dbos = ["dbos>=3.4.0"]

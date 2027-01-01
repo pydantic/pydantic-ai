@@ -46,6 +46,7 @@ from pydantic_ai_harness.report_stale_files import ReportStaleFiles
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
+from pydantic_ai_harness.sub_agents._toolset import FrameworkSubAgent
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
@@ -706,7 +707,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     NON_STRICT_SCHEMAS,
                 ],
             )
-            agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
+            agents.append(FrameworkSubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
         models: dict[str, ModelOption] = {}
         if settings.sub_agent_models:
             # Keep `model_settings` unloaded at startup until delegate overrides are configured.
