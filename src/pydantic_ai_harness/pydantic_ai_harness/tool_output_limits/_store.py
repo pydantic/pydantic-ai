@@ -335,6 +335,7 @@ class LocalFileOverflowStore:
         except FileNotFoundError:
             # A handle whose own file is missing reads the file named with `_` in place of each run of unsafe
             # characters. That name can belong to another key, whose payload this then returns.
+            # A durable run resumed across the upgrade still holds such handles.
             legacy = '/'.join(_UNSAFE_SEGMENT.sub('_', part) for part in handle.split('/'))
             return self._confined_path(legacy).open('rb')
 
