@@ -255,6 +255,7 @@ class TestWorkspaceOverflowStore:
 
     @pytest.mark.parametrize(('key', 'filename'), KEY_FILENAMES)
     async def test_key_names_the_file(self, tmp_path: Path, key: str, filename: str):
+        """Not a VCR test: the file a key names is decided by the store, with no provider involved."""
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         store = WorkspaceOverflowStore()
         handle = await store.write(workspace, key, b'payload')
@@ -262,13 +263,15 @@ class TestWorkspaceOverflowStore:
         assert await store.read(workspace, handle) == b'payload'
 
     async def test_distinct_keys_do_not_overwrite_each_other(self, tmp_path: Path):
+        """Not a VCR test: the file a key names is decided by the store, with no provider involved."""
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         store = WorkspaceOverflowStore()
         payloads = [f'payload {index}'.encode() for index in range(len(DISTINCT_KEYS))]
         handles = [await store.write(workspace, key, payload) for key, payload in zip(DISTINCT_KEYS, payloads)]
         assert [await store.read(workspace, handle) for handle in handles] == payloads
 
-    async def test_old_handle_reads_the_old_file(self, tmp_path: Path):
+    async def test_write_leaves_the_file_at_an_old_handle(self, tmp_path: Path):
+        """Not a VCR test: which file a handle reads is decided by the store, with no provider involved."""
         old = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'run' / 'call_one.0'
         old.parent.mkdir(parents=True)
         old.write_bytes(b'old')

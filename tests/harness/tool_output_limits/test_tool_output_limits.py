@@ -328,6 +328,7 @@ class TestPayloadHelpers:
 class TestStore:
     @pytest.mark.parametrize(('key', 'filename'), KEY_FILENAMES)
     async def test_key_names_the_file(self, tmp_path: Path, key: str, filename: str):
+        """Not a VCR test: the file a key names is decided by the store, with no provider involved."""
         store = LocalFileOverflowStore(base_dir=tmp_path)
         handle = await store.write(key, b'payload')
         assert handle == key
@@ -335,6 +336,7 @@ class TestStore:
         assert await store.read(handle) == b'payload'
 
     async def test_distinct_keys_do_not_overwrite_each_other(self, tmp_path: Path):
+        """Not a VCR test: the file a key names is decided by the store, with no provider involved."""
         store = LocalFileOverflowStore(base_dir=tmp_path)
         payloads = [f'payload {index}'.encode() for index in range(len(DISTINCT_KEYS))]
         for key, payload in zip(DISTINCT_KEYS, payloads):
@@ -353,6 +355,7 @@ class TestStore:
         ],
     )
     async def test_old_handle_reads_the_old_file(self, tmp_path: Path, handle: str, old_filename: str):
+        """Not a VCR test: which file a handle reads is decided by the store, with no provider involved."""
         old = tmp_path / old_filename
         old.parent.mkdir(parents=True)
         old.write_bytes(b'old')
@@ -363,12 +366,14 @@ class TestStore:
         assert old.read_bytes() == b'old'
 
     async def test_old_handle_is_read_by_the_read_tool(self, tmp_path: Path):
+        """Not a VCR test: the tool reads the local store, with no provider involved."""
         (tmp_path / 'run').mkdir()
         (tmp_path / 'run' / 'call_one.0').write_bytes(b'old first\nold second')
         out = await query_spill(tmp_path, 'x' * 100, 'read_tool_result', {}, handle='run/call:one.0')
         assert out == "[handle 'run/call:one.0': 2 matching line(s); showing 2]\nold first\nold second"
 
     async def test_old_name_cannot_escape_the_root(self, tmp_path: Path):
+        """Not a VCR test: path confinement is decided by the store, with no provider involved."""
         (tmp_path / 'secret').write_bytes(b'secret')
         root = tmp_path / 'store'
         root.mkdir()
@@ -383,6 +388,7 @@ class TestStore:
         assert await LocalFileOverflowStore(base_dir=tmp_path).read(f'/{key}') == b'payload'
 
     async def test_too_long_ordinary_name_is_not_renamed(self, tmp_path: Path):
+        """Not a VCR test: the file a key names is decided by the store, with no provider involved."""
         with pytest.raises(OSError):
             await LocalFileOverflowStore(base_dir=tmp_path).write('x' * 256, b'payload')
 
@@ -2205,6 +2211,37 @@ class TestAgentIntegration:
         assert handles[1].endswith('/call_0.0')
         assert await store.read(handles[0]) == b'first payload\n' * 100
         assert await store.read(handles[1]) == b'second payload\n' * 100
+
+    async def test_a_spill_under_a_tool_call_id_with_a_colon_is_read_back(self, tmp_path: Path, anyio_backend: str):
+        """Not a VCR test: `FunctionModel` fixes the tool call ID, which a provider would choose."""
+        handles: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('dump', {}, tool_call_id='call:0')])
+            if len(messages) == 3:
+                for part in messages[-1].parts:
+                    if isinstance(part, ToolReturnPart) and part.metadata is not None:
+                        handles.append(part.metadata['overflow_handle'])
+                return ModelResponse(parts=[ToolCallPart('read_tool_result', {'handle': handles[0]})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        cap: ToolOutputLimits[object] = ToolOutputLimits(
+            bands=[Band(over=100, action=Spill(preview_chars=20))],
+            store=LocalFileOverflowStore(base_dir=tmp_path),
+        )
+        agent = Agent(FunctionModel(respond), capabilities=[cap])
+
+        @agent.tool_plain
+        def dump() -> str:
+            return 'payload line\n' * 20
+
+        result = await agent.run('go')
+        returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert handles[0].endswith('/call:0.0')
+        assert [path.name for path in tmp_path.rglob('*') if path.is_file()] == ['call%3A0.0']
+        assert returns[1].tool_name == 'read_tool_result'
+        assert str(returns[1].content).count('payload line') == 20
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_reused_tool_call_id_survives_a_compaction_between_the_responses(

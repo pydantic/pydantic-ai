@@ -333,8 +333,8 @@ class LocalFileOverflowStore:
         try:
             return self._confined_path(handle).open('rb')
         except FileNotFoundError:
-            # A handle issued before keys were percent-encoded names a file with `_` for each run of unsafe
-            # characters. A durable run resumed across the upgrade still holds such handles.
+            # A handle whose own file is missing reads the file named with `_` in place of each run of unsafe
+            # characters. That name can belong to another key, whose payload this then returns.
             legacy = '/'.join(_UNSAFE_SEGMENT.sub('_', part) for part in handle.split('/'))
             return self._confined_path(legacy).open('rb')
 
