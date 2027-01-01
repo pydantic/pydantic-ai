@@ -3704,10 +3704,13 @@ def _agent_with_tool(capabilities: list[AbstractCapability] | None = None) -> Ag
 async def test_advancing_after_a_caught_timeout_raises(advance: Literal['next', 'async for']):
     """A timeout the caller catches inside `agent.iter()` stops the graph run, so no further node can run."""
     async with _agent_with_tool().iter('go') as agent_run:
-        node = await agent_run.next(await anext(agent_run))  # pyright: ignore[reportArgumentType]
+        first = await anext(agent_run)
+        assert not isinstance(first, End)
+        node = await agent_run.next(first)
+        assert not isinstance(node, End)
         with anyio.CancelScope() as scope:
             scope.cancel()
-            await agent_run.next(node)  # pyright: ignore[reportArgumentType]
+            await agent_run.next(node)
 
         if advance == 'async for':
             # Iteration hasn't yielded the pending node yet, so it hands that out before trying to run it.
@@ -3715,7 +3718,7 @@ async def test_advancing_after_a_caught_timeout_raises(advance: Literal['next', 
 
         with pytest.raises(UserError, match="This `AgentRun` can't be advanced"):
             if advance == 'next':
-                await agent_run.next(node)  # pyright: ignore[reportArgumentType]
+                await agent_run.next(node)
             else:
                 await anext(agent_run)
 
@@ -3723,12 +3726,14 @@ async def test_advancing_after_a_caught_timeout_raises(advance: Literal['next', 
 @pytest.mark.parametrize('ended', [True, False])
 async def test_next_after_the_iter_block_exits_raises(ended: bool):
     async with _agent_with_tool().iter('go') as agent_run:
-        node = last_node = agent_run.next_node
+        node = agent_run.next_node
+        assert not isinstance(node, End)
+        last_node = node
         while ended and not isinstance(node, End):
             last_node, node = node, await agent_run.next(node)
 
     with pytest.raises(UserError, match="This `AgentRun` can't be advanced"):
-        await agent_run.next(last_node)  # pyright: ignore[reportArgumentType]
+        await agent_run.next(last_node)
 
 
 @pytest.mark.parametrize('method', ['run', 'run_stream'])
@@ -3764,6 +3769,7 @@ async def test_hook_advancing_again_after_its_own_timeout_raises(method: Literal
 async def test_advancing_after_a_normal_end_keeps_working(drive: Literal['next', 'async for']):
     async with _agent_with_tool().iter('go') as agent_run:
         first_node = agent_run.next_node
+        assert not isinstance(first_node, End)
         if drive == 'next':
             node = last_node = first_node
             while not isinstance(node, End):
@@ -3771,9 +3777,9 @@ async def test_advancing_after_a_normal_end_keeps_working(drive: Literal['next',
             # Iteration picks up the `End` it hasn't yielded yet.
             assert [n async for n in agent_run] == [node]
             # `next()` runs a node again after the end.
-            assert await agent_run.next(last_node) == node  # pyright: ignore[reportArgumentType]
-            assert Agent.is_model_request_node(await agent_run.next(first_node))  # pyright: ignore[reportArgumentType]
-            assert await agent_run.next(last_node) == node  # pyright: ignore[reportArgumentType]
+            assert await agent_run.next(last_node) == node
+            assert Agent.is_model_request_node(await agent_run.next(first_node))
+            assert await agent_run.next(last_node) == node
         else:
             async for _ in agent_run:
                 pass
@@ -3794,11 +3800,15 @@ async def test_next_after_a_caught_node_error_raises_that_error_again():
         raise ValueError('broken tool')
 
     async with agent.iter('go') as agent_run:
-        node = await agent_run.next(await anext(agent_run))  # pyright: ignore[reportArgumentType]
-        node = await agent_run.next(node)  # pyright: ignore[reportArgumentType]
+        first = await anext(agent_run)
+        assert not isinstance(first, End)
+        second = await agent_run.next(first)
+        assert not isinstance(second, End)
+        node = await agent_run.next(second)
+        assert not isinstance(node, End)
         for _ in range(2):
             with pytest.raises(ValueError, match='broken tool'):
-                await agent_run.next(node)  # pyright: ignore[reportArgumentType]
+                await agent_run.next(node)
 
 
 async def test_stop_async_iteration_from_a_model_is_retried():
