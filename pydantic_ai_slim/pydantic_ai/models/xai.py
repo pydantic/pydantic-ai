@@ -677,12 +677,14 @@ class XaiModel(Model[AsyncClient]):
         """Append a `NativeToolCallPart` this model accepts as a tool call, and track it for its return part."""
         builtin_call = self._map_builtin_tool_call_part(item)
         if builtin_call and self.accepts_stateless_artifacts(response, item):
-            self._append_tool_call(messages, builtin_call)
+            # Appending to a repeated field stores a copy, so track the copy that lives in the message: the return
+            # part updates the status and error message on the call that is actually sent back.
+            stored_call = self._append_tool_call(messages, builtin_call)
             # Track specific tool calls for status updates
             # Note: tool_call_id is always truthy here since _map_builtin_tool_call_part
             # returns None when tool_call_id is empty
             if item.tool_call_id:  # pragma: no branch
-                builtin_calls[item.tool_call_id] = builtin_call
+                builtin_calls[item.tool_call_id] = stored_call
 
     @staticmethod
     def _map_builtin_tool_return_part(
@@ -711,12 +713,16 @@ class XaiModel(Model[AsyncClient]):
         )
 
     @staticmethod
-    def _append_tool_call(messages: list[chat_types.chat_pb2.Message], tool_call: chat_types.chat_pb2.ToolCall) -> None:
+    def _append_tool_call(
+        messages: list[chat_types.chat_pb2.Message], tool_call: chat_types.chat_pb2.ToolCall
+    ) -> chat_types.chat_pb2.ToolCall:
         """Attach a tool call to the most recent assistant message, or create a new one.
 
         Attaching to the preceding assistant message keeps an encrypted reasoning trace grouped with
         the tool calls it produced, matching `xai_sdk`'s `Chat.append`. A replayed server-side tool
         result is a tool message, which a following call must not be attached to.
+
+        Returns the copy stored in the message, which is the one a later status update has to change.
         """
         if messages and messages[-1].role == chat_types.chat_pb2.MessageRole.ROLE_ASSISTANT:
             messages[-1].tool_calls.append(tool_call)
@@ -724,6 +730,7 @@ class XaiModel(Model[AsyncClient]):
             msg = assistant('')
             msg.tool_calls.append(tool_call)
             messages.append(msg)
+        return messages[-1].tool_calls[-1]
 
     def _map_thinking_part(self, item: ThinkingPart, native: bool) -> chat_types.chat_pb2.Message | None:
         """Map a `ThinkingPart` into a single xAI assistant message.
