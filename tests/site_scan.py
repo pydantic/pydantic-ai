@@ -58,6 +58,7 @@ class SiteVisitor(ast.NodeVisitor):
             if isinstance(value, ast.AST):
                 self.visit(value)
             elif isinstance(value, list):
+                # `isinstance` narrows `object` to `list[Unknown]`, so the annotation narrows it to `list[object]`.
                 items: list[object] = value  # pyright: ignore[reportUnknownVariableType]
                 for item in items:
                     if isinstance(item, ast.AST):
