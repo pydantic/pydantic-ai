@@ -137,10 +137,13 @@ class FakeChrome:
     """The browser process id `SystemInfo.getProcessInfo` reports; `None` reports the launched process's."""
     port_file_at_launch: list[bool] = field(default_factory=list[bool])
     """Whether each launch found a `DevToolsActivePort` already in its profile."""
-    opened_tabs: list[str] = field(default_factory=list[str])
-    """Tabs opened with `Target.createTarget`, attached after the first page when auto-attach turns on."""
+    opened_tabs: dict[str, str] = field(default_factory=dict[str, str])
+    """Tabs opened with `Target.createTarget`, and the DevTools path of the browser each is in.
+
+    Each is attached after the first page when a connection to that browser turns on auto-attach.
+    """
     auto_attached: list[ServerConnection] = field(default_factory=list[ServerConnection])
-    """Open connections that turned on browser-level auto-attach, which Chrome tells of each tab opened since."""
+    """Open connections that turned on browser-level auto-attach, told of each tab their browser opens since."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     preferences: list[object] = field(default_factory=list[object])
     """The profile preferences each launch found, which are gone once the profile is removed."""
@@ -199,9 +202,13 @@ class FakeChrome:
         assert ws is not None
         return ws
 
+    def _browser_path(self, ws: ServerConnection) -> str:
+        """The DevTools path `ws` connected on, which names the launched browser."""
+        assert ws.request is not None
+        return ws.request.path
+
     def _connection_launch(self) -> tuple[FakeProcess, Path]:
-        assert self.ws.request is not None
-        return self._launches_by_path[self.ws.request.path]
+        return self._launches_by_path[self._browser_path(self.ws)]
 
     async def handle(self, ws: ServerConnection) -> None:
         self._ws = ws
@@ -290,10 +297,11 @@ class FakeChrome:
                     await self.send_raw(event)
                 if self.attach_page:
                     await self._attach({'sessionId': PAGE_SESSION, 'targetId': PAGE_TARGET_ID, 'type': 'page'}, None)
-                for target_id in self.opened_tabs:
-                    await self._attach(
-                        {'sessionId': f'session-{target_id}', 'targetId': target_id, 'type': 'page'}, None
-                    )
+                for target_id, path in self.opened_tabs.items():
+                    if path == self._browser_path(self.ws):
+                        await self._attach(
+                            {'sessionId': f'session-{target_id}', 'targetId': target_id, 'type': 'page'}, None
+                        )
             elif session_id == PAGE_SESSION:
                 for child in self.child_targets:
                     await self._attach(child, PAGE_SESSION)
@@ -333,12 +341,13 @@ class FakeChrome:
             await self._reply(message, {'executionContextId': 42})
         elif method == 'Target.createTarget':
             target_id = f'TAB-{len(self.opened_tabs) + 1}'
-            self.opened_tabs.append(target_id)
+            path = self.opened_tabs[target_id] = self._browser_path(self.ws)
             await self._reply(message, {'targetId': target_id})
             for ws in self.auto_attached:
-                await self._attach(
-                    {'sessionId': f'session-{target_id}', 'targetId': target_id, 'type': 'page'}, None, ws
-                )
+                if self._browser_path(ws) == path:
+                    await self._attach(
+                        {'sessionId': f'session-{target_id}', 'targetId': target_id, 'type': 'page'}, None, ws
+                    )
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
         elif method == 'Runtime.callFunctionOn':
