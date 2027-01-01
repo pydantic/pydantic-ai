@@ -4,7 +4,7 @@ import dataclasses
 import warnings
 from copy import copy
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -632,8 +632,13 @@ class UsageLimits:
     """
 
     def __post_init__(self) -> None:
-        # `Decimal()` so that an untyped caller's `int` or `float` limit is checked too.
-        if self.cost_limit is not None and Decimal(self.cost_limit).is_nan():
+        # Only NaN differs from itself. Comparing rather than converting leaves every other number an untyped
+        # caller can pass (`int`, `float`, `Fraction`) as it is. A signaling NaN raises on comparison.
+        try:
+            is_nan = self.cost_limit != self.cost_limit
+        except InvalidOperation:
+            is_nan = True
+        if is_nan:
             raise UserError(f'`cost_limit` must not be NaN, got {self.cost_limit!r}.')
 
     def has_token_limits(self) -> bool:

@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 from genai_prices import Usage as GenaiPricesUsage, calc_price
@@ -2620,6 +2621,9 @@ def test_nan_cost_limit_rejected_at_construction(value: str) -> None:
         replace(UsageLimits(), cost_limit=Decimal(value))
     with pytest.raises(ValidationError, match='Input should be a finite number'):
         TypeAdapter(UsageLimits).validate_python({'cost_limit': value})
+    # An untyped caller can pass a `float`.
+    with pytest.raises(UserError, match=re.escape('`cost_limit` must not be NaN, got nan.')):
+        UsageLimits(cost_limit=float('nan'))  # pyright: ignore[reportArgumentType]
 
 
 def test_infinite_and_non_decimal_cost_limits() -> None:
@@ -2633,7 +2637,7 @@ def test_infinite_and_non_decimal_cost_limits() -> None:
     assert agent.run_sync('Hello', usage_limits=UsageLimits(cost_limit=Decimal('Infinity'))).output == 'ok'
     with pytest.raises(UsageLimitExceeded, match='Exceeded the `cost_limit` of -Infinity'):
         agent.run_sync('Hello', usage_limits=UsageLimits(cost_limit=Decimal('-Infinity')))
-    # An untyped caller can pass an `int` or `float`, which compares with a `Decimal` cost.
-    for limit in (1, 1.5):
+    # An untyped caller can pass other numbers, which compare with a `Decimal` cost.
+    for limit in (1, 1.5, Fraction(3, 2), 10**400):
         limits = UsageLimits(cost_limit=limit)  # pyright: ignore[reportArgumentType]
         assert agent.run_sync('Hello', usage_limits=limits).output == 'ok'
