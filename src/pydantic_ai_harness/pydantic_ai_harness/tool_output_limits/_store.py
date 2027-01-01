@@ -81,7 +81,8 @@ def _safe_segment(segment: str) -> str:
     Empty or dot-only segments are replaced so a handle can never escape the root via
     `.`/`..`; the resolve-within-root check in `read` and `write` is the second line of defense.
     """
-    cleaned = quote(segment, safe='', errors='surrogatepass')
+    # `quote` keeps `~`, which Windows reads in another file's short name, such as `LONGFI~1`.
+    cleaned = quote(segment, safe='', errors='surrogatepass').replace('~', '%7E')
     if cleaned in ('', '.', '..'):
         return '_'
     return cleaned
@@ -106,7 +107,7 @@ def _segments(key: str) -> list[str]:
         segments.append(name)
     # Many encoded directories can still outgrow the path limit, so such a key gets a single name.
     if encoded and len('/'.join(segments)) > _MAX_ENCODED_PATH:
-        return [_digest_name(key)]
+        return [_digest_name('/'.join(parts))]
     return segments or ['_']
 
 

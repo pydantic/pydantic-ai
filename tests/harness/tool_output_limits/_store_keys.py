@@ -19,7 +19,7 @@ KEY_FILENAMES = [
     ('run/call:one.0', 'run/call%3Aone.0'),
     ('run/call?one.0', 'run/call%3Fone.0'),
     ('run/50%.0', 'run/50%25.0'),
-    ('run/a~b', 'run/a~b'),
+    ('run/a~b', 'run/a%7Eb'),
     ('./../c', '_/_/c'),
     ('', '_'),
     (f'run/{_FITS}', f'run/{"%3F" * 84}.0'),

@@ -376,6 +376,12 @@ class TestStore:
         with pytest.raises(PermissionError, match='outside the store root'):
             await LocalFileOverflowStore(base_dir=root).read('call:one')
 
+    async def test_leading_slash_finds_a_digested_key(self, tmp_path: Path):
+        """Not a VCR test: the file a key names is decided by the store, with no provider involved."""
+        key = '/'.join(['?' * 80] * 4)
+        await LocalFileOverflowStore(base_dir=tmp_path).write(key, b'payload')
+        assert await LocalFileOverflowStore(base_dir=tmp_path).read(f'/{key}') == b'payload'
+
     async def test_too_long_ordinary_name_is_not_renamed(self, tmp_path: Path):
         with pytest.raises(OSError):
             await LocalFileOverflowStore(base_dir=tmp_path).write('x' * 256, b'payload')

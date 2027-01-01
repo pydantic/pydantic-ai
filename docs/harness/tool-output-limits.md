@@ -346,8 +346,8 @@ sandbox the files live in the sandbox. The handle is the file's absolute path, s
 such as `FileSystem`'s `read_file` can open it too.
 `read_tool_result` only opens handles inside the store's directory.
 
-Both file stores name a spill after its key. ASCII letters, digits, `.`, `_`, `-` and `/` are kept; other characters,
-except `~`, are percent-encoded, so `call:1` and `call?1` get separate files. A file or directory name with characters
+Both file stores name a spill after its key. ASCII letters, digits, `.`, `_`, `-` and `/` are kept; other characters
+are percent-encoded, so `call:1` and `call?1` get separate files. A file or directory name with characters
 outside that set that would encode to more than 255 characters is replaced by a digest of it, and the other
 directories are kept. If the encoded path of such a key would still be longer than 768 characters, the whole key is
 stored under one digest.
