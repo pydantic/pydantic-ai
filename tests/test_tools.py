@@ -8486,14 +8486,16 @@ def test_omitted_var_positional_is_a_new_list_per_call():
     assert first['rest'] is not second['rest']
 
 
-def test_omitted_var_positional_revalidates_by_name():
+async def test_omitted_var_positional_revalidates_by_name():
     """Arguments keyed by Python name may leave `*args` out too, next to an aliased parameter. Not a VCR test: it checks local argument validation."""
 
     def scale(factor: Annotated[int, Field(alias='by')], *values: int) -> str:
-        return f'{factor} {values}'  # pragma: no cover
+        return f'{factor} {values}'
 
     function_schema = Tool(scale).function_schema
-    assert function_schema.revalidate({'factor': 2}) == {'factor': 2, 'values': []}
+    revalidated = function_schema.revalidate({'factor': 2})
+    assert revalidated == {'factor': 2, 'values': []}
+    assert await function_schema.call(revalidated, build_run_context(None)) == '2 ()'
     assert function_schema.revalidate({'factor': 2, 'values': [3]}) == {'factor': 2, 'values': [3]}
 
 
