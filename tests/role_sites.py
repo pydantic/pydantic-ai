@@ -1,11 +1,11 @@
 """Static scan for every place the library builds a system- or developer-voice message.
 
-`tests/test_role_sites.py` compares what `scan_role_site_lines` finds with its reviewed allowlist.
-The scan only parses source files, so it imports no provider SDK. It finds a `SystemPromptPart(...)` call, an SDK
-system or developer message constructor, a `role` keyword or `'role'` dict key whose value is `'system'` or
-`'developer'` or is not a string literal at all (a variable could hold either; `'user'` is not a site), the
-`system=` and `system_instruction` channels, the ElevenLabs `('agent', 'prompt', 'prompt')` override path, and the
-`<system>` frame primitives.
+`tests/test_role_sites.py` compares what `scan_role_site_lines` finds with its reviewed allowlist. The scan only reads
+the parsed source (the `library_trees` fixture), so it imports no provider SDK. It finds a `SystemPromptPart(...)` call,
+an SDK system or developer message constructor, a `role` keyword or `'role'` dict key whose value is `'system'` or
+`'developer'` or is not a string literal at all (a variable could hold either; `'user'` is not a site), the `system=`
+and `system_instruction` channels, the ElevenLabs `('agent', 'prompt', 'prompt')` override path, and the `<system>`
+frame primitives.
 """
 
 from __future__ import annotations

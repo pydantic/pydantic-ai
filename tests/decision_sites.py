@@ -1,7 +1,7 @@
 """Static scan for every place capability code decides what text may do from something other than the record.
 
 `tests/test_capability_decides_from_the_record.py` compares what `scan_decision_site_lines` finds with its reviewed
-allowlist. The scan only parses source files. It finds two kinds of site:
+allowlist. The scan only reads the parsed source (the `library_trees` fixture). It finds two kinds of site:
 
 - an authority read: `x.authority` or `getattr(x, 'authority')` on anything but `self`, whose `authority` is its own
   configured level;

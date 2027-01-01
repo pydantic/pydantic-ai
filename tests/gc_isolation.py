@@ -22,6 +22,9 @@ After that collection, a `pytest-xdist` worker freezes what's left. Otherwise py
 interpreter again as it exits, each time walking the whole heap, and the controller waits up to 10 seconds for that.
 Those collections still finalize garbage made after the freeze.
 
+The session-scoped `library_trees` fixture in `tests/conftest.py` also freezes, during one test's setup, so that no
+collection walks the trees it keeps. It collects first, so that test's own garbage isn't frozen with them.
+
 Frozen objects are invisible to `gc.get_referrers()` and `gc.get_objects()`. Hypothesis's `register_random()` notices, on
 Python 3.14 and later: the frozen thread-local holding its own random leaves `gc.get_referrers()` finding nothing, so the
 first derandomized Hypothesis test in a worker would fail on the warning this plugin ignores. That warning means something
