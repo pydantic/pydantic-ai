@@ -217,7 +217,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
             return await handler(args)
         deferred = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
-        assert deferred is not None, 'a tool call hook runs in a run'
+        if deferred is None:
+            return await handler(args)
         # An earlier attempt of this call ID can have raised after leaving its request to the run.
         deferred.deferred.pop(call.tool_call_id, None)
         result = await handler(args)

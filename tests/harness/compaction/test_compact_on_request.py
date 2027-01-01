@@ -9,10 +9,9 @@ from typing import Any
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext, ToolKind
-from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -25,6 +24,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction import CompactOnRequest, SlidingWindowCompaction, SummarizingCompaction
@@ -460,35 +460,25 @@ class TestCompactOnRequest:
             CompactOnRequest(max_per_run=0)
 
 
-@pytest.mark.parametrize('tool_call_id', ['c1', None])
-async def test_compact_context_call_no_response_holds_still_requests_compaction(tool_call_id: str | None) -> None:
-    """A call a unit left to the run requests compaction even when no response in the history holds it.
+@pytest.mark.parametrize('min_tokens', [pytest.param(1_000, id='refused'), pytest.param(None, id='accepted')])
+async def test_a_call_handled_outside_a_run(min_tokens: int | None) -> None:
+    """A hand-built `ToolManager` refuses a call with the reason, and raises for one it accepts, having no run to compact.
 
-    Not a VCR test: the hook is called on its own, with a history that holds no response.
-    A unit test rather than a run: the hook is called on its own, so a context with no call ID can be passed to it.
+    Not a VCR test: no model is requested, as the tool call is handed to the `ToolManager` directly.
     """
-    requests = CompactionRequests()
-    ctx = RunContext[None](
-        deps=None,
-        model=TestModel(),
-        usage=RunUsage(),
-        tool_call_id=tool_call_id,
-        _compaction_requests=requests,
-    ).with_capability_state()
+    capability = CompactOnRequest[None](min_tokens=min_tokens)
+    toolset = capability.get_toolset()
+    assert toolset is not None and not callable(toolset)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+    manager = await ToolManager[None](toolset=toolset, root_capability=capability).for_run_step(ctx)
 
-    async def handler(args: ValidatedToolArgs) -> str:
-        requests.defer('c1', 'the plan')
-        return SCHEDULED
-
-    await CompactOnRequest[None]().wrap_tool_execute(
-        ctx,
-        call=_compact('c1'),
-        tool_def=ToolDefinition(name='compact_context', tool_kind=ToolKind('compaction', 'compact_context')),
-        args={},
-        handler=handler,
-    )
-
-    assert requests.requested == RequestedCompaction(reason='model_requested', focus='the plan')
+    if min_tokens is None:
+        with pytest.raises(UserError, match='This `RunContext` has no run to compact'):
+            await manager.handle_call(_compact())
+    else:
+        assert await manager.handle_call(_compact()) == snapshot(
+            'Not compacted: the history is about 0 tokens, below the minimum of 1000, so compacting would save little.'
+        )
 
 
 @pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')

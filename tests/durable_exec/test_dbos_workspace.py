@@ -19,7 +19,8 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext, Tool, ToolOutput
+from pydantic_ai import Agent, RunContext, Tool, ToolKind, ToolOutput
+from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -52,7 +53,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.compaction import CompactOnRequest
 
@@ -1578,6 +1579,37 @@ async def test_dbos_compact_context_calls_of_concurrent_runs(dbos: DBOS) -> None
     for results in (live, forked):
         assert [[tuple(item) for item in returns] for returns in results] == [in_a, in_b]
     assert sorted(compactions) == [('model_requested', 'call-0')] * 2 + [('model_requested', 'call-4')] * 2
+
+
+@pytest.mark.parametrize('tool_call_id', ['c1', None])
+async def test_compact_context_call_no_response_holds_still_requests_compaction(tool_call_id: str | None) -> None:
+    """A call a unit left to the run requests compaction even when no response in the history holds it.
+
+    Not a VCR test: the hook is called on its own, with a history that holds no response.
+    A unit test rather than a run: a context with no call ID is only reachable by building it by hand.
+    """
+    requests = CompactionRequests()
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        tool_call_id=tool_call_id,
+        _compaction_requests=requests,
+    ).with_capability_state()
+
+    async def handler(args: ValidatedToolArgs) -> str:
+        requests.defer('c1', 'the plan')
+        return SCHEDULED
+
+    await CompactOnRequest[None]().wrap_tool_execute(
+        ctx,
+        call=_compact_call('c1'),
+        tool_def=ToolDefinition(name='compact_context', tool_kind=ToolKind('compaction', 'compact_context')),
+        args={},
+        handler=handler,
+    )
+
+    assert requests.requested == RequestedCompaction(reason='model_requested', focus='the plan')
 
 
 def _invalid_first_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
