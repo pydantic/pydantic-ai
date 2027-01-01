@@ -243,7 +243,7 @@ The configuration file supports environment variable expansion using the `${VAR}
 When loading this configuration with [`load_mcp_toolsets()`][pydantic_ai.mcp.load_mcp_toolsets]:
 
 - `${VAR}` references are replaced with the corresponding environment variable values.
-- `${VAR:-default}` references use the environment variable value if set, otherwise the default value.
+- `${VAR:-default}` references use the environment variable value if set, otherwise the default value. When the variable is set, a default that contains matching braces, as in `${MCP_URL:-http://localhost/{tenant}}`, ends at the `}` that balances the reference.
 
 !!! warning
     If a referenced environment variable using `${VAR}` syntax is not defined, a `ValueError` will be raised. Use the `${VAR:-default}` syntax to provide a fallback value.
@@ -982,7 +982,7 @@ from typing import Any
 
 from fastmcp.client.elicitation import ElicitResult
 from fastmcp.client.transports import StdioTransport
-from mcp.types import ElicitRequestFormParams, ElicitRequestParams
+from mcp.types import ElicitRequestParams, ElicitRequestURLParams
 
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
@@ -997,8 +997,15 @@ async def handle_elicitation(
     """Handle elicitation requests from MCP server."""
     print(f'\n{message}')
 
+    if isinstance(params, ElicitRequestURLParams):
+        # Show the full URL and get consent. Accepting means the user agreed to open it.
+        print(params.url)
+        if input('Will you open this URL? (y/n): ').lower() == 'y':
+            return ElicitResult(action='accept')
+        return ElicitResult(action='decline')
+
     # On FastMCP 3 (MCP SDK v1), this field is `params.requestedSchema`.
-    if not isinstance(params, ElicitRequestFormParams) or not params.requested_schema:
+    if not params.requested_schema:
         response = input('Response: ')
         return ElicitResult(action='accept', content={'response': response})
 
