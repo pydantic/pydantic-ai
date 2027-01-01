@@ -17,9 +17,9 @@ from typing import Any, cast
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, NativeCompaction
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, NativeCompaction, durable_operation
 from pydantic_ai.messages import AgentStreamEvent
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext
@@ -563,4 +563,63 @@ async def test_compaction_record_request_reads_tool_choice_back(
     assert [(kind, (settings or {}).get('tool_choice')) for kind, settings in _tool_choice_sent] == [
         ('record', _SEARCH_ONLY),
         ('request', request_tool_choice),
+    ]
+
+
+# A streamed run after a durable hook.
+
+
+class _ClassifiesRejectedToolChoice(FunctionModel):
+    """Like `OpenAIChatModel`, so the run checks whether it forced a `tool_choice` itself before it opens a stream."""
+
+    def _classifies_rejected_tool_choice(self) -> bool:
+        return True
+
+
+class _UnchangedDurableHook(AbstractCapability[None]):
+    id = 'unchanged_durable_hook'
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return request_context
+
+
+_hooked_streaming_agent = Agent(
+    _ClassifiesRejectedToolChoice(_record_request, stream_function=_record_stream),
+    name='tool_choice_stream_after_durable_hook',
+    deps_type=type(None),
+    tools=[search],
+    model_settings={'tool_choice': _SEARCH_ONLY},
+    capabilities=[_UnchangedDurableHook(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class HookedStreamingToolChoiceWorkflow:
+    @workflow.run
+    async def run(self) -> None:
+        await _hooked_streaming_agent.run('go', event_stream_handler=_drain_any)
+
+
+async def test_streamed_run_after_durable_hook_reads_tool_choice_back(client: Client):
+    """A durable hook hands the workflow the mapping, which the run reads back before it opens the stream.
+
+    Not a VCR test: what's under test is the type that crosses the activity boundary, which no provider sees.
+    """
+    await _run_tool_choice(
+        client,
+        HookedStreamingToolChoiceWorkflow,
+        Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[HookedStreamingToolChoiceWorkflow],
+            plugins=[AgentPlugin(_hooked_streaming_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ),
+    )
+
+    assert [(kind, (settings or {}).get('tool_choice')) for kind, settings in _tool_choice_sent] == [
+        ('stream', _SEARCH_ONLY)
     ]

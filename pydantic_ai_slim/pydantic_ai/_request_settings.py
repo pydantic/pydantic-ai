@@ -49,9 +49,11 @@ def restore_tool_choice(model_settings: Mapping[str, object] | None) -> ModelSet
     tool_choice = model_settings.get('tool_choice')
     if is_str_dict(tool_choice) and list(tool_choice) == ['function_tools']:
         names = tool_choice['function_tools']
-        if is_list(names) and all(isinstance(name, str) for name in names):
-            read = ToolOrOutput(function_tools=[str(name) for name in names])
-            settings = {**model_settings, 'tool_choice': read}
+        if is_list(names):
+            # Filtered rather than converted with `str()`, which would rename a `(str, Enum)` member.
+            str_names = [name for name in names if isinstance(name, str)]
+            if len(str_names) == len(names):
+                settings = {**model_settings, 'tool_choice': ToolOrOutput(function_tools=str_names)}
     assert _is_settings_dict(settings)
     return settings
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from enum import Enum
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,23 @@ def test_spec_edited_after_loading_is_read(load: Callable[[AgentSpec], None]):
     load(spec)
 
     assert _seen == [_READ]
+
+
+class _ToolName(str, Enum):  # noqa: UP042 - `str()` of a `StrEnum` member is its value, which is what's under test
+    LOOKUP = 'lookup'
+
+
+@pytest.mark.parametrize('load', [_from_spec, _run, _override])
+def test_spec_tool_name_keeps_its_value(load: Callable[[dict[str, object]], None]):
+    """A `(str, Enum)` tool name in a spec built in memory reaches the model as it was given.
+
+    Not a VCR test: what is under test is how a spec is loaded, which no provider sees.
+    """
+    _seen.clear()
+
+    load({'model_settings': {'tool_choice': {'function_tools': [_ToolName.LOOKUP]}}})
+
+    assert _seen == [ToolOrOutput(function_tools=[_ToolName.LOOKUP])]
 
 
 def test_parsed_spec_settings_stay_json_serializable():
