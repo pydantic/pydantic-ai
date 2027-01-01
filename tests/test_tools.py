@@ -1203,7 +1203,10 @@ def takes_maybe_foo_root(value: MaybeFooRoot) -> str:
 def test_root_model_with_non_object_root_is_wrapped(
     function: Callable[..., str], root_model: type[RootModel[object]], root_type: TypeForm[object]
 ):
-    """A `RootModel` whose schema isn't an object is wrapped like its root type, as a tool parameter and as output."""
+    """A `RootModel` whose schema isn't an object is wrapped like its root type, as a tool parameter and as output.
+
+    Not a VCR test: wrapping is decided locally, before any request is sent.
+    """
     agent = Agent()
 
     agent.tool_plain(function)
@@ -1280,6 +1283,10 @@ def test_root_model_with_object_root_is_not_wrapped(
     tool_schema: dict[str, object],
     output_schema: dict[str, object],
 ):
+    """A `RootModel` with an object root is sent unwrapped.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
     agent = Agent()
     agent.tool_plain(function)
     assert agent._function_toolset.tools[function.__name__].tool_def.parameters_json_schema == tool_schema
@@ -1292,7 +1299,10 @@ def test_root_model_with_object_root_is_not_wrapped(
 
 
 def test_annotated_root_model_output_keeps_ref_schema():
-    """`Annotated` turns the root model's schema into a `$ref`, which is used as it is."""
+    """`Annotated` turns the root model's schema into a `$ref`, which is used as it is.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
     model = TestModel(custom_output_args=[1])
     output_type = Annotated[NumbersRoot, Field(description='Some numbers.')]
     result = Agent(model, output_type=output_type).run_sync('')
@@ -1323,7 +1333,10 @@ class CallbacksRoot(RootModel[Callbacks]):
 
 
 def test_root_model_schema_only_the_tool_schema_generator_can_build():
-    """A `RootModel` only a custom `schema_generator` can render keeps its unwrapped schema."""
+    """A `RootModel` only a custom `schema_generator` can render keeps its unwrapped schema.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
     agent = Agent()
 
     @agent.tool_plain(schema_generator=SkipCallables)
@@ -1350,7 +1363,10 @@ class DictOrListRoot(RootModel[dict[str, int] | list[int]]):
 
 
 def test_root_model_made_an_object_by_the_tool_schema_generator_is_not_wrapped():
-    """The tool's own `schema_generator` decides whether the root model's schema is an object."""
+    """The tool's own `schema_generator` decides whether the root model's schema is an object.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
     received: list[DictOrListRoot] = []
 
     def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1377,7 +1393,10 @@ class HiddenRoot(RootModel[SkipJsonSchema[int]]):
 
 
 def test_hidden_root_model_parameter_next_to_others():
-    """A parameter the JSON schema leaves out isn't checked for having an object schema of its own."""
+    """A parameter the JSON schema leaves out isn't checked for having an object schema of its own.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
     agent = Agent(TestModel())
 
     @agent.tool_plain
@@ -1409,7 +1428,10 @@ def takes_ok(value: Ok) -> None:
 
 
 def test_schema_generator_editing_the_core_schema_keeps_validation():
-    """The validator is compiled before the custom `schema_generator` gets the core schema."""
+    """The validator is compiled before the custom `schema_generator` gets the core schema.
+
+    Not a VCR test: the claim is about how arguments are validated locally, with no request.
+    """
     validator = Tool(takes_ok, schema_generator=DropsPattern).function_schema.validator
 
     with pytest.raises(ValidationError, match='string_pattern_mismatch'):
@@ -1427,13 +1449,20 @@ def takes_default_numbers_root(value: NumbersRoot = NumbersRoot([1])) -> None:
 
 
 def test_schema_generator_editing_the_core_schema_keeps_validation_of_wrapped_root_model():
-    """The field is built again for the wrapped validator, so it doesn't see the generator's earlier edits."""
+    """The field is built again for the wrapped validator, so it doesn't see the generator's earlier edits.
+
+    Not a VCR test: the claim is about how arguments are validated locally, with no request.
+    """
     validator = Tool(takes_default_numbers_root, schema_generator=DropsDefault).function_schema.validator
 
     assert validator.validate_python({}) == {'value': NumbersRoot([1])}
 
 
 def test_root_model_output_runs_schema_callback_once_per_schema():
+    """Checking an output schema's shape doesn't run its callback an extra time.
+
+    Not a VCR test: the callback runs locally, while the schema is built.
+    """
     descriptions: list[str] = []
 
     def describe(schema: JsonDict) -> None:
@@ -1453,6 +1482,11 @@ def test_root_model_output_runs_schema_callback_once_per_schema():
 
 
 def test_wrapped_root_model_parameter_keeps_docstring_description():
+    """A wrapped parameter keeps the description from the function's docstring.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
+
     def takes_values(values: NumbersRoot) -> None:
         """Take values.
 

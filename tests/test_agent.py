@@ -2216,7 +2216,7 @@ def test_output_type_text_output_root_model_arg():
         pass
 
     def render(value: Line = Field(json_schema_extra={'type': 'string'})) -> str:
-        return value.root
+        return value.root  # pragma: no cover
 
     with pytest.raises(UserError, match='Schema must be an object'):
         Agent('test', output_type=TextOutput(render))  # pyright: ignore[reportArgumentType]
