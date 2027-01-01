@@ -150,6 +150,8 @@ A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and qu
 
 A tool call's child task gets the [secret](overview.md#secrets-in-tool-arguments) bytes of a parameter that reads them as `base64` or `hex`, and holds a `Secret` over a `Tag`-labelled or `Discriminator` union of scalar types that doesn't mix `bytes` with another type, in that encoding, where it got them unencoded before. A durable task started before that change, which had already called such a tool, can fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
+A [`VideoUrl`][pydantic_ai.messages.VideoUrl] ending in `.3gp` or `.3gpp` without `media_type=` now gets `video/3gpp`, where it got `audio/3gpp` before, while one read back from a recorded value keeps its old type. A durable task in flight across the upgrade that builds such a URL again, and had already sent it, can fail its replay with `NonDeterminismError`, as the child task's input differs from the recorded one: let it finish on the previous version before upgrading.
+
 ### Streaming
 
 `event_stream_handler` sees the run's events: model events are handled live inside the model request task, and every other event in a task of its own that the durable task spawns.
