@@ -75,7 +75,7 @@ any `-m` models are additional options. Without `--agent`, the first `-m` model 
 
 | Option | Description |
 |--------|-------------|
-| `--agent`, `-a` | Agent to serve, in [`module:variable` format](cli.md#custom-agents) |
+| `--agent`, `-a` | Agent to serve: a [`module:variable` path or a YAML/JSON agent spec file](cli.md#custom-agents) |
 | `--model`, `-m` | Models to list as options in the UI (repeatable) |
 | `--tool`, `-t` | [Native tool](native-tools.md)s to list as options in the UI (repeatable). See [available tools](#native-tool-support). |
 | `--instructions`, `-i` | System instructions. With `--agent`, these are additional to the agent's existing instructions. |
