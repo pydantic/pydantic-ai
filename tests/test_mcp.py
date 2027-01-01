@@ -1615,16 +1615,23 @@ class TestMCPToolsetIntegration:
             await asyncio.gather(entering, leaving, return_exceptions=True)
             await shutdown_over.wait()
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     async def test_cancelled_exit_does_not_wait_for_a_later_connect(self):
-        """A last exit cancelled around other tasks entering never ends up waiting for one of their connects."""
+        """A last exit cancelled around other tasks entering never ends up waiting for one of their connects.
+
+        Not a VCR test: the server is in-process and the subject is task cancellation.
+        """
         sessions = 0
+        connecting = asyncio.Event()
+        finish_connect = asyncio.Event()
 
         @asynccontextmanager
         async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
             nonlocal sessions
             sessions += 1
             if sessions > 1:
-                await asyncio.Event().wait()
+                connecting.set()
+                await finish_connect.wait()
             yield {}
 
         toolset = MCPToolset(FastMCP('server', lifespan=lifespan), init_timeout=None)
@@ -1638,20 +1645,24 @@ class TestMCPToolsetIntegration:
 
         async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
             await toolset.__aenter__()
-        users = [asyncio.create_task(use())]
+        # Two users ahead of the exit: one can leave and close the session while another connects again.
+        users = [asyncio.create_task(use()), asyncio.create_task(use())]
         leaving = asyncio.create_task(leave())
-        # real-wait: one scheduler tick, so the first user and the exit have started
+        # real-wait: one scheduler tick, so the first users and the exit have started
         await asyncio.sleep(0)
         users.append(asyncio.create_task(use()))
-        # real-wait: one scheduler tick, so the second user has started
+        # real-wait: one scheduler tick, so the third user has started
         await asyncio.sleep(0)
         leaving.cancel()
         try:
             done, _ = await asyncio.wait((leaving,), timeout=READINESS_WAIT_TIMEOUT)
             assert done
+            assert leaving.cancelled()
+            assert not toolset.is_running
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await connecting.wait()
         finally:
-            for task in (*users, leaving):
-                task.cancel()
+            finish_connect.set()
             await asyncio.gather(*users, leaving, return_exceptions=True)
 
     @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
