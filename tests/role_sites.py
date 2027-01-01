@@ -1,18 +1,17 @@
 """Static scan for every place the library builds a system- or developer-voice message.
 
-`tests/test_role_sites.py` compares what `scan_role_site_lines` finds with its reviewed allowlist. The scan only reads
-the parsed source (the `library_trees` fixture), so it imports no provider SDK. It finds a `SystemPromptPart(...)` call,
-an SDK system or developer message constructor, a `role` keyword or `'role'` dict key whose value is `'system'` or
-`'developer'` or is not a string literal at all (a variable could hold either; `'user'` is not a site), the `system=`
-and `system_instruction` channels, the ElevenLabs `('agent', 'prompt', 'prompt')` override path, and the `<system>`
-frame primitives.
+`tests/test_role_sites.py` compares what `scan_role_site_lines` finds with its reviewed allowlist.
+The scan only parses source files, so it imports no provider SDK. It finds a `SystemPromptPart(...)` call, an SDK
+system or developer message constructor, a `role` keyword or `'role'` dict key whose value is `'system'` or
+`'developer'` or is not a string literal at all (a variable could hold either; `'user'` is not a site), the
+`system=` and `system_instruction` channels, the ElevenLabs `('agent', 'prompt', 'prompt')` override path, and the
+`<system>` frame primitives.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Mapping
 
 from .site_scan import REPO, Site, SiteVisitor, call_name as _name, scan_roots
 
@@ -119,15 +118,11 @@ class _Visitor(SiteVisitor):
             self.add(SYSTEM_FRAME, node)
 
 
-def _scan_tree(path: str, tree: ast.Module) -> dict[Site, int]:
-    visitor = _Visitor(path)
-    visitor.visit(tree)
-    return visitor.sites
-
-
 def scan_source_lines(path: str, source: str) -> dict[Site, int]:
     """The sites in one module's `source`, reported under `path`, each with the line it is on."""
-    return _scan_tree(path, ast.parse(source, filename=path))
+    visitor = _Visitor(path)
+    visitor.visit(ast.parse(source, filename=path))
+    return visitor.sites
 
 
 def scan_source(path: str, source: str) -> set[Site]:
@@ -135,6 +130,6 @@ def scan_source(path: str, source: str) -> set[Site]:
     return set(scan_source_lines(path, source))
 
 
-def scan_role_site_lines(trees: Mapping[str, ast.Module]) -> dict[Site, int]:
-    """Every site in the `trees` under the library roots, each with the line it is on."""
-    return scan_roots(ROOTS, trees, _scan_tree)
+def scan_role_site_lines() -> dict[Site, int]:
+    """Every site under the library roots, found by parsing their source, each with the line it is on."""
+    return scan_roots(ROOTS, scan_source_lines)

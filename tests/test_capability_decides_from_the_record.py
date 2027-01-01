@@ -3,7 +3,7 @@
 The record is a part's source, and the authority it reaches the model with is `effective_authority(part)`. A
 capability that instead reads `.authority` off a source, or looks for a frame tag such as `<pyai:tool_result>` or
 `<system>` in text, decides from something the text or a lower-authority author can shape. The scan in
-`tests/decision_sites.py` covers core's `capabilities/`, the Harness and Pax's `builtin_plugins/`, and finds each of
+`tests/decision_sites.py` parses core's `capabilities/`, the Harness and Pax's `builtin_plugins/`, and finds each of
 those two kinds of site; `DECISION_SITES` lists them with the reason each is safe. A new site fails
 `test_every_decision_site_is_classified` until it is listed with a reason, which a reviewer checks (#14489).
 
@@ -11,9 +11,6 @@ These are unit tests: the scan reads the library's source, so no provider reques
 """
 
 from __future__ import annotations
-
-import ast
-from collections.abc import Mapping
 
 import pytest
 
@@ -183,8 +180,8 @@ both are debts, not approvals.
 """
 
 
-def test_every_decision_site_is_classified(library_trees: Mapping[str, ast.Module]):
-    sites = scan_decision_site_lines(library_trees)
+def test_every_decision_site_is_classified():
+    sites = scan_decision_site_lines()
     described = {site: f'{site[0]}:{line} {site[1]} {site[2]}' for site, line in sites.items()}
     unlisted = sorted(described[site] for site in sites.keys() - DECISION_SITES.keys())
     assert not unlisted, (

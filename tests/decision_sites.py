@@ -1,7 +1,7 @@
 """Static scan for every place capability code decides what text may do from something other than the record.
 
 `tests/test_capability_decides_from_the_record.py` compares what `scan_decision_site_lines` finds with its reviewed
-allowlist. The scan only reads the parsed source (the `library_trees` fixture). It finds two kinds of site:
+allowlist. The scan only parses source files. It finds two kinds of site:
 
 - an authority read: `x.authority` or `getattr(x, 'authority')` on anything but `self`, whose `authority` is its own
   configured level;
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from pathlib import PurePosixPath
 
 from .site_scan import REPO, Site, SiteVisitor, call_name, scan_roots
@@ -263,17 +263,14 @@ class _Visitor(SiteVisitor):
             self.generic_visit(node)
 
 
-def _scan_tree(path: str, tree: ast.Module) -> dict[Site, int]:
+def scan_source_lines(path: str, source: str) -> dict[Site, int]:
+    """The decision sites in one module's `source`, reported under `path`, each with the line it is on."""
+    tree = ast.parse(source, filename=path)
     visitor = _Visitor(path, _ModuleNames(tree, path))
     visitor.visit(tree)
     return visitor.sites
 
 
-def scan_source_lines(path: str, source: str) -> dict[Site, int]:
-    """The decision sites in one module's `source`, reported under `path`, each with the line it is on."""
-    return _scan_tree(path, ast.parse(source, filename=path))
-
-
-def scan_decision_site_lines(trees: Mapping[str, ast.Module]) -> dict[Site, int]:
-    """Every decision site in the `trees` under `ROOTS`, each with the line it is on."""
-    return scan_roots(ROOTS, trees, _scan_tree)
+def scan_decision_site_lines() -> dict[Site, int]:
+    """Every decision site under `ROOTS`, each with the line it is on."""
+    return scan_roots(ROOTS, scan_source_lines)

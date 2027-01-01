@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -39,30 +39,6 @@ class SiteVisitor(ast.NodeVisitor):
         self.scope: list[str] = []
         self.sites: dict[Site, int] = {}
         self._seen: Counter[Site] = Counter()
-        self._handlers: dict[type[ast.AST], Callable[[ast.AST], object]] = {}
-
-    # A scan visits every node of the library, so `visit` and `generic_visit` do what `ast.NodeVisitor`'s do with
-    # less work per node: handlers are looked up once per node type, and a node with neither fields nor a handler,
-    # such as `ast.Load`, is not visited.
-    def visit(self, node: ast.AST) -> None:
-        node_type = type(node)
-        handler = self._handlers.get(node_type)
-        if handler is None:
-            handler = self._handlers[node_type] = getattr(self, f'visit_{node_type.__name__}', self.generic_visit)
-        if node._fields or handler != self.generic_visit:
-            handler(node)
-
-    def generic_visit(self, node: ast.AST) -> None:
-        for field in node._fields:
-            value: object = getattr(node, field, None)
-            if isinstance(value, ast.AST):
-                self.visit(value)
-            elif isinstance(value, list):
-                # Strict pyright reports the `list[Unknown]` that `isinstance` narrows to, even on a typed assignment.
-                items: list[object] = value  # pyright: ignore[reportUnknownVariableType]
-                for item in items:
-                    if isinstance(item, ast.AST):
-                        self.visit(item)
 
     def add(self, kind: str, node: ast.expr | ast.pattern) -> None:
         function = '.'.join(self.scope) or '<module>'
@@ -78,25 +54,10 @@ class SiteVisitor(ast.NodeVisitor):
     visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scoped
 
 
-def parse_roots(roots: Iterable[Path]) -> dict[str, ast.Module]:
-    """Every module under `roots`, parsed, by its path relative to the repo. A file under two roots is parsed once."""
-    trees: dict[str, ast.Module] = {}
-    for root in roots:
-        for file in sorted(root.rglob('*.py')):
-            path = file.relative_to(REPO).as_posix()
-            if path not in trees:
-                trees[path] = ast.parse(file.read_text(), filename=path)
-    return trees
-
-
-def scan_roots(
-    roots: Iterable[Path], trees: Mapping[str, ast.Module], scan_tree: Callable[[str, ast.Module], dict[Site, int]]
-) -> dict[Site, int]:
-    """Every site in the `trees` under `roots`, found by scanning each with `scan_tree`, each with its line."""
+def scan_roots(roots: Iterable[Path], scan_source_lines: Callable[[str, str], dict[Site, int]]) -> dict[Site, int]:
+    """Every site under `roots`, found by parsing each module with `scan_source_lines`, each with its line."""
     sites: dict[Site, int] = {}
     for root in roots:
-        prefix = f'{root.relative_to(REPO).as_posix()}/'
-        for path, tree in trees.items():
-            if path.startswith(prefix):
-                sites |= scan_tree(path, tree)
+        for file in sorted(root.rglob('*.py')):
+            sites |= scan_source_lines(file.relative_to(REPO).as_posix(), file.read_text())
     return sites
