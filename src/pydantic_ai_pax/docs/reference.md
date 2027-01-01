@@ -1230,11 +1230,14 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
 does the same, with a file list and the drafts to edit first. Pax's own Git
-calls (the git chip, web Changes and file pickers, `/workspace` seeding, and
-worktree exit checks) pass `-c core.fsmonitor=false`,
+calls (the git chip, web Changes and file pickers, `/workspace` seeding, the project lookup
+for `/resume` and the web sidebar, and worktree exit checks) pass `-c core.fsmonitor=false`,
 `-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
 `/commit`, `/push`, and worktree creation still run repository hooks); clean
-and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
+and smudge `filter.*` drivers remain enabled for Git LFS. These calls also pass
+`-c safe.bareRepository=explicit`, so Git 2.38 or newer uses a bare repository only when
+`--git-dir` or `GIT_DIR` names it (older Git ignores the option); a worktree of a bare
+repository still works. Diffs for `/commit`,
 `/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own
@@ -4229,8 +4232,8 @@ a new session; `--session-id` then names it. `--continue` works with `-p` and
 `--web`, and takes `--fork-session` like `--resume SESSION-ID`. Only one of
 `--continue` and the `--resume` flags can be given.
 
-When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, or an error, Pax prints the
-command that resumes the session the terminal showed:
+When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, a termination signal, or an error,
+Pax prints the command that resumes the session the terminal showed:
 
 ```text
 Resume this session with:
@@ -4250,8 +4253,14 @@ When the folder was removed, for example with its worktree, Pax says so and prin
 whose browser can continue the session where you are. The line above the command quotes the folder
 and session ID it names as it would an argument, since pasting both lines runs that line too, and
 nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt or `/rename`
-was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
-killed, such as by closing the terminal, cannot print one.
+was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command.
+
+On macOS and Linux, `SIGTERM`, `SIGHUP`, and closing the terminal also end a terminal session cleanly. Pax
+cancels the running turn and saves its partial reply and the output of finished `!` lines, then plugins get
+`on_session_end` with `reason='exit'`. It exits with status 143 for `SIGTERM` and 129 for `SIGHUP`. If this
+takes longer than 8 seconds, Pax exits anyway. A `SIGTERM` after the first signal ends it at once; a repeated
+`SIGHUP` does not, because closing one terminal can send several. A `SIGHUP` that is ignored, as under `nohup`,
+stays ignored. Nothing can save the turn when Pax is killed with `SIGKILL`.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 
