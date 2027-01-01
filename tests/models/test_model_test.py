@@ -2203,6 +2203,15 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
         'oneOf': [{'allOf': [{'type': 'object', 'required': ['kind'], 'additionalProperties': {'type': 'string'}}]}],
         'discriminator': {'propertyName': 'kind'},
     },
+    'required-outside-properties-in-overlapping-oneOf': {
+        'oneOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]
+    },
+    'required-outside-properties-under-oneOf-beside-type': {
+        'type': 'object',
+        'properties': {'p': {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}},
+        'required': ['p'],
+        'oneOf': [{'properties': {'p': {'required': ['x']}}}, {'properties': {'p': {'type': 'object'}}}],
+    },
 }
 """Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
 
@@ -2561,6 +2570,16 @@ def test_test_model_schema_only_tool_required_key_outside_properties():
     tool = Tool.from_schema(f, name='f', description='f', json_schema=schema)
     Agent(TestModel(), tools=[tool]).run_sync('go')
     assert calls == [0]
+
+
+def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
+    """Under a `oneOf` of two or more members, a required key `properties` doesn't declare stays absent.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    member: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
+    schema = _arguments_schema({'oneOf': [member, {'type': 'string'}]}, {})
+    assert _JsonSchemaTestData(schema).generate() == {'field': {'additionalProperty': 0}}
 
 
 @pytest.mark.parametrize('node_type', ['object', ['object', 'null']])

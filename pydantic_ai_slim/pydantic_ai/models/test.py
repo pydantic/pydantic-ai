@@ -569,6 +569,7 @@ class _JsonSchemaTestData:
         self._active_refs: set[str] = set()
         self._refs_as_written = False
         self._steps = 0
+        self._under_multi_one_of = False
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
@@ -617,6 +618,14 @@ class _JsonSchemaTestData:
         if isinstance(schema, bool):
             # a boolean schema has no structure to generate from
             return self._char()
+        elif (
+            not self._under_multi_one_of and _utils.is_list(one_of := schema.get('oneOf')) and len(one_of) > 1
+        ):  # whether `_one_of_gen` drives generation or a sibling `type` does
+            self._under_multi_one_of = True
+            try:
+                return self._gen_any(schema)
+            finally:
+                self._under_multi_one_of = False
         elif 'const' in schema:
             return schema['const']
         elif enum := schema.get('enum'):
@@ -803,7 +812,11 @@ class _JsonSchemaTestData:
 
         properties: dict[str, Any] = schema.get('properties') or {}
         addition_props = schema.get('additionalProperties')
-        required_schemas, undeclared_required = self._required_schemas(required, properties, addition_props)
+        # Without validating, a required key `properties` doesn't declare could make a second `oneOf` member match
+        # too, so under a `oneOf` of two or more members it stays absent.
+        required_schemas, undeclared_required = self._required_schemas(
+            required, properties, addition_props, generate_undeclared=not self._under_multi_one_of
+        )
 
         data: dict[str, Any] = {}
         for key, value in required_schemas.items():
@@ -836,14 +849,17 @@ class _JsonSchemaTestData:
 
     @staticmethod
     def _required_schemas(
-        required: list[str], properties: dict[str, Any], addition_props: Any
+        required: list[str], properties: dict[str, Any], addition_props: Any, *, generate_undeclared: bool
     ) -> tuple[dict[str, Any], bool]:
-        """The schema of each required key, and whether `required` names any key `properties` doesn't declare.
+        """The schema of each required key, and whether an undeclared one stands in for an additional property.
 
-        An undeclared required key is generated from `additionalProperties`, and stays absent when that is `false`.
+        With `generate_undeclared`, a required key `properties` doesn't declare is generated from
+        `additionalProperties`, and stays absent when that is `false`.
         """
         names = set(required)
         schemas = {key: value for key, value in properties.items() if key in names}
+        if not generate_undeclared:
+            return schemas, False
         # Tags are filtered out before deduplicating, as `allOf` can list the schema's own `required` after the tag.
         # A `dict` rather than a `set`, so the keys' order doesn't depend on the hash seed.
         undeclared = dict.fromkeys(
