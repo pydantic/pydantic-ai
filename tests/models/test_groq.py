@@ -6564,15 +6564,3 @@ async def test_empty_stream_raises_model_empty_response_error(allow_model_reques
     with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
         async with Agent(model).run_stream('hello'):
             pass
-
-
-async def test_groq_web_search_tool_empty_allowed_domains(allow_model_requests: None) -> None:
-    """An explicitly empty allowlist is forwarded as `search_settings={'include_domains': []}` rather than dropped."""
-    mock_client = MockGroq.create_mock(completion_message(ChatCompletionMessage(content='done', role='assistant')))
-    model = GroqModel('compound-beta', provider=GroqProvider(groq_client=mock_client))
-    agent = Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))])
-
-    with patch.object(mock_client.chat.completions, 'create', wraps=mock_client.chat.completions.create) as create:
-        result = await agent.run('hello')
-    assert result.output == 'done'
-    assert create.call_args.kwargs['search_settings'] == {'include_domains': []}

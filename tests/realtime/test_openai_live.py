@@ -1570,6 +1570,17 @@ async def test_agent_rejects_web_search_max_uses(model: OpenAILiveModel) -> None
             pass  # pragma: no cover
 
 
+async def test_agent_rejects_web_search_empty_allowed_domains(model: OpenAILiveModel) -> None:
+    """The Responses API rejects an empty allowlist, so the session doesn't open rather than search without one.
+
+    Not a VCR test: the session is refused before it connects.
+    """
+    agent = Agent(capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))])
+    with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+
 class _FakeWebSocket:
     """A socket that yields queued frames and then goes quiet, so the turn clock can run out.
 

@@ -76,6 +76,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     NativeTool,
     ProcessHistory,
+    WebSearch,
 )
 from pydantic_ai.direct import (
     model_request as direct_model_request,
@@ -21847,23 +21848,23 @@ async def test_openai_responses_image_generation_partial_image_output_format_nul
 
 
 async def test_openai_responses_web_search_empty_allowed_domains(allow_model_requests: None) -> None:
-    """An explicitly empty allowlist is forwarded as `filters={'allowed_domains': []}` rather than dropped."""
+    """An empty allowlist, which the API rejects, never becomes an unrestricted search.
 
-    def web_search_tool(request_kwargs: dict[str, Any]) -> dict[str, Any]:
-        (web_search,) = [tool for tool in request_kwargs['tools'] if tool.get('type') == 'web_search']
-        return web_search
-
+    Not a VCR test: no request may go out with the tool.
+    """
     mock_client = MockOpenAIResponses.create_mock(_text_reply('empty', 'done'))
-    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
-    agent = Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))])
+    model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(openai_client=mock_client))
 
-    result = await agent.run('hello')
-    assert result.output == 'done'
-    assert web_search_tool(get_mock_responses_kwargs(mock_client)[0])['filters'] == {'allowed_domains': []}
+    def search(query: str) -> str:
+        raise NotImplementedError
 
-    unrestricted_client = MockOpenAIResponses.create_mock(_text_reply('unrestricted', 'done'))
-    unrestricted_model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=unrestricted_client))
-    unrestricted_agent = Agent(unrestricted_model, capabilities=[NativeTool(WebSearchTool())])
+    for capability in (
+        NativeTool(WebSearchTool(allowed_domains=[])),
+        WebSearch(allowed_domains=[], local=search),
+    ):
+        with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
+            await Agent(model, capabilities=[capability]).run('hello')
+    assert get_mock_responses_kwargs(mock_client) == []
 
-    await unrestricted_agent.run('hello')
-    assert 'filters' not in web_search_tool(get_mock_responses_kwargs(unrestricted_client)[0])
+    await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))]).run('hello')
+    assert not get_mock_responses_kwargs(mock_client)[0].get('tools')

@@ -236,6 +236,10 @@ place if one is provided, an `optional=True` tool is left out, and otherwise a
 [`UserError`][pydantic_ai.exceptions.UserError] names the settings. The other parameters only tune results and are
 left out on models that don't support them.
 
+OpenAI's API rejects an empty `allowed_domains` list, so OpenAI Responses and GPT-Live handle `allowed_domains=[]` as a
+setting they can't apply. Pass `allowed_domains=None` for an unrestricted search. A `local` fallback given beside
+`native=WebSearchTool(...)` has to apply the list itself.
+
 !!! note "Anthropic Domain Filtering"
     With Anthropic, you can only use either `blocked_domains` or `allowed_domains`, not both.
 

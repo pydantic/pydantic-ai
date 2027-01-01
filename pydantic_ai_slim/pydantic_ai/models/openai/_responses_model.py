@@ -856,9 +856,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
 
     def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
-        """Return `native_tool`'s restricting settings that the Responses `web_search` tool doesn't take: `max_uses`."""
+        """Return `native_tool`'s restricting settings that the Responses `web_search` tool can't apply.
+
+        Those are `max_uses`, and an empty `allowed_domains`, which the API rejects.
+        """
         if isinstance(native_tool, WebSearchTool):
-            return native_tool.restricting_settings - {'allowed_domains', 'blocked_domains', 'external_web_access'}
+            applied = {'blocked_domains', 'external_web_access'}
+            if native_tool.allowed_domains != []:
+                applied.add('allowed_domains')
+            return native_tool.restricting_settings - applied
         return frozenset()
 
     async def compact_messages(
