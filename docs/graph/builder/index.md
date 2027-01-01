@@ -346,6 +346,8 @@ stateDiagram-v2
 
 A `title` that YAML would not read back as the same string is written quoted: `'Import: Phase 1'` becomes `title: "Import: Phase 1"`. This covers, for example, titles containing a colon followed by a space or a `#` preceded by a space, and titles that read as a boolean, number, or date. A title you have already written as a quoted YAML scalar, such as `'"My Graph"'`, is written unchanged, so the quotes are not displayed.
 
+A line break in a step or edge label is written as `<br/>`, so the label stays on its step or edge.
+
 The rendered diagram can be displayed in documentation, notebooks, or any tool that supports Mermaid syntax.
 
 ## Comparison with Original API
