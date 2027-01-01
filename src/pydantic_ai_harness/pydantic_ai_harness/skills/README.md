@@ -167,7 +167,7 @@ reads the instructions at run time.
 
 The model reads the catalog as your instructions, so a skill whose `SKILL.md` is
 below `'operator'`
-[authority](https://pydantic.dev/docs/ai/core-concepts/workspace/#workspace-authority),
+[authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority),
 such as one in a repository the operator doesn't control, stays out of it.
 Instead, the instructions point the model at two tools whose results reach it as
 tool output rather than as your instructions:

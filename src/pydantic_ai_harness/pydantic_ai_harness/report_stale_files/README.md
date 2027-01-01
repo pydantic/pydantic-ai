@@ -75,7 +75,7 @@ flowchart TB
   when outside it. The most recently read or written file comes first.
 - The statement stays in the message history, so it never moves the cached prefix.
 - The paths are named by whoever can write to the workspace, so the statement has the
-  [authority](https://pydantic.dev/docs/ai/core-concepts/workspace/#workspace-authority) of the workspace's files:
+  [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) of the workspace's files:
   in the application's voice by default, and framed as data for a workspace with less, such as
   `LocalWorkspace('.', authority='none')`. A path that looks like a framework frame, such as one holding `<system>`,
   is counted rather than named. Read the current set with `StaleFilesState.current(messages, 'stale_files')`: its

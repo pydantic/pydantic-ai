@@ -164,7 +164,7 @@ reads the instructions at run time.
 ## Skills from files you didn't write
 
 The model reads the catalog as your instructions, so a skill whose `SKILL.md` is
-below `'operator'` [authority](../workspace.md#workspace-authority), such as one
+below `'operator'` [authority](../workspace-custom.md#workspace-authority), such as one
 in a repository the operator doesn't control, stays out of it. Instead, the
 instructions point the model at two tools whose results reach it as tool output
 rather than as your instructions:
@@ -220,7 +220,7 @@ adding these listings to the conversation. The model can still call `list_skills
 
 `list_skills` lists these skills as well, and `read_skill_file` returns their
 files as tool output, as for any skill below `'operator'`. Like all framing, this
-is [best-effort hardening](../workspace.md#workspace-authority): the model still
+is [best-effort hardening](../workspace-custom.md#workspace-authority): the model still
 reads the text. Find the parts in a conversation's history by their
 [`kind`](../capabilities/custom.md#capability-parts): `'skills.listing'`
 (namespace `skills`, name `listing`) for a listing, and `'skills.skill'` for a
