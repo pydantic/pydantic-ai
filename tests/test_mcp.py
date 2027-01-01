@@ -1701,33 +1701,35 @@ class TestMCPToolsetIntegration:
     @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_second_native_cancel_during_exit_stops_stdio_server(self):
-        tasks_before = asyncio.all_tasks()
         toolset = MCPToolset(
             StdioTransport(command='python', args=['-m', 'tests.mcp_server'], keep_alive=False),
             init_timeout=READINESS_WAIT_TIMEOUT,
         )
         entered = asyncio.Event()
-        connection_tasks: set[asyncio.Task[object]] = set()
+        holders: list[asyncio.Task[object]] = []
 
         async def run() -> None:
             async with toolset:
-                # The connection tasks own the server process, and end once it has exited.
-                connection_tasks.update(asyncio.all_tasks() - tasks_before - {task})
+                holders.extend(t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder')
                 entered.set()
                 await asyncio.Event().wait()
 
-        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
-            task = asyncio.create_task(run())
-            await entered.wait()
-            task.cancel()
-            # real-wait: one scheduler tick, so the second cancel lands as the exit starts
-            await asyncio.sleep(0)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert connection_tasks
-            assert not toolset.is_running
-            await asyncio.wait(connection_tasks)
+        # The connection tasks own the server process, and end once it has exited.
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                task = asyncio.create_task(run())
+                await entered.wait()
+                task.cancel()
+                # real-wait: one scheduler tick, so the second cancel lands as the exit starts
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            # The cancelled exit returns while the holder is still closing the session.
+            [holder] = holders
+            await asyncio.wait((holder,), timeout=READINESS_WAIT_TIMEOUT)
+            assert holder.done()
+        assert not toolset.is_running
         assert not toolset.client.is_connected()
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
