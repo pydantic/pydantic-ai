@@ -24,22 +24,28 @@ def test_it():
 def test_pytest_loads_a_prepared_file_without_rewriting_it(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch):
     """Fails if a pytest upgrade stops accepting what `rewrite_files` writes."""
     path = pytester.makepyfile(FAILING_TEST)
+    # Left unprepared so the inner run always rewrites a file: without one, whether `refuse_prepared`
+    # runs at all depends on which plugin modules the runner has already cached.
+    unprepared = pytester.makepyfile(test_unprepared=FAILING_TEST)
 
     assert assert_prewarm.rewrite_files([path]) == 1
     assert assert_prewarm.rewrite_files([path]) == 0
 
     rewrite_test = rewrite._rewrite_test  # pyright: ignore[reportPrivateUsage]
+    rewritten: list[Path] = []
 
     def refuse_prepared(fn: Path, config: pytest.Config) -> tuple[bytes, CodeType]:
-        # The inner run also imports plugin modules that pytest rewrites, such as Hypothesis's.
+        # The inner run may also import plugin modules that pytest rewrites, such as Hypothesis's.
         assert fn != path, 'pytest rewrote a prepared file'
+        rewritten.append(fn)
         return rewrite_test(fn, config)
 
     monkeypatch.setattr(rewrite, '_rewrite_test', refuse_prepared)
     result = pytester.runpytest_inprocess('-p', 'no:pretty')
 
-    result.assert_outcomes(failed=1)
+    result.assert_outcomes(failed=2)
     result.stdout.fnmatch_lines(['*assert 1 == 2'])
+    assert unprepared in rewritten
 
 
 def test_a_file_that_warns_or_does_not_compile_is_left_to_pytest(pytester: pytest.Pytester):
