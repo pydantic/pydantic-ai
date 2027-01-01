@@ -165,7 +165,8 @@ class FunctionSchema:
             # by name would change arguments the alias reading accepts.
             if self.revalidator is None:
                 raise
-            return self.revalidator.validate_python(args_dict, context=context)
+        # Outside the `except` block, so an error raised here doesn't chain the one that holds the alias reading's inputs.
+        return self.revalidator.validate_python(args_dict, context=context)
 
     def without_rejected_computed_fields(
         self, args_dict: dict[str, Any], error: ValidationError
@@ -798,7 +799,12 @@ def _stock_secret_leaves(schema: Mapping[str, Any]) -> set[str] | None:
         case {'type': 'json-or-python', 'json_schema': json_schema, 'python_schema': python_schema}:
             children = [json_schema, python_schema]
         case {'type': 'union', 'choices': choices}:
-            children = list(choices)
+            # A choice with a label, like a `Tag`, is a `(schema, label)` tuple.
+            union_choices: list[Mapping[str, Any] | tuple[Mapping[str, Any], str]] = choices
+            children = [choice[0] if isinstance(choice, tuple) else choice for choice in union_choices]
+        case {'type': 'tagged-union', 'choices': tagged_choices}:
+            # A `Discriminator` only picks which choice reads the input: it can't change how that choice reads it.
+            children = list(tagged_choices.values())
         case {'type': 'function-after' | 'function-wrap', 'function': {'function': function}, 'schema': inner} if (
             _is_secret_function(function)
         ):
@@ -1049,6 +1055,8 @@ def _serializer(
     return SchemaSerializer(core_schema.definitions_schema(schema, definitions) if definitions else schema, core_config)
 
 
+# The choices of a union labelled with `Tag`, without a `Discriminator`, are `(schema, label)` tuples, which this
+# search doesn't descend into. So a secret in such a choice can be sent masked, without a warning.
 def _contains_schema(
     schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
 ) -> bool:
@@ -1247,6 +1255,10 @@ def _is_wrapped_single_arg(value: Any, name: str) -> TypeIs[dict[Any, Any]]:
     return isinstance(value, dict) and list(cast(dict[Any, Any], value)) == [name]
 
 
+# A strict single model argument is read as Python here, unlike a tool that declares several model-facing
+# parameters, whose arguments are validated as JSON when they arrive as a JSON string (#19575). Reading it
+# as JSON would change results for tools whose `on_tool_validate_error` hooks repair refused arguments, and
+# would change what recorded durable runs replay.
 def _validate_single_arg(
     value: Any,
     handler: core_schema.ValidatorFunctionWrapHandler,

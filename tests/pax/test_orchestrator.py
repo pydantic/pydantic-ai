@@ -916,9 +916,10 @@ async def test_the_user_alone_answers_a_held_call(tmp_path: Path, repository: Pa
             await anyio.wait_all_tasks_blocked()
             waited = await tools.session_wait(made.ctx, workspace, timeout=10)
             read = await tools.session_read(workspace)
-            answered = await tools.session_answer(workspace, 'held', approve)
+            [card] = service.answerer.questions
+            answered = await tools.session_answer(workspace, card.id, approve)
             held = waiting_for_approval(workspace, 'Run held({})?')
-            assert (waited, answered, decided) == (held, refused_approval('held'), [])
+            assert (waited, answered, decided) == (held, refused_approval(card.id), [])
             assert (
                 'A tool call or a plan waits for the user to approve it.\n  - Run held({})?' in read
                 and 'Question request' not in read
@@ -928,7 +929,7 @@ async def test_the_user_alone_answers_a_held_call(tmp_path: Path, repository: Pa
                 f'Workspace {workspace} is idle and waits for the user to approve a tool call or a plan in its session.'
             )
             service.channel(session).answer(
-                'held', [AskUserAnswer(header=permissions.HEADER, selected=(permissions.APPROVE,))]
+                card.id, [AskUserAnswer(header=permissions.HEADER, selected=(permissions.APPROVE,))]
             )
         assert decided == [PermissionDecision(approved=True)]
 

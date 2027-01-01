@@ -403,9 +403,9 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 ## Returning Nodes
 
-A step can also return a [`BaseNode`][pydantic_graph.basenode.BaseNode] or [`End`][pydantic_graph.basenode.End], and [`g.add()`](../../graph.md#registering-reachable-nodes) infers its outgoing edges from the return annotation. When that annotation is a union, such as `Finish | End[int]`, the step routes by the type it returns. A returned subclass of a `BaseNode` routes to the nearest class listed in the union. Only `BaseNode` subclasses and `End` are routed for now: `StepNode` and `JoinNode` members of a union aren't yet ([#20514](https://github.com/pydantic/pydantic-ai/issues/20514)).
+A step can also return a [`BaseNode`][pydantic_graph.basenode.BaseNode] or [`End`][pydantic_graph.basenode.End], and [`g.add()`](../../graph.md#registering-reachable-nodes) infers its outgoing edges from the return annotation. When that annotation is a union, such as `Finish | End[int]`, the step routes by the type it returns. A returned subclass of a `BaseNode` routes to the nearest class listed in the union.
 
-A current limitation is that, unlike an `End` returned by a node, an `End` that a step returns isn't unwrapped yet: it becomes the graph output as is, not its `data` ([#20514](https://github.com/pydantic/pydantic-ai/issues/20514)). To output the data itself, return the value rather than `End`, and add the edge to [`g.end_node`][pydantic_graph.graph_builder.GraphBuilder.end_node] yourself.
+On an edge inferred from the annotation, a returned [`End`][pydantic_graph.basenode.End] sends its `data` to the graph output. To hand off to a step or a join, return `my_step.as_node(inputs)` or `my_join.as_node(inputs)`, and name the target in the annotation, as in `Annotated[StepNode[State, Deps], my_step]` or `Annotated[JoinNode[State, Deps], my_join]` (see [`StepNode`][pydantic_graph.step.StepNode] and [`JoinNode`][pydantic_graph.join.JoinNode]): the target receives `inputs`. An edge you add yourself passes the returned object on unchanged.
 
 ## Type Safety
 

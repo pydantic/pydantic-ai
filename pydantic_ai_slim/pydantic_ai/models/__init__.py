@@ -105,7 +105,7 @@ from .._http import (
     DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
     ConnectPoolTimeoutCap,
     create_async_httpx2_client as create_async_httpx2_client,
-    legacy_httpx,
+    httpx_module,
 )
 from .._instructions import (
     InstructionValues,
@@ -275,10 +275,10 @@ if TYPE_CHECKING:
     from ..usage import RunUsage, UsageLimits
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
 else:
-    # Legacy HTTPX is optional, so this module has to import without it. The annotation then degrades
+    # `httpx` is optional, so this module has to import without it. The annotation then degrades
     # to `object`, dropping static checking of what `create_async_http_client` hands back — the client
-    # its caller owns and closes. Calling it without legacy HTTPX still raises (see its body).
-    AsyncClient = legacy_httpx.AsyncClient if legacy_httpx is not None else object
+    # its caller owns and closes. Calling it without `httpx` still raises (see its body).
+    AsyncClient = httpx_module.AsyncClient if httpx_module is not None else object
 
 # Set at Vertex AI's documented 500 MiB request payload limit, the largest of OpenAI, Anthropic, the Gemini API and
 # Vertex AI. Files are sent base64-encoded, so the request body is about a third larger than the bytes counted here.
@@ -376,6 +376,7 @@ OpenAIChatCompatibleProvider = TypeAliasType(
         'otari',
         'ovhcloud',
         'sambanova',
+        'sarvam',
         'snowflake',
         'stav',
         'together',
@@ -1286,7 +1287,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         Raises the [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] the request would have raised, or one
         saying the request expired or was cancelled before the model ran it. `request` must be the request the result
-        belongs to, as its settings and parameters determine how the result is read; its messages aren't used.
+        belongs to, as its messages, settings and parameters determine how the result is read.
         """
         raise NotImplementedError(f'`{self.__class__.__name__}` does not support batch requests.')
 
@@ -3065,7 +3066,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # A capability part is never among the standing prompt the first request opens with, so neither is what it
         # renders as.
         leading = _leading_system_prompt_count(request) if first_request else 0
-        has_genuine = _has_lasting_system_prompt(
+        # Only the notes ask for it, and most requests get none.
+        has_genuine = any(sources for _, sources, _ in expanded) and _has_lasting_system_prompt(
             self._without_native_system_prompts(
                 [part for _, _, part in expanded], leading=leading, first_request=first_request
             )[leading:]
@@ -3416,9 +3418,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # The note for `earlier` replies can be there on the request's first send, and the one for `following` only
         # once the next reply exists, so it goes after, keeping what was sent a prefix.
         for replies, preceding in ((earlier, True), (following, follows_turn)):
+            thinking = self._carried_thinking(replies)
+            if not thinking:
+                continue
             # One note covers all of a reply's reasoning, which goes out in one user turn.
             found = Lookalikes()
-            for part in self._carried_thinking(replies):
+            for part in thinking:
                 found.add(part.content)
             if found.tags:
                 notes.append(
@@ -5095,10 +5100,13 @@ def _infer_google_model(
 
 
 def create_async_http_client(*, timeout: int = DEFAULT_HTTP_TIMEOUT, connect: int = 5) -> AsyncClient:
-    """Create a legacy HTTPX async client.
+    """Create an async `httpx.AsyncClient` for providers whose SDKs still require one.
 
     This factory serves the providers whose SDKs still require a legacy `httpx.AsyncClient`;
     providers migrated to `httpx2` build their own `httpx2.AsyncClient` instead.
+
+    After [`httpx2.alias_httpx()`](https://pypi.org/project/httpx2/), `httpx` is `httpx2`, so the client
+    is an `httpx2.AsyncClient`.
 
     Each call creates a new client instance. A provider that calls this itself, because you didn't pass
     an `http_client`, closes the client when the provider (or agent) exits. A client you create with it
@@ -5110,7 +5118,7 @@ def create_async_http_client(*, timeout: int = DEFAULT_HTTP_TIMEOUT, connect: in
     timeout and its pool timeout (`timeout`), but never lengthen them.
 
     Raises:
-        ImportError: If legacy `httpx` is not installed.
+        ImportError: If `httpx` is not installed and not aliased to `httpx2`.
     """
     try:
         import httpx
@@ -6805,6 +6813,8 @@ def _replace_unsupported_tool_return_files(messages: list[ModelMessage], profile
 
 def _without_unsupported_files(part: ModelRequestPart, profile: ModelProfile) -> ModelRequestPart:
     items = _tool_sourced_file_content(part)
+    if not items:
+        return part
     new_items = [_note_if_unsupported(item, profile) for item in items]
     if all(new is old for new, old in zip(new_items, items)):
         return part
