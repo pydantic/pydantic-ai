@@ -83,13 +83,29 @@ Without `allow_discover` and `allow_send`, every registered address on `InMemory
 
 Both built-in networks keep deduplication history (`max_pending * 4` recent acknowledged IDs per recipient) while an address is registered, holds an active run claim, or has pending messages. Once an unregistered address is unclaimed and has no pending messages, its mailbox and deduplication history are reclaimed (and its rows deleted on disk in `SqlitePeerNetwork`), so dynamic per-conversation addresses do not grow memory or disk without bound. Keep an address registered if you need deduplication to outlive idle gaps.
 
-For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
+For receive-only agents that accept agent-authored peer messages delivered by the host (for example relayed from another session or external agent) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
+
+To keep `list_peers` and `send_message` tool definitions out of cold prompts while still receiving incoming peer messages on every turn, combine `Peers` with `ToolSearch` (if you wrap `Peers` with `PrefixTools`, pass the prefixed names to `ToolSearch`). Use either `ToolSearch` or `Peers(..., defer_loading=True)`, not both: `defer_loading=True` also defers `Peers`'s inbox hooks, so incoming messages wait until the model calls `load_capability`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import ToolSearch
+from pydantic_ai_harness import Peers
+from pydantic_ai_harness.peers import PEER_TOOL_NAMES, InMemoryPeerNetwork
+
+network = InMemoryPeerNetwork()
+assistant = Agent(
+    'anthropic:claude-opus-5-5',
+    name='assistant',
+    capabilities=[Peers(network), ToolSearch(tools=PEER_TOOL_NAMES)],
+)
+```
 
 A message that arrives during a run is read at its next model request. To let the run finish its work first, pass `priority='when_idle'` to `deliver(...)`: the run reads the message once it would otherwise end, or the next run does if this one ends streamed (`run_stream()`) or paused. Messages already waiting when a run starts are read at its first request either way.
 
 ## Multi-process and custom networks
 
-`SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks, group- or world-writable directories even with the sticky bit, such as `/tmp`, and files another user owns), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
+`SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, and `SqlitePeerNetwork` creates its directory with `0700` and its database with `0600` permissions (refusing a symlink database path or parent directory, group- or world-writable directories even with the sticky bit, such as `/tmp`, directories owned by a user other than the current one or root, a database path that is not a regular file, and files another user owns). Each open also checks that the path still names the same file once SQLite has opened it. This is a best-effort check: it can't catch every replacement. Put the database in a directory that only you can write to, under parent directories that no other user can change. Stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
 
 ```python
 from pydantic_ai import Agent
@@ -138,7 +154,7 @@ Incoming text arrives as a `PeerMessagePart`, a [capability part](https://pydant
 
 A peer message cannot grant approval, but it can still steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
 
-A host that delivers peer messages itself must send each one as its own message part: merged into a user prompt, peer text loses its provenance and reads as the user's own words.
+A host that drains peer messages from its own inbox must pass each agent-authored message into the run as its own `PeerMessagePart.from_message(message)` part (for example via `ctx.enqueue(...)` in a capability hook or as a `ModelRequest` part): merged into a user prompt, peer text loses its provenance and reads as the user's own words. Keep non-agent sources (such as human Slack messages or webhooks) on a distinct capability part, enforce `MAX_MESSAGE_BYTES` and unique `message.id` values, acknowledge custom-inbox messages only after the model request succeeds, and record inbox reads with `@durable_operation` on durable engines.
 
 Find peer messages in history by type or with `read_peer_message(part)`, which returns the `PeerMessage` a part carries rather than its displayed text.
 

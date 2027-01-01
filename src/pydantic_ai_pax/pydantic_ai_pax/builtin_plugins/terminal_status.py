@@ -34,6 +34,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handled_session
 from pydantic_ai_pax.plugins.sign_in import SIGNING_IN
+from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.terminal_osc import (
     RESTORE_TITLE,
     SAVE_TITLE,
@@ -144,6 +145,8 @@ class _Status:
     settings: TerminalStatusSettings
     conversation_id: str
     conversation_title: str | None = None
+    user_titled: Callable[[], bool] = lambda: False
+    """Whether the user typed `conversation_title`, which then stays on the tab instead of plan steps."""
     turns: int = 0
     waits: RunWaits = field(init=False)
     plan_items: tuple[PlanItem, ...] = ()
@@ -205,7 +208,7 @@ class _Status:
         return ProgressState.CLEAR, None
 
     def _desired_title(self) -> str | None:
-        if self.turns:
+        if self.turns and not self.user_titled():
             for item in self.plan_items:
                 if item.status is TaskStatus.in_progress:
                     return item.active_form or item.content
@@ -302,8 +305,13 @@ class TerminalStatusPlugin(Plugin[TerminalStatusSettings]):
             settings=settings,
             conversation_id=host.conversation.conversation_id,
             conversation_title=host.conversation.title,
+            user_titled=self._user_titled,
         )
         self._unlisten: Callable[[], None] = lambda: None
+
+    def _user_titled(self) -> bool:
+        conversation = self.host.conversation
+        return isinstance(conversation, Session) and conversation.user_titled
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (RunWaitsCapability(self._status.waits), _PlanProgress(self._status))

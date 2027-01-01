@@ -937,10 +937,98 @@ class TestWebFetchLocalTool:
         assert isinstance(result, dict)
         assert result['content'] == '[[[[]]]]'
 
+    async def test_fetch_json_preserves_non_ascii_content(self):
+        """Non-ASCII characters in a JSON body are returned literally rather than as `\\uXXXX` escapes.
+
+        Not a VCR test: the assertion depends on the exact body, which no live endpoint is guaranteed to keep serving.
+        """
+        body = '{"name": "東京タワー", "city": "Köln"}'
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='application/json'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == '```json\n{\n  "name": "東京タワー",\n  "city": "Köln"\n}\n```'
+
+    async def test_fetch_json_keeps_del_escaped(self):
+        """`DEL` is ASCII, so it stays escaped even though non-ASCII characters are returned literally.
+
+        Not a VCR test: the case needs a body holding `DEL`, which no live endpoint is guaranteed to serve.
+        """
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(r'{"a": "x\u007fy"}', content_type='application/json'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == '```json\n{\n  "a": "x\\u007fy"\n}\n```'
+
+    async def test_fetch_json_preserves_non_ascii_within_max_content_length(self):
+        """A literal non-ASCII body fits where its escaped form wouldn't, so it isn't truncated.
+
+        Not a VCR test: the case needs a body sized against `max_content_length`, which a live endpoint can't guarantee.
+        """
+        body = json.dumps({'title': 'Café Zürich', 'text': 'é' * 30})
+        formatted = f'```json\n{json.dumps(json.loads(body), indent=2, ensure_ascii=False)}\n```'
+        # 100 fits the literal document (84 characters) but not the escaped one (244 characters).
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='application/json'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=100, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == formatted
+
+    async def test_fetch_json_lone_surrogate_stays_escaped(self):
+        r"""A `\uXXXX` escape that decodes to a lone surrogate stays escaped, in values and keys alike.
+
+        A surrogate pair is joined into one character by the parser, so only lone surrogates reach
+        the encoder, and emitting them literally would make the result unencodable as UTF-8.
+
+        Not a VCR test: the case needs lone surrogates, which no live endpoint is guaranteed to serve.
+        """
+        body = r'{"bad": "\ud800", "pair": "\ud83d\ude00", "\udfffkey": 1}'
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(body, content_type='application/json'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == '```json\n{\n  "bad": "\\ud800",\n  "pair": "😀",\n  "\\udfffkey": 1\n}\n```'
+
+    async def test_fetch_json_keys_differing_in_lone_surrogate_stay_distinct(self):
+        """Keys that differ only in their lone surrogate are each written as their own escape.
+
+        Not a VCR test: the case needs keys holding lone surrogates, which no live endpoint is guaranteed to serve.
+        """
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response(r'{"\ud800": 1, "\ud801": 2}', content_type='application/json'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+
+        assert isinstance(result, dict)
+        assert result['content'] == '```json\n{\n  "\\ud800": 1,\n  "\\ud801": 2\n}\n```'
+
     async def test_json_output_matches_full_formatting_at_every_length(self):
         """Every `max_content_length` returns the same content as indenting the whole document, then truncating."""
         body = '{"a": [[1, 2.5], {"b": "line\\nbreak", "c": []}], "d": {}, "e": null, "f": "\u00e9t\u00e9"}'
-        formatted = f'```json\n{json.dumps(json.loads(body), indent=2)}\n```'
+        formatted = f'```json\n{json.dumps(json.loads(body), indent=2, ensure_ascii=False)}\n```'
 
         with patch(
             'pydantic_ai.common_tools.web_fetch.safe_download',
