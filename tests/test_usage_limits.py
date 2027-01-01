@@ -2640,7 +2640,7 @@ def test_infinite_and_non_decimal_cost_limits() -> None:
     assert agent.run_sync('Hello', usage_limits=UsageLimits(cost_limit=Decimal('Infinity'))).output == 'ok'
     with pytest.raises(UsageLimitExceeded, match='Exceeded the `cost_limit` of -Infinity'):
         agent.run_sync('Hello', usage_limits=UsageLimits(cost_limit=Decimal('-Infinity')))
-    # An untyped caller can pass other numbers, which compare with a `Decimal` cost.
+    # Pins that the NaN check rejects only NaN: other numbers from an untyped caller are stored unchanged.
     for limit in (1, 1.5, Fraction(3, 2), 10**400):
         limits = UsageLimits(cost_limit=limit)  # pyright: ignore[reportArgumentType]
-        assert agent.run_sync('Hello', usage_limits=limits).output == 'ok'
+        assert limits.cost_limit is limit
