@@ -32,6 +32,7 @@ from pydantic import (
     ValidationError,
     create_model,
 )
+from pydantic.fields import FieldInfo
 from typing_extensions import TypeForm
 
 from pydantic_ai import (
@@ -57,10 +58,12 @@ from pydantic_ai import (
 )
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai._json_schema_keywords import Subschema, iter_subschemas
+from pydantic_ai.capabilities import NativeTool, WebSearch
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.test import TestModel, _chars, _JsonSchemaTestData  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -137,6 +140,44 @@ def test_call_unknown_tool_has_clear_error() -> None:
 
     with pytest.raises(UserError, match=r"TestModel was configured to call unknown tool 'missing'"):
         agent.run_sync('call missing')
+
+
+def test_native_tool_gated_on_profile_runs() -> None:
+    """A native tool gated on `TestModel`'s profile reaches the request, which runs and only records it.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    model = TestModel()
+
+    def native(ctx: RunContext) -> WebSearchTool | None:
+        supported = model.profile.get('supported_native_tools', frozenset())
+        return WebSearchTool() if WebSearchTool in supported else None
+
+    agent = Agent(model, capabilities=[WebSearch(native=native, local=False)])
+
+    result = agent.run_sync('search')
+
+    assert result.output == snapshot('success (no tool calls)')
+    assert [part.part_kind for message in result.all_messages() for part in message.parts] == snapshot(
+        ['user-prompt', 'text']
+    )
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
+
+
+async def test_native_tool_run_stream() -> None:
+    """A streamed request carrying a native tool runs and only records it.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    model = TestModel()
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    async with agent.run_stream('search') as result:
+        assert await result.get_output() == snapshot('success (no tool calls)')
+
+    assert model.last_model_request_parameters is not None
+    assert model.last_model_request_parameters.native_tools == snapshot([WebSearchTool()])
 
 
 def _native_addition_agent(call_tools: list[str] | Literal['all']) -> Agent:
@@ -1005,6 +1046,86 @@ def test_int_uses_strictest_bounds():
     )
 
 
+@pytest.mark.parametrize('seed', range(3))
+def test_int_two_value_exclusive_set_output(seed: int) -> None:
+    """A unique array needing both values of an exclusive integer range validates, as its inclusive form does."""
+
+    class Slots(BaseModel):
+        slots: Annotated[set[Annotated[int, Field(gt=0, lt=3)]], Field(min_length=2)]
+
+    result = Agent(TestModel(seed=seed), output_type=Slots).run_sync('Give both slots')
+
+    assert result.output.slots == {1, 2}
+
+
+@pytest.mark.parametrize('seed', range(3))
+def test_int_three_value_exclusive_set_output(seed: int) -> None:
+    class Slots(BaseModel):
+        slots: Annotated[set[Annotated[int, Field(gt=0, lt=4)]], Field(min_length=3)]
+
+    result = Agent(TestModel(seed=seed), output_type=Slots).run_sync('Give every slot')
+
+    assert result.output.slots == {1, 2, 3}
+
+
+@pytest.mark.parametrize(
+    'bounds,expected',
+    [
+        pytest.param(Field(gt=-7, lt=-1, multiple_of=2), {-6, -4, -2}, id='exclusive'),
+        pytest.param(Field(ge=1, le=6, multiple_of=2), {2, 4, 6}, id='inclusive'),
+    ],
+)
+def test_int_multiple_of_unique_set_output(bounds: FieldInfo, expected: set[int]) -> None:
+    """A unique array needing every multiple in an integer range gets each of them once, at any seed."""
+
+    class Slots(BaseModel):
+        slots: Annotated[set[Annotated[int, bounds]], Field(min_length=3)]
+
+    for seed in range(4):
+        result = Agent(TestModel(seed=seed), output_type=Slots).run_sync('Give every multiple')
+        assert result.output.slots == expected
+
+
+@pytest.mark.parametrize(
+    'bounds,expected',
+    [
+        pytest.param({'exclusiveMinimum': 0, 'exclusiveMaximum': 1}, snapshot([1, 1, 1]), id='empty'),
+        pytest.param({'exclusiveMinimum': 5, 'exclusiveMaximum': 2}, snapshot([6, 2, 3]), id='contradictory'),
+        pytest.param({'minimum': 1, 'maximum': 3, 'multipleOf': 5}, snapshot([1, 2, 3]), id='no_multiple'),
+    ],
+)
+def test_int_unsatisfiable_range(bounds: dict[str, int], expected: list[int]) -> None:
+    """No integer satisfies these schemas, so no value is valid, but generating must not crash.
+
+    The pinned values are arbitrary. Pinning them shows any change to what such a schema generates.
+
+    Calls the generator directly because argument validation would reject every value.
+    """
+    assert [_JsonSchemaTestData({'type': 'integer', **bounds}, seed=seed).generate() for seed in range(3)] == expected
+
+
+@pytest.mark.parametrize(
+    'bounds,expected',
+    [
+        pytest.param({'maximum': 2, 'exclusiveMaximum': True}, snapshot([0, 1, 0, 1]), id='maximum'),
+        pytest.param({'exclusiveMinimum': True, 'maximum': 2}, snapshot([1, 2, 1, 2]), id='minimum'),
+        pytest.param(
+            {'exclusiveMinimum': True, 'maximum': 4, 'exclusiveMaximum': True, 'multipleOf': 2},
+            snapshot([2, 2, 2, 2]),
+            id='multiple_of',
+        ),
+    ],
+)
+def test_int_draft4_exclusive_bounds(bounds: dict[str, object], expected: list[int]) -> None:
+    """A draft-4 `true` excludes the inclusive bound beside it, so no seed generates that bound.
+
+    Pydantic never emits the boolean form, so this calls the generator directly with a hand-written schema.
+    """
+    schema = {'type': 'integer', 'minimum': 0, **bounds}
+
+    assert [_JsonSchemaTestData(schema, seed=seed).generate() for seed in range(4)] == expected
+
+
 def test_narrow_exclusive_bounds_tool_args():
     """An agent tool with `Field(ge=0, lt=1)`-style parameters runs without errors."""
 
@@ -1575,6 +1696,21 @@ def test_int_hand_written_bounds_tool_args() -> None:
         'null_bound': {'type': 'integer', 'minimum': None, 'maximum': 3},
         'draft4_exclusive': {'type': 'integer', 'minimum': -5, 'maximum': 0, 'exclusiveMinimum': False},
         'huge': {'type': 'integer', 'minimum': 0, 'maximum': 10**400},
+        # Pydantic rejects a fractional `multipleOf` on an `int`. Its integer multiples here are those of 3.
+        'fractional_step': {
+            'type': 'array',
+            'uniqueItems': True,
+            'minItems': 3,
+            'items': {'type': 'integer', 'minimum': 1, 'maximum': 9, 'multipleOf': 1.5},
+        },
+        'fractional_step_lower_only': {'type': 'integer', 'minimum': 4, 'multipleOf': 1.5},
+        # Every integer is a multiple of `0.1`, though the float `0.1` is not exactly a tenth.
+        'decimal_step': {
+            'type': 'array',
+            'uniqueItems': True,
+            'minItems': 5,
+            'items': {'type': 'integer', 'minimum': 0, 'maximum': 10, 'multipleOf': 0.1},
+        },
     }
     schema = {'type': 'object', 'properties': properties, 'required': list(properties)}
     tool = Tool.from_schema(
@@ -1593,6 +1729,9 @@ def test_int_hand_written_bounds_tool_args() -> None:
                 'null_bound': 3,
                 'draft4_exclusive': -5,
                 'huge': 0,
+                'fractional_step': [3, 6, 9],
+                'fractional_step_lower_only': 6,
+                'decimal_step': [3, 4, 5, 6, 7],
             }
         ]
     )
@@ -1656,7 +1795,7 @@ def test_different_content_input(content: AudioUrl | VideoUrl | ImageUrl | Binar
 
 
 def test_int_inclusive_upper_bound_reachable():
-    """Plain inclusive integer ranges reach their ceiling, and the ranges here with an exclusive key don't."""
+    """Integer ranges reach their ceiling, whether their bounds are inclusive or exclusive."""
 
     class MyOutput(BaseModel):
         integer: Annotated[int, Field(ge=2, le=5)]
@@ -1677,7 +1816,7 @@ def test_int_inclusive_upper_bound_reachable():
             output.number,
         )
         for output in outputs
-    ] == snapshot([(2, 2, 2, 2, 2.0), (3, 3, 3, 3, 3.0), (4, 4, 4, 2, 4.0), (5, 5, 2, 3, 2.0)])
+    ] == snapshot([(2, 2, 2, 2, 2.0), (3, 3, 3, 3, 3.0), (4, 4, 4, 4, 4.0), (5, 5, 5, 2, 2.0)])
 
     def generated_values(minimum: float, maximum: float, seeds: list[int]) -> list[Any]:
         schema = {

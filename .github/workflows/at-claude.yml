@@ -152,7 +152,14 @@ jobs:
           version: "0.13.7"
           enable-cache: false
 
-      - run: uv tool install pre-commit
+      # `make install` uses the `pre-commit` it finds on `PATH`.
+      - name: Install the pinned pre-commit
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: -r .github/scripts/tool-requirements.txt
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$RUNNER_TEMP/tools/bin/pre-commit" "$HOME/.local/bin/pre-commit"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - run: make install
 
