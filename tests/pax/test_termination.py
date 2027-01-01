@@ -423,13 +423,12 @@ async def test_only_a_closed_terminal_is_ignored_by_the_interrupt_repaint(
 async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A second `Task.cancel` neither ends the wait early nor keeps it going.
+    """A second `Task.cancel` does not end the wait, which still ends once the terminal is gone.
 
     Not a VCR test: the operation is local, with no provider request.
     """
     monkeypatch.setattr(interrupts_module, 'SHUTDOWN_LIMIT', 0.05)
     interrupts = Interrupts(signals=False)
-    interrupts.terminal_gone.set()
     started, cancelled, release, finished = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
 
     async def operation() -> None:
@@ -447,6 +446,10 @@ async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone
     running.cancel()
     await cancelled.wait()
     running.cancel()
+    # The terminal still works, so there is no limit that could end the wait here instead.
+    await anyio.wait_all_tasks_blocked()
+    absorbed = not running.done()
+    interrupts.terminal_gone.set()
     # Not `await running`: a timeout there would only cancel it again, which it absorbs.
     done, _ = await asyncio.wait({running}, timeout=READINESS_WAIT_TIMEOUT)
     ended_while_stuck = bool(done) and not finished.is_set()
@@ -455,6 +458,7 @@ async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone
         await finished.wait()
     with pytest.raises(asyncio.CancelledError):
         await running
+    assert absorbed
     assert ended_while_stuck
 
 
