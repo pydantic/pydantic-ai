@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import signal
@@ -26,7 +27,7 @@ import sniffio
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -39,6 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -62,6 +64,7 @@ from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from .._tool_calls import call_tool, scripted_model
 from ._context import bounded_until, parse_command_id as _parse_command_id
@@ -805,7 +808,8 @@ class TestDurableCwd:
 class TestCancelledRunCwd:
     async def test_worker_interruption_retains_cwd_for_recovery(self, shell_dir: Path) -> None:
         shell = Shell(persist_cwd=True)
-        ctx = _ctx(shell_dir)
+        # The capability state an agent run supplies, which `wrap_run` marks itself in.
+        ctx = _ctx(shell_dir).with_capability_state()
         ctx.run_id = 'interrupted-run'
         toolset = shell.get_toolset()
         await toolset.run_command(ctx, 'cd subdir')
@@ -824,6 +828,153 @@ class TestCancelledRunCwd:
         fresh = await toolset.for_run(ctx)
         assert isinstance(fresh, ShellToolset)
         assert str(shell_dir / 'subdir') in await fresh.run_command(ctx, 'pwd')
+
+
+class TestCompletedRunCwd:
+    @pytest.mark.parametrize(
+        ('deferred', 'recorded_before', 'left'),
+        [
+            pytest.param(True, False, 0, id='loaded-mid-run'),
+            pytest.param(False, False, 0, id='always-on'),
+            pytest.param(True, True, 1, id='loaded-mid-run-recorded-before-the-change'),
+        ],
+    )
+    async def test_a_completed_run_removes_its_saved_directory(
+        self, shell_dir: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool, recorded_before: bool, left: int
+    ) -> None:
+        """A run that completes removes the directory it saved, also for a copy loaded mid-run (#18392).
+
+        Such a copy gets no `wrap_run`, which removes it for an always-on one, so before this its file was left behind.
+        A run a durable engine recorded before the change replays without the removal, as it ran then. Not a VCR test:
+        the model is scripted, and it's about the workspace state the run leaves.
+        """
+        if recorded_before:
+
+            async def _patched(self: RunDurability, patch_id: str) -> bool:
+                return patch_id != 'pydantic_ai_harness:shell_clear_cwd_on_deactivate'
+
+            monkeypatch.setattr(RunDurability, '_patched', _patched)
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        load: list[tuple[str, dict[str, object]]] = [('load_capability', {'id': 'shell'})] if deferred else []
+        agent = Agent(
+            scripted_model([*load, ('run_command', {'command': 'cd subdir'}), ('count_saved', {})]),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=deferred)],
+        )
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert len(list(state_dir.iterdir())) == left
+
+    def test_persisting_the_directory_declares_its_replay_patch_for_the_run_to_ask_as_it_starts(self) -> None:
+        """A durable engine asks a patch first at the same point of every run, so the declaration is pinned here.
+
+        Not a VCR test: it checks a declared durable trait, which no model request exercises outside a durable engine.
+        """
+        assert Shell[None](persist_cwd=True).durable_traits().deferred_replay_patches == (
+            'pydantic_ai_harness:shell_clear_cwd_on_deactivate',
+        )
+        assert Shell[None]().durable_traits().deferred_replay_patches == ()
+
+    async def test_a_failed_run_keeps_the_saved_directory_of_a_copy_loaded_mid_run(self, shell_dir: Path) -> None:
+        """As for an always-on copy, a worker taking over the run may still need it. Not a VCR test: scripted model."""
+        agent = Agent(
+            scripted_model(
+                [('load_capability', {'id': 'shell'}), ('run_command', {'command': 'cd subdir'}), ('fail', {})]
+            ),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=True)],
+        )
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise RuntimeError('the run fails')
+
+        with pytest.raises(RuntimeError, match='the run fails'):
+            await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert len(list((shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state').iterdir())) == 1
+
+    async def test_a_copy_unloaded_and_loaded_again_carries_on_in_its_saved_directory(self, shell_dir: Path) -> None:
+        """Unloading isn't the run ending, so the directory stays for a later load, which removes it at the run's end.
+
+        Not a VCR test: scripted model.
+        """
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        agent = Agent(
+            scripted_model(
+                [
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'cd subdir'}),
+                    ('stop_using_the_shell', {}),
+                    ('count_saved', {}),
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'pwd'}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=True)],
+        )
+
+        @agent.tool
+        def stop_using_the_shell(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('shell')
+            return 'unloaded'
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert f'[stdout]\n{(shell_dir / "subdir").resolve()}\n' in result.output
+        assert 'saved working directory was lost' not in result.output
+        assert list(state_dir.iterdir()) == []
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_a_per_step_factory_drops_for_a_step_carries_on_in_its_saved_directory(
+        self, shell_dir: Path
+    ) -> None:
+        """A step without it deactivates it, but the run isn't ending: the directory stays for the step returning it.
+
+        Not a VCR test: scripted model.
+        """
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        shell = Shell[None](id='shell', persist_cwd=True, defer_loading=True)
+        agent = Agent(
+            scripted_model(
+                [
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'cd subdir'}),
+                    ('count_saved', {}),
+                    # Left out for a step, it's unloaded, so the model loads it again.
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'pwd'}),
+                ]
+            ),
+            deps_type=type(None),
+            # The third request, where the model counts the saved directories, runs without the shell.
+            capabilities=[DynamicCapability(lambda ctx: None if ctx.run_step == 3 else shell, per_run_step=True)],
+        )
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert f'[stdout]\n{(shell_dir / "subdir").resolve()}\n' in result.output
+        assert 'saved working directory was lost' not in result.output
+        assert list(state_dir.iterdir()) == []
 
 
 class TestSameRunConcurrentCwd:
@@ -1183,7 +1334,8 @@ class TestRunCommand:
         assert isinstance(toolset, ShellToolset)
         schema = toolset.tools['run_command'].function_schema
         assert set(schema.json_schema['properties']) == {'command', 'timeout'}
-        assert schema.json_schema['properties']['timeout']['description'] == 'Maximum seconds to wait (default: 30).'
+        description = schema.json_schema['properties']['timeout']['description']
+        assert description == 'Maximum seconds to wait (default: the configured timeout).'
         assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
@@ -2649,7 +2801,8 @@ class TestShellSecretEnv:
             {'command': f'printf "%s%s" "$TMP_TOKEN" "$(printf "%{16_003 - len(_SECRET) + 3}s")"'},
         )
         assert output.startswith('[... output truncated, ')
-        assert '123abc' not in output
+        # The job's log paths sit under a random hex directory, which can itself contain `123abc`.
+        assert '123abc' not in re.sub(r'shell/[0-9a-f]+/', 'shell/<job>/', output)
 
     async def test_persistent_tail_does_not_split_overlapping_secrets(self, tmp_path: Path) -> None:
         # The cut lands after `X`; moving it past `SHORT` lands inside `LONG`, which also starts before it.

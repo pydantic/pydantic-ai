@@ -10,9 +10,10 @@ span attributes.
 from __future__ import annotations
 
 import warnings
-from dataclasses import KW_ONLY, dataclass, field, replace
+from copy import copy
+from dataclasses import KW_ONLY, dataclass, field
 from functools import partial
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic_ai._cache_health import (
     MIN_MISSED_RATIO,
@@ -21,7 +22,7 @@ from pydantic_ai._cache_health import (
     CacheHealthDetector,
     ConversationCacheMarkStore,
 )
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -46,7 +47,8 @@ _SILENCE_HINT = (
 class _RunState:
     """Per-run observation state: this run's step counter over its conversation's detector."""
 
-    detector: CacheHealthDetector
+    detector: CacheHealthDetector | None = None
+    """Bound to the run's conversation on its first response."""
     step: int = 0
 
 
@@ -221,15 +223,17 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
     _store: ConversationCacheMarkStore = field(
         init=False, default_factory=ConversationCacheMarkStore, compare=False, repr=False
     )
-    # Private marks, in case a hook runs on this instance rather than on the copy `for_run` binds.
-    _state: _RunState = field(init=False, compare=False, repr=False)
+
+    # Only `after_model_request` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload. The detector it holds isn't
+    # serializable anyway: it shares the instance's conversation marks.
+    _run_state: ClassVar[CapabilityState[_RunState]] = CapabilityState(_RunState)
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.min_missed_ratio < 1.0:
             raise ValueError('min_missed_ratio must be at least 0.0 and less than 1.0')
         if self.min_missed_tokens < 0:
             raise ValueError('min_missed_tokens must be non-negative')
-        self._state = _RunState(self._detector(conversation_id=None, run_id=None))
 
     def _detector(self, *, conversation_id: str | None, run_id: str | None) -> CacheHealthDetector:
         return CacheHealthDetector(
@@ -242,7 +246,11 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
         )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        """Bind this run to its conversation's marks.
+        """Return a copy, so each registration of one instance counts its requests on its own.
+
+        The step counter and the run's binding to its conversation's marks are per-run capability
+        state, which is kept per instance: without a copy for each registration, two registrations
+        of one instance would share them. A shallow copy, so the copies share the marks.
 
         The marks live on the instance the agent was built with, so every run of a conversation
         that goes through it -- in this process -- shares them. A run without a conversation id
@@ -250,10 +258,7 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
         idle for longer than any provider keeps a cache, or when more than 4,096 conversations
         have been active more recently.
         """
-        run = replace(self)
-        run._store = self._store
-        run._state = _RunState(run._detector(conversation_id=ctx.conversation_id, run_id=ctx.run_id))
-        return run
+        return copy(self)
 
     async def after_model_request(
         self,
@@ -263,17 +268,19 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
         response: ModelResponse,
     ) -> ModelResponse:
         """Judge this response's cache read against the established prefix for its model, then update it."""
-        state = self._state
+        state = self._run_state(ctx)
+        if (detector := state.detector) is None:
+            detector = state.detector = self._detector(conversation_id=ctx.conversation_id, run_id=ctx.run_id)
         state.step += 1
-        health = state.detector.observe(request_context, response)
+        health = detector.observe(request_context, response)
         if health is not None and health.not_enabled:
             await ctx.emit(_not_enabled_event(response, step=state.step))
             if self.warn:
                 warnings.warn(_not_enabled_warning(response, step=state.step), stacklevel=2)
         elif health is not None and (collapse := health.collapse) is not None and collapse.alert:
-            await ctx.emit(_bust_event(collapse, response, step=state.step, run_id=state.detector.run_id))
+            await ctx.emit(_bust_event(collapse, response, step=state.step, run_id=detector.run_id))
             if self.warn:
-                warnings.warn(_bust_warning(collapse, step=state.step, run_id=state.detector.run_id), stacklevel=2)
+                warnings.warn(_bust_warning(collapse, step=state.step, run_id=detector.run_id), stacklevel=2)
         return response
 
 

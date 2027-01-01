@@ -651,6 +651,22 @@ class XaiModel(Model[AsyncClient]):
 
         return messages
 
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # The rule `_map_response_parts` sends native tool parts back by: a call that maps to an xAI tool call, and a
+        # result with its call, which carries the result's status.
+        if not self.accepts_stateless_artifacts(response, part):
+            return False
+        if isinstance(part, NativeToolCallPart):
+            return self._map_builtin_tool_call_part(part) is not None
+        return any(
+            isinstance(call, NativeToolCallPart)
+            and call.tool_call_id == part.tool_call_id
+            and self._replays_native_tool_part(response, call)
+            for call in response.parts
+        )
+
     def _append_builtin_tool_call_part(
         self,
         item: NativeToolCallPart,

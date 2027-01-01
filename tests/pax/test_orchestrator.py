@@ -813,6 +813,7 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         channel = service.channel(session)
@@ -915,9 +916,10 @@ async def test_the_user_alone_answers_a_held_call(tmp_path: Path, repository: Pa
             await anyio.wait_all_tasks_blocked()
             waited = await tools.session_wait(made.ctx, workspace, timeout=10)
             read = await tools.session_read(workspace)
-            answered = await tools.session_answer(workspace, 'held', approve)
+            [card] = service.answerer.questions
+            answered = await tools.session_answer(workspace, card.id, approve)
             held = waiting_for_approval(workspace, 'Run held({})?')
-            assert (waited, answered, decided) == (held, refused_approval('held'), [])
+            assert (waited, answered, decided) == (held, refused_approval(card.id), [])
             assert (
                 'A tool call or a plan waits for the user to approve it.\n  - Run held({})?' in read
                 and 'Question request' not in read
@@ -927,7 +929,7 @@ async def test_the_user_alone_answers_a_held_call(tmp_path: Path, repository: Pa
                 f'Workspace {workspace} is idle and waits for the user to approve a tool call or a plan in its session.'
             )
             service.channel(session).answer(
-                'held', [AskUserAnswer(header=permissions.HEADER, selected=(permissions.APPROVE,))]
+                card.id, [AskUserAnswer(header=permissions.HEADER, selected=(permissions.APPROVE,))]
             )
         assert decided == [PermissionDecision(approved=True)]
 
@@ -1128,6 +1130,22 @@ async def test_a_live_change_queued_before_a_switch_does_not_end_the_stream(tmp_
         assert [entry.id for entry in message.sessions] == [before]
 
 
+async def test_local_client_receives_snapshot_before_live_changed(tmp_path: Path) -> None:
+    """`LocalClient.messages()` yields `Snapshot` before the `LiveChanged` watching the session triggers."""
+    async with parent(tmp_path, workspaces=False) as made:
+        service = made.service
+        session = await service.live.new(directory=tmp_path)
+        await service.live.new(directory=tmp_path)  # The newest, so `session` is not kept as the default.
+        channel = service.channel(session)
+        assert not next(entry.kept for entry in service.live_message().sessions if entry.id == channel.id)
+
+        async with LocalClient(service, session.id).messages() as messages:
+            assert isinstance(await anext(messages), Snapshot)
+            live = await anext(messages)
+        assert isinstance(live, LiveChanged)
+        assert next(entry.kept for entry in live.sessions if entry.id == channel.id)
+
+
 async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
     """A `/command` would reach the workspace's session as the orchestrator's text, never run, so it is refused."""
     async with parent(tmp_path) as made:
@@ -1191,6 +1209,8 @@ async def test_a_session_that_takes_no_messages_says_why(
 
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        # The refused sends below track nothing, so the turn this prompt started must settle first (#19800).
+        await made.settled(workspace)
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         runtime = made.shell.process.live.runtime(session.session_id or '')
         assert runtime is not None
@@ -1390,6 +1410,7 @@ async def test_the_workspace_session_is_the_users_too(
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         path = (await tools.workspaces().get(workspace)).path
         [session] = made.sessions_in(path)
@@ -1398,7 +1419,7 @@ async def test_the_workspace_session_is_the_users_too(
 
         refused = applied(view, lambda message: isinstance(message, Notice), monkeypatch)
         await channel.send(f'/worktrees destroy {workspace}')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await refused.wait()
         assert 'Run this from a session outside it.' in view.notices[-1].text
         assert path.exists(), 'nothing was destroyed'
@@ -1407,7 +1428,7 @@ async def test_the_workspace_session_is_the_users_too(
             view, lambda message: isinstance(message, Snapshot) and message.session.id != before, monkeypatch
         )
         await channel.send('/new')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await switched.wait()
         assert view.session is not None and view.session.id != before
         renewed = view.session.id
@@ -1443,7 +1464,7 @@ async def test_the_workspace_session_is_the_users_too(
 
         monkeypatch.setattr(view, 'apply', unaware)
         await service.channel(session).send(f'/cd {elsewhere}')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await moved.wait()
         assert view.session is not None and view.session.workspace == str(path)
         assert (await tools.workspaces().get(workspace)).conversation == renewed, "not the workspace's any more"
@@ -1462,6 +1483,6 @@ async def test_the_workspace_session_is_the_users_too(
         )
         [session] = made.sessions_in(path)
         await service.channel(session).send('/new')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await switched.wait()
         assert (await tools.workspaces().get(workspace)).conversation == current

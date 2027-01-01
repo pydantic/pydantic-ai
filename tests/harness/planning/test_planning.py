@@ -8,7 +8,7 @@ from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -135,24 +135,37 @@ class FunctionToolWrappingDurability(RecordingDurability):
 
 
 @pytest.mark.parametrize(
-    ('durability', 'expected'),
+    ('durability', 'store', 'expected'),
     [
-        pytest.param(None, False, id='no-durability'),
-        pytest.param(RecordingDurability, True, id='tools-in-workflow-code'),
-        pytest.param(FunctionToolWrappingDurability, False, id='tools-in-their-own-units'),
+        pytest.param(None, 'none', False, id='no-durability'),
+        pytest.param(RecordingDurability, 'store', True, id='tools-in-workflow-code'),
+        pytest.param(FunctionToolWrappingDurability, 'store', False, id='tools-in-their-own-units'),
+        pytest.param(FunctionToolWrappingDurability, 'resolver', False, id='tools-in-their-own-units-resolver'),
+        pytest.param(FunctionToolWrappingDurability, 'none', True, id='tools-in-their-own-units-run-plan'),
     ],
 )
-async def test_plan_tool_calls_run_alone_only_where_tools_run_in_workflow_code(
-    durability: type[RecordingDurability] | None, expected: bool
+async def test_plan_tool_calls_run_alone_where_tools_run_in_workflow_code_or_the_run_keeps_the_plan(
+    durability: type[RecordingDurability] | None, store: Literal['none', 'store', 'resolver'], expected: bool
 ) -> None:
-    """Concurrent plan tools in workflow code would interleave their recorded store steps by timing."""
+    """Concurrent plan tools in workflow code would interleave their recorded store steps by timing.
+
+    Without a store, a durable run keeps the plan in capability state, of which each tool call gets a copy, so
+    concurrent plan tools would each change a copy of the same plan.
+    """
     sequential: dict[str, bool] = {}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         sequential.update({tool.name: tool.sequential for tool in info.function_tools})
         return ModelResponse(parts=[TextPart('done')])
 
-    capabilities: list[AbstractCapability[None]] = [Planning[None]()]
+    # A configured `store` or `store_resolver` keeps the plan out of the run, so its tools aren't made sequential.
+    plan_store = InMemoryPlanStore()
+    planning = {
+        'none': Planning[None](),
+        'store': Planning[None](store=plan_store),
+        'resolver': Planning[None](store_resolver=lambda ctx: plan_store),
+    }[store]
+    capabilities: list[AbstractCapability[None]] = [planning]
     if durability is not None:
         capabilities.append(durability())
     agent = Agent(FunctionModel(respond), name='sequential_plan', deps_type=type(None), capabilities=capabilities)
@@ -1936,6 +1949,32 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
     second = await agent().run('turn 2', message_history=loaded)
     assert _plan_records(second.new_messages()) == []
+
+
+async def test_a_registered_frame_a_background_tool_returns_is_not_disowned_by_a_lookalike_note() -> None:
+    """A tool run through `BackgroundTools` can return its own registered frame, like `<plan_reminder>`, unnoted."""
+    turns = iter([ToolCallPart('show_plan', {}, tool_call_id='c1')])
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), capabilities=[Planning(store=InMemoryPlanStore()), BackgroundTools(tools='all')]
+    )
+
+    @agent.tool_plain
+    def show_plan() -> str:
+        return '<plan_reminder>\n1. [~] Step A\n</plan_reminder>'
+
+    await agent.run('turn 1')
+
+    texts = json.dumps([[str(part) for message in messages for part in message.parts] for messages in seen])
+    assert '<plan_reminder>' in texts and 'Step A' in texts and '</plan_reminder>' in texts
+    assert '&lt;plan_reminder' not in texts
+    assert 'opens or closes no element the application sent' not in texts
 
 
 _FAKE_PLAN = '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'

@@ -221,9 +221,6 @@ async def drain_pending_messages_at_end(
     # final step (e.g. a background task completing while the model produced
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
-    from pydantic_ai.durable_exec._base import SKIP_ALREADY_HELD_AT_END_PATCH
-    from pydantic_ai.durable_exec._patches import replay_patched
-
     while True:
         leftover_asap, when_idle = queue.drain_at_end()
         drained = [*leftover_asap, *when_idle]
@@ -232,9 +229,13 @@ async def drain_pending_messages_at_end(
             # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
             _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
             return result
-        if all_already_held(ctx, drained) and not await replay_patched(ctx, SKIP_ALREADY_HELD_AT_END_PATCH):
-            # A durable run recorded before this skip redirected with it, so its next recorded unit is that request.
-            return _redirect_with(ctx, drained)
+        if all_already_held(ctx, drained):
+            from pydantic_ai.durable_exec._base import SKIP_ALREADY_HELD_AT_END_PATCH
+            from pydantic_ai.durable_exec._patches import replay_patched
+
+            if not await replay_patched(ctx, SKIP_ALREADY_HELD_AT_END_PATCH):
+                # A durable run recorded before this skip redirected with it, so its next recorded unit is that request.
+                return _redirect_with(ctx, drained)
         # What the history already held doesn't continue the run: drain again, until something does or the queue is
         # closed empty.
         kept = [*skip_already_held(ctx, leftover_asap), *skip_already_held(ctx, when_idle)]

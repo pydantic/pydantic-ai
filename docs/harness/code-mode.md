@@ -177,7 +177,7 @@ Two setups still move the cached prefix on discovery, as with `dynamic_catalog=F
 
 If the `tools` selector sandboxes some deferred tools and keeps others native, the local `search_tools` finds both by keyword matching (or your `strategy` callable) instead of the provider's native tool search.
 
-Another toolset with id `code_mode` that contributes instructions clashes with the catalog and makes the run raise a [`UserError`][pydantic_ai.exceptions.UserError]; rename it.
+The catalog is keyed by the toolset id `code_mode`, or by the capability's `id` when you give `CodeMode` a different one, so two `CodeMode`s with their own `id`s keep separate catalogs. Another toolset with that id that contributes instructions clashes with the catalog and makes the run raise a [`UserError`][pydantic_ai.exceptions.UserError]; rename it.
 
 `dynamic_catalog=False`, the default in earlier releases, keeps the catalog in `run_code`'s description:
 

@@ -32,6 +32,7 @@ from pydantic_ai._utils import (
     await_maybe,
     check_object_json_schema,
     dataclasses_no_defaults_repr,
+    estimate_string_tokens,
     format_inlined_text_file,
     get_first_param_type,
     group_by_temporal,
@@ -1792,3 +1793,15 @@ def test_sync_entry_point_does_not_warn_about_a_missing_event_loop(
 def test_json_nesting_exceeds(text: str, exceeds: bool):
     """Brackets inside strings, escaped quotes included, don't count."""
     assert json_nesting_exceeds(text, 3) is exceeds
+
+
+@pytest.mark.parametrize(
+    ('text', 'tokens'),
+    [('hello', 1), ('hello,', 2), (':hello', 2), ('"hello"', 3), ('Hello world.', 3)],
+)
+def test_estimate_string_tokens_counts_boundary_punctuation(text: str, tokens: int):
+    """Punctuation at either end counts as one more token: users snapshot these test-model usage estimates.
+
+    Not a VCR test: the estimate is computed locally, with no provider request.
+    """
+    assert estimate_string_tokens(text) == tokens

@@ -57,8 +57,6 @@ from pydantic_ai_harness.file_system import READ_FILE_KIND
 if TYPE_CHECKING:
     from opentelemetry.util.types import AttributeValue
 
-    from pydantic_ai.models import ModelRequestContext
-
 # ---------------------------------------------------------------------------
 # Token estimation
 # ---------------------------------------------------------------------------
@@ -93,26 +91,6 @@ def validate_token_trigger(
         raise ValueError('fallback_context_window must be positive.')
     if context_window is not None and context_window < 1:
         raise ValueError('context_window must be positive.')
-
-
-def context_for_request(
-    ctx: RunContext[AgentDepsT],
-    request_context: ModelRequestContext,
-) -> RunContext[AgentDepsT]:
-    """The run context as it applies to *this* request.
-
-    A capability may replace `ModelRequestContext.model` before the request leaves, so a
-    strategy driven from `before_model_request` has to see the model the request is going to
-    rather than the one the run started with. Everything a strategy reads off the context
-    follows: the window a fraction resolves against, the model a summarizing tier calls, and
-    the same for a `TieredCompaction` nested inside another one. The request's model settings
-    follow too, both when they come with a replaced model and when a capability changed them.
-
-    Returns `ctx` itself when no capability replaced the model or its settings, which is the common case.
-    """
-    if request_context.model is ctx.model and request_context.model_settings is ctx.model_settings:
-        return ctx
-    return replace(ctx, model=request_context.model, model_settings=request_context.model_settings)
 
 
 def is_realtime_model(model: AbstractModel | str) -> bool:
@@ -749,7 +727,8 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
 
     The cleared part is marked in its `metadata` when that is `None` or a `dict`, so
     `has_cleared_mark` recognizes it without trusting its model-visible content. A typed part with
-    other metadata can't be marked, so it isn't cleared.
+    other metadata can't be marked, so it isn't cleared. Marks of an earlier placeholder clear are dropped:
+    *placeholder* may be other content, like a pruned summary, that later clears should still replace.
     """
     if not _has_clearable_type(part):
         return None
@@ -758,7 +737,8 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     if metadata is None:
         metadata = {CLEARED_TOOL_RESULT_METADATA: True}
     elif is_str_dict(metadata):
-        metadata = {**_with_cleared_nested_returns(metadata), CLEARED_TOOL_RESULT_METADATA: True}
+        kept = {key: value for key, value in metadata.items() if key not in _PLACEHOLDER_MARKS}
+        metadata = {**_with_cleared_nested_returns(kept), CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
         # Only a plain part's clear is recognized by its content, so a cleared typed part without the mark
         # would go unrecognized.
@@ -821,19 +801,53 @@ Set next to `CLEARED_TOOL_RESULT_METADATA`, which other strategies set too: a fu
 per result, so this key tells a result `ClearToolResults` cleared with one apart from other strategies' clears.
 """
 
+PLACEHOLDER_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder.v1'
+"""Model-invisible `ToolReturnPart.metadata` key marking a result cleared with a string placeholder.
 
-def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPart], str]) -> ToolReturnPart | None:
+Set next to `CLEARED_TOOL_RESULT_METADATA` by `ClearToolResults` and `DeduplicateFileReads`, so each tells the
+other's placeholders apart from content other strategies leave behind the cleared mark, like a pruned summary.
+"""
+
+_PLACEHOLDER_MARKS = (PLACEHOLDER_METADATA, PLACEHOLDER_FUNCTION_METADATA)
+"""The marks of a clear with a placeholder, which `cleared_return` drops when it writes other content."""
+
+
+def _has_placeholder_mark(part: ToolReturnPart) -> bool:
+    """Whether *part* was cleared with a placeholder, a string or a function, rather than to other content."""
+    return is_str_dict(part.metadata) and (
+        part.metadata.get(PLACEHOLDER_METADATA) is True or part.metadata.get(PLACEHOLDER_FUNCTION_METADATA) is True
+    )
+
+
+def _clear_once(
+    part: ToolReturnPart,
+    placeholder: str | Callable[[ToolReturnPart], str],
+    *,
+    treat_marked_as_cleared: bool = False,
+) -> ToolReturnPart | None:
     """*part* cleared with *placeholder*, or `None` if it is already cleared or can't be cleared.
 
-    A string placeholder recognizes its own clears by their content, as it always has. A function's
-    output differs per part, so its clears are recognized by their metadata marks instead, and a part
-    whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
-    own output. An already cleared `run_code` result whose nested returns an older version left in place
-    only gets those cleared.
+    A string placeholder recognizes its own clears by their content, as it always has. With
+    *treat_marked_as_cleared*, as `ClearToolResults` and `DeduplicateFileReads` clear, a string clear is
+    also marked with `PLACEHOLDER_METADATA`, and a part carrying that mark or `PLACEHOLDER_FUNCTION_METADATA`
+    counts as cleared whatever its placeholder, so the two strategies don't clear each other's results
+    again. Other content behind the cleared mark, like a `PruneToolResults` summary or a `RelevanceCompaction`
+    head, stays clearable. A function's output differs per part, so its clears are recognized by their
+    metadata marks instead, and a part whose metadata can't hold them is left alone: clearing it again
+    would call the placeholder on its own output. An already cleared `run_code` result whose nested returns
+    an older version left in place only gets those cleared.
     """
     if isinstance(placeholder, str):
-        done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
-        return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
+        done = (treat_marked_as_cleared and _has_placeholder_mark(part)) or (
+            str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
+        )
+        if done:
+            return _with_nested_cleared(part)
+        cleared = cleared_return(part, placeholder)
+        if treat_marked_as_cleared and cleared is not None and has_cleared_mark(cleared):
+            assert is_str_dict(cleared.metadata), 'the cleared mark is only set in a dict'
+            cleared = replace(cleared, metadata={**cleared.metadata, PLACEHOLDER_METADATA: True})
+        return cleared
     metadata: object = {} if part.metadata is None else part.metadata
     if not is_str_dict(metadata) or not _has_clearable_type(part):
         return None
@@ -864,13 +878,16 @@ def rebuild_with_cleared(
     selected id would blank the newer turn's result too.
 
     The `ToolReturnPart` / `ToolCallPart` are kept in place with placeholder content,
-    so tool-call pairing is never broken.  Already-blanked parts are left untouched. A
-    callable *placeholder* is called once per part it clears, with the original part. A
-    `load_capability` call keeps its input: core reads which capability is loaded from it.
+    so tool-call pairing is never broken.  Already-blanked parts are left untouched, including ones
+    another strategy blanked with its own placeholder. A callable *placeholder* is called once per
+    part it clears, with the original part. A `load_capability` call keeps its input: core reads
+    which capability is loaded from it.
     """
     contents = dict.fromkeys(clear_return_positions, placeholder)
     return [
-        _clear_returns(message, lambda part_index, _: contents.get((message_index, part_index)))
+        _clear_returns(
+            message, lambda part_index, _: contents.get((message_index, part_index)), treat_marked_as_cleared=True
+        )
         if isinstance(message, ModelRequest)
         else _clear_inputs(message, message_index, clear_input_positions)
         for message_index, message in enumerate(messages)
@@ -880,17 +897,21 @@ def rebuild_with_cleared(
 def _clear_returns(
     message: ModelRequest,
     placeholder_for: Callable[[int, ToolReturnPart], str | Callable[[ToolReturnPart], str] | None],
+    *,
+    treat_marked_as_cleared: bool = False,
 ) -> ModelRequest:
     """*message* with each return that `placeholder_for(part_index, part)` names a placeholder for cleared once.
 
-    Returns *message* itself when no part changes.
+    Returns *message* itself when no part changes. *treat_marked_as_cleared* is passed to `_clear_once`.
     """
     request_parts: list[ModelRequestPart] = []
     changed = False
     for part_index, part in enumerate(message.parts):
         placeholder = placeholder_for(part_index, part) if isinstance(part, ToolReturnPart) else None
         cleared = (
-            _clear_once(part, placeholder) if isinstance(part, ToolReturnPart) and placeholder is not None else None
+            _clear_once(part, placeholder, treat_marked_as_cleared=treat_marked_as_cleared)
+            if isinstance(part, ToolReturnPart) and placeholder is not None
+            else None
         )
         if cleared is not None:
             request_parts.append(cleared)

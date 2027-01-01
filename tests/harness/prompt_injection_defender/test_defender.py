@@ -16,12 +16,24 @@ from stackone_defender.classifiers.tier2_classifier import Tier2Classifier
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import CachePoint, TextContent, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
+from pydantic_ai.messages import (
+    CachePoint,
+    ModelMessage,
+    ModelResponse,
+    TextContent,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserContent,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.prompt_injection_defender import PromptInjectionDefender
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.harness._recording_durability import RecordingDurability
 
 requires_onnx = pytest.mark.skipif(importlib.util.find_spec('onnxruntime') is None, reason='requires ONNX Runtime')
@@ -39,7 +51,7 @@ def _observe() -> PromptDefense:
 def _make_ctx(exporter: InMemorySpanExporter | None = None, *, include_content: bool = False) -> RunContext[object]:
     ctx: RunContext[object] = RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), run_id='run-1', trace_include_content=include_content
-    )
+    ).with_capability_state()  # The run's capability state, which the hooks count their matches in.
     if exporter is not None:
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -690,3 +702,61 @@ async def test_classification_routing_on_a_json_codec_engine(
     bound = RecordingDurability.from_agent(agent)
     assert bound is not None
     assert [name.rsplit('.', 1)[1] for name, _ in bound.calls if '__capability__defender.' in name] == operations
+
+
+async def test_recovery_after_a_tool_unit_counts_the_same_matches() -> None:
+    """A recovery replays the journaled tool call, and its hook classifies and counts it again in the run's state.
+
+    The worker crashes on the request after the tool call, once the failed run reported its coverage. The recovered
+    run takes the response and the tool call from the journal: `after_tool_execute` withholds the replayed result and
+    counts it in the recovered run's state, without running the tool again.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+    crash = True
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    # One instance for both attempts, as a worker's agent would hold: the recovery must not see the first attempt's
+    # count.
+    defender = PromptInjectionDefender[None](block_high_risk=True, tools=['fetch'], id='defender')
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(message, ModelResponse) for message in messages):
+            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+        if crash:
+            raise RuntimeError('worker crashed')
+        [returned] = [part.content for m in messages for part in m.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(returned))])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(model),
+            name='defended_journal',
+            deps_type=type(None),
+            capabilities=[defender, JournalDurability(journal)],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+
+        @agent.tool_plain
+        def fetch() -> dict[str, str]:
+            tool_runs.append('fetch')
+            return {'body': INJECTION}
+
+        return agent
+
+    with pytest.raises(RuntimeError, match='worker crashed'):
+        await build().run('go')
+
+    crash = False
+    result = await build().run('go')
+
+    assert 'withheld' in result.output
+    # The tool call came from the journal, and each attempt counted it once in its own run's state.
+    assert tool_runs == ['fetch']
+    counts = [
+        (span.attributes or {})['pydantic_ai.prompt_injection.matched_calls']
+        for span in exporter.get_finished_spans()
+        if span.name == 'prompt_injection coverage'
+    ]
+    assert counts == [1, 1]

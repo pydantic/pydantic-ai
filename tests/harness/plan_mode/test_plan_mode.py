@@ -517,6 +517,49 @@ async def test_planning_merges_with_existing_planning_store(tmp_path: Path) -> N
     assert [item.content for item in items] == ['Keep store']
 
 
+async def test_run_level_plan_mode_keeps_agent_level_planning_store(tmp_path: Path) -> None:
+    store = InMemoryPlanStore()
+    agent = Agent(
+        _calls(('write_plan', {'items': [{'id': 's1', 'content': 'Keep store'}]})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Planning(store=store)],
+    )
+    await agent.run('plan', capabilities=[PlanMode()])
+    items = await store.get_items()
+    assert [item.content for item in items] == ['Keep store']
+
+
+@pytest.mark.parametrize('planning_first', [True, False])
+async def test_bundled_planning_does_not_override_explicit_planning(tmp_path: Path, planning_first: bool) -> None:
+    offered: list[set[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool.name for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    planning = Planning[None](enable_subtasks=True)
+    capabilities: list[AbstractCapability[None]] = [planning, PlanMode()] if planning_first else [PlanMode(), planning]
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), *capabilities])
+    await agent.run('plan')
+    assert {'add_subtask', 'set_dependency', 'get_available_tasks'} <= offered[0]
+
+
+async def test_two_bundled_plannings_still_merge(tmp_path: Path) -> None:
+    offered: list[set[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool.name for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), PlanMode(), PlanMode()]
+    )
+    await agent.run('plan')
+    assert {'read_plan', 'write_plan'} <= offered[0]
+
+
 async def test_on_approve_sync_async_observer_and_reenter_mid_run(tmp_path: Path) -> None:
     # 1. Async stateful callback clears `active`, and toggling back on mid-run re-engages plan mode.
     state = {'active': True}

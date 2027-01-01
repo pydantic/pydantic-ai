@@ -125,7 +125,7 @@ A tool that joins the run after its first model request, however it got there, i
 !!! note "Sharing a `Tool` between toolsets and agents"
     A toolset currently writes its defaults onto each [`Tool`][pydantic_ai.tools.Tool] instance it adds, so every other toolset or agent holding the same `Tool` lists it with them too ([#12617](https://github.com/pydantic/pydantic-ai/issues/12617)):
 
-    - `strict`, `include_return_schema`, `max_retries` and `durable`, when the `Tool` leaves them unset.
+    - `strict`, `include_return_schema`, `max_retries`, `durable` and `ui_visibility`, when the `Tool` leaves them unset.
     - `sequential`, `defer_loading` and `requires_approval`, when the toolset sets them to `True`.
     - `metadata`, merged into the `Tool`'s own, whose keys take precedence.
 
@@ -419,6 +419,8 @@ _(This example is complete, it can be run "as is")_
 
 [`RenamedToolset`][pydantic_ai.toolsets.RenamedToolset] wraps a toolset and lets you rename tools using a dictionary mapping new names to original names. This is useful when the names provided by a toolset are ambiguous or would conflict with tools defined by other toolsets, but [prefixing them](#prefixing-tool-names) creates a name that is unnecessarily long or could be confusing to the model.
 
+Each tool can have only one new name: if several point to the same original tool, only the last one is used and a `UserWarning` names the others when the tools are listed.
+
 To chain transformations, call [`renamed()`][pydantic_ai.toolsets.AbstractToolset.renamed] on any toolset.
 
 ```python {title="renamed_toolset.py" requires="function_toolset.py,combined_toolset.py"}
@@ -448,6 +450,8 @@ print([t.name for t in test_model.last_model_request_parameters.function_tools])
 1. We're using [`TestModel`][pydantic_ai.models.test.TestModel] here because it makes it easy to see which tools were available on each run.
 
 _(This example is complete, it can be run "as is")_
+
+Some model APIs, including OpenAI, Anthropic and Amazon Bedrock, accept only letters, digits, `_` and `-` in a tool name, while MCP servers can use other characters, like the dots in `admin.tools.list`. Pydantic AI sends tool names as they are, so such a name fails with the provider's 400. Over HTTP, the error's [`hint`][pydantic_ai.exceptions.ModelHTTPError.hint] names the rejected tools. Rename them with `name=` where they're defined, with [`renamed()`](#renaming-tools), or by changing the [prefix](#prefixing-tool-names) that adds the characters.
 
 ### Dynamic Tool Definitions {#preparing-tool-definitions}
 
@@ -1075,7 +1079,7 @@ If your custom toolset is pure, with tool listing and calling that perform no I/
 If it performs I/O, or anything else that shouldn't re-run when a workflow replays, recovers, or a flow retries, you're better off with one of these instead:
 
 - Move the I/O into ordinary function tools on a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset], registered with [`add_function()`][pydantic_ai.toolsets.FunctionToolset.add_function] or the [`@toolset.tool`][pydantic_ai.toolsets.FunctionToolset.tool] decorator, and let each engine integrate those tools its own way (see the engine's docs). Subclassing `FunctionToolset` and keeping the I/O in an overridden `get_tools()` does not help: no engine wraps a function toolset's listing, so it would still run in workflow or flow code. An overridden `call_tool()` is wrapped on Temporal and Prefect, whose activity and task call the toolset's own `call_tool()`, but not on DBOS.
-- Return it from a [dynamic toolset](#dynamically-building-a-toolset) or a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability]. The engines wrap those, and the dynamic toolset lists and calls the tools from the toolset it returns inside the durable unit, so both are checkpointed like any other tool I/O. The factory is re-resolved inside each durable unit, and with `per_run_step=False` also once in workflow or flow code, so it needs to be deterministic given the run's dependencies: construct the toolset there and leave the I/O to its `get_tools()` and tools.
+- Return it from a [dynamic toolset](#dynamically-building-a-toolset) or a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability]. The engines wrap those, and the dynamic toolset lists and calls the tools from the toolset it returns inside the durable unit, so both are checkpointed like any other tool I/O. A tool call's unit doesn't always list every toolset: a [`CombinedToolset`][pydantic_ai.toolsets.CombinedToolset] skips a [prefixed](#prefixing-tool-names) [`MCPToolset`][pydantic_ai.mcp.MCPToolset] whose prefix the tool's name doesn't have, so that server isn't asked for its tools. The factory is re-resolved inside each durable unit, and with `per_run_step=False` also once in workflow or flow code, so it needs to be deterministic given the run's dependencies: construct the toolset there and leave the I/O to its `get_tools()` and tools.
 
 Wrapping the custom toolset in a [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset] is the smallest version of that second option:
 

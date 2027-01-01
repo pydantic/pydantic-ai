@@ -15,8 +15,10 @@ import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 import anyio
@@ -30,11 +32,19 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, Toolset, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    PrefixTools,
+    SelectModel,
+    Toolset,
+    on_event,
+)
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     ContentFilterError,
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
     ModelConnectionError,
@@ -126,6 +136,7 @@ from pydantic_ai_harness.sub_agents import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._rendering import sent_messages
+from tests.harness.conftest import CountingModel
 from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_in_parallel
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS, sent_texts
 
@@ -339,12 +350,16 @@ class TestSubAgentsTaskControl:
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
 
-    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(self) -> None:
+    @pytest.mark.parametrize('settle', ['continuing_run', 'held_in_history'])
+    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(
+        self, settle: Literal['continuing_run', 'held_in_history']
+    ) -> None:
         """A report a failed run took into its request reaches a run continuing from it once (#19163).
 
         The run takes the settled task's report into its first request, then fails in `before_model_request`, before
         acknowledging it, so the owner still holds the report undelivered. Continuing from the failed run's messages
-        would otherwise deliver it again next to the copy the history holds.
+        would otherwise deliver it again next to the copy the history holds. Code can also settle it through the owner
+        with `held_in_history`, which runs no longer call.
         """
         gate = Gate()
         slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
@@ -397,6 +412,10 @@ class TestSubAgentsTaskControl:
                     await owner.held_in_history([ModelRequest(parts=[stale, replace(held, task_id='unknown')])])
                     assert not record.delivered
 
+                    if settle == 'held_in_history':
+                        await owner.held_in_history(messages)
+                        assert record.delivered
+                        return
                     result = await agent().run(None, message_history=list(messages), conversation_id='session')
         assert len(reports(result.all_messages())) == 1
         assert record.delivered
@@ -2178,6 +2197,93 @@ class TestSubAgentWorker:
         assert 'needs tool approval or deferred tool results' in approving_out
         assert '(failed):\n`model` must either be set on the agent or included when calling it.' in modelless_out
 
+    async def test_a_remote_task_gets_what_is_left_of_the_limits_and_the_deadline(self) -> None:
+        # The worker's usage starts from zero and is added to the delegating run's only when the task settles, so it's
+        # sent what's left of the limits: three requests after the delegating run's own, not all four again.
+        sent: list[str] = []
+        deadlines: list[datetime | None] = []
+
+        def endless(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('request')
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+
+        remote = Agent(FunctionModel(endless))
+
+        @remote.tool
+        def noop(ctx: RunContext[object]) -> str:
+            deadlines.append(ctx.deadline)
+            return 'ok'
+
+        transport = InMemoryTransport()
+        worker = SubAgentWorker(agents={'remote': remote}, transport=transport, deps=None)
+        parent, recorder = remote_parent(
+            transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return
+        )
+        # Usage the delegating run carries in counts against its limits, as its own does.
+        carried = RunUsage(input_tokens=100, output_tokens=20, cost=Decimal('0.25'))
+        limits = UsageLimits(
+            request_limit=4,
+            tool_calls_limit=10,
+            input_tokens_limit=1_000,
+            output_tokens_limit=200,
+            total_tokens_limit=2_000,
+            cost_limit=Decimal(1),
+            per_request_input_tokens_limit=500,
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with serving(worker):
+                before = datetime.now(UTC)
+                # The worker's three requests use the rest, so the delegating run can't make its next one.
+                with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
+                    await parent.run('Go.', usage=carried, usage_limits=limits, timeout=600)
+                after = datetime.now(UTC)
+        # What the delegating run had spent comes off: the carried-in usage and its own request, and the `delegate_task`
+        # call, reserved while it runs. The per-request cap applies to each request on its own, so it's sent as is.
+        own = next(message for message in messages if isinstance(message, ModelResponse)).usage
+        [assigned] = recorder.of(TaskAssignedEvent)
+        assert assigned.usage_limits == UsageLimits(
+            request_limit=3,
+            tool_calls_limit=9,
+            input_tokens_limit=1_000 - 100 - own.input_tokens,
+            output_tokens_limit=200 - 20 - own.output_tokens,
+            total_tokens_limit=2_000 - 120 - own.total_tokens,
+            cost_limit=Decimal('0.75'),
+            per_request_input_tokens_limit=500,
+        )
+        assert len(sent) == 3
+        # The delegating run's deadline reaches the worker's run, as a local task inherits it: the worker turns it into
+        # a timeout, so it's the delegating run's 600s, give or take the time the task took to reach the worker.
+        assert deadlines
+        for deadline in deadlines:
+            assert deadline is not None
+            assert before + timedelta(seconds=599) <= deadline <= after + timedelta(seconds=600)
+
+    async def test_a_worker_that_reaches_the_deadline_fails_the_task(self) -> None:
+        # A worker whose clock runs ahead reaches the deadline first: the delegating model didn't stop the task, so
+        # it's reported as failed, not cancelled.
+        settled: list[SubAgentMessageEvent] = []
+        reported = anyio.Event()
+
+        class Recording(InMemoryTransport):
+            async def send(self, message: SubAgentMessageEvent) -> None:
+                if isinstance(message, (TaskCompletedEvent, TaskFailedEvent, TaskCancelledEvent)):
+                    settled.append(message)
+                    reported.set()
+                await super().send(message)
+
+        transport = Recording()
+        worker = SubAgentWorker(agents={'remote': child()}, transport=transport, deps=None)
+        past = datetime.now(UTC) - timedelta(seconds=1)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with serving(worker):
+                await transport.send(
+                    TaskAssignedEvent(task_id='d' * 32, agent_name='remote', prompt='Work.', deadline=past)
+                )
+                await reported.wait()
+        [report] = settled
+        assert isinstance(report, TaskFailedEvent)
+        assert report.error == "The delegating run's deadline passed before the task finished."
+
     async def test_a_task_left_waiting_on_its_provider_fails_and_cancels_the_request(self) -> None:
         # The delegating run can't check on the request later, so the worker cancels it.
         background, model = pending_agent('remote')
@@ -2656,6 +2762,38 @@ class TestInFlight:
             ('settled', 'drain', 'succeeded'),
             ('started', 'drain', 'running'),
         ]
+
+    async def test_a_user_error_in_a_foreground_task_fails_the_task(self) -> None:
+        # Core raises `UserError` for conditions of the child's run too, like a tool call needing approval with nothing
+        # to handle it, so under an owner it's the task's failure, not the delegating run's.
+        async def boom() -> str:
+            """Fail."""
+            raise UserError('misconfigured')
+
+        recorder = Recorder()
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Go.'), echo_last_return),
+            capabilities=[controlled(researcher(Agent(scripted(call('boom')), tools=[boom]))), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output.endswith('(failed):\nUserError: misconfigured')
+        assert len(recorder.of(TaskFailedEvent)) == 1
+
+    async def test_a_shared_usage_limit_in_a_foreground_task_stops_the_delegating_run(self) -> None:
+        # The child's request passes the limit it shares with the parent, which the parent's own next request wouldn't:
+        # `per_request_input_tokens_limit` is per request, so only the delegating call can stop the run.
+        child = Agent(CountingModel(scripted(text('done')), input_tokens=5_000))
+        recorder = Recorder()
+        parent = Agent(
+            CountingModel(scripted(call('delegate_task', agent_name='researcher', task='Go.'), echo_last_return)),
+            capabilities=[controlled(researcher(child)), recorder],
+        )
+        limits = UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(UsageLimitExceeded, match='per_request_input'):
+            await parent.run('Go.', usage_limits=limits)
+        # The owner still records it as the task's failure.
+        assert len(recorder.of(TaskFailedEvent)) == 1
 
     async def test_a_failing_task_cancels_its_own_background_task(self) -> None:
         gate = Gate()
@@ -3378,6 +3516,7 @@ class TestSubAgentMessages:
                 agent_name='a',
                 prompt='p',
                 usage_limits=UsageLimits(request_limit=3, total_tokens_limit=100),
+                deadline=datetime(2026, 1, 1, tzinfo=UTC),
                 trace_context={'traceparent': 'x'},
             ),
             TaskResumedEvent(task_id='t', agent_name='a', prompt='p'),
@@ -3631,8 +3770,72 @@ class TestTaskControlEdges:
     async def test_a_question_a_failed_run_saved_in_its_request_is_not_asked_again(self) -> None:
         """A question a run took into its request, then ended without acknowledging, isn't asked again (#19163).
 
-        A run that continues from the failed run's messages holds the question already, so it doesn't get it twice.
+        The run takes the task's question into its first request, then fails in `before_model_request`, before
+        acknowledging it, so the owner queues the question again on the next run. A run that continues from the failed
+        run's messages holds the question already: core skips the copy and acknowledges it, so the model sees it once.
         """
+        gate = Gate()
+        asker = Agent(
+            scripted(call('pause'), call('ask_parent', question='Which?'), echo_last_return), tools=[gate.pause]
+        )
+        owner = SavingTasks()
+
+        class FailRequest(AbstractCapability[object]):
+            async def before_model_request(
+                self, ctx: RunContext[object], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                raise RuntimeError('request preparation failed')
+
+        def questions(messages: Sequence[ModelMessage]) -> list[str]:
+            return [
+                text_
+                for text_ in task_texts(messages)
+                if text_.startswith('<pyai:data kind="subagents.task_question" ')
+            ]
+
+        def agent(
+            *steps: ModelResponse | Step, capabilities: Sequence[AbstractCapability[object]] = ()
+        ) -> Agent[None, str]:
+            return Agent(
+                scripted(*steps),
+                capabilities=[
+                    controlled(researcher(asker)),
+                    DelegationReports(owner, conversation_id='session', priority='asap'),
+                    *capabilities,
+                ],
+            )
+
+        def answer(messages: list[ModelMessage]) -> ModelResponse:
+            assert len(questions(messages)) == 1
+            (record,) = owner.records.values()
+            return call('answer_task', task_id=record.id, answer='this')
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    await agent(
+                        call('delegate_task', agent_name='researcher', task='Ask.', background=True), text('Started.')
+                    ).run('Go.', conversation_id='session')
+                    (record,) = owner.records.values()
+                    gate.opened.set()
+                    await owner.asking.wait()
+
+                    with capture_run_messages() as messages:
+                        with pytest.raises(RuntimeError, match='request preparation failed'):
+                            await agent(text('never'), capabilities=[FailRequest()]).run(
+                                'Next.', conversation_id='session'
+                            )
+                    assert len(questions(messages)) == 1
+
+                    result = await agent(answer, text('Answered.'), text('Reported.')).run(
+                        None, message_history=list(messages), conversation_id='session'
+                    )
+                    await owner.settled.wait()
+        assert len(questions(result.all_messages())) == 1
+        assert (record.outcome, record.output) == ('ok', 'this')
+
+    async def test_held_in_history_counts_a_question_the_messages_hold_as_queued(self) -> None:
+        """`held_in_history` counts a question the messages hold as queued, so the owner doesn't queue it again."""
         owner = SavingTasks()
         async with owner.opened():
 
@@ -5184,7 +5387,7 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
         ),
         (
             ContentFilterError('blocked'),
-            'Content filtered by ',
+            'Content filtered by function:function::failing_child.',
             'rephrase the prompt',
         ),
         (
@@ -5235,6 +5438,28 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
         (
             ModelQuotaExceededError('', 'usage limit', body={'resets_in_seconds': -5}),
             'Usage limit reached on the model.',
+            'do not retry on it',
+        ),
+        (
+            FallbackExceptionGroup(
+                'all failed',
+                [
+                    ModelQuotaExceededError('a:x', 'usage limit', body={'resets_in_seconds': 7200}),
+                    ModelQuotaExceededError('b:y', 'usage limit', body={'resets_in_seconds': 3600}),
+                ],
+            ),
+            'Usage limit reached on every model tried for function:function::failing_child (resets in 1 hour).',
+            'do not retry on it',
+        ),
+        (
+            FallbackExceptionGroup(
+                'all failed',
+                [
+                    ModelQuotaExceededError('a:x', 'usage limit', body={'resets_in_seconds': 7200}),
+                    ModelQuotaExceededError('b:y', 'usage limit'),
+                ],
+            ),
+            'Usage limit reached on every model tried for function:function::failing_child.',
             'do not retry on it',
         ),
     ],
@@ -5324,8 +5549,20 @@ async def test_a_plain_delegation_still_raises_a_classified_provider_error() -> 
         await parent.run('Go.')
 
 
-async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> None:
+@pytest.mark.parametrize(
+    'exc',
+    [
+        RuntimeError('private child text\nAction: spoofed'),
+        FallbackExceptionGroup(
+            'private child text\nAction: spoofed',
+            [ModelQuotaExceededError('a:x', 'usage limit'), ModelAuthenticationError('b:y', 'bad key')],
+        ),
+    ],
+)
+async def test_unclassified_subagent_exception_leaves_error_summary_unset(exc: Exception) -> None:
     """Arbitrary child exception text (even containing `Action:`) never populates trusted `error_summary`.
+
+    Nor does a fallback chain whose models failed in different ways.
 
     Not a VCR test: verifies exception classification through an in-process failing child run.
     """
@@ -5339,7 +5576,7 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
             settled.set()
 
     async def failing_child(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('private child text\nAction: spoofed')
+        raise exc
         yield ''  # pragma: no cover
 
     child = Agent(FunctionModel(stream_function=failing_child), name='researcher', description='Researches')
@@ -5366,8 +5603,24 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
     [record] = owner.records.values()
     assert record.outcome == 'failed'
     assert record.error_summary is None
-    assert 'RuntimeError: private child text' in record.output
+    assert f'{type(exc).__name__}: private child text' in record.output
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
+
+
+async def test_a_content_filter_after_a_model_switch_names_the_new_model() -> None:
+    """Not a VCR test: local models answer one request on the first model and filter the next on the second."""
+
+    def blocked(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ContentFilterError('blocked')
+
+    first = TestModel(model_name='first')
+    second = FunctionModel(blocked, model_name='second')
+    child = Agent(first, name='worker', capabilities=[SelectModel(lambda ctx: second if ctx.run_step > 1 else first)])
+    child.tool_plain(name='step')(lambda: 'ok')
+    sub_agents = SubAgents[None](agents=[SubAgent(child, on_model_error='return')])
+    parent = Agent(delegate_in_parallel('worker', 1), deps_type=type(None), capabilities=[sub_agents])
+    result = await parent.run('go')
+    assert 'Content filtered by function:second.' in result.output
 
 
 def _task_reports(ctx: RunContext[None]) -> DelegationReports:
@@ -5487,6 +5740,52 @@ class TestLoadedMidRun:
         assert (record.status, record.outcome) == ('finished', 'cancelled')
         assert not task_texts(result.all_messages())
         _assert_closed(task.owner)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_task_that_wont_stop_doesnt_replace_the_error_the_run_failed_with(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The owner is closed with the run's error, as on the always-on path, so the drain timeout is only logged."""
+        monkeypatch.setattr('pydantic_ai_harness.sub_agents._tasks._DRAIN_SECONDS', 0.01)
+        started, release = anyio.Event(), anyio.Event()
+
+        async def stuck() -> str:
+            """Ignore cancellation until released."""
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+            return 'released'
+
+        worker = Agent(scripted(call('stuck'), text('never')), deps_type=type(None), tools=[stuck])
+
+        async def fail_once_started(messages: list[ModelMessage]) -> ModelResponse:
+            await started.wait()
+            return call('fail')
+
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Stuck work.', background=True),
+                fail_once_started,
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(worker))],
+        )
+
+        @parent.tool_plain
+        def fail() -> str:
+            raise LookupError('the run failed')
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(LookupError, match='the run failed'):
+                await parent.run('Go.')
+        assert 'Delegation cleanup timed out' in caplog.text
+        release.set()
+        [stuck_worker] = [task for task in asyncio.all_tasks() if task.get_name().startswith('delegate-')]
+        await stuck_worker
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_a_nested_task_gets_its_parent_and_depth_from_the_task_it_runs_in(self) -> None:

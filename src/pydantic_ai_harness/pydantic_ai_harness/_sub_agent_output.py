@@ -72,8 +72,17 @@ class ServingModelRecorder(AbstractCapability[Any]):
         self.model: Model | None = None
         self.answered_by: str | None = None
         """The model that answered the last request, as `<provider_name>:<model_name>` from the response, falling back
-        to the request model's `system` and `model_name`."""
+        to the request model's `system` and `model_name`; or the model the run switched to since, once a request is
+        sent to it."""
         self.output_tools: frozenset[str] = frozenset()
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        model = request_context.model
+        if self.model is not None and model.model_id != self.model.model_id:
+            self.answered_by = f'{model.system}:{model.model_name}'
+        return request_context
 
     async def after_model_request(
         self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse

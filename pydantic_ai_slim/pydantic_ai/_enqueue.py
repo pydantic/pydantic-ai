@@ -301,17 +301,36 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
             )
 
 
-def _stamped(part: CapabilityPart, capability_id: str, ceiling: Authority) -> CapabilityPart:
+def _stamped(
+    part: CapabilityPart, capability_id: str, ceiling: Authority, inside: Collection[str] = ()
+) -> CapabilityPart:
     """A copy of `part` attributed to the capability `capability_id`, with its source lowered to `ceiling`.
 
-    A `StatePart` built without a source takes the capability's, at `ceiling`.
+    A `StatePart` built without a source takes the capability's, at `ceiling`. Below `'operator'`, the part is the
+    capability's whatever `capability_id` it was built with: code that reads the id, such as the withdrawal of a
+    capability's state when it's unloaded or removed, can't be told the part is another capability's. So is a
+    `CapabilitySource` naming another capability, which the notes and frames name as the author: it names this one,
+    keeping its authority, which is already no more than `ceiling`. Not refused, so a capability with less authority
+    can't fail the run with it. An id in `inside`, the run ids of the capabilities this one holds, is kept: a part one
+    of them added in a hook of its own is stamped as its own there, and holding it again for the capability around it
+    leaves it the author's. At `'operator'`, an explicit `capability_id` is kept, as the application may attribute a
+    part deliberately.
     """
     source = part.source
     if isinstance(part, StatePart) and _is_unsourced(part):
         source = OperatorSource() if ceiling == 'operator' else CapabilitySource(capability_id, authority=ceiling)
     elif _lower_authority(source.authority, ceiling) != source.authority:
         source = CapabilitySource(capability_id, authority=ceiling)
-    stamped = replace(part, capability_id=part.capability_id or capability_id, source=source)
+    elif (
+        ceiling != 'operator'
+        and isinstance(source, CapabilitySource)
+        and source.capability_id != capability_id
+        and source.capability_id not in inside
+    ):
+        source = CapabilitySource(capability_id, authority=source.authority)
+    keeps_id = ceiling == 'operator' or part.capability_id in inside
+    attributed = (part.capability_id or capability_id) if keeps_id else capability_id
+    stamped = replace(part, capability_id=attributed, source=source)
     # Checked once the part has the authority it's sent at: a `StatePart` without a source only gets it here.
     return demote_operator_lookalike_state(stamped, capability_id) if isinstance(stamped, StatePart) else stamped
 
@@ -1207,13 +1226,16 @@ def _held_at_start(ctx: RunContext[Any]) -> list[ModelRequestPart]:
 def _unanswered_capability_parts(ctx: RunContext[Any]) -> list[ModelRequestPart]:
     """The capability parts of the requests after the last model response in the history the run was given.
 
-    That history includes a request the run resumes by sending it again.
+    That history includes a request the run resumes by sending it again. An interrupted response, which a cancelled
+    run records, isn't an answer: its owner didn't see the content it carried delivered, so it enqueues it again.
     """
     appended = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
     given = ctx.messages if appended.messages is None else appended.messages[: appended.new_message_index]
     parts: list[ModelRequestPart] = []
     for message in reversed(given):
         if isinstance(message, ModelResponse):
+            if message.state == 'interrupted':
+                continue
             break
         parts[:0] = [part for part in message.parts if isinstance(part, CapabilityPart)]
     return parts
@@ -1584,7 +1606,13 @@ def _fingerprint_scalar(item: object) -> object:
 
 
 def hold_added_messages(
-    messages: Sequence[ModelMessage], snapshot: MessagesSnapshot, capability_id: str, ceiling: Authority
+    messages: Sequence[ModelMessage],
+    snapshot: MessagesSnapshot,
+    capability_id: str,
+    ceiling: Authority,
+    *,
+    allowed: Sequence[ModelRequestPart] = (),
+    inside: Collection[str] = (),
 ) -> None:
     """Hold what a capability below operator authority added to `messages` in a hook to its ceiling, in place.
 
@@ -1593,7 +1621,9 @@ def hold_added_messages(
     is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
     received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
     declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
-    place, so the history the deprecated mirroring already appended them to is held too.
+    place, so the history the deprecated mirroring already appended them to is held too. `allowed` are parts the
+    hook may add whatever their kind, by identity, such as a compaction's own `CompactionPart`. `inside` are the run ids
+    of the capabilities it holds, whose own held hooks may have added parts already attributed to them.
     """
     added = _Added(snapshot)
     for message in messages:
@@ -1605,7 +1635,43 @@ def hold_added_messages(
             elif message.instructions not in snapshot.instructions:
                 _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
         if isinstance(message, ModelRequest):
-            _hold_added_parts(message, added, capability_id, ceiling)
+            _hold_added_parts(message, added, capability_id, ceiling, allowed, inside)
+
+
+def emptied_standing_statements(
+    standing: Sequence[SystemPromptPart], snapshot: MessagesSnapshot
+) -> list[SystemPromptPart]:
+    """The new statements in `standing`, a compacted history's standing system prompt, that empty one the hook received.
+
+    `standing` is the standing system prompt as core counts it, from `models._leading_standing_system_prompt`, so the
+    copies this lets through are exactly the parts core's compaction check counts as standing.
+
+    A compaction keeps every part of the standing system prompt, and a dynamic prompt appended to as it changes (one
+    with a `context_id`) can have a later statement the compaction keeps or another opening statement: Pydantic AI
+    Harness's strategies then put back a copy of the latest statement with no text, which sends nothing but keeps the
+    prompt's function running. That copy is new, so it would be held as the capability's own instruction and leave
+    the standing prompt short. It says nothing, and it only carries over what a statement the hook received said, its
+    `context_id` and the function that refills it among them, so a capability at any authority may put it back.
+
+    Only such a copy counts: one with empty `content`, in `standing`, that says the same as a received
+    appended statement, compared before the hook ran, but for its `content`. New or changed text, a statement without
+    a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything else is.
+    """
+    received = [
+        said
+        for item in snapshot.received
+        if isinstance(said := snapshot.said[id(item)], SystemPromptPart) and said.context_id is not None
+    ]
+    return [part for part in standing if _empties_one_of(part, received, snapshot)]
+
+
+def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot) -> bool:
+    """Whether `part` is a new copy of one of the `received` statements, as the hook received it, with no text."""
+    return (
+        part.content == ''
+        and id(part) not in snapshot.said
+        and any(says_the_same(part, replace(said, content='')) for said in received)
+    )
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
@@ -1708,14 +1774,22 @@ def _is_request_scoped(part: object) -> bool:
     return isinstance(part, SystemPromptPart) and part.scope == 'request'
 
 
-def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, ceiling: Authority) -> None:
-    """Hold the parts a hook added to `request`, giving it new `parts` only when one was held.
+def _hold_added_parts(
+    request: ModelRequest,
+    added: _Added,
+    capability_id: str,
+    ceiling: Authority,
+    allowed: Sequence[ModelRequestPart],
+    inside: Collection[str],
+) -> None:
+    """Hold the parts a hook added to `request`, except `allowed`, giving it new `parts` only when one was held.
 
     The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
     """
+    allowed_ids = {id(part) for part in allowed}
     parts = [
-        held_part(part, capability_id, ceiling)
-        if added(part, request) and not added.only_changed_plain_fields(part)
+        held_part(part, capability_id, ceiling, inside)
+        if id(part) not in allowed_ids and added(part, request) and not added.only_changed_plain_fields(part)
         else part
         for part in request.parts
     ]
@@ -1823,10 +1897,15 @@ class _Added:
         return olds[0] if olds else None
 
 
-def held_part(part: ModelRequestPart, capability_id: str, ceiling: Authority) -> ModelRequestPart:
-    """`part` as `ctx.enqueue` sends it for a capability at `ceiling`: within the ceiling, and attributed to the capability."""
+def held_part(
+    part: ModelRequestPart, capability_id: str, ceiling: Authority, inside: Collection[str] = ()
+) -> ModelRequestPart:
+    """`part` as `ctx.enqueue` sends it for a capability at `ceiling`: within it, and attributed to the capability.
+
+    `inside` are the run ids of the capabilities it holds, whose attribution of a part is kept (see `_stamped`).
+    """
     held = within_ceiling(part, capability_id, ceiling)
-    return _stamped(held, capability_id, ceiling) if isinstance(held, CapabilityPart) else held
+    return _stamped(held, capability_id, ceiling, inside) if isinstance(held, CapabilityPart) else held
 
 
 def _put_deliveries(

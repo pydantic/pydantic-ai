@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import dataclasses
 import inspect
+import itertools
 import time
 import warnings
 import weakref
@@ -83,7 +84,7 @@ from pydantic_ai._utils import (
     validate_model_response,
 )
 from pydantic_ai._uuid import uuid7
-from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
+from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
@@ -156,6 +157,7 @@ from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     code_unloaded_capability_ids,
     code_unloaded_prepared_tools,
+    lowered_catalog_block_id,
     parse_loaded_capabilities,
     prepared_tools_record,
     rebuild_prepared_tools,
@@ -180,7 +182,7 @@ from ._instructions import (
     update_loaded_instruction_history,
     update_lowered_instruction_history,
 )
-from ._request_settings import merge_request_settings, resolve_request_settings, warn_recorded_credential_headers
+from ._request_settings import sent_request_settings, warn_recorded_credential_headers
 from ._run_context import (
     AnchoredEvidence,
     ContextValues,
@@ -273,6 +275,7 @@ if TYPE_CHECKING:
     from .agent import Agent
     from .in_flight import InFlightRegistry
     from .models.instrumented import InstrumentationSettings
+    from .network import Network
     from .workspaces import Workspace, WorkspaceRef
 
 __all__ = (
@@ -427,14 +430,16 @@ async def buffered_events(
 
 def leftover_event_stream(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+    events: list[_messages.AgentStreamEvent] | None = None,
 ) -> AsyncIterator[_messages.AgentStreamEvent]:
     """The events buffered after the run's last node stream closed, wrapped in the capability chain as a node's are.
 
     Hooks that run once a node has finished, and the pending-message drain at the end of a run, can emit events no
-    node stream remains to deliver.
+    node stream remains to deliver. `events` streams those events, taken out of the buffer, instead of all of it.
     """
     run_context = build_run_context(ctx)
-    inner = dispatch_event_stream(run_context, buffered_events(ctx.state.event_stream_buffer))
+    source = ctx.state.event_stream_buffer if events is None else events
+    inner = dispatch_event_stream(run_context, buffered_events(source))
     return aiter(ctx.deps.root_capability.wrap_run_event_stream(run_context, stream=inner))
 
 
@@ -1372,10 +1377,13 @@ def _same_message(a: _messages.ModelMessage, b: _messages.ModelMessage) -> bool:
     return a is b or a == b
 
 
-def _check_compaction_result(result: CompactionResult, given: Sequence[_messages.ModelMessage]) -> int:
+def _check_compaction_result(
+    result: CompactionResult, given: Sequence[_messages.ModelMessage], given_standing: int
+) -> int:
     """Check that a compacted history keeps what core and the providers rely on, whichever capability compacted.
 
-    Returns where the messages kept as they were start: `result.kept_from`, or the default for it.
+    `given_standing` is how many parts the standing system prompt of `given` had before the hooks ran. Returns where
+    the messages kept as they were start: `result.kept_from`, or the default for it.
     """
     messages = result.messages
     handler = result.handler
@@ -1406,9 +1414,7 @@ def _check_compaction_result(result: CompactionResult, given: Sequence[_messages
             f'The compaction by {handler!r} produced an empty summary, which would replace the history with nothing.'
         )
     holder = latest[0]
-    if isinstance(messages[holder], _messages.ModelRequest) and _standing_prompt_count(
-        messages
-    ) < _standing_prompt_count(given):
+    if isinstance(messages[holder], _messages.ModelRequest) and _standing_prompt_count(messages) < given_standing:
         raise exceptions.UserError(
             f'The history compacted by {handler!r} must open with the standing system prompt of the history it was '
             'given, ahead of its `CompactionPart`: put the summary after the opening `SystemPromptPart`s, or the '
@@ -1912,6 +1918,7 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     # Resolved once before the graph starts; never changes during the run.
     workspace: Workspace
+    network: Network
     carried_workspace_ref: WorkspaceRef | None = None
     """The ref from history this run's responses record when it has no attached workspace; `None` after `'new'`."""
     adopted_response: _messages.ModelResponse | None = None
@@ -2294,7 +2301,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         answering it would record a response after the paused calls, so their results could never be given. It
         raises before anything is recorded, as for a history that ends on the paused response.
         """
-        messages = _clean_message_history(stored)
+        resends_tail = self.deferred_tool_results is None and self.user_prompt is None
+        messages = _history_to_start(stored, resends_tail=resends_tail)
         if self.deferred_tool_results is not None:
             return messages, None
         answered = _answered_at_pause(messages)
@@ -2584,6 +2592,24 @@ def final_tool_results_request(
     return request
 
 
+def _history_to_start(stored: list[_messages.ModelMessage], *, resends_tail: bool) -> list[_messages.ModelMessage]:
+    """The cleaned history a run starts on; when it `resends_tail`, a merged trailing request keeps its run's id.
+
+    A run resumed without a prompt or tool results sends the trailing request again, and fills in its own `run_id` if
+    the request has none. The cleanup leaves it unset when it merges several requests, so the reveals in them would
+    count as this run's rather than those of the earlier run that recorded them (#20061). Only that request keeps the
+    id: the rest is cleaned as before. A trail whose requests don't all carry the same id keeps none.
+    """
+    messages = _clean_message_history(stored)
+    tail = messages[-1] if messages else None
+    if resends_tail and isinstance(tail, _messages.ModelRequest) and tail.run_id is None:
+        trailing = itertools.takewhile(lambda message: isinstance(message, _messages.ModelRequest), reversed(stored))
+        run_ids = {message.run_id for message in trailing}
+        if len(run_ids) == 1 and (run_id := run_ids.pop()) is not None:
+            messages[-1] = replace(tail, run_id=run_id)
+    return messages
+
+
 def _resumed_request(request: _messages.ModelRequest) -> _messages.ModelRequest:
     """The request a run resuming from `request` without a new prompt sends, before its instructions are added."""
     return _messages.ModelRequest(
@@ -2624,7 +2650,8 @@ def first_step_selection_messages(
     parts on a fresh run and its instructions. It shares `UserPromptNode`'s history cleanup and
     prompt extraction so the two can't drift.
     """
-    messages = _clean_message_history(list(message_history or []))
+    resends_tail = not has_deferred_tool_results and user_prompt is None
+    messages = _history_to_start(list(message_history or []), resends_tail=resends_tail)
     if has_deferred_tool_results:
         # The first request holds the results of tools that run with the selected model.
         return messages, user_prompt
@@ -3532,15 +3559,10 @@ def _check_continuation_usage(
 async def _sent_model_settings(
     model: models.Model, model_settings: ModelSettings | None, run_context: RunContext[Any]
 ) -> ModelSettings | None:
-    """The settings `model` is called with: the request's, plus what capabilities add with `resolve_model_settings`.
-
-    A model that hands its requests to a durable unit is called with the request's alone, which the unit records: the
-    unit adds the capabilities' settings itself, where the request is sent.
-    """
+    """`sent_request_settings`, warning about credentials a durable unit records with the request's own settings."""
     if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
         warn_recorded_credential_headers(model_settings)
-        return model_settings
-    return merge_request_settings(model_settings, await resolve_request_settings(run_context, model))
+    return await sent_request_settings(model, model_settings, run_context)
 
 
 async def model_request(  # noqa: C901
@@ -6527,11 +6549,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         outgoing_namespace_before: dict[str, Any] = (
             dict(raw_outgoing_namespace_before) if is_str_dict(raw_outgoing_namespace_before) else {}
         )
+        model_settings = await sent_request_settings(model, request_context.model_settings, run_context)
         # The request this counts warns about ignored settings when it's sent.
         with set_current_run_context(run_context), suppress_unsupported_setting_warnings():
-            counted_usage = await model.count_tokens(
-                messages, request_context.model_settings, request_context.model_request_parameters
-            )
+            counted_usage = await model.count_tokens(messages, model_settings, request_context.model_request_parameters)
         _copy_counted_metadata_to_history(outgoing_request, outgoing_namespace_before, ctx.state.message_history)
         # Price this request's input tokens so the accumulated cost reflects them. Output tokens don't
         # exist yet, so this is a lower bound: it only catches a request whose input alone exceeds the limit.
@@ -6619,6 +6640,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
             ),
         )
+        # Counted before the hooks run: holding a hook's in-place edit to the standing system prompt changes the history
+        # it was given too, which would then no longer open with that prompt either.
+        standing = _standing_prompt_count(view.messages)
         try:
             result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
@@ -6627,12 +6651,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             return
         if result is None:
             return
-        kept_from = _check_compaction_result(result, view.messages)
+        kept_from = _check_compaction_result(result, view.messages, standing)
         committed, committed_kept_from = _keep_capability_loads(
             run_context, history, view.committed(result.messages, kept_from), kept_from
         )
         sent, _ = _keep_capability_loads(run_context, view.view, view.sent(result.messages, kept_from), kept_from)
         holder = next(message for message in result.messages if result.part in message.parts)
+        _keep_workspace_ref(holder, history)
         if isinstance(holder, _messages.ModelResponse) and all(
             isinstance(part, _messages.CompactionPart) for part in holder.parts
         ):
@@ -7351,6 +7376,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         return retry_node
 
     __repr__ = dataclasses_no_defaults_repr
+
+
+def _keep_workspace_ref(holder: _messages.ModelMessage, history: Sequence[_messages.ModelMessage]) -> None:
+    # The compaction stands in for the responses it replaces.
+    if isinstance(holder, _messages.ModelResponse) and holder.workspace_ref is None:
+        holder.workspace_ref = next(
+            (m.workspace_ref for m in reversed(history) if isinstance(m, _messages.ModelResponse)), None
+        )
 
 
 @dataclasses.dataclass
@@ -8174,6 +8207,7 @@ def build_run_context(
         _output_submitter=_GraphOutputSubmitter(weakref.ref(ctx.state), weakref.ref(ctx.deps)),
         _enclosing_runs=ctx.deps.enclosing_runs,
         workspace=ctx.deps.workspace,
+        network=ctx.deps.network,
     )
     # Cleanup needs the final graph state, but must not invoke a user validation factory again.
     if for_teardown:
@@ -9157,7 +9191,7 @@ class OutputToolsFirstToolset(CombinedToolset[DepsT]):
             submitter.record_prepared_tool_defs([tool.tool_def for tool in output_tools.values()])
         tools = await toolset.get_tools(ctx)
         _refuse_gated_output_tool_names(output_tools, tools, toolset)
-        return self._merge_tools([output_tools, tools])
+        return self._merge_tools(self.toolsets, [output_tools, tools])
 
 
 def _refuse_gated_output_tool_names(
