@@ -131,7 +131,7 @@ async def test_write_card_escapes_the_diff() -> None:
     card = await card_of(lambda answerer: answerer.approve(request))
     assert card.diff == Diff(
         path=f'a{SHOWN}.py',
-        diff=f'--- a/a{SHOWN}.py\n+++ b/a{SHOWN}.py\n@@ -0,0 +1 @@\n+x = "{SHOWN}"\n',
+        diff=f'@@ -0,0 +1 @@\n+x = "{SHOWN}"\n',
     )
     assert call.args_as_json_str().encode() == args
 

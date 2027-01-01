@@ -25,6 +25,7 @@ from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.cli import cli, self_update
 from pydantic_ai_pax.cli.self_update import Installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import claude_code
 from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -109,6 +110,64 @@ def test_first_model_window_lookup_runs_off_the_event_loop(
     result = run_cli('--database', str(tmp_path / 'config.db'), '--model', 'openai:gpt-5', cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert on_event_loop[0] is False
+
+
+@pytest.mark.parametrize(
+    ('model', 'modules', 'missing'),
+    [
+        ('groq:llama-3.3-70b-versatile', ('groq',), 'the `groq` extra is not installed'),
+        ('claude-agent:claude-opus-5-5', ('claude_agent_sdk',), 'has no Claude Agent SDK'),
+    ],
+)
+def test_saved_model_without_its_sdk_keeps_the_session(
+    tmp_path: Path,
+    run_cli: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    modules: tuple[str, ...],
+    missing: str,
+) -> None:
+    """A saved model whose provider SDK is missing is reported at startup and on a turn, and `/model` still runs."""
+    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: None)
+    for name in modules:
+        monkeypatch.setitem(sys.modules, name, None)
+    for name in (
+        'pydantic_ai.models.groq',
+        'pydantic_ai.providers.groq',
+        'pydantic_ai.models.claude_agent',
+        'pydantic_ai.providers.claude_agent',
+        'pydantic_ai.providers._claude_agent_sessions',
+    ):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set('model', model)
+    result = run_cli('--database', str(database), cwd=tmp_path, input='hello\n/model test\n/exit\n')
+    assert result.returncode == 0, result.stderr
+    output = ' '.join(result.stdout.split())
+    assert missing in output
+    assert output.count('Run /login claude-agent' if 'claude' in model else 'uv tool install') == 2
+    assert 'Turn failed' in output
+    assert 'Saved model. Applied.' in output
+    assert 'never ran' not in output
+
+
+def test_startup_looks_in_the_claude_agent_sdk_folder_first(
+    tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK `/login claude-agent` installs in Pax's own folder is importable when the saved model's profile loads."""
+    calls: list[str] = []
+    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: calls.append('sdk path'))
+
+    def profile(model: str) -> ModelProfile:
+        calls.append(model)
+        return ModelProfile()
+
+    monkeypatch.setattr(session_runtime, 'infer_model_profile', profile)
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set('model', 'claude-agent:claude-opus-5-5')
+    result = run_cli('--database', str(database), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert calls[:2] == ['sdk path', 'claude-agent:claude-opus-5-5']
 
 
 @pytest.mark.parametrize('args', [[], ['config', 'show']])

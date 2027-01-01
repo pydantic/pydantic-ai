@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import posixpath
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, Protocol
 
 import anyio
@@ -21,6 +23,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
+from pydantic_ai.workspaces._host import HostWorkspaceBackend
 
 
 def _add_parent_directories(directories: set[str], path: str) -> None:
@@ -477,3 +480,53 @@ class ProviderWorkspaces(AbstractCapability[Any]):
             return None
         backend = self.provider.backend(ref)
         return ReadOnlyWorkspace(Workspace(backend)) if self.read_only else backend
+
+
+class LoggedWorkspace(AbstractCapability[Any]):
+    """Supplies the files in `root` as a remote workspace would, logging each lookup and read by method and path.
+
+    `on_call` runs in each of them first, so a test can order them, fail one or stop the process at one.
+    """
+
+    def __init__(self, root: Path, on_call: Callable[[tuple[str, str]], Awaitable[None]] | None = None) -> None:
+        self.root = root.resolve()
+        self.calls: list[tuple[str, str]] = []
+        self._on_call = on_call
+
+    async def log(self, method: str, path: str) -> None:
+        call = (method, posixpath.relpath(path, self.root.as_posix()))
+        self.calls.append(call)
+        if self._on_call is not None:
+            await self._on_call(call)
+
+    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        return _LoggedWorkspaceBackend(self)
+
+
+class _LoggedWorkspaceBackend(HostWorkspaceBackend):
+    # Not a `LocalWorkspaceBackend`, so it counts as a workspace on another machine.
+    _provider = 'logged'
+    _inherited_env = ()
+
+    def __init__(self, capability: LoggedWorkspace) -> None:
+        super().__init__(working_dir=capability.root)
+        self._capability = capability
+
+    def _open_for_read(self, target: Path) -> int:
+        return os.open(target, os.O_RDONLY)
+
+    async def exists(self, path: str) -> bool:
+        await self._capability.log('exists', path)
+        return await super().exists(path)
+
+    async def realpath(self, path: str) -> str:
+        await self._capability.log('realpath', path)
+        return await super().realpath(path)
+
+    async def stat(self, path: str) -> FileEntry:
+        await self._capability.log('stat', path)
+        return await super().stat(path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        await self._capability.log('read_bytes', path)
+        return await super().read_bytes(path)
