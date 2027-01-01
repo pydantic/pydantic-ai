@@ -672,6 +672,22 @@ def test_payload_without_side_effects_keeps_its_shape():
     assert JSON_CODEC.dump(CallToolResult, recorded) == payload
 
 
+def test_side_effects_recorded_without_compaction_fields_still_load():
+    """Side effects an older release recorded, which have no compaction fields, load without any request.
+
+    Not a VCR test: it loads a recorded payload directly, with no model exchange.
+    """
+    side_effects: dict[str, object] = {'enqueued': [], 'emitted': [], 'execution_id': 'recorded'}
+    payload: dict[str, object] = {'result': 'synced', 'kind': 'tool_return', 'side_effects': side_effects}
+
+    recorded = JSON_CODEC.load(CallToolResult, payload)
+
+    assert recorded.side_effects is not None
+    assert recorded.side_effects.compaction_requests == ()
+    assert recorded.side_effects.compaction_deferred is None
+    assert JSON_CODEC.dump(CallToolResult, recorded) == payload
+
+
 @pytest.mark.parametrize(
     'returned',
     # The second item is deliberately not `UserContent`, which records the result as its raw-content variant.
@@ -1440,7 +1456,7 @@ async def test_applying_a_compaction_request_from_outside_the_response_tool_call
     """
     requests = CompactionRequests()
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _compaction_requests=requests)
-    effects = UnitSideEffects(compaction_requests=(('manual', 'keep'),))
+    effects = UnitSideEffects(compaction_requests=({'reason': 'manual', 'focus': 'keep'},))
     await apply_unit_side_effects(
         ctx, JSON_CODEC.load(UnitSideEffects, JSON_CODEC.dump(UnitSideEffects, effects)), run_here=set()
     )
@@ -1469,9 +1485,11 @@ def test_a_unit_that_raises_carries_its_compaction_requests_on_the_error() -> No
     error = ValueError('after requesting')
     with pytest.raises(ValueError):
         with carrying_unit_side_effects() as effects:
-            effects.compaction_requests = (('manual', 'keep'),)
+            effects.compaction_requests = ({'reason': 'manual', 'focus': 'keep'},)
             raise error
-    assert error.__dict__[FAILED_UNIT_SIDE_EFFECTS_KEY]['compaction_requests'] == [['manual', 'keep']]
+    assert error.__dict__[FAILED_UNIT_SIDE_EFFECTS_KEY]['compaction_requests'] == [
+        {'reason': 'manual', 'focus': 'keep'}
+    ]
 
 
 async def test_a_call_that_only_requests_compaction_records_it_with_its_result() -> None:
@@ -1483,9 +1501,9 @@ async def test_a_call_that_only_requests_compaction_records_it_with_its_result()
     async def call() -> str:
         effects = recorded_unit_side_effects()
         assert effects is not None
-        effects.compaction_requests = (('manual', None),)
+        effects.compaction_requests = ({'reason': 'manual', 'focus': None},)
         return 'ok'
 
     effects = tool_call_side_effects(await record_tool_call_result(call()))
     assert effects is not None
-    assert effects.compaction_requests == (('manual', None),)
+    assert effects.compaction_requests == ({'reason': 'manual', 'focus': None},)

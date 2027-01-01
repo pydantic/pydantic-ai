@@ -31,11 +31,16 @@ from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperTo
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
 from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, StateCopies, StateT
-from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
+from pydantic_ai._compaction_requests import (
+    CompactionRequests,
+    RequestedCompaction,
+    _StoredRequest,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai._enqueue import (
     EnqueueGuard,
     RecordedSideEffects,
     UnitSideEffects,
+    _DeferredRequest,  # pyright: ignore[reportPrivateUsage]
     recorded_unit_side_effects,
     recording_unit_side_effects,
     unit_state_copies,
@@ -860,14 +865,14 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
     for pending in effects.enqueued:
         ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
-    if effects.compaction_deferred:
+    if effects.compaction_deferred is not None:
         requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
         assert requests is not None and ctx.tool_call_id is not None, 'only a tool call defers a decision'
-        requests.defer(ctx.tool_call_id, effects.compaction_focus)
-    for reason, focus in effects.compaction_requests:
+        requests.defer(ctx.tool_call_id, effects.compaction_deferred['focus'])
+    for stored in effects.compaction_requests:
         requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
         assert requests is not None, 'a durable unit carries compaction requests only from a run'
-        requested = RequestedCompaction(reason=reason, focus=focus)
+        requested = RequestedCompaction(reason=stored['reason'], focus=stored.get('focus'))
         if call_order is None:
             requests.request(requested)
         else:
@@ -988,8 +993,7 @@ class CompactionRequestGuard(CompactionRequests):
 
     def defer(self, tool_call_id: str, focus: str | None) -> None:
         effects = self._recording_effects()
-        effects.compaction_deferred = True
-        effects.compaction_focus = focus
+        effects.compaction_deferred = _DeferredRequest(focus=focus)
 
     def request(self, requested: RequestedCompaction) -> None:
         effects = self._recording_effects()
@@ -998,7 +1002,8 @@ class CompactionRequestGuard(CompactionRequests):
                 "`request_compaction(capability=...)` is not supported inside a durable unit: the unit's recorded "
                 "result can't hold a capability object. Request compaction without `capability`."
             )
-        effects.compaction_requests = (*effects.compaction_requests, (requested.reason, requested.focus))
+        recorded = _StoredRequest(reason=requested.reason, focus=requested.focus)
+        effects.compaction_requests = (*effects.compaction_requests, recorded)
 
 
 def compaction_request_not_supported_message(unit_noun: str, container_noun: str) -> str:
