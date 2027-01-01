@@ -506,13 +506,6 @@ class _ReadsInSerializer(BaseModel):
     items: Annotated[object, PlainSerializer(list)]
 
 
-def _traced() -> tuple[InstrumentationSettings, InMemorySpanExporter]:
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    return InstrumentationSettings(tracer_provider=provider), exporter
-
-
 def _recorded_attribute(exporter: InMemorySpanExporter, name: str) -> object:
     """The decoded value of attribute `name` on the only root span."""
     (recorded,) = [(span.attributes or {}).get(name) for span in exporter.get_finished_spans() if span.parent is None]
@@ -522,7 +515,7 @@ def _recorded_attribute(exporter: InMemorySpanExporter, name: str) -> object:
 
 async def _recorded_run_metadata(value: object) -> object:
     """What the agent run span records for run metadata holding `value`."""
-    settings, exporter = _traced()
+    settings, exporter = redacted_setup(include_content=True)
     agent = Agent(TestModel(), capabilities=[Instrumentation(settings)])
     await agent.run('go', metadata={'value': value})
     return _recorded_attribute(exporter, 'metadata')
@@ -530,7 +523,7 @@ async def _recorded_run_metadata(value: object) -> object:
 
 async def _recorded_final_result(value: object) -> object:
     """What the agent run span records for a run whose output function returns `value`."""
-    settings, exporter = _traced()
+    settings, exporter = redacted_setup(include_content=True)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('done')])
@@ -659,21 +652,21 @@ async def test_recording_an_unserializable_value_does_not_run_its_serializers() 
 
 
 async def _run_image_generation(value: list[object]) -> None:
-    traced, _ = _traced()
+    traced, _ = redacted_setup(include_content=True)
     model = InstrumentedImageGenerationModel(TestImageGenerationModel(), options=traced)
     settings: ImageGenerationSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
     await model.generate('a kiwi', settings=settings)
 
 
 async def _run_transcription(value: list[object]) -> None:
-    traced, _ = _traced()
+    traced, _ = redacted_setup(include_content=True)
     model = InstrumentedTranscriptionModel(TestTranscriptionModel(), options=traced)
     settings: TranscriptionSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
     await model.transcribe(BinaryContent(b'audio', media_type='audio/wav'), settings=settings)
 
 
 async def _run_realtime_settings(value: list[object]) -> None:
-    traced, _ = _traced()
+    traced, _ = redacted_setup(include_content=True)
     agent = Agent(capabilities=[Instrumentation(traced)])
     settings: RealtimeModelSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
     model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
@@ -682,7 +675,7 @@ async def _run_realtime_settings(value: list[object]) -> None:
 
 
 async def _run_realtime_metadata(value: list[object]) -> None:
-    traced, _ = _traced()
+    traced, _ = redacted_setup(include_content=True)
     agent = Agent(capabilities=[Instrumentation(traced)], metadata={'value': value})
     async with agent.realtime(FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))).session() as session:
         _ = [event async for event in session]
@@ -718,7 +711,7 @@ async def test_recording_an_unserializable_value_does_not_consume_its_iterator(
 
 
 async def _recorded_embedding_settings(value: object) -> object:
-    traced, exporter = _traced()
+    traced, exporter = redacted_setup(include_content=True)
     model = InstrumentedEmbeddingModel(TestEmbeddingModel(), traced)
     settings: EmbeddingSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
     await model.embed('hello', input_type='query', settings=settings)
