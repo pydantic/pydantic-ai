@@ -45,7 +45,13 @@ from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
-from .._run_context import ContextValues, check_realtime_durability, run_step_scope, set_current_run_context
+from .._run_context import (
+    ContextValues,
+    check_realtime_durability,
+    run_step_scope,
+    set_current_run_context,
+    unit_returns_usage,
+)
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AbstractCapability, AgentCapability
 from ..capabilities._dynamic import wrap_capability_funcs
@@ -898,6 +904,75 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             # An escaping error's traceback holds this frame; context exit may already have recovered a body error,
             # so the run is dropped only once the result is returned or the failure propagates.
             agent_run = node = _stream_step = None
+
+    def _has_own_model(self) -> bool:
+        """Whether a run of this agent that's given no `model=` has a model of its own."""
+        return self.model is not None
+
+    async def run_side(
+        self,
+        parent: RunContext[object],
+        user_prompt: str | Sequence[_messages.UserContent] | None = None,
+        *,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        deps: AgentDepsT = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+    ) -> AgentRunResult[OutputDataT]:
+        """Run this agent on the side of another agent's run, counted in that run's usage and limits.
+
+        Call it from a tool or a capability hook of the parent run. The parent's [`usage`][pydantic_ai.usage.RunUsage]
+        and [usage limits][pydantic_ai.usage.UsageLimits] are shared, so don't add the result's usage to the parent's
+        again. Everything else is this agent's own: instructions, capabilities and hooks, output validation and retries.
+
+        The parent's messages, dependencies and `conversation_id` are not passed on.
+        This agent doesn't get the parent run's egress route or instrumentation: configure those on this agent.
+
+        Args:
+            parent: The [`RunContext`][pydantic_ai.tools.RunContext] of the run to count this one against.
+            user_prompt: User input for the run.
+            message_history: History this run continues from.
+            model: Model for this run. Defaults to this agent's model, or the parent's if it has none.
+            model_settings: Settings for this run's model requests.
+            deps: Dependencies for this run.
+            event_stream_handler: Handler for this run's events. The parent's handler doesn't receive them.
+
+        Returns:
+            The result of the run, whose `usage` is the total shared with the parent.
+
+        Raises:
+            UserError: Before any request, when called from a tool that a durable execution engine runs as a unit of
+                its own (such as a Temporal activity or a Prefect task), which can't return the usage to the parent,
+                or from a realtime run when neither this call nor this agent has a model.
+        """
+        if self.name is None:
+            self._infer_name(inspect.currentframe())
+        if (
+            parent.tool_call_id is not None
+            and parent._durability is not None  # pyright: ignore[reportPrivateUsage]
+            and parent._in_durable_unit  # pyright: ignore[reportPrivateUsage]
+            and not unit_returns_usage()
+        ):
+            raise exceptions.UserError(
+                "`run_side` can't be used from a tool that runs as a durable unit: its usage would not reach the "
+                'parent run. Run the tool outside a durable unit, or use `Agent.run`.'
+            )
+        if model is None and not self._has_own_model():
+            if not isinstance(parent.model, models.Model):
+                raise exceptions.UserError('`run_side` from a realtime run needs a `model`.')
+            model = parent.model  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        return await self.run(
+            user_prompt,
+            message_history=message_history,
+            model=model,
+            model_settings=model_settings,
+            deps=deps,
+            usage=parent.usage,
+            usage_limits=parent.usage_limits,
+            event_stream_handler=event_stream_handler,
+            infer_name=False,
+        )
 
     @overload
     def run_sync(

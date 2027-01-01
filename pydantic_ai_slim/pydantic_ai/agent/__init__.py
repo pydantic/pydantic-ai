@@ -4222,6 +4222,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """
         return model is not None or self._override_model.get() is not None or self.model is not None
 
+    def _has_own_model(self) -> bool:
+        return self._has_model(None) or self._effective_root_capability().get_model() is not None
+
     def _pick_raw_model(
         self, model: models.Model | models.KnownModelName | str | None
     ) -> models.Model | models.KnownModelName | str:

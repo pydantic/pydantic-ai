@@ -24,6 +24,8 @@ async def research(ctx: RunContext, topic: str) -> str:
 Delegating tools and output functions must be `async def` and use `await delegate.run(...)`; never call
 `run_sync()` or `run_stream_sync()` inside them. The parent may still use `run_sync()` at the application boundary.
 
+`await researcher.run_side(ctx, prompt)` is the shorthand that also shares `ctx.usage_limits`: don't add its usage to the parent's again. It passes on no messages, dependencies, `conversation_id`, egress route or instrumentation, and raises `UserError` from a tool that runs as a durable unit.
+
 Under durable execution, `usage=ctx.usage` reliably charges the delegate's usage to the parent run only from some tools, such as Temporal and DBOS child workflows; see [Use Durable Execution](#use-durable-execution).
 
 Text the parent's model writes for the delegate (the `topic` above) is model-authored, not the user's or the

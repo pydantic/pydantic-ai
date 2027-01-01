@@ -67,6 +67,9 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
     def model(self) -> models.Model | models.KnownModelName | str | None:
         return self.wrapped.model
 
+    def _has_own_model(self) -> bool:
+        return self.wrapped._has_own_model()
+
     @property
     def name(self) -> str | None:
         return self.wrapped.name

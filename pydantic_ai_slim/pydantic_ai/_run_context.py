@@ -2226,6 +2226,24 @@ def durable_unit_scope() -> Generator[None]:
         _IN_DURABLE_UNIT.reset(token)
 
 
+_UNIT_RETURNS_USAGE: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.unit_returns_usage', default=False)
+
+
+def unit_returns_usage() -> bool:
+    """Whether the running durable unit's result carries the usage its body adds back to the run."""
+    return _UNIT_RETURNS_USAGE.get()
+
+
+@contextmanager
+def usage_returning_unit_scope() -> Generator[None]:
+    """Mark the current task as running a durable unit that returns usage, like a capability durable operation."""
+    token = _UNIT_RETURNS_USAGE.set(True)
+    try:
+        yield
+    finally:
+        _UNIT_RETURNS_USAGE.reset(token)
+
+
 _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
     'pydantic_ai.current_run_context',
     default=None,

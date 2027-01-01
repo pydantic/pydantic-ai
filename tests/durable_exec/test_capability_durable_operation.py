@@ -5112,3 +5112,73 @@ async def test_override_preserves_agent_for_run_replacements() -> None:
         await agent.run('test')
     assert bodies == ['replacement']
     assert 'keep_method__capability__specialized_for_run.describe' in [name for name, _ in engine.calls]
+
+
+class _SideRunFromToolHook(AbstractCapability[None]):
+    """Side-runs an agent from a durable operation called around a tool call."""
+
+    id = 'side_run_from_tool_hook'
+
+    def __init__(self, child: Agent[None, str]) -> None:
+        self.child = child
+
+    @durable_operation('consult')
+    async def consult(self, ctx: RunContext[None]) -> str:
+        return (await self.child.run_side(ctx, 'consult')).output
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        await self.consult(ctx)
+        return args
+
+
+async def test_run_side_is_refused_in_a_tool_unit_before_any_request() -> None:
+    """Not a VCR test: a local fake engine records the units."""
+    sends: list[str] = []
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sends.append('child')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    child = Agent(FunctionModel(child_model))
+    agent = Agent(TestModel(), name='refused', deps_type=type(None), capabilities=[RecordingDurability()])
+
+    @agent.tool
+    async def ask(ctx: RunContext[None]) -> str:
+        return (await child.run_side(ctx, 'question')).output
+
+    with pytest.raises(UserError, match="`run_side` can't be used from a tool that runs as a durable unit"):
+        await agent.run('go')
+    assert sends == []
+
+
+async def test_run_side_is_allowed_in_a_capability_operation_around_a_tool() -> None:
+    """Not a VCR test: the operation's unit returns the usage the side run adds."""
+    child = Agent(TestModel(custom_output_text='ok'))
+    agent = Agent(
+        TestModel(),
+        name='allowed',
+        deps_type=type(None),
+        capabilities=[CopiedUsageDurability(), _SideRunFromToolHook(child)],
+    )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'done'
+
+    result = await agent.run('go')
+    assert result.usage.requests == 3
+
+
+async def test_run_side_in_a_capability_operation_called_inside_a_tool_unit_is_refused() -> None:
+    """Not a VCR test: inside a tool's unit the operation runs inline, so nothing returns its usage."""
+    capability = _SideRunFromToolHook(Agent(TestModel()))
+    agent = Agent(TestModel(), name='nested', deps_type=type(None), capabilities=[RecordingDurability()])
+
+    @agent.tool
+    async def ask(ctx: RunContext[None]) -> str:
+        return await capability.consult(ctx)
+
+    with pytest.raises(UserError, match="`run_side` can't be used from a tool that runs as a durable unit"):
+        await agent.run('go')
