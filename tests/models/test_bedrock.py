@@ -8263,7 +8263,10 @@ async def test_document_url_unsupported_format(bedrock_provider: BedrockProvider
 async def test_binary_content_unsupported_document_format(
     allow_model_requests: None, bedrock_provider: BedrockProvider
 ):
-    """Binary document content with an unsupported format raises the feature error naming this model."""
+    """Binary document content with an unsupported format raises the feature error naming this model.
+
+    Not a VCR test: the model refuses the document while mapping, before any request is sent.
+    """
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
 
     with pytest.raises(ModelFeatureUnsupportedError, match='Unsupported document format: rtf') as exc_info:
