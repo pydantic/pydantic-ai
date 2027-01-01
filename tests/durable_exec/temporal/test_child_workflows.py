@@ -1163,6 +1163,7 @@ async def test_parent_cancellation_reaches_child_without_livelock(
         # Cancel a running child: a cancel that lands while the child is still starting can make the server
         # reject the parent's workflow task with `UNHANDLED_COMMAND`, which the history records as a failure.
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # The history stream is only left by the `break`, once the child's started event arrives.
             async for event in handle.fetch_history_events(wait_new_event=True):  # pragma: no branch
                 if event.HasField('child_workflow_execution_started_event_attributes'):
                     break
@@ -1178,8 +1179,9 @@ async def test_parent_cancellation_reaches_child_without_livelock(
             with anyio.fail_after(10):
                 with pytest.raises(WorkflowFailureError) as child_error:
                     await child_handle.result()
+        # Reached only when cancellation hangs, which a passing run never does.
         except TimeoutError:  # pragma: no cover
-            history = await handle.fetch_history()
+            history = await handle.fetch_history(rpc_timeout=timedelta(seconds=10))
             event_types = [EventType.Name(event.event_type) for event in history.events]
             pytest.fail(f'Cancellation did not finish within 10s. Parent history: {event_types}')
 
