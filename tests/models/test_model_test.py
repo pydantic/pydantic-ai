@@ -2185,6 +2185,20 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
         'required': ['x'],
         'additionalProperties': {'type': 'integer'},
     },
+    'required-without-additional-properties': {'type': 'object', 'required': ['x']},
+    'required-with-empty-additional-properties': {'type': 'object', 'required': ['x'], 'additionalProperties': {}},
+    'discriminator-tag-undeclared': {
+        'oneOf': [
+            {
+                'type': 'object',
+                'properties': {'v': {'type': 'integer'}},
+                'required': ['v'],
+                'additionalProperties': {'type': 'integer'},
+                'maxProperties': 1,
+            }
+        ],
+        'discriminator': {'propertyName': 'kind'},
+    },
 }
 """Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
 
@@ -2543,6 +2557,20 @@ def test_test_model_schema_only_tool_required_key_outside_properties():
     tool = Tool.from_schema(f, name='f', description='f', json_schema=schema)
     Agent(TestModel(), tools=[tool]).run_sync('go')
     assert calls == [0]
+
+
+def test_test_model_required_keys_keep_schema_order():
+    """Declared keys follow `properties`, then undeclared ones follow `required`, whatever the hash seed.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    undeclared = ['h', 'c', 'f', 'a', 'g', 'b', 'e', 'd']
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'z': {'type': 'integer'}, 'y': {'type': 'integer'}},
+        'required': [*undeclared, 'y', 'z'],
+    }
+    assert list(_JsonSchemaTestData(schema).generate()) == ['z', 'y', *undeclared]
 
 
 @pytest.mark.parametrize(

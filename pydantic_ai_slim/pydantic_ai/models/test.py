@@ -519,6 +519,10 @@ class _StepBudgetExceeded(Exception):
     """Generation used more steps than the budget allows."""
 
 
+class _DiscriminatorTag(str):
+    """A `oneOf` discriminator's property name added to `required`, generated only if `properties` declares it."""
+
+
 class _JsonSchemaTestData:
     """Generate data that matches a JSON schema.
 
@@ -765,8 +769,8 @@ class _JsonSchemaTestData:
         # member. A nested union passes on the `required` its parent union added.
         required = schema.get('required', [])
         discriminator = schema.get('discriminator')
-        if _utils.is_str_dict(discriminator) and (tag := discriminator.get('propertyName')):
-            required = [*required, tag]
+        if _utils.is_str_dict(discriminator) and isinstance(tag := discriminator.get('propertyName'), str) and tag:
+            required = [*required, _DiscriminatorTag(tag)]
         selected = self.seed % len(one_of)
         for offset in range(len(one_of)):
             if offset > 0:
@@ -795,7 +799,8 @@ class _JsonSchemaTestData:
     def _object_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema object, or the recursive sentinel when a required key is unproductive."""
         property_names = self._usable_property_names(schema.get('propertyNames'))
-        required: set[str] = set(schema.get('required', []))
+        # A `dict` rather than a `set`, so the keys' order doesn't depend on the hash seed.
+        required: dict[str, None] = dict.fromkeys(schema.get('required', []))
 
         properties: dict[str, Any] = schema.get('properties') or {}
         addition_props = schema.get('additionalProperties')
@@ -829,17 +834,17 @@ class _JsonSchemaTestData:
 
     @staticmethod
     def _required_schemas(
-        required: set[str], properties: dict[str, Any], addition_props: Any
+        required: dict[str, None], properties: dict[str, Any], addition_props: Any
     ) -> tuple[dict[str, Any], bool]:
         """The schema of each required key, and whether `required` names any key `properties` doesn't declare.
 
-        An undeclared required key is generated from `additionalProperties`, the only value source it has, so it
-        stays absent when that is missing or `false`.
+        An undeclared required key is generated from `additionalProperties`, and stays absent when that is `false`.
         """
         schemas = {key: value for key, value in properties.items() if key in required}
-        undeclared = [key for key in required if key not in properties]
-        if addition_props:
-            schemas.update(dict.fromkeys(undeclared, addition_props))
+        undeclared = [key for key in required if key not in properties and not isinstance(key, _DiscriminatorTag)]
+        if addition_props is not False:
+            # A missing `additionalProperties` allows any value, as `{}` does.
+            schemas.update(dict.fromkeys(undeclared, addition_props or {}))
         return schemas, bool(undeclared)
 
     def _allows_initial_additional_property(
