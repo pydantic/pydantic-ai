@@ -273,7 +273,7 @@ def closed_terminal() -> OSError:
     [closed_terminal(), ExceptionGroup('', [closed_terminal(), ExceptionGroup('', [closed_terminal()])])],
     ids=['alone', 'grouped'],
 )
-async def test_a_closed_terminal_error_after_a_signal_exits_with_the_signal(
+async def test_a_closed_terminal_error_after_sighup_exits_with_the_signal(
     limits: SimpleQueue[tuple[float, int]], error: Exception
 ) -> None:
     """Not a VCR test: it raises in the body of `end_on_signals` with no provider request."""
@@ -284,21 +284,22 @@ async def test_a_closed_terminal_error_after_a_signal_exits_with_the_signal(
 
 
 @pytest.mark.parametrize(
-    ('error', 'signalled'),
+    ('error', 'signum'),
     [
-        (ExceptionGroup('', [closed_terminal(), ValueError()]), True),
-        (OSError(errno.ENOSPC, 'No space left on device'), True),
-        (closed_terminal(), False),
+        (ExceptionGroup('', [closed_terminal(), ValueError()]), signal.SIGHUP),
+        (OSError(errno.ENOSPC, 'No space left on device'), signal.SIGHUP),
+        (closed_terminal(), signal.SIGTERM),
+        (closed_terminal(), None),
     ],
-    ids=['mixed', 'other-errno', 'no-signal'],
+    ids=['mixed', 'other-errno', 'after-sigterm', 'no-signal'],
 )
 async def test_other_errors_leave_the_body_as_they_are(
-    limits: SimpleQueue[tuple[float, int]], error: Exception, signalled: bool
+    limits: SimpleQueue[tuple[float, int]], error: Exception, signum: signal.Signals | None
 ) -> None:
     """Not a VCR test: it raises in the body of `end_on_signals` with no provider request."""
     with pytest.raises(type(error)) as raised, end_on_signals():
-        if signalled:
-            signal.raise_signal(signal.SIGHUP)
+        if signum is not None:
+            signal.raise_signal(signum)
         raise error
     assert raised.value is error
 

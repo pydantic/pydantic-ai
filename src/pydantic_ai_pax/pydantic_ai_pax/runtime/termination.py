@@ -73,8 +73,8 @@ def end_on_signals() -> Generator[Termination]:
     first signal, a `SIGTERM` ends the process at once. A repeated `SIGHUP` does not: closing one terminal sends
     several, from the kernel and from the shell. On Windows, and outside the main thread, this does nothing.
 
-    A write to a closed terminal can fail as the body ends. After a signal, a body that raises only such errors
-    still exits with `128 + signal`.
+    After `SIGHUP`, a body that raises only `EIO` errors, as a write to a closed terminal does, exits with
+    `128 + SIGHUP`.
     """
     termination = Termination()
     # Windows has no `SIGHUP`, and nothing there sends `SIGTERM`.
@@ -109,7 +109,10 @@ def end_on_signals() -> Generator[Termination]:
         raise
     except BaseException as error:
         # Wrapped, so that `split` judges a lone error and any nesting of groups alike.
-        if BaseExceptionGroup('', [error]).split(_is_closed_terminal)[1] is None:
+        other = BaseExceptionGroup('', [error]).split(
+            lambda inner: isinstance(inner, OSError) and inner.errno == errno.EIO
+        )[1]
+        if termination.signum == signal.SIGHUP and other is None:
             termination.exit_if_signalled()
         raise
     finally:
@@ -117,11 +120,6 @@ def end_on_signals() -> Generator[Termination]:
             signal.signal(signum, signal.SIG_DFL)
         stop_waking()
     termination.exit_if_signalled()
-
-
-def _is_closed_terminal(error: BaseException) -> bool:
-    """Whether `error` is what reading or writing a terminal that hung up raises."""
-    return isinstance(error, OSError) and error.errno == errno.EIO
 
 
 def _exit_after(seconds: float, status: int) -> None:
