@@ -101,6 +101,7 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from .revalidation_errors import assert_holds_no_input
 
 with try_import() as imports_successful:
     import grpc
@@ -151,8 +152,10 @@ with try_import() as imports_successful:
         _sort_sets,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.mcp import MCPToolset
+    from pydantic_ai_harness.repo_context import RepoContext
     from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
+    from tests.workspace_fakes import LoggedWorkspace
 
     from .hatchet_worker import (
         OutputT,
@@ -706,6 +709,32 @@ def _build_parallel(hatchet: Hatchet) -> StreamScenario:
     return StreamScenario(run=run, durability=durability, workflows=[run, *durability.workflows])
 
 
+def _build_execution_mode(hatchet: Hatchet) -> Scenario:
+    """One run in the default parallel execution mode and one in `'sequential'` mode, recording the mode each runs in."""
+    calls: list[str] = []
+
+    class ReadsMode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            assert ctx.tool_manager is not None
+            calls.append(ctx.tool_manager.get_parallel_execution_mode())
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        TestModel(custom_output_text='done'),
+        name='execution_mode',
+        deps_type=type(None),
+        capabilities=[durability, ReadsMode()],
+    )
+
+    @hatchet.durable_task(name='pydantic_ai_test_execution_mode', input_validator=Prompt)
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        await agent.run(input.prompt)
+        with agent.parallel_tool_call_execution_mode('sequential'):
+            return {'output': (await agent.run(input.prompt)).output}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
+
+
 def _durable_run(
     hatchet: Hatchet,
     name: str,
@@ -854,6 +883,24 @@ def _build_workspace(hatchet: Hatchet, workspace_dir: Path) -> Scenario:
         return await ctx.workspace.read_text('note.txt')
 
     return _scenario(hatchet, agent, durability)
+
+
+def _build_repo_context(hatchet: Hatchet, directory: Path) -> Scenario:
+    """`RepoContext` loading the one instruction file in `directory`, logging the workspace calls it makes."""
+    (directory / '.git').mkdir(parents=True)
+    (directory / 'CLAUDE.md').write_text('Rules.', encoding='utf-8')
+    calls: list[str] = []
+
+    async def log(call: tuple[str, str]) -> None:
+        calls.append(' '.join(call))
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        TestModel(),
+        name='repo_context',
+        capabilities=[LoggedWorkspace(directory, log), RepoContext(), durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
 
 
 def _build_capability_operation(hatchet: Hatchet) -> Scenario:
@@ -1336,6 +1383,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'dynamic_toolset_replay': _build_dynamic_toolset_replay(hatchet),
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
+        'repo_context': _build_repo_context(hatchet, workspace_dir / 'repo'),
         'capability_operation': _build_capability_operation(hatchet),
         'reroute': _build_reroute(hatchet, 'reroute', 'rerouted'),
         'reroute_to_instance': _build_reroute(
@@ -1358,6 +1406,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'computed_field_argument': _build_computed_field_argument(hatchet),
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
+        'execution_mode': _build_execution_mode(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
         **{
@@ -1725,6 +1774,12 @@ async def test_parallel_tool_results_are_published_in_call_order(app: App):
     assert results == ['first', 'second']
 
 
+async def test_a_sequential_run_stays_sequential(app: App):
+    """A durable task orders a run's tool events by call, unless the run executes its tool calls one at a time."""
+    assert await _run(app, 'execution_mode') == {'output': 'done'}
+    assert app.scenarios['execution_mode'].calls == ['parallel_ordered_events', 'sequential']
+
+
 async def test_strict_deps_cross_the_task_boundary(app: App):
     """`deps` cross as JSON, so a strict model's fields that JSON holds as strings, like a date, are read back."""
     assert await _run(app, 'strict_deps') == {'output': 'which_day=2026-01-01'}
@@ -2006,14 +2061,17 @@ async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
 
     # Arguments the schema rejects for anything but a computed field fail the task as they did, as do ones of a call
     # whose task input didn't carry the tool's definition.
+    # Neither way does the error hold or chain the arguments.
     for args, call_tool in [
-        ({'order': {'qty': 'many', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret', 'doubled': 4}}, tool),
+        ({'order': {'qty': 'secret'}}, tool),
         ({'order': {'qty': 2, 'doubled': 4}}, None),
     ]:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc_info:
             await transports.prepare_function_call(
                 toolset, ToolsetCallToolParams('place', tool_args=args, ctx=ctx, tool=call_tool)
             )
+        assert_holds_no_input(exc_info.value)
 
 
 async def test_file_shaped_tool_data_comes_back_as_data(app: App):
@@ -2047,6 +2105,27 @@ async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.M
 async def test_workspace_calls_run_in_tasks(app: App):
     """A tool's calls on the agent's workspace cross into tasks and back."""
     assert await _run(app, 'workspace') == {'output': '{"round_trip":"workspace content"}'}
+
+
+async def test_repo_context_makes_its_calls_one_at_a_time(app: App, monkeypatch: pytest.MonkeyPatch):
+    """Hatchet can't scope concurrent tasks, so a load makes the calls it made before it could make them together.
+
+    Without `AGENTS.md`, asking ahead would also ask where it leads. Not a VCR test: it counts workspace calls.
+    """
+    patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def before_the_patch(self: HatchetDurability[object], patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai_harness:repo_context_look_ahead' and await patched(self, patch_id)
+
+    calls = app.scenarios['repo_context'].calls
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(HatchetDurability, '_patched', before_the_patch)
+        await _run(app, 'repo_context')
+    before = list(calls)
+    calls.clear()
+    await _run(app, 'repo_context')
+    assert calls == before
+    assert 'stat AGENTS.md' in before and 'realpath AGENTS.md' not in before
 
 
 async def test_capability_durable_operation_runs_in_a_task(app: App):
@@ -2803,9 +2882,11 @@ async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     It waits for the replay itself to finish: the run's result reference can still hold the first run's result, so a
     test waiting on it could end before the replay started, and the replay would then run alongside the next test's
     run of this durable task and take its place as the latest state, cutting that run's stream short.
+
+    Callers call `finished_in_olap` before `aio_result()`, while the run still has its child tasks to go: opened
+    afterwards its stream ends at once, and the event log read below can still 404 in OLAP (#19684).
     """
     outputs = app.cut_short.outputs
-    await finished_in_olap(app.hatchet, workflow_run_id)
     # Every earlier execution put its output before it returned, so these are all from runs that finished.
     while not outputs.empty():
         outputs.get_nowait()
@@ -2828,6 +2909,7 @@ async def test_replay_past_cut_short_stream_rejection(app: App):
     scenario = app.cut_short
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='cut'), wait_for_result=False)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     assert first['output'] == 'Blocked.'
@@ -2844,6 +2926,7 @@ async def test_replay_of_stream_recorded_without_its_timing(app: App, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(HatchetDurability, '_times_streamed_responses', False)
         ref = await scenario.run.aio_run(Prompt(prompt='finish'), wait_for_result=False)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
     assert first == {'output': 'Leaked answer.', 'rejected': []}

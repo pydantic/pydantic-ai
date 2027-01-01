@@ -22,13 +22,15 @@ from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import host_realpath
 from pydantic_ai_harness._browser_egress import (
     DEFAULT_ALLOWLIST_REACH,
+    DESKTOP_APP_BLOCK,
     EgressPolicy,
     EgressRequest,
     refusal_reason,
+    refuse_under_egress,
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
@@ -42,7 +44,7 @@ from pydantic_ai_harness.cdp_browser._client import (
     CDPSession,
     connect_or_launch_chrome,
 )
-from pydantic_ai_harness.cdp_browser._driver import PageDriver
+from pydantic_ai_harness.cdp_browser._driver import DRIVER_WORLD, PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 
@@ -170,11 +172,14 @@ GUARD_ARGS = ('--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayment
 Chrome keeps only the last `--disable-features` it is given, so every feature goes in this one.
 """
 
-GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}}
+GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}, **DESKTOP_APP_BLOCK}
 """Profile preferences `CDPBrowser` always launches with, so Chrome matches the egress policy.
 
 `chrome-headless-shell` does not read them.
 """
+
+
+ALLOW_EVERYTHING = EgressPolicy(block_private_addresses=False)
 
 
 def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
@@ -192,9 +197,10 @@ def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
     ]
 
 
-KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic')
+KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic', '--profile-directory=Default')
 """Chrome flags added on a kept profile: an extension installed there could set a proxy that wins over `--proxy-server`,
-and a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check."""
+a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check, and Chrome would open
+the sub-profile it used last, which may not be the one `GUARD_PREFERENCES` are written to."""
 
 RESERVED_FLAGS = frozenset(
     {
@@ -274,6 +280,9 @@ BLOCK_SERVICE_WORKER_REGISTRATION = (
 
 The same script Playwright installs for `new_context(service_workers='block')`.
 """
+
+REMOVE_WEBRTC = 'delete self.RTCPeerConnection; delete self.webkitRTCPeerConnection;'
+"""Takes WebRTC from pages, since neither `Fetch` interception nor the proxies see its traffic. Workers don't have it."""
 
 INSTRUCTIONS = """\
 You control a Chrome tab by sending Chrome DevTools Protocol commands with the `browser_cdp` tool.
@@ -359,6 +368,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     in that Chrome instead. Every request any of its targets makes is paused until `policy` allows or refuses it.
     """
 
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """List the tools, refusing a run under `Egress`, which this browser does not go through.
+
+        The capability refuses in `before_run`, which neither a deferred capability nor a toolset handed to the agent
+        directly reaches, so the toolset refuses as well.
+        """
+        refuse_under_egress(ctx, 'CDPBrowser')
+        return await super().get_tools(ctx)
+
     def __init__(
         self,
         *,
@@ -419,6 +437,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
         """Give each run a fresh toolset, so concurrent runs never share a browser, except in `'agent'` scope."""
+        # Before a Chrome starts: in `'run'` scope the run's toolset launches it as the run enters it.
+        refuse_under_egress(ctx, 'CDPBrowser')
         if self._closed:
             raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
         if self.session_scope == 'agent':
@@ -442,11 +462,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         stack = AsyncExitStack()
         try:
             socket_port = await stack.enter_async_context(socks_proxy(self.policy))
-            http_port = (
-                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
-                if self.policy.block_private_addresses
-                else None
-            )
+            # Chrome opens no WebTransport connection when `https` has a proxy, so one runs for any enforced policy.
+            http_policy = PRIVATE_ADDRESS_BLOCK if self.policy.block_private_addresses else ALLOW_EVERYTHING
+            http_port = await stack.enter_async_context(socks_proxy(http_policy)) if self.policy.enforced() else None
             self._client, attached = await stack.enter_async_context(
                 connect_or_launch_chrome(
                     extra_args=[
@@ -609,6 +627,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if target.type in PAGE_TARGET_TYPES:
             await session.send('Page.enable')
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
+            if self.policy.enforced():
+                script: dict[str, object] = {'source': REMOVE_WEBRTC, 'runImmediately': True}
+                await session.send('Page.addScriptToEvaluateOnNewDocument', script)
+                # Each JavaScript world has its own globals, and the model can evaluate in the driver's.
+                await session.send('Page.addScriptToEvaluateOnNewDocument', {**script, 'worldName': DRIVER_WORLD})
         if target.type in PAGE_TARGET_TYPES and self.user_data_dir is not None:
             # A service worker a kept profile stored can preload navigations, which `Fetch` never pauses. The bypass
             # only takes effect with the `Network` domain enabled.

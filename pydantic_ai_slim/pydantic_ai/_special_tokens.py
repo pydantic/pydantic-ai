@@ -27,6 +27,7 @@ from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 
 from ._capability_parts import effective_authority
+from ._utils import aclose_if_supported
 from .messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
@@ -472,11 +473,14 @@ def restore_special_tokens_in_stream(
 async def _restored_events(
     events: AsyncIterator[ModelResponseStreamEvent], restorer: StreamRestorer
 ) -> AsyncIterator[ModelResponseStreamEvent]:
-    async for event in events:
-        if isinstance(event, PartStartEvent):
-            for flushed in restorer.flush_text():
-                yield flushed
-        yield restorer.restore(event)
+    try:
+        async for event in events:
+            if isinstance(event, PartStartEvent):
+                for flushed in restorer.flush_text():
+                    yield flushed
+            yield restorer.restore(event)
+    finally:
+        await aclose_if_supported(events)
     for flushed in restorer.flush():
         yield flushed
 

@@ -1,0 +1,48 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse-stream
+    headers:
+      amz-sdk-invocation-id:
+      - 78d66305-7636-44a8-a17a-2e990db50e67
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "321"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: Call the tool.
+        system: []
+        inferenceConfig:
+          maxTokens: 64000
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: admin.tools.list
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties: {}
+                  type: object
+          toolChoice:
+            auto: {}
+  response:
+    status: 400
+    headers:
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        message: "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.1.member.toolSpec.name' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+"
+  recorded_at: 2026-12-21T20:33:39.702151+00:00

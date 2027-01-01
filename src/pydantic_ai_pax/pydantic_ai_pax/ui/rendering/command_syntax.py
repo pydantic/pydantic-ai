@@ -58,10 +58,14 @@ _INLINE_FLAGS = {'python': 'c', 'javascript': 'ep', 'ruby': 'e', 'perl': 'eE', '
 """The flags whose argument is code, by language: `python -c`, `node -e`, `psql -c`, `bash -c`."""
 
 _HEREDOC = re.compile(r'(?<!<)<<(-?)[ \t]*\\?([\'"]?)([A-Za-z_]\w*)\2')
-_LITERAL = re.compile(r'\$\'(?:[^\'\\]|\\.)*\'|\'[^\']*\'|"(?:[^"\\]|\\.)*"|\\.|(?<![^\s;&|(])#[^\n]*\n')
-"""Closed quotes, escaped characters, and whole comment lines, in which `<<` is text."""
-_OPEN_QUOTE_OR_COMMENT = re.compile(r'[\'"]|(?<![^\s;&|(])#')
-_VERSION = re.compile(r'[\d.]+$')
+_LITERAL = re.compile(
+    r'(?:\$\'(?:[^\'\\]|\\.)*|\'[^\']*|"(?:[^"\\]|\\.)*|(?<![^\s;&|(])#[^\n]*)(?:[\'"\n]|\\?(?P<open>\Z))|\\[^\n]#?',
+    re.DOTALL,
+)
+"""Quotes, comments, and escaped characters, in which `<<` is text; `open` when the text ends inside one.
+
+A `#` right after an escaped character is mid-word, so it starts no comment."""
+_VERSION = re.compile(r'(?<![\d.])[\d.]+$')
 """A version suffix on a command name: `python3.12`, `sqlite3`."""
 _SEPARATOR = re.compile(r'[;&|(){}`]|\$\(')
 _TARGET = re.compile(r'(?:>{1,2}|\btee(?:[ \t]+-\w+)*)[ \t]*([^\s<>;&|]+)')
@@ -138,8 +142,11 @@ def _opened_heredocs(line: str, *, shell: str, start: int) -> Iterator[tuple[str
 
 def _opens_heredoc(before: str) -> bool:
     """Whether a `<<` after `before`, the Bash run so far, is an operator: not in quotes, a comment, or `$((1<<n))`."""
-    code = _LITERAL.sub('', before)
-    return not _OPEN_QUOTE_OR_COMMENT.search(code) and code.count('((') <= code.count('))')
+    parts = _LITERAL.split(before)  # The code between literals, alternating with each literal's `open`.
+    if any(is_open is not None for is_open in parts[1::2]):
+        return False
+    code = ''.join(parts[::2])
+    return code.count('((') <= code.count('))')
 
 
 def _heredoc_language(line: str, *, match: re.Match[str]) -> str | None:

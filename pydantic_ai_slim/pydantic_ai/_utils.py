@@ -63,6 +63,7 @@ from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph._utils import (
     AbstractSpan,
+    get_signature as get_signature,
     run_until_complete as _graph_run_until_complete,
 )
 from pydantic_graph.exceptions import UnsupportedEventLoopError
@@ -640,6 +641,16 @@ async def aclose_all(streams: Iterable[AsyncIterable[Any]]) -> None:
         raise errors[0]
     if errors:
         raise BaseExceptionGroup('Errors closing async iterables', errors)
+
+
+def note_dropped_errors(error: BaseException, action: str, dropped: Iterable[BaseException]) -> None:
+    """Add each of `dropped` to the notes of `error`, the error propagating, as what `action` also raised.
+
+    For cleanup that failed while `error` unwinds and mustn't replace it, such as an `on_deactivate` failing as a run is
+    cancelled: the scope that cancelled the run still catches the cancellation, and its traceback shows the failure.
+    """
+    for failure in dropped:
+        error.add_note(f'{action} also failed: {failure!r}')
 
 
 @dataclass
@@ -1441,6 +1452,14 @@ def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
     if not isinstance(value, Mapping):
         return False
     return all(isinstance(key, str) for key in value)  # pyright: ignore[reportUnknownVariableType]
+
+
+def is_body_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    """Whether an `extra_body` value can be merged into a request body: a `dict`, or a string-keyed mapping.
+
+    This is wider than `is_str_mapping` because a `dict` with other keys is sent today, and stays so.
+    """
+    return isinstance(value, dict) or is_str_mapping(value)
 
 
 def is_list(obj: Any) -> TypeGuard[list[Any]]:
