@@ -2614,7 +2614,9 @@ async def test_in_flight_request_stays_out_of_usage_and_the_serialized_run_conte
 @pytest.mark.parametrize('value', ['NaN', 'sNaN'])
 def test_nan_cost_limit_rejected_at_construction(value: str) -> None:
     """Not a VCR test: construction fails before any model request."""
-    message = re.escape(f"`cost_limit` must not be NaN, got Decimal('{value}').")
+    message = re.escape(
+        f"`cost_limit` must not be NaN, got Decimal('{value}'). Pass a number, or `None` for no cost limit."
+    )
     with pytest.raises(UserError, match=message):
         UsageLimits(cost_limit=Decimal(value))
     with pytest.raises(UserError, match=message):
@@ -2622,7 +2624,8 @@ def test_nan_cost_limit_rejected_at_construction(value: str) -> None:
     with pytest.raises(ValidationError, match='Input should be a finite number'):
         TypeAdapter(UsageLimits).validate_python({'cost_limit': value})
     # An untyped caller can pass a `float`.
-    with pytest.raises(UserError, match=re.escape('`cost_limit` must not be NaN, got nan.')):
+    message = re.escape('`cost_limit` must not be NaN, got nan. Pass a number, or `None` for no cost limit.')
+    with pytest.raises(UserError, match=message):
         UsageLimits(cost_limit=float('nan'))  # pyright: ignore[reportArgumentType]
 
 

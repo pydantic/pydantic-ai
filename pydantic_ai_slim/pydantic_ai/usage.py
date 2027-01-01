@@ -639,7 +639,9 @@ class UsageLimits:
         except InvalidOperation:
             is_nan = True
         if is_nan:
-            raise UserError(f'`cost_limit` must not be NaN, got {self.cost_limit!r}.')
+            raise UserError(
+                f'`cost_limit` must not be NaN, got {self.cost_limit!r}. Pass a number, or `None` for no cost limit.'
+            )
 
     def has_token_limits(self) -> bool:
         """Returns `True` if this instance places any limits on token counts.
