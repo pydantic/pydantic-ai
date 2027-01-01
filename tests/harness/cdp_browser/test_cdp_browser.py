@@ -29,9 +29,10 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 from pydantic import JsonValue
+from websockets.asyncio.client import ClientConnection, connect
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Egress
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -2429,6 +2430,76 @@ def test_default_allowed_methods_are_pinned():
     ] == []
 
 
+# `CDPBrowser` refuses a run under `Egress`: its browser does not go through the egress proxy, so it would connect
+# directly.
+CDP_EGRESS_REFUSAL = '`CDPBrowser` cannot run under `Egress`'
+
+
+async def test_cdp_browser_refuses_a_run_under_egress() -> None:
+    capabilities: list[AbstractCapability[None]] = [Egress('http://127.0.0.1:4750'), CDPBrowser()]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=CDP_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_deferred_cdp_browser_refuses_under_egress() -> None:
+    """`before_run` does not run for a deferred capability, so its toolset refuses when the load sets it up.
+
+    `UserError` propagates out of `load_capability` rather than returning as a tool result, so the run stops before
+    any Chrome starts.
+    """
+
+    def load_cdp_browser(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+
+    capabilities: list[AbstractCapability[None]] = [Egress('http://127.0.0.1:4750'), CDPBrowser(defer_loading=True)]
+    agent = Agent(FunctionModel(load_cdp_browser), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=CDP_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_cdp_browser_toolset_passed_as_toolsets_refuses_under_egress() -> None:
+    """A toolset handed to the agent directly has no capability, so no `before_run`, and the toolset refuses."""
+    toolset = CDPBrowser().get_toolset()
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset])
+    with pytest.raises(UserError, match=CDP_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_cdp_browser_with_callables_refuses_under_egress_before_resolving() -> None:
+    """Per-run callable resolvers do not run under `Egress`, whether eager, deferred, or passed as a toolset."""
+    called: list[str] = []
+
+    def resolve_domains(ctx: RunContext[None]) -> list[str]:  # pragma: no cover
+        called.append('resolved')
+        return ['example.com']
+
+    eager_agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Egress('http://127.0.0.1:4750'), CDPBrowser(allowed_domains=resolve_domains)],
+    )
+    with pytest.raises(UserError, match=CDP_EGRESS_REFUSAL):
+        await eager_agent.run('hi')
+
+    deferred_agent = Agent(
+        _load_cdp_model(),
+        deps_type=type(None),
+        capabilities=[Egress('http://127.0.0.1:4750'), CDPBrowser(allowed_domains=resolve_domains, defer_loading=True)],
+    )
+    with pytest.raises(UserError, match=CDP_EGRESS_REFUSAL):
+        await deferred_agent.run('hi')
+
+    toolset = CDPBrowser(allowed_domains=resolve_domains).get_toolset()
+    toolset_agent = Agent(
+        TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset]
+    )
+    with pytest.raises(UserError, match=CDP_EGRESS_REFUSAL):
+        await toolset_agent.run('hi')
+
+    assert called == []
+
+
 @dataclass(frozen=True)
 class _TenantDeps:
     tenant_id: str
@@ -2693,3 +2764,43 @@ class TestMultiTenantCallables:
         assert tool_returns(res.all_messages()) == [
             "'https://elsewhere.org/' is refused by the egress policy: domain not in allowed_domains"
         ]
+
+    async def test_fake_chrome_announces_a_tab_only_within_its_browser(self, chrome: FakeChrome, tmp_path: Path):
+        """The tenants above share one `FakeChrome`: a tab announced to the other tenant's browser fails only when that
+        browser has already closed, so the isolation is asserted here, with both browsers open.
+        """
+        urls: list[str] = []
+        for profile in (tmp_path / 'a', tmp_path / 'b'):
+            profile.mkdir()
+            process = await chrome.start([f'--user-data-dir={profile}'])
+            urls.append(f'ws://127.0.0.1:{chrome.port}/devtools/browser/fake-{process.pid}')
+
+        async def send(ws: ClientConnection, method: str) -> None:
+            await ws.send(json.dumps({'id': 1, 'method': method}))
+
+        async def next_message(ws: ClientConnection) -> str:
+            message: dict[str, object] = json.loads(await ws.recv())
+            return str(message.get('method', 'reply'))
+
+        async def auto_attach(ws: ClientConnection) -> None:
+            await send(ws, 'Target.setAutoAttach')
+            assert [await next_message(ws), await next_message(ws)] == ['reply', 'Target.attachedToTarget']
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # `b` turns on auto-attach first, so an announcement to it would be sent before the one to `a`.
+            async with connect(urls[1]) as b, connect(urls[0]) as a:
+                await auto_attach(b)
+                await auto_attach(a)
+                await send(a, 'Target.createTarget')
+                assert [await next_message(a), await next_message(a)] == ['reply', 'Target.attachedToTarget']
+                await send(b, 'Page.getFrameTree')
+                assert await next_message(b) == 'reply'
+
+            # A later connection is told of the tab only when it is to the browser that made it.
+            async with connect(urls[1]) as b:
+                await auto_attach(b)
+                await send(b, 'Page.getFrameTree')
+                assert await next_message(b) == 'reply'
+            async with connect(urls[0]) as a:
+                await auto_attach(a)
+                assert await next_message(a) == 'Target.attachedToTarget'

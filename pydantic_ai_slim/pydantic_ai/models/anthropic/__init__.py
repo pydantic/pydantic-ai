@@ -517,13 +517,15 @@ _COUNT_TOKENS_SERVER_TOOLS_UNVERIFIED_CLIENTS = (
 _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (AsyncAnthropicFoundry, AsyncAnthropicVertex)
 # Claude 5.6's raised strict-schema limits were verified live only on the plain `AsyncAnthropic` client (the
 # Claude API, the Pydantic AI Gateway's proxied plain client included). The Google Cloud, Bedrock, Bedrock
-# Mantle, and Claude Platform on AWS (`AsyncAnthropicAWS`, an `AsyncAnthropic` subclass) clients keep the
-# standard limits until theirs are verified.
+# Mantle, Vertex, Foundry, and Claude Platform on AWS (`AsyncAnthropicAWS`, an `AsyncAnthropic` subclass)
+# clients keep the standard limits until theirs are verified.
 _RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (
     AsyncAnthropicAWS,
     AsyncAnthropicBedrock,
     AsyncAnthropicBedrockMantle,
+    AsyncAnthropicFoundry,
     AsyncAnthropicGoogleCloud,
+    AsyncAnthropicVertex,
 )
 # Fast mode is documented for these models on Claude Models on Google Cloud but not on the Claude API, where
 # the API rejects `speed: 'fast'`; the Google Cloud client opts them back in.
@@ -1187,7 +1189,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         Anthropic's strict-schema limits are only checked on the clients they were verified on, and a user whose
         Vertex or Foundry deployment is known to enforce them can opt in with `anthropic_enforces_strict_schema_limits`.
         Claude 5.6's raised limits are likewise only kept on the plain `AsyncAnthropic` client they were verified
-        on; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits.
+        on; the Google Cloud, Bedrock, Bedrock Mantle, Vertex, Foundry, and Claude Platform on AWS clients keep
+        the standard limits.
 
         `ComputerTool` is left out of `supported_native_tools` on the Vertex AI, Foundry and Claude Platform on AWS
         clients, where it is unverified. A user who has checked it there can add it to `supported_native_tools`.
@@ -1317,9 +1320,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     ) -> ModelProfile:
         """Turn the strict-schema limit checks off on the clients they were not verified on.
 
-        Vertex and Foundry keep the standard limits unchecked; the Google Cloud, Bedrock, Bedrock Mantle, and
-        Claude Platform on AWS clients keep the standard limits checked, because Claude 5.6's raised limits
-        were verified live only on the plain `AsyncAnthropic` client.
+        Vertex and Foundry keep the standard limits unchecked unless the user opts in; the Google Cloud, Bedrock,
+        Bedrock Mantle, Vertex, Foundry, and Claude Platform on AWS clients keep the standard limits, because
+        Claude 5.6's raised limits were verified live only on the plain `AsyncAnthropic` client.
         """
         if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
             profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
@@ -2828,6 +2831,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         history_fetched_pages: Sequence[tuple[str, str]] = (),
         *,
         code_execution_in_open_turn: bool = False,
+        fallback_fetched_pages: Sequence[tuple[str, str]] = (),
     ) -> ModelResponse:
         """Process a non-streamed response, and prepare a message to return."""
         items: list[ModelResponsePart] = []
@@ -2872,7 +2876,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                         UserWarning,
                     )
                 case BetaTextBlock():
-                    items.append(self._map_text_block(item, fetched_pages))
+                    items.append(self._map_text_block(item, fetched_pages, fallback_fetched_pages))
                 case BetaServerToolUseBlock():
                     if item.name not in enabled_server_tool_names and item.id not in server_tool_result_ids:
                         continue
@@ -2954,8 +2958,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             mark_context_input_tokens(model_response, context_input_tokens)
         return model_response
 
-    def _map_text_block(self, item: BetaTextBlock, fetched_pages: Sequence[tuple[str, str]]) -> TextPart:
-        if citations := map_citations(item.citations or [], item.text, fetched_pages):
+    def _map_text_block(
+        self,
+        item: BetaTextBlock,
+        fetched_pages: Sequence[tuple[str, str]],
+        fallback_pages: Sequence[tuple[str, str]],
+    ) -> TextPart:
+        if citations := map_citations(item.citations or [], item.text, fetched_pages, fallback_pages):
             return TextPart(
                 content=item.text,
                 provider_name=self.system,
