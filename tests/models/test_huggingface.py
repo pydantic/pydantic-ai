@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property
 from typing import Any, Literal, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import httpx
 import pytest
@@ -1702,3 +1702,68 @@ async def test_cache_read_tokens_from_recorded_router_hit(allow_model_requests: 
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
         assert stream_result.usage.cache_read_tokens == 160
+
+
+@pytest.mark.parametrize(
+    'force_download,sent_url,downloads',
+    [
+        (True, 'data:image/png;base64,aW1hZ2U=', 1),
+        ('allow-local', 'data:image/png;base64,aW1hZ2U=', 1),
+        (False, 'https://example.com/image.png', 0),
+    ],
+)
+async def test_image_url_force_download(
+    allow_model_requests: None,
+    force_download: bool | Literal['allow-local'],
+    sent_url: str,
+    downloads: int,
+):
+    """Not a VCR test: it asserts the request body handed to the SDK, which cassette matching ignores."""
+    mock_client = MockHuggingFace.create_mock(
+        completion_message(ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'ok', 'role': 'assistant'}))  # pyright: ignore[reportUnknownMemberType]
+    )
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(provider_name='nebius', hf_client=mock_client))
+    image = ImageUrl('https://example.com/image.png', force_download=force_download)
+
+    with patch('pydantic_ai.models.download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'data:image/png;base64,aW1hZ2U=', 'data_type': 'image/png'}
+        await Agent(model).run([image])
+
+    assert download.await_args_list == [call(image, 'base64_uri', 'mime')] * downloads
+    [sent] = get_mock_chat_completion_kwargs(mock_client)[0]['messages']
+    assert [chunk['image_url']['url'] for chunk in sent['content']] == [sent_url]
+
+
+async def test_tool_return_image_url_force_download(allow_model_requests: None):
+    """Not a VCR test: it asserts the request body handed to the SDK, which cassette matching ignores."""
+    responses = [
+        completion_message(
+            ChatCompletionOutputMessage.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+                {
+                    'content': None,
+                    'role': 'assistant',
+                    'tool_calls': [
+                        {'id': '1', 'type': 'function', 'function': {'name': 'get_image', 'arguments': '{}'}}
+                    ],
+                }
+            )
+        ),
+        completion_message(ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'ok', 'role': 'assistant'})),  # pyright: ignore[reportUnknownMemberType]
+    ]
+    mock_client = MockHuggingFace.create_mock(responses)
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(provider_name='nebius', hf_client=mock_client))
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def get_image() -> ImageUrl:
+        return ImageUrl('https://example.com/image.png', force_download=True)
+
+    with patch('pydantic_ai.models.download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'data:image/png;base64,aW1hZ2U=', 'data_type': 'image/png'}
+        await agent.run('Get the image')
+
+    sent = get_mock_chat_completion_kwargs(mock_client)[1]['messages'][-1]
+    assert sent['role'] == 'user'
+    assert [chunk['image_url']['url'] for chunk in sent['content'] if chunk['type'] == 'image_url'] == [
+        'data:image/png;base64,aW1hZ2U='
+    ]
