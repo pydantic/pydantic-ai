@@ -1631,6 +1631,34 @@ def tool(*, a: list[Any] | None = None) -> Any:
             id='ref-to-a-missing-def',
         ),
         pytest.param(
+            {
+                'properties': {'a': _array_or_null({'$ref': '#/$defs/U'})},
+                '$defs': {
+                    'A': {'type': 'object', 'properties': {'inner': _object_schema('U', 'x')}},
+                    'U': {'type': 'integer'},
+                },
+            },
+            snapshot(
+                (
+                    """\
+def tool(*, a: list[int] | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class A(TypedDict):
+    inner: NotRequired[U]\
+""",
+                        """\
+class U(TypedDict):
+    x: NotRequired[str]\
+""",
+                    ],
+                )
+            ),
+            id='ref-to-a-scalar-def-whose-name-is-taken',
+        ),
+        pytest.param(
             {'properties': {'a': {**_object_schema('T', 'x'), 'type': ['null', 'object', ['x']]}}},
             snapshot(
                 (
