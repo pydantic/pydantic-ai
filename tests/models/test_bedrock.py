@@ -231,6 +231,51 @@ async def test_bedrock_stand_in_client_without_config(allow_model_requests: None
     assert response.text == 'hi'
 
 
+class _StandInConverse:
+    __slots__ = ()
+
+    def converse(self, **_: object) -> dict[str, object]:
+        return {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'ResponseMetadata': {},
+        }
+
+
+@dataclass
+class _UnhashableStandIn(_StandInConverse):
+    meta: SimpleNamespace
+
+
+@dataclass(slots=True, eq=False)
+class _NotWeakReferenceableStandIn(_StandInConverse):
+    meta: SimpleNamespace
+
+
+@pytest.mark.parametrize('client_type', [_UnhashableStandIn, _NotWeakReferenceableStandIn])
+async def test_bedrock_stand_in_client_without_limiter_key(
+    allow_model_requests: None, client_type: type[_UnhashableStandIn] | type[_NotWeakReferenceableStandIn]
+):
+    """A request goes through a large-pool stand-in client that can't be hashed or weakly referenced.
+
+    Not a VCR test: a recording needs a real boto3 client, which can be both.
+    """
+    client = client_type(
+        SimpleNamespace(
+            endpoint_url='https://bedrock.stub',
+            events=HierarchicalEmitter(),
+            config=SimpleNamespace(max_pool_connections=100),
+        )
+    )
+    provider = BedrockProvider(bedrock_client=client)  # pyright: ignore[reportArgumentType]
+    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=provider)
+
+    response = await model_request(model, [ModelRequest.user_text_prompt('hi')])
+
+    assert response.text == 'hi'
+
+
 async def test_bedrock_model_blocks_requests_when_disabled():
     model = _bedrock_model_with_error(ClientError({'Error': {'Code': 'TestError'}}, 'Converse'))
     messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]

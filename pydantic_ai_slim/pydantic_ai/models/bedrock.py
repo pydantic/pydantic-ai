@@ -395,7 +395,8 @@ def _thread_limiter(client: BedrockRuntimeClient) -> anyio.CapacityLimiter | Non
     that is above 40 and above the default limiter's size. The default's size is read on
     every call, so lowering it below 40, or raising it to the pool size, puts the client back on the shared limiter
     from the next request; a stream keeps the limiter it opened with. Limiters are kept per client and per event loop.
-    A stand-in client with no `meta.config` to read a pool size from stays on the default limiter.
+    A stand-in client with no `meta.config` to read a pool size from, or one that can't be hashed or weakly
+    referenced to keep a limiter for, stays on the default limiter.
     """
     # The installed `Config` stub declares `max_pool_connections` only as a constructor parameter, not an attribute.
     config: object = getattr(getattr(client, 'meta', None), 'config', None)
@@ -410,7 +411,11 @@ def _thread_limiter(client: BedrockRuntimeClient) -> anyio.CapacityLimiter | Non
     except LookupError:
         limiters: WeakKeyDictionary[BedrockRuntimeClient, anyio.CapacityLimiter] = WeakKeyDictionary()
         _THREAD_LIMITERS.set(limiters)
-    if (limiter := limiters.get(client)) is None:
+    try:
+        limiter = limiters.get(client)
+    except TypeError:
+        return None
+    if limiter is None:
         limiter = limiters[client] = anyio.CapacityLimiter(pool_size)
     return limiter
 
