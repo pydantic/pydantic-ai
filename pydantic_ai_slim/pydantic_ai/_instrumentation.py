@@ -4,14 +4,14 @@ import itertools
 import json
 import sys
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass, replace
 from decimal import Decimal
 from functools import lru_cache, partial
 from inspect import getattr_static, ismemberdescriptor
 from types import MethodType, ModuleType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
 from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
@@ -29,15 +29,15 @@ from opentelemetry.trace import (
 from opentelemetry.util.types import AttributeValue
 from pydantic import BaseModel, ConfigDict, JsonValue, PydanticUserError, TypeAdapter
 from pydantic.dataclasses import is_pydantic_dataclass
-from pydantic.fields import FieldInfo
 from pydantic_core import PydanticSerializationError, to_json
-from typing_extensions import Format, TypedDict, TypeIs, get_annotations
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_graph._utils import get_traceparent
 
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from ._utils import own_annotations
 from .exceptions import ModelHTTPError
 
 if TYPE_CHECKING:
@@ -561,9 +561,11 @@ def serialize_unserializable(value: object) -> str:
 
     `str(value)` prints the fields a model or dataclass leaves out of its own dump, so a value holding one is recorded
     as its type. Pydantic AI's own excluded fields only shape the wire format, so they don't count. The value is never
-    dumped again: a dump can drain iterators and run serializers. Only dicts, lists, tuples, sets, models and
-    dataclasses are looked into, so an object of any other class that holds such a model is still recorded as its
-    `str()`. A standard library dataclass field excluded in an annotation that can't be resolved isn't found either.
+    dumped again: a dump can drain iterators and run serializers.
+
+    Excluded fields are read from Pydantic models and dataclasses, not from standard library dataclasses. Dicts, lists,
+    tuples, sets, models and dataclasses of both kinds are looked into. What an object of any other class holds, or what
+    a computed field returns, is still recorded as its `str()`.
     """
     try:
         if _holds_excluded_field(value):
@@ -618,8 +620,13 @@ def _stored_values(value: object) -> list[object]:
         ]
     cls = type(value)
     if is_dataclass(cls):
-        stored = [getattr_static(value, field.name, None) for field in fields(cls)]
-        return [item.__get__(value) if ismemberdescriptor(item) else item for item in stored]
+        stored: list[object] = []
+        for field in fields(cls):
+            item = getattr_static(value, field.name, None)
+            # Raises for a slot nothing was assigned to, which stores nothing.
+            with suppress(AttributeError):
+                stored.append(item.__get__(value) if ismemberdescriptor(item) else item)
+        return stored
     if not _is_container(value):
         return []
     # The base classes' methods, so that a subclass's own `__iter__` or `items` doesn't run.
@@ -635,45 +642,25 @@ def _stored_values(value: object) -> list[object]:
 
 
 def _declares_excluded_field(cls: type[object]) -> bool:
-    """Whether the model or dataclass `cls` has an excluded field declared outside Pydantic AI."""
-    standard = False
+    """Whether the Pydantic model or dataclass `cls` has an excluded field declared outside Pydantic AI."""
     declared: list[tuple[str, object]] = []
     if issubclass(cls, BaseModel):
         declared += cls.__pydantic_fields__.items()
         declared += cls.__pydantic_computed_fields__.items()
     elif is_pydantic_dataclass(cls):
         declared += cls.__pydantic_fields__.items()
-    elif is_dataclass(cls):
-        # A standard library dataclass declares exclusion in `Annotated` or as the field's default.
-        standard = True
-        declared += [(field.name, field.default) for field in fields(cls)]
-    for name, info in declared:
-        owner = _declaring_class(cls, name)
-        if owner.__module__.split('.', 1)[0] == 'pydantic_ai':
-            continue
-        if _is_excluded(info) or (standard and _is_excluded(_annotated_field(owner, name))):
-            return True
-    return False
+    return any(
+        _is_excluded(info) and _declaring_class(cls, name).__module__.split('.', 1)[0] != 'pydantic_ai'
+        for name, info in declared
+    )
 
 
 def _declaring_class(cls: type, name: str) -> type:
     return next(
-        (base for base in cls.__mro__ if name in get_annotations(base, format=Format.FORWARDREF)),
+        (base for base in cls.__mro__ if name in own_annotations(base)),
         # A computed field is a method, which no class annotates.
         next((base for base in cls.__mro__ if name in base.__dict__), cls),
     )
-
-
-def _annotated_field(cls: type, name: str) -> FieldInfo | None:
-    """What the annotation of field `name` on `cls` declares, or `None` if it can't be resolved."""
-    module = sys.modules.get(cls.__module__)
-    try:
-        # One field at a time, so that a name only a type checker can see doesn't hide the other fields.
-        holder = type('_Field', (), {'__annotations__': {name: get_annotations(cls, format=Format.FORWARDREF)[name]}})
-        hints = get_type_hints(holder, vars(module) if module else {}, dict(vars(cls)), include_extras=True)
-        return FieldInfo.from_annotation(hints[name])
-    except Exception:
-        return None
 
 
 def _is_excluded(field: object) -> bool:

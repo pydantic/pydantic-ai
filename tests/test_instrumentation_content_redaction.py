@@ -26,16 +26,25 @@ import inspect
 import json
 import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
 import httpx
 import httpx2
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.context import Context
-from pydantic import BaseModel, Field, TypeAdapter, ValidationInfo, field_serializer, field_validator, model_serializer
+from pydantic import (
+    BaseModel,
+    Field,
+    TypeAdapter,
+    ValidationInfo,
+    computed_field,
+    field_serializer,
+    field_validator,
+    model_serializer,
+)
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -46,6 +55,7 @@ from pydantic_ai import (
     DeferredToolResults,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -124,10 +134,6 @@ from pydantic_ai.workspaces import (
 from .conftest import try_import
 from .manifests import assert_classified
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
-
-if TYPE_CHECKING:
-    # Only a type checker sees this name, so an annotation naming it can't be resolved at runtime.
-    from decimal import Decimal
 
 with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
@@ -447,24 +453,56 @@ class _SlotsDataclass:
     data: object
 
 
-@dataclass
-class _UnresolvedDataclass:
-    data: Decimal | None = None
-
-
-@dataclass
-class _HidesFieldBesideUnresolved(_UnresolvedDataclass):
-    hidden: Annotated[str, Field(exclude=True)] = 'SENTINEL-excluded'
-
-
-@dataclass
-class _UserToolDefinition(ToolDefinition):
+@pydantic_dataclass
+class _UserImageUrl(ImageUrl):
     pass
 
 
+@pydantic_dataclass
+class _HidesFieldImageUrl(ImageUrl):
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+@dataclass(frozen=True)
+class _Options:
+    exclude: bool = True
+
+
 @dataclass
-class _HidesFieldToolDefinition(ToolDefinition):
-    hidden: Annotated[str, Field(exclude=True)] = 'SENTINEL-excluded'
+class _HoldsOptions:
+    options: _Options = _Options()
+
+
+@dataclass(slots=True)
+class _UnsetSlot:
+    data: int = 1
+    unset: int = field(init=False, repr=False)
+
+
+@dataclass
+class _ExcludedInMetadata:
+    hidden: str = field(default='SENTINEL-excluded', metadata={'exclude': True})
+
+
+class _ComputesModel(BaseModel):
+    data: object = int
+
+    @computed_field
+    @property
+    def inner(self) -> _HidesField:
+        return _HidesField(data=1)
+
+
+_annotation_evaluations: list[None] = []
+
+
+@dataclass
+class _EvaluatesAnnotation:
+    data: int = 1
+
+
+# A postponed annotation is only a string until something evaluates it.
+_EvaluatesAnnotation.__annotations__['data'] = '_annotation_evaluations.append(None)'
 
 
 class _ReadsInSerializer(BaseModel):
@@ -527,15 +565,13 @@ async def _recorded_final_result(value: object) -> object:
         pytest.param(_Holds.model_validate({'data': int, 'extra': _HidesField(data=1)}), id='model-extra'),
         pytest.param(_HidesFieldIf(), id='exclude-if'),
         pytest.param(_HidesFieldDataclass(data=int), id='pydantic-dataclass'),
-        pytest.param(_HidesFieldStandardDataclass(), id='dataclass-annotated'),
-        pytest.param(_HidesFieldByDefault(), id='dataclass-default'),
-        pytest.param(_SlotsDataclass([_HidesField(data=int)]), id='slots-dataclass'),
+        pytest.param(_SlotsDataclass([_HidesField(data=int)]), id='held-by-dataclass'),
+        pytest.param([_UnsetSlot(), _HidesField(data=int)], id='beside-unset-slot'),
         pytest.param(_HidesField(data=b'\xff'), id='non-utf8-bytes'),
         pytest.param(_circular_model(), id='circular-model'),
         pytest.param(_circular_list(), id='circular-list'),
         pytest.param(_DumpRaises(), id='dump-raises'),
-        pytest.param([_HidesFieldBesideUnresolved(), int], id='beside-unresolved-annotation'),
-        pytest.param([_HidesFieldToolDefinition(name='lookup'), int], id='subclass-of-framework-type'),
+        pytest.param([_HidesFieldImageUrl(url='https://example.com/a.png'), int], id='subclass-of-framework-type'),
         pytest.param(
             [ToolDefinition(name='lookup', metadata={'held': _HidesField(data=1)}), int], id='in-framework-type'
         ),
@@ -555,10 +591,11 @@ async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type
         pytest.param(_MasksInJson(), id='repr-false-field'),
         pytest.param(_circular_dict(), id='circular-dict'),
         pytest.param([int, iter([1, 2])], id='iterator-after-type'),
-        pytest.param([_UnresolvedDataclass(), int], id='unresolved-annotation'),
+        pytest.param([_HoldsOptions(), int], id='default-with-exclude-attribute'),
+        pytest.param([_UnsetSlot(), int], id='unset-slot'),
         pytest.param([ModelRequestParameters(function_tools=[ToolDefinition(name='lookup')]), int], id='parameters'),
         pytest.param([BinaryContent(b'audio', media_type='audio/wav'), int], id='media-part'),
-        pytest.param([_UserToolDefinition(name='lookup'), int], id='subclass-adding-no-field'),
+        pytest.param([_UserImageUrl(url='https://example.com/a.png'), int], id='subclass-adding-no-field'),
         pytest.param(
             [
                 CompactionRecord(
@@ -585,6 +622,25 @@ async def test_unserializable_value_without_excluded_fields_is_recorded_as_its_s
 
     assert recorded == str({'value': value})
     assert 'SENTINEL' not in str(recorded)
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        pytest.param([_HidesFieldStandardDataclass(), int], id='dataclass-annotated'),
+        pytest.param([_HidesFieldByDefault(), int], id='dataclass-default'),
+        pytest.param([_ExcludedInMetadata(), int], id='dataclass-metadata'),
+        pytest.param(_ComputesModel(), id='computed-field'),
+    ],
+)
+async def test_unserializable_value_keeps_exclusions_the_fallback_does_not_read(value: object) -> None:
+    assert await _recorded_run_metadata(value) == str({'value': value})
+
+
+async def test_recording_an_unserializable_value_does_not_evaluate_annotations() -> None:
+    await _recorded_run_metadata([_EvaluatesAnnotation(), int])
+
+    assert _annotation_evaluations == []
 
 
 async def test_unserializable_value_itself_is_recorded_as_its_str() -> None:
