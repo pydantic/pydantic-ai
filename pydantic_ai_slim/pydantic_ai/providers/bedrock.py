@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import os
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, ClassVar, Literal, overload
@@ -9,7 +10,7 @@ from typing import Any, ClassVar, Literal, overload
 from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
-from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer
+from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformer, definition_key, definition_refs
 from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import CodeExecutionTool
@@ -204,6 +205,28 @@ class _BedrockMiniMaxJsonSchemaTransformer(BedrockJsonSchemaTransformer):
     # as `minimax_model_profile` does. See https://github.com/pydantic/pydantic-ai/issues/12077.
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
         super().__init__(schema, strict=strict, prefer_inlined_defs=True)
+
+    def walk(self) -> JsonSchema:
+        schema = super().walk()
+        # Bedrock rejects a tool schema without `type: 'object'` at its top level, and inlining leaves only `$defs` and
+        # a root `$ref` there when a definition is recursive, so the root object is written back to the top level.
+        # See https://github.com/pydantic/pydantic-ai/issues/21043.
+        if schema.keys() != {'$defs', '$ref'}:
+            return schema
+        defs: dict[str, JsonSchema] = schema['$defs']
+        root_key = definition_key(schema['$ref'], defs)
+        root = defs.get(root_key)
+        if root is None or root.get('type') != 'object':
+            return schema
+        root = deepcopy(root)
+        # The definition stays when a `$ref` points at it or into it.
+        if not any(
+            definition_key('#/$defs/' + ref.split('/')[2], defs) == root_key
+            for definition in defs.values()
+            for ref in definition_refs(definition)
+        ):
+            del defs[root_key]
+        return {**root, '$defs': defs}
 
 
 class BedrockModelProfile(ModelProfile, total=False):
