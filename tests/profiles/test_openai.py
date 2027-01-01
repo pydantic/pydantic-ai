@@ -14,16 +14,18 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 from .._inline_snapshot import snapshot
-from ..conftest import try_import
+from ..conftest import RequestCapture, try_import
 
 with try_import() as imports_successful:
+    import httpx2
     from openai import AsyncAzureOpenAI, AsyncOpenAI
 
+    from pydantic_ai import Agent, Tool
     from pydantic_ai.exceptions import UserError
-    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.profiles.openai import (
         OpenAIJsonSchemaTransformer,
         OpenAIModelProfile,
@@ -701,3 +703,372 @@ def test_gpt_oss_schema_transformer_inlines_defs():
         '$defs': {'A': {'type': 'integer'}},
     }
     assert '$defs' not in transformer(boolean_target).walk()
+
+
+# The root `$ref` tests aren't VCR tests: each claim is about the schema in the request.
+
+
+async def _sent_tool_function(
+    request_capture: RequestCapture, schema: dict[str, JsonValue], *, strict: bool | None
+) -> dict[str, JsonValue]:
+    """The `function` OpenAI is sent for a `Tool.from_schema` tool."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        message = {'role': 'assistant', 'content': 'done'}
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'chatcmpl-test',
+                'object': 'chat.completion',
+                'created': 0,
+                'model': 'gpt-5.2',
+                'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
+            },
+        )
+
+    def accept(**kwargs: object) -> str:
+        return 'ok'  # pragma: no cover
+
+    provider = OpenAIProvider(
+        api_key='test', http_client=request_capture.http_client(transport=httpx2.MockTransport(handler))
+    )
+    tool = Tool.from_schema(accept, name='accept', description=None, json_schema=schema)
+    tool.strict = strict
+    await Agent(OpenAIChatModel('gpt-5.2', provider=provider), tools=[tool]).run('Say hi.')
+    tools = request_capture.bodies('/chat/completions')[-1]['tools']
+    assert isinstance(tools, list)
+    sent_tool = tools[0]
+    assert isinstance(sent_tool, dict)
+    function = sent_tool['function']
+    assert isinstance(function, dict)
+    return function
+
+
+@pytest.mark.parametrize(
+    'name,token,sent',
+    [
+        pytest.param(
+            'Node',
+            'Node',
+            snapshot(
+                (
+                    True,
+                    {
+                        'definitions': {
+                            'Node': {
+                                'type': 'object',
+                                'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                                'required': ['next'],
+                                'additionalProperties': False,
+                            }
+                        },
+                        'type': 'object',
+                        'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                        'required': ['next'],
+                        'additionalProperties': False,
+                    },
+                )
+            ),
+            id='plain',
+        ),
+        pytest.param(
+            'a/b',
+            'a~1b',
+            snapshot(
+                (
+                    True,
+                    {
+                        'definitions': {
+                            'a/b': {
+                                'type': 'object',
+                                'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                                'required': ['next'],
+                                'additionalProperties': False,
+                            }
+                        },
+                        'type': 'object',
+                        'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                        'required': ['next'],
+                        'additionalProperties': False,
+                    },
+                )
+            ),
+            id='escaped',
+        ),
+        pytest.param(
+            'a b',
+            'a%20b',
+            snapshot(
+                (
+                    True,
+                    {
+                        'definitions': {
+                            'a b': {
+                                'type': 'object',
+                                'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                                'required': ['next'],
+                                'additionalProperties': False,
+                            }
+                        },
+                        'type': 'object',
+                        'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                        'required': ['next'],
+                        'additionalProperties': False,
+                    },
+                )
+            ),
+            id='percent-encoded',
+        ),
+    ],
+)
+async def test_root_ref_into_definitions(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    name: str,
+    token: str,
+    sent: tuple[bool, dict[str, JsonValue]],
+):
+    """A root `$ref` into draft-07 `definitions` is sent as an object, like one into `$defs`."""
+    ref: dict[str, JsonValue] = {'$ref': f'#/definitions/{token}'}
+    node: dict[str, JsonValue] = {
+        'type': 'object',
+        'properties': {'next': {'anyOf': [ref, {'type': 'null'}]}},
+        'required': ['next'],
+    }
+
+    function = await _sent_tool_function(request_capture, {**ref, 'definitions': {name: node}}, strict=None)
+
+    assert (function['strict'], function['parameters']) == sent
+
+
+async def test_root_ref_into_defs_keeps_its_sibling_any_of(allow_model_requests: None, request_capture: RequestCapture):
+    """A root `$ref` into `$defs` with keys next to it is sent with `anyOf: [{'$ref': '#'}]` beside the definition."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/$defs/Node',
+        'title': 'Sibling title',
+        'description': 'Sibling description',
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'properties': {'next': {'anyOf': [{'$ref': '#/$defs/Node'}, {'type': 'null'}]}},
+                'description': 'Definition description',
+            }
+        },
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=None)
+
+    assert function['parameters'] == snapshot(
+        {
+            'description': 'Definition description',
+            'anyOf': [{'$ref': '#'}],
+            '$defs': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+                    'description': 'Definition description',
+                    'additionalProperties': False,
+                }
+            },
+            'type': 'object',
+            'properties': {'next': {'anyOf': [{'$ref': '#'}, {'type': 'null'}]}},
+            'additionalProperties': False,
+        }
+    )
+
+
+async def test_root_ref_keeps_the_definition_any_of(allow_model_requests: None, request_capture: RequestCapture):
+    """An `anyOf` the user wrote on the root definition stays."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Node',
+        'definitions': {
+            'Node': {
+                'type': 'object',
+                'properties': {'a': {'type': 'string'}, 'b': {'type': 'string'}},
+                'anyOf': [{'required': ['a']}, {'required': ['b']}],
+            }
+        },
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    assert function['parameters'] == snapshot(
+        {
+            'definitions': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {'a': {'type': 'string'}, 'b': {'type': 'string'}},
+                    'anyOf': [{'required': ['a']}, {'required': ['b']}],
+                }
+            },
+            'type': 'object',
+            'properties': {'a': {'type': 'string'}, 'b': {'type': 'string'}},
+            'anyOf': [{'required': ['a']}, {'required': ['b']}],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'key,parameters',
+    [
+        pytest.param(
+            '$defs',
+            snapshot(
+                {
+                    'type': 'object',
+                    'definitions': {'Node': {'type': 'object', 'properties': {'from_definitions': {'type': 'string'}}}},
+                    'anyOf': [{'$ref': '#'}],
+                    'properties': {'from_defs': {'type': 'string'}},
+                    '$defs': {'Node': {'type': 'object', 'properties': {'from_defs': {'type': 'string'}}}},
+                }
+            ),
+            id='$defs',
+        ),
+        pytest.param(
+            'definitions',
+            snapshot(
+                {
+                    'type': 'object',
+                    'definitions': {'Node': {'type': 'object', 'properties': {'from_definitions': {'type': 'string'}}}},
+                    'properties': {'from_definitions': {'type': 'string'}},
+                    '$defs': {'Node': {'type': 'object', 'properties': {'from_defs': {'type': 'string'}}}},
+                }
+            ),
+            id='definitions',
+        ),
+    ],
+)
+async def test_root_ref_path_picks_between_defs_and_definitions(
+    allow_model_requests: None, request_capture: RequestCapture, key: str, parameters: dict[str, JsonValue]
+):
+    """With a name under both `$defs` and `definitions`, the root `$ref` path picks the definition."""
+    schema: dict[str, JsonValue] = {
+        '$ref': f'#/{key}/Node',
+        'type': 'object',
+        '$defs': {'Node': {'type': 'object', 'properties': {'from_defs': {'type': 'string'}}}},
+        'definitions': {'Node': {'type': 'object', 'properties': {'from_definitions': {'type': 'string'}}}},
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    # Only the `definitions` path drops the `anyOf` that a key beside the root `$ref` leaves.
+    assert function['parameters'] == parameters
+
+
+async def test_root_ref_below_a_definition(allow_model_requests: None, request_capture: RequestCapture):
+    """A root `$ref` pointing below a definition picks that schema, not a definition named like the path."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/A/properties/x',
+        'definitions': {
+            'A': {
+                'type': 'object',
+                'properties': {'x': {'type': 'object', 'properties': {'right': {'type': 'string'}}}},
+            },
+            'A/properties/x': {'type': 'object', 'properties': {'wrong': {'type': 'string'}}},
+        },
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    assert function['parameters'] == snapshot(
+        {
+            'definitions': {
+                'A': {
+                    'type': 'object',
+                    'properties': {'x': {'type': 'object', 'properties': {'right': {'type': 'string'}}}},
+                },
+                'A/properties/x': {'type': 'object', 'properties': {'wrong': {'type': 'string'}}},
+            },
+            'type': 'object',
+            'properties': {'right': {'type': 'string'}},
+        }
+    )
+
+
+async def test_root_ref_keeps_the_document_definitions(allow_model_requests: None, request_capture: RequestCapture):
+    """A root definition's own maps don't replace the document's, which its `$ref`s point into."""
+    properties: dict[str, JsonValue] = {
+        'inner': {'$ref': '#/definitions/Inner'},
+        'shared': {'$ref': '#/$defs/Global'},
+    }
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Node',
+        'definitions': {
+            'Node': {
+                'type': 'object',
+                'properties': properties,
+                'definitions': {'Own': {'type': 'string'}},
+                '$defs': {'Local': {'type': 'string'}},
+            },
+            'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+        },
+        '$defs': {'Global': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    assert function['parameters'] == snapshot(
+        {
+            'definitions': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {'inner': {'$ref': '#/definitions/Inner'}, 'shared': {'$ref': '#/$defs/Global'}},
+                    'definitions': {'Own': {'type': 'string'}},
+                    '$defs': {'Local': {'type': 'string'}},
+                },
+                'Inner': {'type': 'object', 'properties': {'value': {'type': 'integer'}}},
+            },
+            '$defs': {'Global': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
+            'type': 'object',
+            'properties': {'inner': {'$ref': '#/definitions/Inner'}, 'shared': {'$ref': '#/$defs/Global'}},
+        }
+    )
+
+
+async def test_root_ref_to_a_missing_definition(allow_model_requests: None, request_capture: RequestCapture):
+    """A root `$ref` into `definitions` that points at nothing adds no fields to the root."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Missing',
+        'type': 'object',
+        'definitions': {'Node': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=False)
+
+    assert function['parameters'] == snapshot(
+        {
+            'type': 'object',
+            'definitions': {'Node': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+            'anyOf': [{'$ref': '#'}],
+            'properties': {},
+        }
+    )
+
+
+async def test_root_ref_keeps_a_sibling_one_of(allow_model_requests: None, request_capture: RequestCapture):
+    """A `oneOf` beside the root `$ref`, sent as `anyOf` in strict mode, stays beside the definition's fields."""
+    schema: dict[str, JsonValue] = {
+        '$ref': '#/definitions/Node',
+        'oneOf': [{'required': ['a']}, {'required': ['b']}],
+        'definitions': {'Node': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+    }
+
+    function = await _sent_tool_function(request_capture, schema, strict=True)
+
+    assert function['parameters'] == snapshot(
+        {
+            'definitions': {
+                'Node': {
+                    'type': 'object',
+                    'properties': {'a': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['a'],
+                }
+            },
+            'anyOf': [{'required': ['a']}, {'required': ['b']}],
+            'type': 'object',
+            'properties': {'a': {'type': 'string'}},
+            'additionalProperties': False,
+            'required': ['a'],
+        }
+    )

@@ -670,7 +670,7 @@ Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
 of version control.
 
-Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to any Git or `gh` command Pax runs itself (behind `/diffs`, `/commit`, `/push`, and `/pr`, the web Changes panel, `--worktree` and `/worktrees`, sandbox seeding, plugin installs, its GitHub sign-in reads, and its session and file listings), with the repository hooks and filters they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. The filter goes by name, so `GOOGLE_APPLICATION_CREDENTIALS` is withheld too. To set `GH_CONFIG_DIR`, or a `GIT_*` variable that Pax doesn't set itself, for these Git and `gh` commands, export it before starting Pax instead of putting it in a `.env`. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
 
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
@@ -1230,11 +1230,14 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
 does the same, with a file list and the drafts to edit first. Pax's own Git
-calls (the git chip, web Changes and file pickers, `/workspace` seeding, and
-worktree exit checks) pass `-c core.fsmonitor=false`,
+calls (the git chip, web Changes and file pickers, `/workspace` seeding, the project lookup
+for `/resume` and the web sidebar, and worktree exit checks) pass `-c core.fsmonitor=false`,
 `-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
 `/commit`, `/push`, and worktree creation still run repository hooks); clean
-and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
+and smudge `filter.*` drivers remain enabled for Git LFS. These calls also pass
+`-c safe.bareRepository=explicit`, so Git 2.38 or newer uses a bare repository only when
+`--git-dir` or `GIT_DIR` names it (older Git ignores the option); a worktree of a bare
+repository still works. Diffs for `/commit`,
 `/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own
@@ -1921,13 +1924,14 @@ marker in the theme's accent colour, and wrapped or multiline text is indented t
 match. Typing `!` at the start switches the composer into shell mode. The marker
 becomes `!` (`!!` for a command that takes the terminal), and the marker and the
 rules around the draft take the theme's shell colour. The rule below the draft
-says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
-cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
-leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
-for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
-lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
-is still submitted and saved in input history. Move the cursor inside a folded
-paste to reveal it for editing; recalled history shows the full text.
+says where the line runs, or that its workspace is not available and nothing
+runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the cursor keys stop at
+the hidden `!`, so only Backspace at the start of the draft leaves shell mode,
+and Enter on a bare `!` or `!!` still sends it as a prompt. It grows for wrapped
+or pasted text, not to fill the terminal. Text pastes of five or more lines, or
+at least 1,000 characters, display as `[paste N lines]`. The full text is still
+submitted and saved in input history. Move the cursor inside a folded paste to
+reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
@@ -2449,7 +2453,10 @@ none of a run's hooks. A line never creates an environment: a sandbox that your 
 `!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
 of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
 capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
-another workspace capability is registered after the function.
+another workspace capability is registered after the function. The exception is a conversation that last worked off
+this machine, in a workspace Pax has no plugin or capability to open it with: a sandbox conversation resumed without
+the `workspace` plugin, say, or one whose workspace only a capability function supplies. It refuses `!` lines and
+saves nothing.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
@@ -3201,7 +3208,8 @@ before.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
-picker) in full above it. A call held in a session the terminal does not show waits until the terminal
+picker) in full above it. The card shows unprintable characters as escapes, such as `\x1b`, as do the transcript and
+the Monty panel while the call runs or waits; the call itself is unchanged. A call held in a session the terminal does not show waits until the terminal
 shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
 instead: F2 (configurable in `/input`) focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
@@ -4224,8 +4232,8 @@ a new session; `--session-id` then names it. `--continue` works with `-p` and
 `--web`, and takes `--fork-session` like `--resume SESSION-ID`. Only one of
 `--continue` and the `--resume` flags can be given.
 
-When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, or an error, Pax prints the
-command that resumes the session the terminal showed:
+When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, a termination signal, or an error,
+Pax prints the command that resumes the session the terminal showed:
 
 ```text
 Resume this session with:
@@ -4245,8 +4253,14 @@ When the folder was removed, for example with its worktree, Pax says so and prin
 whose browser can continue the session where you are. The line above the command quotes the folder
 and session ID it names as it would an argument, since pasting both lines runs that line too, and
 nothing prints when one of them cannot be quoted. Nothing prints for a session no prompt or `/rename`
-was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process that is
-killed, such as by closing the terminal, cannot print one.
+was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command.
+
+On macOS and Linux, `SIGTERM`, `SIGHUP`, and closing the terminal also end a terminal session cleanly. Pax
+cancels the running turn and saves its partial reply and the output of finished `!` lines, then plugins get
+`on_session_end` with `reason='exit'`. It exits with status 143 for `SIGTERM` and 129 for `SIGHUP`. If this
+takes longer than 8 seconds, Pax exits anyway. A `SIGTERM` after the first signal ends it at once; a repeated
+`SIGHUP` does not, because closing one terminal can send several. A `SIGHUP` that is ignored, as under `nohup`,
+stays ignored. Nothing can save the turn when Pax is killed with `SIGKILL`.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 
@@ -5382,7 +5396,9 @@ and project trust. A server's `authority` setting lowers how much the model trus
 a project file's servers never get more than their folder's trust allows, see
 [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted). `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
-the servers and runs the same form and subcommands in the page.
+the servers and runs the same form and subcommands in the page. Its review of
+project MCP files shows unprintable characters as escapes, such as `\x1b`; the
+files are unchanged.
 
 ### Desktop notifications
 
