@@ -244,6 +244,46 @@ async def test_dataset_init(
     assert len(dataset.evaluators) == 1
 
 
+@pytest.mark.parametrize(
+    ('names', 'expected'),
+    [
+        pytest.param([None, 'Case 1'], ['Case 1 (2)', 'Case 1'], id='generated-name-is-explicit'),
+        pytest.param([None, 'Case 1', 'Case 1 (2)'], ['Case 1 (3)', 'Case 1', 'Case 1 (2)'], id='suffix-is-explicit'),
+        pytest.param([None, None, 'Case 2'], ['Case 1', 'Case 2 (2)', 'Case 2'], id='later-position'),
+        pytest.param([None, 'Case 1 [1/2]'], ['Case 1', 'Case 1 [1/2]'], id='repeat-label-lookalike'),
+        pytest.param(['a', None, 'Case 9', None], ['a', 'Case 2', 'Case 9', 'Case 4'], id='no-collision'),
+    ],
+)
+async def test_generated_case_names_skip_explicit_names(names: list[str | None], expected: list[str]):
+    dataset = Dataset(name='names', cases=[Case(name=name, inputs=i) for i, name in enumerate(names)])
+
+    report = await dataset.evaluate(lambda x: x, name='run', progress=False)
+
+    assert [case.name for case in report.cases] == expected
+
+
+@pytest.mark.parametrize('repeat', [1, 2])
+async def test_generated_case_name_collision_keeps_cases_apart_in_reports(repeat: int):
+    """Both cases keep their own group and their own rows in a diff against a baseline."""
+    dataset = Dataset(name='names', cases=[Case(inputs=1), Case(name='Case 1', inputs=2)])
+
+    baseline = await dataset.evaluate(lambda x: x, name='baseline', progress=False, repeat=repeat)
+    report = await dataset.evaluate(lambda x: x, name='run', progress=False, repeat=repeat)
+
+    groups = report.case_groups()
+    if repeat == 1:
+        assert groups is None
+    else:
+        assert groups is not None
+        assert [(group.name, [run.inputs for run in group.runs]) for group in groups] == [
+            ('Case 1 (2)', [1, 1]),
+            ('Case 1', [2, 2]),
+        ]
+    table = render_table(report.console_table(baseline=baseline, include_durations=False, include_averages=False))
+    assert table.count('Case 1 (2)') == repeat
+    assert table.count('Case 1 ') == 2 * repeat
+
+
 async def test_add_evaluator(
     example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata],
     simple_evaluator: type[Evaluator[TaskInput, TaskOutput, TaskMetadata]],
@@ -1765,6 +1805,32 @@ def test_evaluate_sync_wrapped_partial_task_name():
     assert report.name == 'add'
 
 
+@pytest.mark.parametrize('wrapper', ['partial', 'nested partial', 'wraps'])
+def test_evaluate_sync_wrapped_callable_instance_task_name(wrapper: str):
+    class Task:
+        def __call__(self, value: int) -> int:
+            return value + 2
+
+    @wraps(Task())
+    def decorated(value: int) -> int:
+        return value + 2
+
+    tasks: dict[str, Callable[[int], int]] = {
+        'partial': partial(Task()),
+        'nested partial': partial(partial(Task())),
+        'wraps': decorated,
+    }
+    dataset = Dataset(name='example', cases=[Case(name='case', inputs=3)])
+    report = dataset.evaluate_sync(tasks[wrapper], progress=False)
+    assert report.cases[0].output == 5
+    assert report.name == 'test_evaluate_sync_wrapped_callable_instance_task_name.<locals>.Task.__call__'
+
+    # A given `task_name` still leaves the task to be named for the spans.
+    report = dataset.evaluate_sync(tasks[wrapper], task_name='given', progress=False)
+    assert report.name == 'given'
+    assert report.cases[0].output == 5
+
+
 async def test_dataset_evaluate_with_no_expected_output(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
     """Test evaluating a dataset with no expected output."""
     case = Case(
@@ -2123,6 +2189,19 @@ async def test_unnamed_cases():
     result = await dataset.evaluate(task)
     assert [case.name for case in dataset.cases] == [None, 'My Case', None]
     assert [case.name for case in result.cases] == ['Case 1', 'My Case', 'Case 3']
+
+
+def test_add_case_unnamed():
+    """`add_case` makes no model request, so there is nothing to record."""
+    dataset = Dataset[TaskInput, TaskOutput, TaskMetadata](
+        name='unnamed_cases',
+        cases=[Case(inputs=TaskInput(query='What is 1+1?'))],
+    )
+
+    dataset.add_case(inputs=TaskInput(query='What is 2+2?'))
+    dataset.add_case(inputs=TaskInput(query='What is 1+2?'))
+
+    assert [case.name for case in dataset.cases] == [None, None, None]
 
 
 async def test_duplicate_case_names():

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..exceptions import UserError
 from ..native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool
+from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, merge_profile
 from ..profiles.google import (
     GOOGLE_THINKING_LEVEL_SCALE,
@@ -32,6 +33,16 @@ def character_index(text: str, byte_index: int) -> int | None:
         return len(encoded[:byte_index].decode())
     except UnicodeDecodeError:
         return None
+
+
+def map_response_schema(output_object: OutputObjectDefinition) -> dict[str, Any]:
+    """The JSON schema for native structured output, carrying the output's name and description."""
+    response_schema = output_object.json_schema.copy()
+    if output_object.name:
+        response_schema['title'] = output_object.name
+    if output_object.description:
+        response_schema['description'] = output_object.description
+    return response_schema
 
 
 def thinking_effort_to_level(thinking: ThinkingEffort) -> GoogleThinkingLevel:
