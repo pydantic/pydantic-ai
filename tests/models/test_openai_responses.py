@@ -180,6 +180,7 @@ with try_import() as imports_successful:
     from openai.types.responses.tool_param import Mcp
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.models.deepseek import DeepSeekResponsesModel
     from pydantic_ai.models.openai import (
         OpenAIResponsesModel,
         OpenAIResponsesModelSettings,
@@ -21873,15 +21874,16 @@ async def test_openai_responses_web_search_empty_allowed_domains(allow_model_req
 
 
 @pytest.mark.parametrize(
-    ('provider_class', 'model_name'),
+    ('model_class', 'provider_class', 'model_name'),
     [
-        pytest.param(OpenRouterProvider, 'openai/gpt-6-luna', id='openrouter'),
-        pytest.param(DeepSeekProvider, 'deepseek-v4-pro', id='deepseek'),
-        pytest.param(TogetherProvider, 'openai/gpt-oss-120b', id='together'),
+        pytest.param(OpenAIResponsesModel, OpenRouterProvider, 'openai/gpt-6-luna', id='openrouter'),
+        pytest.param(DeepSeekResponsesModel, DeepSeekProvider, 'deepseek-v4-pro', id='deepseek'),
+        pytest.param(OpenAIResponsesModel, TogetherProvider, 'openai/gpt-oss-120b', id='together'),
     ],
 )
 async def test_openai_responses_web_search_empty_allowed_domains_on_other_providers(
     allow_model_requests: None,
+    model_class: type[OpenAIResponsesModel],
     provider_class: type[OpenRouterProvider] | type[DeepSeekProvider] | type[TogetherProvider],
     model_name: str,
 ) -> None:
@@ -21890,7 +21892,7 @@ async def test_openai_responses_web_search_empty_allowed_domains_on_other_provid
     Not a VCR test: the claim is about what each provider's request would carry.
     """
     mock_client = MockOpenAIResponses.create_mock(_text_reply('empty', 'done'))
-    model = OpenAIResponsesModel(model_name, provider=provider_class(openai_client=mock_client))
+    model = model_class(model_name, provider=provider_class(openai_client=mock_client))
 
     with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
         await Agent(model, capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))]).run('hello')
