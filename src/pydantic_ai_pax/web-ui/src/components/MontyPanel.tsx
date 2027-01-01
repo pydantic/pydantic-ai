@@ -1,6 +1,6 @@
 import { memo, useContext, useLayoutEffect, useRef, useState } from 'react'
 import { SessionContext } from '../api'
-import { cell } from '../code'
+import { asShown, cell } from '../code'
 import { highlight } from '../markdown'
 import type { Item, StatusInfo, SubCall } from '../protocol'
 import type { Entry } from '../state'
@@ -48,13 +48,13 @@ function callSubject(call: SubCall): string {
 }
 
 const CellView = memo(function CellView({ item, number, turn, restart }: Cell) {
-  const { code } = cell(item.args)
+  const { code } = cell(asShown(item).args)
   const running = item.state === 'running'
   const result = item.text ? codeResult(item.text) : ''
   // History keeps no sandbox calls, so a saved cell lists the calls its code makes instead.
   const seen = item.calls.length > 0 || running
   const calls: SubCall[] = seen
-    ? item.calls
+    ? item.calls.map(asShown)
     : codeCalls(code).map((call, index) => ({
         id: `${item.id}-${index}`,
         name: call.name,

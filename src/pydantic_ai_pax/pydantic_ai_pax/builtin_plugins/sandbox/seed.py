@@ -19,7 +19,7 @@ from typing import Protocol
 from anyio import to_thread
 
 from pydantic_ai.workspaces import SupportsCommands, Workspace, WorkspaceBackend
-from pydantic_ai_pax.runtime.git_command import git_command
+from pydantic_ai_pax.runtime.git_command import git_command, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 
 _SEED_REFS = 'refs/pax-seed/'
@@ -74,7 +74,7 @@ def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
         capture_output=True,
         text=True,
         encoding='utf-8',
-        env=env,
+        env=without_api_keys(os.environ) if env is None else env,
         stdin=subprocess.DEVNULL,
         check=False,
     )
@@ -111,7 +111,7 @@ def _work_commit(root: Path, head: str | None) -> str | None:
     """`head`, or a commit on top of it holding every file Git would add, without touching the real index."""
     with tempfile.TemporaryDirectory() as scratch:
         env = {
-            **os.environ,
+            **without_api_keys(os.environ),
             'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
             'GIT_AUTHOR_NAME': 'pax',
             'GIT_AUTHOR_EMAIL': 'pax@localhost',
@@ -157,6 +157,7 @@ def _present(root: Path, commits: list[str]) -> list[str]:
         capture_output=True,
         text=True,
         encoding='utf-8',
+        env=without_api_keys(os.environ),
         check=True,
     )
     return [line.split()[0] for line in result.stdout.splitlines() if line.endswith(' commit')]

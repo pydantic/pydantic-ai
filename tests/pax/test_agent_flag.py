@@ -24,6 +24,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests.lazy_hint_utils import lazy_hint_source
 from tests.pax.cli_runner import CliRunner
 
 _MODULE = 'clai_agent_flag_fixture'
@@ -216,6 +217,23 @@ def test_import_agent_reports_a_launch_directory_target_named_like_an_installed_
 def test_import_agent_errors(path: str, error: type[Exception], message: str) -> None:
     with pytest.raises(error, match=message):
         import_agent(path)
+
+
+def test_import_agent_factory_with_type_checking_only_return_hint(fixture_module: Path) -> None:
+    """Not a VCR test: factory resolution is local and makes no model request."""
+    (fixture_module / 'clai_agent_flag_lazy.py').write_text(
+        lazy_hint_source(
+            'from typing import TYPE_CHECKING\n'
+            'from pydantic_ai import Agent\n'
+            'from pydantic_ai.models.test import TestModel\n'
+            'if TYPE_CHECKING:\n'
+            '    from pydantic_ai.agent import AbstractAgent\n'
+            'def make_agent() -> AbstractAgent:\n'
+            '    return Agent(TestModel())\n'
+        )
+    )
+
+    assert isinstance(import_agent('clai_agent_flag_lazy:make_agent').agent, Agent)
 
 
 @pytest.mark.usefixtures('fixture_module')

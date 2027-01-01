@@ -226,6 +226,12 @@ Registration does not instantiate node classes. Your start step and `run` method
 node instances and supply their constructor arguments. Connect `g.start_node` explicitly, as above.
 Complete discovery before calling `g.build()`.
 
+[`g.add()`][pydantic_graph.graph_builder.GraphBuilder.add] infers a step's outgoing edge when every type
+in its return annotation is a node or `End`, so adding that edge by hand runs the target twice. A
+callable instance or a `functools.partial` has no annotation to read, so it needs an explicit outgoing
+edge, unless it carries a wrapped function's annotations, as `functools.update_wrapper` gives it.
+See [returning nodes](graph/builder/steps.md#returning-nodes) for how a union annotation routes.
+
 ### Nodes in separate modules
 
 A node's `run` return annotation names its successor classes, so nodes that route to each other

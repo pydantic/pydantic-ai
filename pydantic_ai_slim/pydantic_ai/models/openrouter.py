@@ -165,23 +165,18 @@ KnownOpenRouterProviders = Literal[
     'moonshotai',
     'morph',
     'stealth',
-    'wandb',
-    'klusterai',
     'openai',
     'sambanova',
     'amazon-bedrock',
     'mistral',
     'nextbit',
-    'atoma',
     'ai21',
     'minimax',
     'baseten',
     'anthropic',
     'featherless',
     'groq',
-    'lambda',
     'azure',
-    'ncompass',
     'deepseek',
     'hyperbolic',
     'crusoe',
@@ -203,16 +198,11 @@ KnownOpenRouterProviders = Literal[
     'alibaba',
     'friendli',
     'infermatic',
-    'targon',
-    'ubicloud',
     'aion-labs',
     'liquid',
-    'nineteen',
     'cloudflare',
     'nebius',
     'chutes',
-    'enfer',
-    'crofai',
     'open-inference',
     'phala',
     'gmicloud',
@@ -730,7 +720,7 @@ def _map_openrouter_usage_provider_details(
     if not (usage := response.usage):
         return provider_details
 
-    if cost := usage.cost:
+    if (cost := usage.cost) is not None:
         provider_details['cost'] = cost
 
     if cost_details := usage.cost_details:
