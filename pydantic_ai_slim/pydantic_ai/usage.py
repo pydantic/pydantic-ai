@@ -211,6 +211,9 @@ class UsageBase:
     def __get_pydantic_core_schema__(cls, source_type: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
         """Preserve arbitrary usage fields across Pydantic serialization."""
         schema = handler(source_type)
+        # A later use of the class resolves to whichever schema holds the ref, so it must be the wrapper.
+        ref = schema.pop('ref', None)
+        assert ref is None or isinstance(ref, str)
         field_names = frozenset(field.name for field in dataclasses.fields(source_type))
         reserved_names = field_names | frozenset(dir(source_type)) | _LEGACY_USAGE_KEYS
         extra_serializer = SchemaSerializer(core_schema.any_schema())
@@ -234,6 +237,7 @@ class UsageBase:
         return core_schema.no_info_wrap_validator_function(
             validate,
             schema,
+            ref=ref,
             serialization=core_schema.wrap_serializer_function_ser_schema(serialize, info_arg=True, schema=schema),
         )
 
