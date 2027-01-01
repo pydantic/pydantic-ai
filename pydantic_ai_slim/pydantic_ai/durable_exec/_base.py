@@ -106,7 +106,7 @@ from pydantic_ai.workspaces.workspace import workspace_layers
 from .. import _usage_attribution
 from .._context_size import mark_context_window
 from .._model_request_attempts import AttemptStart, AttemptTiming, mark_attempt_timing
-from .._run_context import durable_unit_scope, in_durable_unit, usage_returning_unit_scope
+from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
     CapabilityBoundOperation,
@@ -1256,7 +1256,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            with usage_returning_unit_scope(), carrying_unit_side_effects() as effects:
+                            with carrying_unit_side_effects() as effects:
                                 result = await call_declaration(
                                     declaration,
                                     recovered,
@@ -1278,7 +1278,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             model_id=params.model_id,
                         )
                         usage_before = copy.copy(durable_ctx.usage)
-                        with usage_returning_unit_scope(), carrying_unit_side_effects() as effects:
+                        with carrying_unit_side_effects() as effects:
                             result = await call_declaration(declaration, recovered, params=semantic_params)
                         usage_delta = durable_ctx.usage - usage_before
                     return CapabilityOperationResult(

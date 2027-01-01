@@ -1302,6 +1302,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
         '_enclosing_runs',  # live contexts of the runs this one was started in; a run in an activity starts afresh
+        '_run_start_unit_depth',  # where the live run started; unset in an activity, so `run_side` refuses there
         '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
         '_run_error',  # set only on the workflow-side context `on_deactivate` gets when the run ends
     }

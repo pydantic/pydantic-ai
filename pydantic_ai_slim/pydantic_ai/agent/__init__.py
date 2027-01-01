@@ -2462,7 +2462,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             user_id=state.user_id,
             _cancellation=cancellation,
         )
-        run_start_unit_depth = initial_ctx._record_run_start_unit_depth()  # pyright: ignore[reportPrivateUsage]
+        run_start_unit_depth = initial_ctx._record_run_start_unit_depth(  # pyright: ignore[reportPrivateUsage]
+            (base_capability, *extra_capabilities)
+        )
 
         workspace, explicit_workspace, offered_ref = self._run_workspace_request(workspace, historical_workspace_ref)
         # The workspace is selected before `for_run`, like the bootstrap model above, so `for_run` can use

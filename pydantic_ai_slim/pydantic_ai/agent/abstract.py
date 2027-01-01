@@ -51,7 +51,6 @@ from .._run_context import (
     durable_unit_depth,
     run_step_scope,
     set_current_run_context,
-    unit_returns_usage,
 )
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AbstractCapability, AgentCapability
@@ -927,6 +926,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         and [usage limits][pydantic_ai.usage.UsageLimits] are shared, so don't add the result's usage to the parent's
         again. Everything else is this agent's own: instructions, capabilities and hooks, output validation and retries.
 
+        The run starts its own conversation, even when `message_history` is the parent's.
+
         The parent's messages, dependencies and `conversation_id` are not passed on, and neither are its static model
         settings, egress route or instrumentation: configure those on this agent. Started from a capability hook, this
         run's requests also get what the parent's capabilities add with `resolve_model_settings`, as for any
@@ -945,23 +946,23 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             The result of the run, whose `usage` is the total shared with the parent.
 
         Raises:
-            UserError: Before any request, when called inside a durable execution unit that can't return the usage to
-                the parent, such as a tool's or model request's Temporal activity or Prefect task, or from a realtime
-                run when neither this call nor this agent has a model.
+            UserError: Before any request, when called inside a durable execution unit entered after the parent run
+                started, such as a tool's or model request's Temporal activity or Prefect task, or from a realtime run
+                when neither this call nor this agent has a model.
         """
         if self.name is None:
             self._infer_name(inspect.currentframe())
         start_depth = parent._run_start_unit_depth  # pyright: ignore[reportPrivateUsage]
+        durability = parent._run_durability  # pyright: ignore[reportPrivateUsage]
         if (
-            parent._durability is not None  # pyright: ignore[reportPrivateUsage]
-            and parent._in_durable_unit  # pyright: ignore[reportPrivateUsage]
+            durability is not None
+            and durability.in_durable_unit
             and (start_depth is None or durable_unit_depth() > start_depth)
-            and not unit_returns_usage()
         ):
             raise exceptions.UserError(
-                "`run_side` can't be used inside a durable unit whose result doesn't carry usage, such as a tool's "
-                "or a model request's: its usage would not reach the parent run. Call it outside the unit, or use "
-                '`Agent.run`.'
+                "`run_side` can't be used inside a durable unit entered after the parent run started, such as a "
+                "tool's or a model request's: its usage may not reach the parent run. Call it outside the unit, or "
+                'use `Agent.run`.'
             )
         if model is None and not self._has_own_model():
             if not isinstance(parent.model, models.Model):
@@ -975,6 +976,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             deps=deps,
             usage=parent.usage,
             usage_limits=parent.usage_limits,
+            conversation_id='new',
             event_stream_handler=event_stream_handler,
             infer_name=False,
         )

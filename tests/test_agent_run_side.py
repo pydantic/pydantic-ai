@@ -22,7 +22,7 @@ from pydantic_ai import (
 from pydantic_ai.agent import AgentRunResult, WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -173,3 +173,23 @@ async def test_a_side_run_from_a_hook_gets_the_parents_resolved_request_settings
     await parent.run('go')
 
     assert seen == snapshot([{'extra_headers': {'x-route': 'parent'}}])
+
+
+async def test_a_side_run_over_the_parents_history_starts_its_own_conversation() -> None:
+    child = Agent(TestModel())
+    ids: list[tuple[list[str | None], str]] = []
+
+    class SideRun(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            side = await child.run_side(ctx, 'question', message_history=ctx.messages)
+            ids.append(([m.conversation_id for m in ctx.messages], side.conversation_id))
+            return request_context
+
+    parent = Agent(TestModel(), deps_type=type(None), capabilities=[SideRun()])
+    await parent.run('go', conversation_id='parent')
+
+    [(history_ids, side_id)] = ids
+    assert history_ids == ['parent']
+    assert side_id != 'parent'

@@ -868,9 +868,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
         durability = self._durability
         return durability.in_durable_unit if durability is not None else in_durable_unit()
 
-    def _record_run_start_unit_depth(self) -> int | None:
-        """Set and return `_run_start_unit_depth` on the context a run starts with."""
-        self._run_start_unit_depth = durable_unit_depth() if self._in_durable_unit else None
+    def _record_run_start_unit_depth(self, capabilities: Sequence[AbstractCapability[Any]]) -> int | None:
+        """Set and return `_run_start_unit_depth` on the context a run starts with, given the run's capabilities."""
+        durability = next(filter(None, map(find_durability, capabilities)), None)
+        in_unit = durability.in_durable_unit if durability is not None else in_durable_unit()
+        self._run_start_unit_depth = durable_unit_depth() if in_unit else None
         return self._run_start_unit_depth
 
     @property
@@ -2241,24 +2243,6 @@ def durable_unit_scope() -> Generator[None]:
         yield
     finally:
         _DURABLE_UNIT_DEPTH.reset(token)
-
-
-_UNIT_RETURNS_USAGE: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.unit_returns_usage', default=False)
-
-
-def unit_returns_usage() -> bool:
-    """Whether the running durable unit's result carries the usage its body adds back to the run."""
-    return _UNIT_RETURNS_USAGE.get()
-
-
-@contextmanager
-def usage_returning_unit_scope() -> Generator[None]:
-    """Mark the current task as running a durable unit that returns usage, like a capability durable operation."""
-    token = _UNIT_RETURNS_USAGE.set(True)
-    try:
-        yield
-    finally:
-        _UNIT_RETURNS_USAGE.reset(token)
 
 
 _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(

@@ -8797,3 +8797,30 @@ async def test_run_side_is_refused_in_an_event_stream_handler_inside_a_model_tas
     with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
         await run_flow()
     assert sends == []
+
+
+async def test_run_side_is_refused_in_a_tool_task_with_durability_passed_to_the_run() -> None:
+    """Not a VCR test: local models, to count the sends the refused side run makes."""
+    sends: list[str] = []
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sends.append('child')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('ask', {})] if len(messages) == 1 else [TextPart('done')])
+
+    child = Agent(FunctionModel(child_model))
+    agent = Agent(FunctionModel(parent_model), name='prefect_run_side_run_durability', deps_type=type(None))
+
+    @agent.tool
+    async def ask(ctx: RunContext[None]) -> str:
+        return (await child.run_side(ctx, 'question')).output
+
+    @flow(name='test_run_side_run_durability')
+    async def run_flow() -> None:
+        await agent.run('go', capabilities=[PrefectDurability()])
+
+    with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
+        await run_flow()
+    assert sends == []

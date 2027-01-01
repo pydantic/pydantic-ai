@@ -5117,7 +5117,7 @@ async def test_override_preserves_agent_for_run_replacements() -> None:
 
 
 class _SideRunFromToolHook(AbstractCapability[None]):
-    """Side-runs an agent from a durable operation called around a tool call."""
+    """Side-runs an agent from a durable operation called around or inside a tool call."""
 
     id = 'side_run_from_tool_hook'
 
@@ -5155,22 +5155,21 @@ async def test_run_side_is_refused_in_a_tool_unit_before_any_request() -> None:
     assert sends == []
 
 
-async def test_run_side_is_allowed_in_a_capability_operation_around_a_tool() -> None:
-    """Not a VCR test: the operation's unit returns the usage the side run adds."""
-    child = Agent(TestModel(custom_output_text='ok'))
+async def test_run_side_is_refused_in_a_capability_operation_around_a_tool() -> None:
+    """Not a VCR test: a local fake engine records the units."""
     agent = Agent(
         TestModel(),
-        name='allowed',
+        name='operation',
         deps_type=type(None),
-        capabilities=[CopiedUsageDurability(), _SideRunFromToolHook(child)],
+        capabilities=[CopiedUsageDurability(), _SideRunFromToolHook(Agent(TestModel()))],
     )
 
     @agent.tool_plain
     def noop() -> str:
-        return 'done'
+        raise AssertionError('the refusal comes before the tool runs')  # pragma: no cover
 
-    result = await agent.run('go')
-    assert result.usage.requests == 3
+    with pytest.raises(UserError, match="`run_side` can't be used inside a durable unit"):
+        await agent.run('go')
 
 
 async def test_run_side_in_a_capability_operation_called_inside_a_tool_unit_is_refused() -> None:
