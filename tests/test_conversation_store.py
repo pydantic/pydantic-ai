@@ -1382,6 +1382,34 @@ async def test_a_rewritten_return_reusing_the_id_of_a_dropped_one_keeps_both() -
     )
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('tool_name,tool_call_id', [('search', 'call-1'), ('lookup', 'call-2')])
+async def test_a_return_answering_another_call_is_not_a_copy(tool_name: str, tool_call_id: str) -> None:
+    """Not a VCR test: the match is made on the history alone, with no provider behavior involved."""
+
+    def replace_return(messages: list[ModelMessage]) -> list[ModelMessage]:
+        other = ModelRequest(parts=[ToolReturnPart(tool_name, 'other', tool_call_id=tool_call_id)], timestamp=None)
+        return [messages[0], messages[1], other, *messages[3:]]
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look it up')]),
+        ModelResponse(parts=[ToolCallPart('lookup', tool_call_id='call-1')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'found', tool_call_id='call-1')]),
+        ModelResponse(parts=[TextPart('done looking')]),
+    ]
+    agent = Agent(FunctionModel(_LookUp()), capabilities=[ProcessHistory(replace_return)])
+
+    result = await agent.run('go on', conversation=Conversation(conversation_id='c', messages=history))
+
+    returns = [
+        (part.tool_name, part.tool_call_id, part.content)
+        for message in result.conversation.messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returns == [('lookup', 'call-1', 'found'), (tool_name, tool_call_id, 'other')]
+
+
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason='https://github.com/pydantic/pydantic-ai/issues/14932')
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_rewritten_prompt_in_a_request_with_no_timestamp_is_stored_once() -> None:

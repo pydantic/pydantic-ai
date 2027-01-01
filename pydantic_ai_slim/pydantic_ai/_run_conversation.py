@@ -301,12 +301,14 @@ class _HistoryMerge:
                 and original.run_id in (None, message.run_id)
                 and (
                     original.timestamp is not None
-                    or any(
-                        _messages._is_tool_result_part(part)  # pyright: ignore[reportPrivateUsage]
-                        and _messages._is_tool_result_part(other)  # pyright: ignore[reportPrivateUsage]
-                        and (part.tool_call_id, part.tool_name) == (other.tool_call_id, other.tool_name)
+                    or not {
+                        (part.tool_call_id, part.tool_name)
                         for part in message.parts
+                        if _messages._is_tool_result_part(part)  # pyright: ignore[reportPrivateUsage]
+                    }.isdisjoint(
+                        (other.tool_call_id, other.tool_name)
                         for other in original.parts
+                        if _messages._is_tool_result_part(other)  # pyright: ignore[reportPrivateUsage]
                     )
                 )
             ):
