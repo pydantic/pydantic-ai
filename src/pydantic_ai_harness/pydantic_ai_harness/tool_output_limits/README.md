@@ -347,6 +347,10 @@ outside that set that would encode to more than 255 characters is replaced by a 
 directories are kept. If the encoded path of such a key would still be longer than 768 characters, the whole key is
 stored under one digest.
 
+When a stored file's full path is longer than the system allows, the output isn't stored and the spill's
+[`then` fallback](#fallbacks-with-then) decides what the model gets, such as shortened text from `Truncate`, or the
+full output when no fallback can shorten it; a store directory with a shorter path avoids this.
+
 With a `LocalWorkspace`, or a `LocalWorkspaceBackend` passed as `workspace=`,
 `.pydantic-ai-harness/` is made owner-only (`0700`) and each spill file the store creates is `0600`, except a file
 already at the key, which keeps its mode, and the target of a link planted there, which gets the umask mode.
