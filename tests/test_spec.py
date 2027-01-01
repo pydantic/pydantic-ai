@@ -833,7 +833,6 @@ class TestBuildSchemaTypes:
         for capability in ['LazyPriced', {'LazyPriced': {'label': 'x'}}]:
             assert list(validator.iter_errors({'model': 'test', 'capabilities': [capability]})) == []
 
-    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
     @pytest.mark.skipif(not handlebars_imports_successful(), reason='pydantic-handlebars not installed')
     @pytest.mark.parametrize(
@@ -873,7 +872,6 @@ class TestBuildSchemaTypes:
                     custom_capability_types=[capability_type],
                 )
 
-    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     @pytest.mark.skipif(sys.version_info < (3, 14), reason='an unquoted `TYPE_CHECKING`-only hint needs PEP 649')
     @pytest.mark.skipif(not handlebars_imports_successful(), reason='pydantic-handlebars not installed')
     def test_lazy_type_checking_only_hint_renders_a_template_as_a_quoted_hint_does(self):
