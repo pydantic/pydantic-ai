@@ -1394,19 +1394,19 @@ class TestWrapOutputValidate:
             return f'second:{x}'
 
         @dataclass
-        class RepeatedHandlerCap(AbstractCapability[Any]):
+        class RepeatedHandlerCap(AbstractCapability[object]):
             keep_last: bool
             second_candidate: str
             return_later: bool
 
             async def wrap_output_validate(
                 self,
-                ctx: RunContext[Any],
+                ctx: RunContext[object],
                 *,
                 output_context: OutputContext,
-                output: str | dict[str, Any],
-                handler: Any,
-            ) -> Any:
+                output: RawOutput,
+                handler: WrapOutputValidateHandler,
+            ) -> object:
                 if self.return_later:
                     await handler(output)
                     return await handler(self.second_candidate)
