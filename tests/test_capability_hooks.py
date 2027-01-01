@@ -3452,6 +3452,22 @@ class TestNodeHookStopAsyncIteration:
         assert agent_run.result is not None
         assert agent_run.result.output == 'recovered'
 
+    async def test_on_run_error_recovers_the_original_error_under_run_stream_events(self):
+        """The run behind the event stream hands `on_run_error` the hook's own `StopAsyncIteration`.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _RecoversStopCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        async with agent.run_stream_events('hello') as events:
+            async for _ in events:
+                pass
+
+        assert cap.seen == [cap.stop]
+        assert events.result is not None
+        assert events.result.output == 'recovered'
+
     @pytest.mark.parametrize('surface', ['anext', 'async for'])
     @pytest.mark.parametrize('cap_type', [_StopFirstNodeCap, _ObservesStopCap])
     async def test_unrecovered_error_leaves_iter_as_agent_run_error(
