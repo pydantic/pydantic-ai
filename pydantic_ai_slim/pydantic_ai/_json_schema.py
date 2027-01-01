@@ -994,7 +994,7 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     When they all resolve, they stay. If a subclass's `transform()` changes the keywords or direct subschemas of a
     definition one of them points at, or of one it leads to through `$ref`s, that `$ref` points at a second copy of the
     definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`, and `_2`, `_3` and so
-    on added where that is taken. A change to `_ANNOTATION_KEYWORDS` alone makes no copy.
+    on added where that is taken. A change to `title`, `$comment` or `examples` alone makes no copy.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
