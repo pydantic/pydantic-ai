@@ -55,6 +55,7 @@ from pydantic_ai.toolsets import (
     WrapperToolset,
 )
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
@@ -444,19 +445,24 @@ def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT])
     return mode
 
 
+def _workspace_mode(mode: _MountMode, workspace: Workspace) -> _MountMode:
+    """`mode`, narrowed to read-only for a read-only workspace."""
+    return 'read-only' if workspace.read_only else mode
+
+
 async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> MountDir | None:
     """The run's working directory, when `mode` allows a mount and the workspace is local.
 
     It is mounted at its real path, or at `_WINDOWS_MOUNT_PATH` for a Windows workspace.
 
     A sandbox plugin's workspace lives elsewhere, so a host mount would hand `pathlib` a different
-    filesystem than the one the file tools act on. A read-only workspace is mounted read-only.
+    filesystem than the one the file tools act on.
     """
     if mode is None or not is_local(workspace):
         return None
     directory = await workspace.working_dir()
     virtual_path = _WINDOWS_MOUNT_PATH if workspace.platform == 'windows' else directory
-    return MountDir(virtual_path=virtual_path, host_path=directory, mode='read-only' if workspace.read_only else mode)
+    return MountDir(virtual_path=virtual_path, host_path=directory, mode=_workspace_mode(mode, workspace))
 
 
 def _permitted(
@@ -580,6 +586,10 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
         def describe(ctx: RunContext[AgentDepsT]) -> InstructionPart:
             code_mode = next((cap for cap in ctx.capabilities.values() if isinstance(cap, WorkspaceCodeMode)), None)
             effective = _permitted(self.mount if code_mode is None else code_mode.mount_mode, self.permissions, ctx)
+            if effective is not None:
+                # `_workspace_mount` and `CodeModeToolset` each narrow the mount further.
+                read_only = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
+                effective = 'read-only' if read_only else _workspace_mode(effective, ctx.workspace)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
             mount = effective if effective is None or is_local(ctx.workspace) else 'remote'
             windows = mount in ('read-write', 'read-only') and ctx.workspace.platform == 'windows'

@@ -35,6 +35,8 @@ from ..tools import (
     ToolFuncPlain,
     ToolParams,
     ToolPrepareFunc,
+    _validate_max_retries,  # pyright: ignore[reportPrivateUsage]
+    _validate_timeout,  # pyright: ignore[reportPrivateUsage]
 )
 from .abstract import AbstractToolset, ToolsetTool
 
@@ -101,8 +103,10 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             max_retries: The maximum number of retries for each tool during a run.
                 If `None`, inherits the agent's default retry count at runtime.
                 Applies to all tools, unless overridden when adding a tool.
+                A negative value raises [`UserError`][pydantic_ai.exceptions.UserError].
             timeout: Timeout in seconds for tool execution. If a tool takes longer than this,
                 a retry prompt is returned to the model. Individual tools can override this with their own timeout.
+                Zero or a negative value raises [`UserError`][pydantic_ai.exceptions.UserError].
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tools: `False` runs them
                 outside their durable unit, in workflow code, and `True` keeps the engine's default placement.
@@ -151,6 +155,8 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 [`dynamic`][pydantic_ai.messages.InstructionPart.dynamic], a function (sync or async, with
                 or without `RunContext`), or a sequence of these.
         """
+        _validate_max_retries(max_retries)
+        _validate_timeout(timeout)
         self.max_retries = max_retries
         self.timeout = timeout
         self.durable = durable

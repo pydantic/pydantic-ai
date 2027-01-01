@@ -49,6 +49,12 @@ AGENTS.override.md
 !.agents/skills/pushing-commits-to-the-repo/SKILL.md
 !.agents/skills/pushing-commits-to-the-repo/bundle.md
 !.agents/skills/pushing-commits-to-the-repo/decisions.md
+!.agents/skills/pushing-commits-to-the-repo/merge-bar.md
+!.agents/skills/pushing-commits-to-the-repo/open-the-pr.md
+!.agents/skills/pushing-commits-to-the-repo/before-you-push.md
+!.agents/skills/pushing-commits-to-the-repo/after-you-push.md
+!.agents/skills/pushing-commits-to-the-repo/additional-review.md
+!.agents/skills/pushing-commits-to-the-repo/handback.md
 !.agents/skills/pushing-commits-to-the-repo/pr-readiness
 !.agents/skills/pushing-commits-to-the-repo/review-threads
 !.agents/skills/pre-push-review/

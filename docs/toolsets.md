@@ -419,6 +419,8 @@ _(This example is complete, it can be run "as is")_
 
 [`RenamedToolset`][pydantic_ai.toolsets.RenamedToolset] wraps a toolset and lets you rename tools using a dictionary mapping new names to original names. This is useful when the names provided by a toolset are ambiguous or would conflict with tools defined by other toolsets, but [prefixing them](#prefixing-tool-names) creates a name that is unnecessarily long or could be confusing to the model.
 
+Each tool can have only one new name: if several point to the same original tool, only the last one is used and a `UserWarning` names the others when the tools are listed.
+
 To chain transformations, call [`renamed()`][pydantic_ai.toolsets.AbstractToolset.renamed] on any toolset.
 
 ```python {title="renamed_toolset.py" requires="function_toolset.py,combined_toolset.py"}
@@ -448,6 +450,8 @@ print([t.name for t in test_model.last_model_request_parameters.function_tools])
 1. We're using [`TestModel`][pydantic_ai.models.test.TestModel] here because it makes it easy to see which tools were available on each run.
 
 _(This example is complete, it can be run "as is")_
+
+Some model APIs, including OpenAI, Anthropic and Amazon Bedrock, accept only letters, digits, `_` and `-` in a tool name, while MCP servers can use other characters, like the dots in `admin.tools.list`. Pydantic AI sends tool names as they are, so such a name fails with the provider's 400. Over HTTP, the error's [`hint`][pydantic_ai.exceptions.ModelHTTPError.hint] names the rejected tools. Rename them with `name=` where they're defined, with [`renamed()`](#renaming-tools), or by changing the [prefix](#prefixing-tool-names) that adds the characters.
 
 ### Dynamic Tool Definitions {#preparing-tool-definitions}
 
