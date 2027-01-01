@@ -114,7 +114,7 @@ Thirteen `async` methods fire outside the agent run, in the shell:
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
 | `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)); it fires on every load | `agent`, `conversation_chosen`, `reason`: `startup`, `enabled`, `reloaded`, or `requested` | no |
-| `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
+| `on_session_end` | Pax is quitting, also on `SIGTERM` or `SIGHUP`, with `reason='exit'`, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
@@ -762,6 +762,7 @@ screen. Only changed cells paint. PageUp/PageDown and mouse-wheel input scroll
 output without changing the draft. New output does not move a scrolled view.
 A mouse drag selects painted cells, a double-click a word, and a triple-click a line, and
 releasing the button copies them to the clipboard, with no line break where the panel wrapped a line.
+An answer's code block wider than the panel pans sideways under a scrollbar; copies and selections leave the scrollbar out.
 On exit, the retained transcript prints into native terminal scrollback.
 Resize, theme changes, and returning from a menu repaint from the transcript.
 Assistant Markdown renders again at the new width and theme once its part
@@ -1284,7 +1285,8 @@ receives `on_conversation_changed`; when the ID changed, the status row starts a
 Resuming the conversation already held only shows its history again. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
-A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
+A captured `!command` runs locally or in the conversation's `/workspace` sandbox, and is refused, running
+nothing, when the workspace the conversation last worked in isn't available. A command that runs appends a
 `ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
 stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`

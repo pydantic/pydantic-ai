@@ -24,7 +24,7 @@ from pydantic import TypeAdapter
 from pydantic_core import to_json
 from typing_extensions import TypedDict
 
-from ..._utils import is_str_dict
+from ..._utils import is_body_mapping, is_str_dict
 from ...exceptions import UserError
 from ...messages import ModelResponse
 from .. import check_allow_model_requests, get_user_agent
@@ -40,6 +40,7 @@ from .._batch_codec import (
     unrun_error,
 )
 from ..batch import Batch, BatchRequest, BatchResult, BatchStatus, EncodedBatchRequest
+from ._citations import fetched_pages_from_history
 from ._errors import ERROR_TYPE_STATUS_CODES, api_error
 from ._native_tools import open_turn_has_code_execution
 
@@ -96,7 +97,7 @@ async def batch_encode(model: AnthropicModel, request: BatchRequest) -> EncodedB
         prepared.initial_thinking_override,
     )
     body = {name: value for name, value in params.items() if name != 'extra_body' and not isinstance(value, Omit)}
-    if is_str_dict(extra_body := params['extra_body']):
+    if is_body_mapping(extra_body := params['extra_body']):
         body.update(extra_body)
 
     if 'speed' in body or body.get('stream') is True or body.get('max_tokens') == 0:
@@ -172,13 +173,17 @@ async def batch_cancel(model: AnthropicModel, batch: Batch) -> Batch:
 def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchRequest) -> ModelResponse:
     if result.status == 'succeeded':
         assert result.body is not None
-        message = BetaMessageBatchSucceededResult.model_validate_json(result.body).message
+        # Read without validation, as the SDK reads Messages responses: the API sends stop reasons its literal doesn't
+        # list yet, such as `schema_enforcement_failed`. `construct` is the SDK's override, which builds nested models.
+        message = BetaMessageBatchSucceededResult.construct(**json.loads(result.body)).message
         prepared_settings, model_request_parameters = prepare_decode(model, request)
         response = model._process_response(  # pyright: ignore[reportPrivateUsage]
             message,
             model_request_parameters,
             cast('AnthropicModelSettings', prepared_settings or {}),
             code_execution_in_open_turn=open_turn_has_code_execution(request.messages, model.system),
+            # This result's own pages are matched first, so an earlier page with the same quote doesn't hide them.
+            fallback_fetched_pages=fetched_pages_from_history(request.messages),
         )
         return batch_priced(response)
     if result.status == 'errored':
