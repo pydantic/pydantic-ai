@@ -59,6 +59,7 @@ from ._resolutions import record_resolution
 
 if TYPE_CHECKING:
     from pydantic_ai import _agent_graph
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.agent.abstract import AbstractAgent, AgentModelSettings
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
     from pydantic_ai.capabilities.prefix_tools import PrefixTools
@@ -749,6 +750,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         A trace then records the id only when the run includes content, like the rest of that content.
         """
         return False
+
+    def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+        """Extra metadata fields to merge into this capability's `pydantic_ai.capabilities` span record.
+
+        Internal, in-tree only.
+        """
+        return {}
 
     def _derived_id_source(self) -> str | None:
         """What this capability derived its `id` from, or `None` if it was given one or has none.

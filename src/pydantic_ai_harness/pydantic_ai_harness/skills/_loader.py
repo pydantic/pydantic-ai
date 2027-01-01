@@ -156,6 +156,17 @@ class SkillDefinition:
         """Absolute workspace path of the skill's directory, which holds any `scripts/` or `references/`."""
         return posixpath.dirname(self.path)
 
+    @property
+    def content_hash(self) -> str:
+        """16-character SHA-256 hex digest of the skill's catalog description and Markdown body."""
+        payload = f'{catalog_description(self)}\n\n{self.body}'.encode()
+        return hashlib.sha256(payload).hexdigest()[:16]
+
+    @property
+    def line_count(self) -> int:
+        """Number of lines in the skill's Markdown body."""
+        return len(self.body.splitlines())
+
     def render(self, arguments: str | None = None) -> str:
         """The skill's instructions as the model receives them: a heading, the skill's directory, and the body.
 

@@ -58,6 +58,7 @@ from .abstract import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.agent.abstract import AbstractAgent, AgentModelSettings
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
     from pydantic_ai.durable_exec import DurabilityEngineSpec
@@ -135,6 +136,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _id_is_content(self) -> bool:
         # Likewise, an adopted `id` is content when the wrapped capability's is.
         return self._adopted_wrapped_id and self.wrapped._id_is_content()
+
+    def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+        return self.wrapped._telemetry_record(include_content=include_content)
 
     def apply(self, visitor: Callable[[AbstractCapability[AgentDepsT]], None]) -> None:
         visitor(self)

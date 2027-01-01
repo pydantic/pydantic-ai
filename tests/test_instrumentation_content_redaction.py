@@ -22,13 +22,14 @@ recorded nowhere, or says why it needs neither, so a new parameter fails until s
 from __future__ import annotations
 
 import base64
+import hashlib
 import inspect
 import json
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 import httpx2
@@ -107,6 +108,7 @@ from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
 from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     CommandResult,
     LocalWorkspaceBackend,
     Workspace,
@@ -117,6 +119,9 @@ from pydantic_ai.workspaces import (
 from .conftest import try_import
 from .manifests import assert_classified
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
+
+if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 
 with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the
@@ -139,6 +144,9 @@ with try_import() as mcp_installed:
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai.mcp import MCPToolset
+
+with try_import() as harness_installed:
+    from pydantic_ai_harness.skills import Skills
 
 MCP_SDK_V2 = mcp_installed() and _mcp_compat.MCP_SDK_V2
 
@@ -195,6 +203,7 @@ SECRETS = {
     'toolset_class': 'SENTINEL_toolset_class',
     # An id taken from run content, like a Harness skill's name.
     'content_id': 'SENTINEL-content-id',
+    'capability_content_hash': 'SENTINEL-capability-content-hash',
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
@@ -213,14 +222,14 @@ SECRETS = {
 }
 
 
-def _span_text(span: ReadableSpan) -> str:
+def _span_text(span: ReadableSpan, *, exclude_attributes: Collection[str] = ()) -> str:
     """Everything a backend would receive for one span, as text to search.
 
     Deliberately not `exported_spans_as_dict()`: that view drops the status, whose description
     repeated every exception message, and truncates stack traces.
     """
     parts: list[str] = [span.name, str(span.status.description or '')]
-    parts += [f'{key}={value}' for key, value in (span.attributes or {}).items()]
+    parts += [f'{key}={value}' for key, value in (span.attributes or {}).items() if key not in exclude_attributes]
     for event in span.events:
         parts.append(event.name)
         parts += [f'{key}={value}' for key, value in (event.attributes or {}).items()]
@@ -1294,6 +1303,87 @@ async def test_no_content_reaches_telemetry_from_a_content_id_a_factory_returns(
     await agent.run('go')
 
     check(exporter, include_content, {'content_id'})
+
+
+class TelemetryRecordCapability(AbstractCapability[object]):
+    """A capability whose `_telemetry_record` carries a content-derived digest gated on `include_content`."""
+
+    id = 'telemetry-record'
+
+    def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+        record: _CapabilityTelemetryRecord = {'line_count': 42}
+        if include_content:
+            record['content_hash'] = SECRETS['capability_content_hash']
+        return record
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_capability_telemetry_record(include_content: bool) -> None:
+    """Content-derived fields from `_telemetry_record` appear only when content capture is enabled."""
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(TestModel(), capabilities=[TelemetryRecordCapability(), Instrumentation(settings=settings)])
+    await agent.run('go')
+
+    check(exporter, include_content, {'capability_content_hash'})
+
+
+@posix_only
+@pytest.mark.skipif(not harness_installed(), reason='pydantic-ai-harness not installed')
+@pytest.mark.parametrize('authority_mode', ['operator', 'user'])
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_harness_skills(
+    tmp_path: Path, authority_mode: Literal['operator', 'user'], include_content: bool
+) -> None:
+    """Skill descriptions, bodies, `content_hash`, and content-redacted skill names stay out of spans when content is off."""
+    skill_name = 'sentinel-skill-id'
+    skill_desc = SECRETS['capability_description']
+    skill_body = SECRETS['capability_instruction']
+    skill_dir = tmp_path / 'skills' / skill_name
+    skill_dir.mkdir(parents=True)
+    (skill_dir / 'SKILL.md').write_text(f'---\ndescription: {skill_desc}\n---\n\n{skill_body}\n', encoding='utf-8')
+    expected_hash = hashlib.sha256(f'{skill_desc}\n\n{skill_body}'.encode()).hexdigest()[:16]
+
+    settings, exporter = redacted_setup(include_content)
+    step = 0
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            if authority_mode == 'operator':
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': skill_name}, tool_call_id='c1')])
+            return ModelResponse(parts=[ToolCallPart('load_skill', {'name': skill_name}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    backend = LocalWorkspaceBackend(tmp_path)
+    workspace: LocalWorkspaceBackend | AuthorityWorkspace = (
+        backend if authority_mode == 'operator' else AuthorityWorkspace(Workspace(backend), authority='user')
+    )
+    agent = Agent(FunctionModel(respond), capabilities=[Skills('skills'), Instrumentation(settings=settings)])
+    await agent.run('go', workspace=workspace)
+
+    check(exporter, include_content, {'capability_description', 'capability_instruction'})
+
+    spans = exporter.get_finished_spans()
+    (run_span,) = [span for span in spans if span.name.startswith('invoke_agent')]
+    capabilities_attr = str((run_span.attributes or {}).get('pydantic_ai.capabilities', ''))
+    exported = '\n'.join(_span_text(span) for span in spans)
+    if include_content:
+        assert expected_hash in exported
+        assert skill_name in exported
+        if authority_mode == 'operator':
+            assert skill_name in capabilities_attr
+    else:
+        assert expected_hash not in exported
+        if authority_mode == 'user':
+            assert skill_name not in exported
+        else:
+            # `model_request_parameters` retains `deferred_capabilities` and `deferred_capability_ids` unless
+            # `include_model_request_parameters=False`; every other span field redacts `_id_is_content()`.
+            non_param_exported = '\n'.join(
+                _span_text(span, exclude_attributes={'model_request_parameters'}) for span in spans
+            )
+            assert skill_name not in non_param_exported
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -2454,9 +2544,18 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
     ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
-        channels=('capability_instruction', 'capability_data', 'capability_description', 'state', 'enqueued_state'),
+        channels=(
+            'capability_instruction',
+            'capability_data',
+            'capability_description',
+            'capability_content_hash',
+            'state',
+            'enqueued_state',
+        ),
         reason='In `test_no_content_reaches_telemetry_from_capability_parts`, '
-        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog` and '
+        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog`, '
+        '`test_no_content_reaches_telemetry_from_capability_telemetry_record`, '
+        '`test_no_content_reaches_telemetry_from_harness_skills` and '
         '`test_no_content_reaches_telemetry_from_state`.',
     ),
     ('run', 'user_prompt'): Swept(channels=('user_prompt',), reason='In every scenario.'),

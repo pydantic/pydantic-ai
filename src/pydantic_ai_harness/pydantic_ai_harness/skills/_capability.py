@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Self, get_args, overload
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, get_args, overload
 
 from pydantic import Field
 
@@ -43,6 +43,9 @@ from pydantic_ai_harness.skills._loader import (
 )
 from pydantic_ai_harness.skills._parts import SkillListingPart
 from pydantic_ai_harness.skills._toolset import UntrustedSkills, UntrustedSkillsToolset
+
+if TYPE_CHECKING:
+    from pydantic_ai._instrumentation import _CapabilityTelemetryRecord  # pyright: ignore[reportPrivateUsage]
 
 _MAX_DESCRIPTION_LENGTH = 1024
 _MAX_READ_CHARS = 50_000
@@ -111,12 +114,19 @@ class _Skill(AbstractCapability[AgentDepsT]):
         self.description = catalog_description(skill).replace('\n', '\n  ')
         self.defer_loading = True
         self.instructions = skill.render()
+        self._skill = skill
 
     def get_instructions(self) -> str:
         return self.instructions
 
     def _id_is_content(self) -> bool:
         return True
+
+    def _telemetry_record(self, *, include_content: bool) -> _CapabilityTelemetryRecord:
+        record: _CapabilityTelemetryRecord = {'line_count': self._skill.line_count}
+        if include_content:
+            record['content_hash'] = self._skill.content_hash
+        return record
 
 
 @dataclass(init=False, repr=False)

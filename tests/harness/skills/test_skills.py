@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -395,9 +396,18 @@ class TestSkills:
     async def test_agent_run_span_records_each_skill_and_whether_it_was_loaded(
         self, tmp_path: Path, include_content: bool
     ) -> None:
-        """A skill's name comes from a workspace directory, so it is recorded only with content."""
-        _write_skill(tmp_path / 'skills', 'review')
+        """A skill's name and content digest come from workspace content, so they are recorded only with content."""
+        _write_skill(
+            tmp_path / 'skills',
+            'review',
+            frontmatter='description: Review changes.\nwhen_to_use: Use before merging.',
+            body='First line.\nSecond line.\nThird line.',
+        )
         _write_skill(tmp_path / 'skills', 'deploy')
+        expected_review_hash = hashlib.sha256(
+            b'Review changes. Use before merging.\n\nFirst line.\nSecond line.\nThird line.'
+        ).hexdigest()[:16]
+        expected_deploy_hash = hashlib.sha256(b'Help with the task.\n\nFollow these directions.').hexdigest()[:16]
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -415,11 +425,19 @@ class TestSkills:
                 'active': True,
                 'members': {
                     'pydantic_ai.capabilities.AbstractCapability': [
-                        {'id': 'deploy', 'defer_loading': True, 'active': False},
-                        {'id': 'review', 'defer_loading': True, 'active': True},
+                        {
+                            **({'id': 'deploy', 'content_hash': expected_deploy_hash} if include_content else {}),
+                            'defer_loading': True,
+                            'active': False,
+                            'line_count': 1,
+                        },
+                        {
+                            **({'id': 'review', 'content_hash': expected_review_hash} if include_content else {}),
+                            'defer_loading': True,
+                            'active': True,
+                            'line_count': 3,
+                        },
                     ]
-                    if include_content
-                    else [{'defer_loading': True, 'active': False}, {'defer_loading': True, 'active': True}]
                 },
             }
         ]
@@ -429,6 +447,29 @@ class TestSkills:
             for span in exporter.get_finished_spans()
             if span.name.startswith('chat ') and span.attributes
         ] == [('instrumentation', 'tool_search'), ('instrumentation', 'tool_search', *loaded)]
+
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_load_skill_span_records_content_hash_and_line_count(
+        self, tmp_path: Path, include_content: bool
+    ) -> None:
+        _write_skill(tmp_path / 'skills', 'review', description='Review PRs.', body='Line one.\nLine two.')
+        expected_hash = hashlib.sha256(b'Review PRs.\n\nLine one.\nLine two.').hexdigest()[:16]
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        model, _, _ = _calling(ToolCallPart('list_skills', {}), ToolCallPart('load_skill', {'name': 'review'}))
+        agent: Agent[None, str] = Agent(model, capabilities=[Skills('skills')])
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
+
+        await agent.run('go', workspace=untrusted(tmp_path))
+
+        (tool_span,) = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool load_skill']
+        attrs = dict(tool_span.attributes or {})
+        assert attrs['pydantic_ai.skills.line_count'] == 2
+        if include_content:
+            assert attrs['pydantic_ai.skills.content_hash'] == expected_hash
+        else:
+            assert 'pydantic_ai.skills.content_hash' not in attrs
 
     @pytest.mark.parametrize(
         ('suffix', 'spec_text'),
