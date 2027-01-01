@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import cast
 
 from opentelemetry.util.types import AttributeValue
 
@@ -13,7 +12,9 @@ from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._instrumentation import (
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
+    operational_setting_attributes,
     record_uncaught_errors,
+    recorded_settings,
     serialize_any,
     server_attributes,
 )
@@ -25,42 +26,6 @@ from .settings import TranscriptionSettings
 from .wrapper import WrapperTranscriptionModel
 
 __all__ = 'InstrumentedTranscriptionModel', 'instrument_transcription_model'
-
-# Matches the shared operational/unrecorded setting helpers in `_instrumentation.py` (see PR #16774);
-# reuse them directly once that PR merges.
-_OPERATIONAL_SETTING_ATTRIBUTES: dict[str, str] = {
-    'timeout': 'pydantic_ai.request.timeout',
-    'languages': 'pydantic_ai.request.languages',
-    'timestamps': 'pydantic_ai.request.timestamps',
-    'diarize': 'pydantic_ai.request.diarize',
-}
-_CODE_VALUED_SETTINGS = frozenset({'languages', 'timestamps'})
-_UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
-
-
-def _operational_setting_attributes(settings: Mapping[str, object] | None) -> dict[str, AttributeValue]:
-    """The operational settings recorded on every transcription span, with or without `include_content`."""
-    attributes: dict[str, AttributeValue] = {}
-    for key, name in _OPERATIONAL_SETTING_ATTRIBUTES.items():
-        value = (settings or {}).get(key)
-        if isinstance(value, bool | int | float):
-            attributes[name] = value
-        elif key in _CODE_VALUED_SETTINGS and isinstance(value, str):
-            attributes[name] = value
-        elif key in _CODE_VALUED_SETTINGS and isinstance(value, list | tuple):
-            codes = [item for item in cast(Sequence[object], value) if isinstance(item, str)]
-            if len(codes) == len(cast(Sequence[object], value)):
-                attributes[name] = codes
-    return attributes
-
-
-def _recorded_settings(
-    settings: Mapping[str, object] | None, instrumentation: InstrumentationSettings
-) -> dict[str, object]:
-    """The settings recorded as `transcription_settings`: none without `include_content`, never `_UNRECORDED_SETTINGS`."""
-    if not instrumentation.include_content or not settings:
-        return {}
-    return {key: value for key, value in settings.items() if key not in _UNRECORDED_SETTINGS}
 
 
 def instrument_transcription_model(
@@ -114,12 +79,12 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
             'gen_ai.operation.name': operation,
             'gen_ai.output.type': 'text',
             **self.model_attributes(self.wrapped),
-            **_operational_setting_attributes(settings),
+            **operational_setting_attributes(settings),
         }
 
         include_content = self.instrumentation_settings.include_content
         settings_to_record = (
-            _recorded_settings(settings, self.instrumentation_settings)
+            recorded_settings(settings, self.instrumentation_settings)
             if self.instrumentation_settings.include_model_request_parameters
             else {}
         )
