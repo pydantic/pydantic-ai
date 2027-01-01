@@ -435,6 +435,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self._sessions[session_id] = state
         for update in stored.updates:
             await self._conn.session_update(session_id=session_id, update=update)
+        await self._send_restored_usage_update(state)
         return schema.LoadSessionResponse(config_options=self._model_config_options(state.model))
 
     async def _persist(self, state: SessionState[AgentDepsT]) -> None:
@@ -738,12 +739,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         """
         if run_model is None:
             return stop_reason
-        window = resolve_context_window(run_model)
-        update = schema.UsageUpdate(
-            session_update='usage_update',
-            used=estimate_context_tokens(history),
-            size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
-        )
+        update = self._build_usage_update(history, run_model)
         try:
             await turn.conn.session_update(session_id=turn.session_id, update=update)
         except asyncio.CancelledError:
@@ -751,6 +747,33 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         except Exception:
             pass
         return stop_reason
+
+    async def _send_restored_usage_update(self, state: SessionState[AgentDepsT]) -> None:
+        """Restore the client's context gauge after `session/load` replays the transcript.
+
+        The reading is derived from the restored history and the session's model, so nothing new
+        is persisted. Best-effort, as at the end of a turn: a failure to send this cosmetic update
+        does not fail reopening the session. Cancellation still propagates.
+        """
+        conn = self._conn
+        assert conn is not None
+        try:
+            model = self._resolve_run_model(state.model) or self._agent.model
+            if model is None:
+                return
+            update = self._build_usage_update(state.history, model)
+            await conn.session_update(session_id=state.session_id, update=update)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _build_usage_update(history: list[ModelMessage], model: Model | str) -> schema.UsageUpdate:
+        window = resolve_context_window(model)
+        return schema.UsageUpdate(
+            session_update='usage_update',
+            used=estimate_context_tokens(history),
+            size=window if window is not None else DEFAULT_CONTEXT_WINDOW,
+        )
 
     async def _run_model_pass(
         self,
