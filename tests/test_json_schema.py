@@ -2178,8 +2178,11 @@ def test_inline_defs_keeps_as_written_a_definition_that_refs_a_transformed_one_w
     assert not validator.is_valid({'guard': {'y': {'n': 1}}})
 
 
-@pytest.mark.parametrize('keyword', ['title', '$comment', 'examples'])
-def test_inline_defs_makes_no_as_written_copy_where_only_an_annotation_is_dropped(keyword: str):
+@pytest.mark.parametrize(
+    'keyword,value',
+    [('title', 'N'), ('$comment', 'N'), ('examples', 'N'), ('discriminator', {'propertyName': 's'})],
+)
+def test_inline_defs_makes_no_as_written_copy_where_only_an_annotation_is_dropped(keyword: str, value: object):
     """A definition whose only change is a dropped annotation accepts the same values, so one copy serves.
 
     Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
@@ -2194,7 +2197,7 @@ def test_inline_defs_makes_no_as_written_copy_where_only_an_annotation_is_droppe
     schema: JsonSchema = {
         'type': 'object',
         'properties': {'a': ref, 'b': {'not': ref}},
-        '$defs': {'N': {keyword: 'N', 'type': 'object', 'properties': {'s': ref}}},
+        '$defs': {'N': {keyword: value, 'type': 'object', 'properties': {'s': ref}}},
     }
 
     walked = _DropAnnotationTransformer(schema).walk()
@@ -2206,9 +2209,10 @@ def test_inline_defs_makes_no_as_written_copy_where_only_an_annotation_is_droppe
     }
 
 
-@pytest.mark.parametrize('name', ['title', '$comment', 'examples'])
+@pytest.mark.parametrize('name', ['title', '$comment', 'examples', 'discriminator'])
 def test_inline_defs_keeps_as_written_a_definition_that_loses_a_property_named_like_an_annotation(name: str):
-    """A property named `title`, `$comment` or `examples` isn't the annotation, so losing it makes the copy.
+    """A property named `title`, `$comment`, `examples` or `discriminator` isn't the annotation, so
+    losing it makes the copy.
 
     Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
     """

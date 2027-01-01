@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, NoReturn, TypeAlias, assert_never, cast
+from typing import Any, ClassVar, Literal, NamedTuple, NoReturn, TypeAlias, assert_never, cast
 from urllib.parse import unquote
 
 from pydantic import JsonValue
@@ -437,6 +437,16 @@ class UseAsRubric(UseEnumMemberDocstrings):
     """
 
 
+class _WalkedDef(NamedTuple):
+    """A walked definition, cached by `JsonSchemaTransformer._copy_walked_def`."""
+
+    schema: JsonSchema
+    values: int
+    """How many JSON values the walk counted."""
+    transform_changes: int
+    """How many nodes `transform()` changed."""
+
+
 @dataclass(init=False)
 class JsonSchemaTransformer(ABC):
     """Walks a JSON schema, applying transformations to it at each level.
@@ -448,7 +458,7 @@ class JsonSchemaTransformer(ABC):
     pydantic.json_schema.GenerateJsonSchema, rather than making use of this machinery.
     """
 
-    _ANNOTATION_KEYWORDS: ClassVar[frozenset[str]] = frozenset(('title', '$comment', 'examples'))
+    _ANNOTATION_KEYWORDS: ClassVar[frozenset[str]] = frozenset(('title', '$comment', 'examples', 'discriminator'))
     """Keywords `_snapshot` leaves out, so a change to one alone doesn't count as a change by `transform()`."""
 
     def __init__(
@@ -478,7 +488,7 @@ class JsonSchemaTransformer(ABC):
         self.defs: dict[str, _JsonSchemaNode] = deepcopy(self.schema.get('$defs', {}))
         self.refs_stack: list[str] = []
         self.recursive_refs: set[str] = set[str]()
-        self._walked_defs: dict[str, tuple[JsonSchema, int, int]] = {}
+        self._walked_defs: dict[str, _WalkedDef] = {}
         self._transform_changes = 0
         """How many nodes `transform()` changed, counted during `walk()`'s second pass."""
         self._inlined = InlinedValues('JSON schema')
@@ -590,7 +600,7 @@ class JsonSchemaTransformer(ABC):
         That is one `transform()` changed, or whose transformed copy `$ref`s, directly or through others, one it changed.
         The name is `<name>_as_written`, numbered from `_2` where it's taken.
         """
-        differing = {name for name in defs if self._walked_defs[name][2]}
+        differing = {name for name in defs if self._walked_defs[name].transform_changes}
         # A transformed copy that `$ref`s a changed definition instead of inlining it counts none of its changes.
         referrers: dict[str, list[str]] = {}
         for name, schema in defs.items():
@@ -685,7 +695,7 @@ class JsonSchemaTransformer(ABC):
             return walked
         finally:
             self.schema, self._unwalked_ref_writer = schema, None
-        changed = writer.wrote_out or writer.kept if dangling else writer.aliased
+        changed = (writer.wrote_out or bool(writer.kept)) if dangling else writer.aliased
         return rewalked if changed else walked
 
     def _percent_spelled_refs(self, schemas: Iterable[JsonSchema]) -> Iterator[tuple[str, str]]:
@@ -840,11 +850,13 @@ class JsonSchemaTransformer(ABC):
         if (cached := self._walked_defs.get(key)) is None:
             start, changes_start = self._inlined.count, self._transform_changes
             walked = self._walk_def(key, {})
-            self._walked_defs[key] = (walked, self._inlined.count - start, self._transform_changes - changes_start)
+            self._walked_defs[key] = _WalkedDef(
+                walked, self._inlined.count - start, self._transform_changes - changes_start
+            )
         else:
-            walked, values, changes = cached
-            self._inlined.add(values)
-            self._transform_changes += changes
+            walked = cached.schema
+            self._inlined.add(cached.values)
+            self._transform_changes += cached.transform_changes
         return deepcopy(walked)
 
     def _walk_def(self, key: str, siblings: JsonSchema) -> JsonSchema:
@@ -994,7 +1006,8 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     When they all resolve, they stay. If a subclass's `transform()` changes the keywords or direct subschemas of a
     definition one of them points at, or of one it leads to through `$ref`s, that `$ref` points at a second copy of the
     definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`, and `_2`, `_3` and so
-    on added where that is taken. A change to `title`, `$comment` or `examples` alone makes no copy.
+    on added where that is taken. A change to `title`, `$comment`, `examples` or `discriminator` alone
+    makes no copy.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
