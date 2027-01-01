@@ -3795,10 +3795,10 @@ async def test_resume_cancelled_after_recording_a_denial_takes_the_same_results_
         run = asyncio.create_task(
             agent.run(message_history=history, deferred_tool_results=results, cancellation_token=token)
         )
-        await running.wait()
+        await asyncio.wait_for(running.wait(), timeout=READINESS_WAIT_TIMEOUT)
         token.cancel()
         with pytest.raises(RunCancelled):
-            await run
+            await asyncio.wait_for(asyncio.shield(run), timeout=READINESS_WAIT_TIMEOUT)
 
     interrupted = messages[-1]
     assert isinstance(interrupted, ModelRequest)
