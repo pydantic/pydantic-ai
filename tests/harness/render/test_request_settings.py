@@ -24,8 +24,8 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import RenderWorkflows
-from tests.tool_choice_read_back import TOOL_CHOICE_SITES, tool_choice_agent
 
+from ...tool_choice_read_back import TOOL_CHOICE_SITES, tool_choice_agent
 from .conftest import RecordingTaskContext, TaskBoundary, run_agent_in_task
 
 SECRETS = {'acme': 'Bearer s3cret-acme'}

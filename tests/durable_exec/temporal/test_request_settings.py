@@ -484,8 +484,8 @@ def _record_compaction(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
     return ModelResponse(parts=[TextPart('<summary>Explored.</summary>' if asks_for_record else 'done')])
 
 
-def search() -> str:
-    raise AssertionError('not called')  # pragma: no cover
+def search() -> None:
+    """Never called: the model only answers in text."""
 
 
 def _search_at_first_step(ctx: RunContext[None]) -> ModelSettings:
