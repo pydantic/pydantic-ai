@@ -40,6 +40,7 @@ from .._batch_codec import (
     unrun_error,
 )
 from ..batch import Batch, BatchRequest, BatchResult, BatchStatus, EncodedBatchRequest
+from ._citations import fetched_pages_from_history
 from ._errors import ERROR_TYPE_STATUS_CODES, api_error
 from ._native_tools import open_turn_has_code_execution
 
@@ -181,6 +182,8 @@ def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchReque
             model_request_parameters,
             cast('AnthropicModelSettings', prepared_settings or {}),
             code_execution_in_open_turn=open_turn_has_code_execution(request.messages, model.system),
+            # This result's own pages are matched first, so an earlier page with the same quote doesn't hide them.
+            fallback_fetched_pages=fetched_pages_from_history(request.messages),
         )
         return batch_priced(response)
     if result.status == 'errored':

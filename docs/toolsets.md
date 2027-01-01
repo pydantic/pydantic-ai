@@ -419,6 +419,8 @@ _(This example is complete, it can be run "as is")_
 
 [`RenamedToolset`][pydantic_ai.toolsets.RenamedToolset] wraps a toolset and lets you rename tools using a dictionary mapping new names to original names. This is useful when the names provided by a toolset are ambiguous or would conflict with tools defined by other toolsets, but [prefixing them](#prefixing-tool-names) creates a name that is unnecessarily long or could be confusing to the model.
 
+Each tool can have only one new name: if several point to the same original tool, only the last one is used and a `UserWarning` names the others when the tools are listed.
+
 To chain transformations, call [`renamed()`][pydantic_ai.toolsets.AbstractToolset.renamed] on any toolset.
 
 ```python {title="renamed_toolset.py" requires="function_toolset.py,combined_toolset.py"}

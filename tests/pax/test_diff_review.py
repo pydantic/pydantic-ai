@@ -306,6 +306,7 @@ async def test_textconv_disabled_racy_git_and_isolated_git_env(repo: Path, monke
     assert 'GIT_NO_REPLACE_OBJECTS' not in plain_env
     assert 'core.fsmonitor=false' in iso_cmd and iso_stdin == subprocess.DEVNULL
     assert f'core.hooksPath={os.devnull}' in iso_cmd
+    assert 'safe.bareRepository=explicit' in plain_cmd and 'safe.bareRepository=explicit' in iso_cmd
     assert 'OPENAI_API_KEY' not in iso_env
     assert iso_env['GIT_NO_REPLACE_OBJECTS'] == '1'
     assert iso_env['GIT_TERMINAL_PROMPT'] == '0' and iso_env['GIT_OPTIONAL_LOCKS'] == '0'
@@ -650,13 +651,24 @@ async def test_delete_checkpoint_skips_git_when_absent_and_handles_packed_reftab
     bare = tmp_path / 'bare.git'
     git(repo, 'clone', '-q', '--bare', str(repo), str(bare))
     git(bare, 'update-ref', checkpoint_ref('bare-conv'), git(bare, 'rev-parse', 'HEAD^{tree}').strip())
-    await delete_checkpoint(bare, 'bare-conv')
+    await delete_checkpoint(bare, 'bare-conv', is_git_dir=True)
     assert git(bare, 'for-each-ref', checkpoint_ref('bare-conv')) == ''
 
     # Reftable repos (`.git/reftable`) fall through cleanly.
     (repo / '.git' / 'reftable').mkdir()
     await delete_checkpoint(repo, 'reftable-conv')
     (repo / '.git' / 'reftable').rmdir()
+
+
+async def test_a_bare_repository_is_used_only_when_named(repo: Path, tmp_path: Path) -> None:
+    """A bare repository is used only through `--git-dir`."""
+    bare = tmp_path / 'bare.git'
+    git(repo, 'clone', '-q', '--bare', str(repo), str(bare))
+
+    with pytest.raises(GitError, match='cannot use bare repository'):
+        await git_diff.run_git(bare, 'rev-parse', '--is-bare-repository')
+    named = await git_diff.run_git(bare, '--git-dir', str(bare), 'rev-parse', '--is-bare-repository')
+    assert named.strip() == b'true'
 
 
 async def test_bounded_patch_streaming_and_literal_pathspec_omission(

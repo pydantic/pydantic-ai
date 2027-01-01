@@ -36,7 +36,7 @@ from pydantic_ai_pax.runtime.session import Session, session_context
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from pydantic_ai_pax.ui.rendering.status import Status
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -379,7 +379,8 @@ class Forks(Generic[DepsT, OutputT]):
             await renderer.finish()
         else:
             # Structured output prints as-is, like a foreground turn, rather than as Markdown.
-            self.console.print(str(output), markup=False)
+            text = str(output).replace('\r\n', '\n')
+            self.console.print(terminal_plain_text(text), markup=False)
             self.console.print()
         done = f'{record.tag} finished in {record.elapsed:.1f}s.'
         if record.session_id is not None:
