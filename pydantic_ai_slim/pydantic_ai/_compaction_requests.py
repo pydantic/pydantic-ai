@@ -139,7 +139,7 @@ class CompactionRequests:
         self.deferred[tool_call_id] = focus
 
     def reject_nested(self) -> None:
-        """Raise inside a durable unit, for a request from a call nested under the ID of the unit's call."""
+        """Do nothing here. Inside a durable unit, raise for a request from a call nested under the ID of the unit's call."""
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source: type[Any], handler: GetCoreSchemaHandler) -> CoreSchema:

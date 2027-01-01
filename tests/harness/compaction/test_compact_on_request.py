@@ -9,7 +9,8 @@ from typing import Any
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, ToolKind
+from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
@@ -23,7 +24,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction import CompactOnRequest, SlidingWindowCompaction, SummarizingCompaction
 from tests.conftest import try_import
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
@@ -455,6 +458,37 @@ class TestCompactOnRequest:
             CompactOnRequest(min_tokens=0)
         with pytest.raises(ValueError, match='max_per_run must be positive'):
             CompactOnRequest(max_per_run=0)
+
+
+@pytest.mark.parametrize('tool_call_id', ['c1', None])
+async def test_compact_context_call_no_response_holds_still_requests_compaction(tool_call_id: str | None) -> None:
+    """A call a unit left to the run requests compaction even when no response in the history holds it.
+
+    Not a VCR test: the hook is called on its own, with a history that holds no response.
+    A unit test rather than a run: the hook is called on its own, so a context with no call ID can be passed to it.
+    """
+    requests = CompactionRequests()
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        tool_call_id=tool_call_id,
+        _compaction_requests=requests,
+    ).with_capability_state()
+
+    async def handler(args: ValidatedToolArgs) -> str:
+        requests.defer('c1', 'the plan')
+        return SCHEDULED
+
+    await CompactOnRequest[None]().wrap_tool_execute(
+        ctx,
+        call=_compact('c1'),
+        tool_def=ToolDefinition(name='compact_context', tool_kind=ToolKind('compaction', 'compact_context')),
+        args={},
+        handler=handler,
+    )
+
+    assert requests.requested == RequestedCompaction(reason='model_requested', focus='the plan')
 
 
 @pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')
