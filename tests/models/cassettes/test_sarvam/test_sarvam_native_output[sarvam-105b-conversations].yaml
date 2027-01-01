@@ -1,0 +1,106 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "483"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b-conversations
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        response_format:
+          type: json_schema
+          json_schema:
+            name: Order
+            schema:
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+              required:
+              - item
+              type: object
+              additionalProperties: false
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "530"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_700d2589-b6fc-4a3c-8b87-aeafcd339f85
+        choices:
+        - index: 0
+          message:
+            content: |-
+              {
+                "item": {
+                  "name": "mango",
+                  "quantity": 3
+                }
+              }
+            refusal: null
+            role: assistant
+          finish_reason: stop
+          logprobs: null
+        created: 1798045834
+        model: sarvam-105b-conversations
+        object: chat.completion
+        usage:
+          prompt_tokens: 20
+          completion_tokens: 28
+          total_tokens: 48
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 0
+  recorded_at: 2026-12-23T17:10:34.996980+00:00

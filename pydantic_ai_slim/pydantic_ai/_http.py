@@ -31,6 +31,7 @@ __all__ = (
     'LegacyTimeoutException',
     'LegacyTransportError',
     'create_async_httpx2_client',
+    'httpx_module',
     'legacy_httpx',
     'to_httpx2_timeout',
     'warn_if_legacy_httpx_client',
@@ -44,9 +45,13 @@ See https://github.com/openai/openai-python/blob/v1.54.4/src/openai/_constants.p
 """
 
 try:
-    import httpx as legacy_httpx
+    import httpx as httpx_module
 except ImportError:
-    legacy_httpx = None
+    httpx_module = None
+
+# After `httpx2.alias_httpx()`, `import httpx` returns `httpx2`, so there is no legacy HTTPX to tell apart. Use
+# `legacy_httpx` to handle the second HTTPX family, and `httpx_module` for whatever `import httpx` resolves to.
+legacy_httpx = None if httpx_module is httpx2 else httpx_module
 
 if TYPE_CHECKING:
     import httpx
