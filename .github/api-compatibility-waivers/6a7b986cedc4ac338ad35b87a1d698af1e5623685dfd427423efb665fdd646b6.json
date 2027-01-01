@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 1.0 removes `DaytonaSandbox(auto_stop_interval=)` (minutes), deprecated in harness 0.81.0 (#12997); pass `idle_timeout` in seconds. `DaytonaSandboxBackend(auto_stop_interval=)` is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}

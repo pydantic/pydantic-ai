@@ -137,10 +137,12 @@ with try_import() as openai_imports:
         OpenRouterProvider,
         # OpenRouter installs its own Google transformer; importable so inline_snapshot can name it.
         _OpenRouterGoogleJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
+        _OpenRouterInlineDefsJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.providers.otari import OtariProvider
     from pydantic_ai.providers.ovhcloud import OVHcloudProvider
     from pydantic_ai.providers.sambanova import SambaNovaProvider
+    from pydantic_ai.providers.sarvam import SarvamProvider
     from pydantic_ai.providers.snowflake import SnowflakeProvider
     from pydantic_ai.providers.stav import StavProvider
     from pydantic_ai.providers.together import TogetherProvider
@@ -213,6 +215,9 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_chat_supports_document_input': True,
     # AnthropicModelProfile subclass defaults
     'anthropic_supports_fast_speed': False,
+    'anthropic_max_strict_tools': 20,
+    'anthropic_max_strict_optional_parameters': 24,
+    'anthropic_max_strict_union_parameters': 16,
     'anthropic_supports_adaptive_thinking': False,
     'anthropic_supports_effort': False,
     'anthropic_supports_xhigh_effort': False,
@@ -269,6 +274,7 @@ def test_anthropic_claude_sonnet_4_6():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'json_schema_transformer': AnthropicJsonSchemaTransformer,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'supports_thinking': True,
             'thinking_tags': ('<thinking>', '</thinking>'),
@@ -322,6 +328,7 @@ def test_anthropic_claude_opus_4_7():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'json_schema_transformer': AnthropicJsonSchemaTransformer,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'supports_thinking': True,
             'anthropic_supports_fast_speed': True,
@@ -379,6 +386,7 @@ def test_anthropic_claude_haiku_4_5():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'json_schema_transformer': AnthropicJsonSchemaTransformer,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'supports_thinking': True,
             'thinking_tags': ('<thinking>', '</thinking>'),
@@ -426,6 +434,7 @@ def test_anthropic_claude_3_5_sonnet_legacy():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_thinking': True,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'anthropic_supports_max_effort': True,
@@ -499,6 +508,7 @@ def test_openai_gpt_5_4():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -585,6 +595,7 @@ def test_openai_gpt_5_6():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -652,6 +663,7 @@ def test_openai_gpt_6_astra():
             'supports_mid_conversation_effort': True,
             'openai_supports_batch_api': True,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -981,6 +993,7 @@ def test_openai_gpt_4o():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -1020,6 +1033,7 @@ def test_openai_o3_mini():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -1075,6 +1089,7 @@ def test_openai_codex_gpt_5_6():
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': False,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': False,
             'compaction_instructions': 'system_prompt',
@@ -1161,7 +1176,14 @@ def test_google_gemini_2_5_flash():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
         }
     )
@@ -1196,7 +1218,14 @@ def test_google_gemini_2_5_flash_image():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
         }
     )
@@ -1433,6 +1462,7 @@ def test_gateway_gpt_oss_inline_defs():
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'openai_supports_batch_api': True,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -1775,6 +1805,7 @@ def test_bedrock_anthropic_claude_sonnet_4_5():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'bedrock_send_back_thinking_parts': True,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'supports_json_schema_output': True,
             'bedrock_supports_prompt_caching': True,
@@ -1861,6 +1892,7 @@ def test_bedrock_anthropic_with_geo_prefix():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'bedrock_supports_tool_caching': True,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'supports_json_schema_output': True,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document', 'image'}),
@@ -1910,6 +1942,7 @@ def test_bedrock_anthropic_legacy_claude_3():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'bedrock_supports_tool_caching': True,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document', 'image'}),
             'anthropic_supports_max_effort': True,
@@ -2404,6 +2437,7 @@ def test_openrouter_anthropic_claude_sonnet_4_6():
             'supports_video_input': False,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'supports_thinking': True,
             'thinking_tags': ('<thinking>', '</thinking>'),
@@ -2689,7 +2723,7 @@ def test_openrouter_zai_glm_5_3():
     profile = OpenRouterProvider.model_profile('z-ai/glm-5.3')
     assert _normalize(profile) == snapshot(
         {
-            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
             'supports_image_input': False,
             'supports_audio_file_input': False,
             'supports_video_input': False,
@@ -2765,6 +2799,7 @@ def test_github_copilot_anthropic_claude_haiku_4_5():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'supports_thinking': True,
             'forced_tool_choice_disables_thinking': True,
@@ -2931,7 +2966,7 @@ def test_openrouter_qwen():
     profile = OpenRouterProvider.model_profile('qwen/qwen3-235b-a22b')
     assert _normalize(profile) == snapshot(
         {
-            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
             'supports_video_input': False,
             'ignore_streamed_leading_whitespace': True,
             'openai_chat_thinking_field': 'reasoning',
@@ -2988,7 +3023,7 @@ def test_openrouter_meta_llama():
     profile = OpenRouterProvider.model_profile('meta-llama/llama-3.3-70b-instruct')
     assert _normalize(profile) == snapshot(
         {
-            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
             'supports_image_input': False,
             'supports_audio_file_input': False,
             'supports_video_input': False,
@@ -3817,6 +3852,7 @@ def test_litellm_openai_gpt():
                     'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
                     'thinking_tags': ('<thinking>', '</thinking>'),
                     'mimics_assistant_message_formatting': True,
+                    'drops_carried_thinking': True,
                     'supports_json_schema_output': True,
                     'supports_thinking': True,
                     'thinking_enabled_by_default': True,
@@ -4594,7 +4630,7 @@ def test_openai_compatible_qwen3_next():
     assert {route: _normalize(profile) for route, profile in profiles.items()} == snapshot(
         {
             'openrouter': {
-                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
                 'supports_image_input': False,
                 'supports_audio_file_input': False,
                 'supports_video_input': False,
@@ -4618,7 +4654,7 @@ def test_openai_compatible_qwen3_next():
                 'may_tokenize_special_tokens_in_content': True,
             },
             'openrouter-thinking': {
-                'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                'json_schema_transformer': _OpenRouterInlineDefsJsonSchemaTransformer,
                 'supports_video_input': False,
                 'ignore_streamed_leading_whitespace': True,
                 'needs_json_string_tool_returns': True,
@@ -4803,6 +4839,7 @@ def test_anthropic_unknown_model_returns_some_profile():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_thinking': True,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'default_cache_retention': timedelta(seconds=300),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'anthropic_supports_max_effort': True,
@@ -4871,6 +4908,7 @@ def test_openai_provider_muse_route():
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_responses_background_items_expire': True,
             'openai_supports_batch_api': True,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -5014,6 +5052,7 @@ def test_vercel_anthropic_claude_sonnet():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_thinking': True,
             'thinking_tags': ('<thinking>', '</thinking>'),
             'forced_tool_choice_disables_thinking': True,
@@ -5174,6 +5213,7 @@ def test_heroku_returns_openai_transformer():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'supports_thinking': True,
             'forced_tool_choice_disables_thinking': True,
@@ -5285,6 +5325,7 @@ def test_otari_anthropic():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'supports_thinking': True,
             'thinking_enabled_by_default': True,
@@ -5349,7 +5390,14 @@ def test_otari_gemini():
                 }
             ),
             'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+                {
+                    'application/pdf',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'text/csv',
+                    'text/html',
+                    'text/markdown',
+                    'text/plain',
+                }
             ),
             'may_tokenize_special_tokens_in_content': False,
         }
@@ -5396,6 +5444,173 @@ def test_otari_open_weight_model():
             'may_tokenize_special_tokens_in_content': True,
         }
     )
+
+
+# =============================================================================
+# Sarvam — its own models and open weights, under its own IDs
+# =============================================================================
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('model_name', 'expected'),
+    [
+        pytest.param(
+            'new-model',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                }
+            ),
+            id='unknown',
+        ),
+        pytest.param(
+            'sarvam-105b',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'medium', 'none'}),
+                    'supports_image_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'context_window': 128000,
+                    'forced_tool_choice_disables_thinking': True,
+                    'default_structured_output_mode': 'prompted',
+                }
+            ),
+            id='sarvam-105b',
+        ),
+        pytest.param(
+            'sarvam-105b-conversations',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_image_input': False,
+                    'supports_json_object_output': True,
+                    'context_window': 32000,
+                    'supports_forced_tool_choice': False,
+                }
+            ),
+            id='sarvam-105b-conversations',
+        ),
+        pytest.param(
+            'qwen38-27b',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'medium', 'none'}),
+                    'context_window': 262144,
+                    'forced_tool_choice_disables_thinking': True,
+                    'default_structured_output_mode': 'prompted',
+                }
+            ),
+            id='qwen',
+        ),
+        pytest.param(
+            'glm5.3',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_always_enabled': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'supports_image_input': False,
+                    'context_window': 1048576,
+                }
+            ),
+            id='glm',
+        ),
+        pytest.param(
+            'glm5.3-flash',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_always_enabled': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'supports_image_input': True,
+                    'context_window': 1048576,
+                }
+            ),
+            id='glm-flash',
+        ),
+        pytest.param(
+            'gemma4',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max', 'none'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'context_window': 262144,
+                    'supports_forced_tool_choice': False,
+                }
+            ),
+            id='gemma',
+        ),
+        pytest.param(
+            'deepseekv4.1-flash-1214',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max', 'none'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'context_window': 1048576,
+                }
+            ),
+            id='deepseek',
+        ),
+    ],
+)
+def test_sarvam(model_name: str, expected: dict[str, object]):
+    assert _normalize(SarvamProvider.model_profile(model_name)) == expected
+    assert SarvamProvider.model_profile(model_name.upper()) == SarvamProvider.model_profile(model_name)
 
 
 # =============================================================================
@@ -5491,6 +5706,7 @@ def test_stav_anthropic():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,
+            'drops_carried_thinking': True,
             'supports_json_schema_output': True,
             'supports_thinking': True,
             'forced_tool_choice_disables_thinking': True,

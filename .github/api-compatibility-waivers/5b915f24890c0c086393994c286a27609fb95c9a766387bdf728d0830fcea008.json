@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 0.x: `BrowserUse` declares the default `id` `'browser_use'`, so two on one agent that agree become one and two that differ raise when the agent is built, like `PlaywrightBrowser`. `from_spec` defaults `id` to match, as `CodeMode.from_spec` does, so a spec-loaded `BrowserUse` gets the same default. The toolset id was already `'browser_use'` when `id` was unset, so durable operation names are unchanged; `id=None` still opts out.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19572"
+}

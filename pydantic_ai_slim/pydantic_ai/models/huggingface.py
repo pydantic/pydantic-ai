@@ -57,6 +57,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -211,6 +212,8 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
     _names_every_tool_file = True
+    # Hugging Face has no server-side tools, so another provider's native tool parts go as function tool calls.
+    _replays_foreign_native_tool_parts = False
 
     unsupported_settings = frozenset(
         {'citations', 'extra_headers', 'max_retries', 'parallel_tool_calls', 'service_tier', 'timeout', 'top_k'}
@@ -590,7 +593,7 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
                     case str() | TextContent():
                         content.append(HuggingFaceModel._map_text_content(item))
                     case ImageUrl():
-                        content.append(HuggingFaceModel._map_image_url(item))
+                        content.append(await HuggingFaceModel._map_image_url(item))
                     case BinaryContent():
                         content.append(HuggingFaceModel._map_binary_content(item))
                     case AudioUrl():
@@ -622,8 +625,12 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
         return ChatCompletionInputMessageChunk(type='text', text=text)
 
     @staticmethod
-    def _map_image_url(item: ImageUrl) -> ChatCompletionInputMessageChunk:
-        url = ChatCompletionInputURL(url=item.url)
+    async def _map_image_url(item: ImageUrl) -> ChatCompletionInputMessageChunk:
+        if item.force_download:
+            downloaded = await _download_item(item, data_format='base64_uri')
+            url = ChatCompletionInputURL(url=downloaded['data'])
+        else:
+            url = ChatCompletionInputURL(url=item.url)
         return ChatCompletionInputMessageChunk(type='image_url', image_url=url)
 
     @staticmethod
@@ -762,7 +769,17 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
     if response_usage is None:
         return usage.RequestUsage(unmeasured_requests=1)
 
+    # `prompt_tokens_details` isn't declared by the `huggingface_hub` types, so a backend that reports it leaves
+    # it as an extra attribute: recorded router responses carry it (see
+    # `tests/models/cassettes/test_huggingface/test_cache_read_tokens_from_recorded_router_hit.yaml`), in the
+    # OpenAI-standard shape documented at
+    # https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/retrieve
+    details = getattr(response_usage, 'prompt_tokens_details', None)
+    cached_tokens = details.get('cached_tokens') if _utils.is_str_dict(details) else None
+    if not isinstance(cached_tokens, int) or isinstance(cached_tokens, bool) or cached_tokens < 0:
+        cached_tokens = 0  # tolerate a missing, null or malformed count
     return usage.RequestUsage(
         input_tokens=response_usage.prompt_tokens,
         output_tokens=response_usage.completion_tokens,
+        cache_read_tokens=cached_tokens,
     )

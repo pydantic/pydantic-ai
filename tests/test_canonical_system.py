@@ -1004,7 +1004,8 @@ ANTHROPIC_REPLAY_CASES = [
         RECEIVERS['anthropic'],
         'openai',
         None,
-        snapshot([('user', ['text']), ('user', ['text']), ('assistant', ['text']), ('user', ['text'])]),
+        # OpenAI's reasoning is left out: Claude refuses another provider's (`drops_carried_thinking`).
+        snapshot([('user', ['text']), ('assistant', ['text']), ('user', ['text'])]),
     ),
 ]
 

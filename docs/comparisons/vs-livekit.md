@@ -35,7 +35,7 @@ Our realtime support means speech-to-speech models: one persistent connection, a
 | Noise cancellation | Krisp and ai-coustics plugins; enhanced models on Cloud | Provider-side only |
 | Hand off to another agent mid-call | Yes, context carried over | No; [delegate from a tool](../realtime/tools.md#delegating-work-during-a-call) instead |
 | Tools mid-call | `@function_tool`, MCP | [The same tools, toolsets and dependencies](../realtime/tools.md) as a text agent |
-| Capabilities mid-call | No equivalent | [Capabilities and hooks](../realtime/capabilities.md), with documented limits |
+| Capabilities mid-call | `DecisionGuardrail` (beta) can block a reply or steer a turn's instructions, tool calls and tool choice | [Capabilities and hooks](../realtime/capabilities.md), with documented limits |
 | After the call | `session.history`, `SessionReport` JSON | [`Agent.run()` on the call's history](../realtime/history.md#handing-off-to-a-text-agent) for structured output or follow-up; a LiveKit call's history [converts too](#handing-a-livekit-call-to-pydantic-ai) |
 | Observability | OpenTelemetry; Insights on Cloud | [OpenTelemetry](../realtime/observability.md): session, turn and tool spans, usage attributed per response |
 | Evals | pytest framework with an LLM judge; simulations on Cloud | [Pydantic Evals](../evals.md) on the text hand-off; nothing realtime-specific yet |
@@ -102,9 +102,10 @@ async def summarize_call(session: AgentSession) -> CallSummary:
 
 Pydantic AI merges consecutive requests or responses, such as a spoken reply followed by a tool call, before sending the history to the model. Agent handoffs and configuration updates in the LiveKit history have no Pydantic AI equivalent and are skipped.
 
-*Last checked: 2026-10-26*
+*Last checked: 2026-12-22*
 
 ## Sources
 
 - [LiveKit Agents documentation](https://docs.livekit.io/agents/)
 - [LiveKit voice AI quickstart](https://docs.livekit.io/agents/start/voice-ai/)
+- [LiveKit Agents 1.9.3: decision guardrails](https://github.com/livekit/agents/releases/tag/livekit-agents%401.9.3)

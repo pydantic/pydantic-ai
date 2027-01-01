@@ -54,11 +54,10 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu
 
-pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
-
 FANCY = """
 from pydantic import BaseModel
 from pydantic_ai_pax.plugins import Plugin, PluginHost
+from pydantic_ai_pax.plugins.menus import ActionFieldSource, SettingsMenu
 
 SEEN = []
 
@@ -78,9 +77,23 @@ class Fancy(Plugin[Settings]):
         SEEN.append(settings.model_dump())
         host.console.print(f'mode={settings.mode} color={settings.color}')
 
-    async def configure(self) -> str:
+    def settings_menu(self):
+        return SettingsMenu(source=FancySource())
+
+    async def _configure(self):
+        # Stands in for the user choosing a colour in the menu, which needs a terminal.
         self.host.save_settings(self.settings.model_copy(update={'color': 'green'}))
         return 'saved'
+
+
+class FancySource(ActionFieldSource):
+    title = 'Fancy'
+
+    def rows(self):
+        return ()
+
+    def current(self, row):
+        return ''
 """
 
 

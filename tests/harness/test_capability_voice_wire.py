@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Sequence
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,7 +48,6 @@ from ..provider_capture import CAPTURED_PROVIDERS, CapturedProvider, CapturedReq
 from .capability_runs import (
     PROBES,
     SUBJECTS,
-    RouteRun,
     case_calls,
     launches_python_reason,
     moves_cache_prefix_reason,
@@ -142,39 +140,38 @@ KNOWN: dict[tuple[str, CapturedProvider], str] = {}
 """A case whose parts reach a provider in a higher voice than their authority, with what fixes it."""
 
 
-def _matrix() -> Iterator[ParameterSet]:
+def _subjects() -> Iterator[ParameterSet]:
     for name in SUBJECTS:
-        for provider in CAPTURED_PROVIDERS:
-            marks: list[pytest.MarkDecorator] = []
-            if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
-            if (launches_python := launches_python_reason(name)) is not None:
-                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
-            if (known := KNOWN.get((name, provider))) is not None:  # pragma: lax no cover
-                marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=known))
-            yield pytest.param(name, provider, marks=marks, id=f'{name}-{provider}')
+        marks: list[pytest.MarkDecorator] = []
+        if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
+            marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+        if (launches_python := launches_python_reason(name)) is not None:
+            marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
+        yield pytest.param(name, marks=marks, id=name)
 
 
-_RUNS: dict[str, RouteRun] = {}
-"""Each case's native run, made once and sent to every provider: the native run doesn't depend on the provider."""
-
-
-async def _native(name: str, directory: Path) -> RouteRun:
-    if name not in _RUNS:
-        _RUNS[name] = await run_native(case_calls(name), directory / 'native')
-    return deepcopy(_RUNS[name])
-
-
-@pytest.mark.parametrize(('name', 'provider'), list(_matrix()))
+@pytest.mark.parametrize('name', list(_subjects()))
 async def test_capability_parts_reach_each_provider_in_their_voice(
-    name: str, provider: CapturedProvider, tmp_path_factory: pytest.TempPathFactory, allow_model_requests: None
+    name: str, tmp_path: Path, allow_model_requests: None
 ) -> None:
-    native = await _native(name, tmp_path_factory.mktemp(name.replace(':', '_')))
+    native = await run_native(case_calls(name), tmp_path / 'native')
     stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(native.messages))
-    for messages in (native.messages, stored):
-        # With the tools the run offered, so a part's text that ends up in a tool description is checked too.
-        captured = await capture(provider, messages, native.params)
-        assert voice_violations(captured, messages) == []
+    skipped: list[str] = []
+    for provider in CAPTURED_PROVIDERS:
+        known = KNOWN.get((name, provider))
+        try:
+            for messages in (native.messages, stored):
+                # With the tools the run offered, so a part's text that ends up in a tool description is checked too.
+                captured = await capture(provider, messages, native.params)
+                violations = voice_violations(captured, messages)
+                if known is not None:  # pragma: no cover
+                    assert violations, f'{name}-{provider} unexpectedly passed; remove KNOWN entry: {known}'
+                else:
+                    assert violations == []
+        except pytest.skip.Exception as exc:  # pragma: lax no cover
+            skipped.append(f'{provider}: {exc}')
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 async def test_the_probes_give_the_check_a_part(tmp_path: Path) -> None:

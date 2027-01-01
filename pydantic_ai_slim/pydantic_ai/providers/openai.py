@@ -234,6 +234,13 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # OpenAI-compatible endpoints that share it. `OpenAIResponsesModel` turns it off for an Azure OpenAI
                 # client.
                 openai_responses_rejects_cut_off_reasoning=True,
+                # Background responses are kept only briefly ([your-data guide](https://developers.openai.com/api/docs/guides/your-data),
+                # checked live 2026-12-21 on gpt-5.6-luna and gpt-6.2-sol): past the cutoff the model replays a background
+                # response without item IDs. Set here rather than in `openai_model_profile` because retention is
+                # unverified on the OpenAI-compatible endpoints that share it. `OpenAIResponsesModel` turns it off for
+                # an Azure client. The Codex and ChatGPT providers inherit it from this profile; it has no effect
+                # there, because both force `store=false` and can't resume a background response.
+                openai_responses_background_items_expire=True,
                 # The Batch API is OpenAI's own: set here rather than in `openai_model_profile`, which OpenAI-compatible
                 # providers share without necessarily serving `/v1/batches`. `OpenAIResponsesModel` turns it off for an
                 # Azure OpenAI client.

@@ -52,6 +52,7 @@ from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, LiveSession, TurnOutcom
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
+from pydantic_ai_pax.ui.rendering.tool_output import escape_unprintable
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 
 if TYPE_CHECKING:
@@ -159,7 +160,7 @@ class SessionChannel:
         status = self.session.status
         return StatusInfo(
             model=status.model,
-            activity=(status.sub_agent() or status).agent_activity if self.running else 'ready',
+            activity=escape_unprintable((status.sub_agent() or status).agent_activity) if self.running else 'ready',
             context_tokens=status.context_tokens,
             context_window=status.window,
             cost=None if status.cost is None else str(status.cost),
@@ -412,9 +413,11 @@ class SessionChannel:
         """The files and folders in the session's folder that best match `query`, the text after an `@`."""
         return await self.service.files.find(self.session.directory, query)
 
-    def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
-        """Answer one of the session's open questions, or decline it with `None`."""
-        self.service.answerer.reply(request_id, answers, session=self.id)
+    def answer(
+        self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, answering_agent: str | None = None
+    ) -> None:
+        """Answer one of the session's open questions, or decline it with `None`; as `answering_agent` when given."""
+        self.service.answerer.reply(request_id, answers, session=self.id, answering_agent=answering_agent)
 
 
 def _entered(text: str, *, images: Sequence[BinaryContent] = ()) -> str:

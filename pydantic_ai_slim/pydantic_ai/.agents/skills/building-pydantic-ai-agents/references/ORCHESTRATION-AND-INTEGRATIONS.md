@@ -249,6 +249,14 @@ Structured server error content is serialized as JSON for both `'retry'` and `'f
 
 Relay the page's requests with `call_tool_for_app(name, arguments)` (app-visible tools only, `isError` results returned, no `process_tool_call`) and `read_resource_for_app(uri)` (any resource); both return the MCP wire result to send back as is. Use one `MCPToolset` per server.
 
+## Read MCP Tool Result Metadata and Audience
+
+`MCPToolset` filters MCP content blocks by `annotations.audience` and preserves `_meta` without sending either to the model:
+
+- Blocks with no `audience` or with `'assistant'` in `audience` become the model-visible return value. Blocks restricted to `'user'` only are withheld from the model and preserved for application code; blocks with `audience == []` are omitted from both. When every block is excluded and no `structuredContent` was returned, the model receives `[]`.
+- When application `_meta` (protocol-reserved and FastMCP-internal keys are ignored) or user-only blocks are present, `direct_call_tool` returns a `ToolReturn` carrying an opaque metadata record (merged with `'mcp_app'` on MCP Apps tools); plain results keep returning the bare mapped value. `process_tool_call` hooks and `WrapperToolset` wrappers receive that same `ToolReturn`, so check `isinstance(result, ToolReturn)` before inspecting or editing `result.return_value`.
+- Read the typed `MCPToolResultMetadata` (`meta`, `content_meta`, `user_content`) with `get_mcp_tool_result_metadata(part_or_result)` — it returns the same typed values in-process and after `ModelMessagesTypeAdapter` or durable-execution JSON round-trips.
+
 ## Use Embeddings for RAG
 
 Use `Embedder(...)` for query/document embeddings when the user is building retrieval or semantic search.
@@ -295,9 +303,9 @@ result = transcriber.transcribe_sync(BinaryContent.from_path(Path('voice-message
 text = result.text
 ```
 
-Use `await transcriber.transcribe(...)` from async code. Built-in providers: `openai:`, `azure:`, `groq:`, `elevenlabs:`, `deepgram:`, and `cohere:` (plus `gateway/openai:` and `gateway/groq:`, or any OpenAI-compatible provider via `OpenAITranscriptionModel`). Audio input is `AudioUrl`, `VideoUrl`, or `BinaryContent` (including `BinaryAudio`). Providers that support remote URLs (Groq, ElevenLabs, and Deepgram) pass `AudioUrl`/`VideoUrl` directly unless `force_download=True`.
+Use `await transcriber.transcribe(...)` from async code. Built-in providers: `openai:`, `azure:`, `groq:`, `elevenlabs:`, `deepgram:`, `cohere:`, and `fishaudio:` (plus `gateway/openai:` and `gateway/groq:`, or any OpenAI-compatible provider via `OpenAITranscriptionModel`). Audio input is `AudioUrl`, `VideoUrl`, or `BinaryContent` (including `BinaryAudio`). Providers that support remote URLs (Groq, ElevenLabs, and Deepgram) pass `AudioUrl`/`VideoUrl` directly unless `force_download=True`; OpenAI, Cohere, and Fish Audio always download URL inputs locally.
 
-Shared `TranscriptionSettings` carries `languages` (ISO-639-1 or BCP-47; pass whenever known because detection can guess wrong on short clips), `timestamps` (`True`, `False`, `'word'`, or `'segment'`), `diarize`, `keyterms`, `timeout`, `extra_headers`, `extra_body`, and `extra_query`; provider-specific options live on `<Provider>TranscriptionSettings` (e.g. `OpenAITranscriptionSettings`, `DeepgramTranscriptionSettings`, `ElevenLabsTranscriptionSettings`, `GroqTranscriptionSettings`, `CohereTranscriptionSettings`). Override per-model capability flags (such as multi-language support on a custom Azure deployment) via `profile=` (`TranscriptionModelProfile`). `TranscriptionResult` holds `text`, detected `language`, `timestamps` (`SpeechTimestamp`, including optional `speaker_id`), `usage` (tokens or `audio_seconds`), `provider_details`, and `cost()`, plus `to_speech_part()` to turn it into a `SpeechPart`. Use `TestTranscriptionModel` with `transcriber.override(model=...)` in tests.
+Shared `TranscriptionSettings` carries `languages` (ISO-639-1 or BCP-47; pass whenever known because detection can guess wrong on short clips), `timestamps` (`True`, `False`, `'word'`, or `'segment'`), `diarize`, `keyterms`, `timeout`, `extra_headers`, `extra_body`, and `extra_query`; provider-specific options live on `<Provider>TranscriptionSettings` (e.g. `OpenAITranscriptionSettings`, `DeepgramTranscriptionSettings`, `ElevenLabsTranscriptionSettings`, `GroqTranscriptionSettings`, `CohereTranscriptionSettings`, `FishAudioTranscriptionSettings`). Override per-model capability flags (such as multi-language support on a custom Azure deployment) via `profile=` (`TranscriptionModelProfile`). `TranscriptionResult` holds `text`, detected `language`, `timestamps` (`SpeechTimestamp`, including optional `speaker_id`), `usage` (tokens or `audio_seconds`), `provider_details`, and `cost()`, plus `to_speech_part()` to turn it into a `SpeechPart`. Use `TestTranscriptionModel` with `transcriber.override(model=...)` in tests.
 
 ## Use LangChain Tools
 

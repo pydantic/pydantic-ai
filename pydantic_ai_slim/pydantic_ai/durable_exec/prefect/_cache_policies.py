@@ -11,6 +11,7 @@ from prefect.utilities.importtools import to_qualified_name
 from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
+from pydantic_ai._egress import egress_fingerprint
 from pydantic_ai._run_context import permission_layers
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
@@ -24,6 +25,7 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
+    CompactionSurvival,
     FileUrl,
     InstructionDeltaPart,
     ModelRequestAttempt,
@@ -226,6 +228,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # A tool reading `user_id` must not replay a result computed for another user. Projected only
         # when set, so the keys of runs without one are unchanged.
         **({'user_id': value.user_id} if value.user_id is not None else {}),
+        # A fetch routed through one egress proxy must not replay a result fetched through another. The fingerprint
+        # carries no credential. Projected only when a proxy is set, so the keys of runs without one are unchanged.
+        **({'network': egress_fingerprint(value.network.proxy)} if value.network.proxy is not None else {}),
         # A delegation run under a different managed permission layer can end differently, so it must not replay
         # another's result. Projected only when set, so the keys of runs without one are unchanged.
         **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
@@ -254,7 +259,7 @@ def _sorted_sets(value: Any) -> Any:
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
 """Message dataclass fields excluded from cache key computation as they vary per-run."""
 
-_CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
+_CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id', 'origin_run_id'})
 """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s per-record fields, which never reach the model.
 
 Excluded on every kind, which is usually defined outside `pydantic_ai`; the kind's own fields stay in the key.
@@ -395,12 +400,22 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset |= _unset_newer_tool_definition_fields(obj)
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
-    if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
-        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
-        unset.add('compaction_survival')
+    if isinstance(obj, CapabilityPart | CompactionSurvival):
+        unset |= _unset_compaction_survival_fields(obj)
     if isinstance(obj, _CapabilityInstructionPart):
         unset |= _unset_lowered_system_prompt_fields(obj)
     return frozenset(unset)
+
+
+def _unset_compaction_survival_fields(obj: CapabilityPart | CompactionSurvival) -> set[str]:
+    """The fields of `_unset_newer_fields` that compaction survival added, to a capability part and to its policy."""
+    if isinstance(obj, CapabilityPart):
+        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+        return {'compaction_survival'} if obj.compaction_survival is None else set()
+    if obj.lifetime == 'conversation':
+        # A part kept only for its run stays in the key: a later run's requests leave it out.
+        return {'lifetime'}
+    return set()
 
 
 def _unset_lowered_system_prompt_fields(part: _CapabilityInstructionPart) -> set[str]:

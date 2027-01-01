@@ -1,11 +1,14 @@
 # /usage, /cost, and /compact after two turns.
 Source tapes/common.tape
+Set Height 1700
 Output shots/usage.txt
 Hide
 Type 'pax-demo' Enter
 Wait+Screen /\| ready/
+Ctrl+L
 Type 'Add a --units flag for Fahrenheit' Enter
 Wait+Screen /All three tests still\s+pass/
+Ctrl+L
 Type 'Explain how a forecast is fetched' Enter
 Wait+Screen /tests run offline/
 Wait+Screen /\| ready/

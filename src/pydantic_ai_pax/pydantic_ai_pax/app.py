@@ -34,6 +34,7 @@ from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
+from pydantic_ai_pax.runtime.termination import end_on_signals
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     display_path,
@@ -153,6 +154,10 @@ async def chat(
     Esc cancels the current turn; Ctrl+C also clears idle input. Ctrl+D and `/exit` quit.
     Failed and cancelled turns retain their captured history. Resume never replays tools.
 
+    On Unix, in the main thread, `SIGTERM` and `SIGHUP` end the conversation as `/exit` does, cancelling a running
+    turn, unless your application ignores or handles them. The process then exits within 8 seconds, whatever still
+    runs, and a `SIGTERM` after the first signal ends it at once.
+
     Args:
         agent: The agent each turn runs.
         deps: The dependencies each run gets.
@@ -194,6 +199,7 @@ async def chat(
         ValueError: Before anything is drawn, for a combination of `resume`, `fork_session` and `session_id` the
             CLI rejects or a `session_id` that is not a UUID; before the session starts, for a `launch_plugins`
             name no plugin has, one only the project declares, or any with `load_plugins=False`.
+        SystemExit: With `128 + signal` as its code, once a `SIGTERM` or `SIGHUP` has ended the conversation.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -238,6 +244,7 @@ async def chat(
     warming: warm_imports.Warming | None = None
     served: WebHandoff | None = None
     with (
+        end_on_signals() as termination,
         telemetry_log(shell.context.store.path.with_name('telemetry.log'), console=console),
         unhandled_log(
             shell.context.store.path.with_name('asyncio.log'),
@@ -281,6 +288,7 @@ async def chat(
                     try:
                         # Sessions the web UI opens run beside this one, from the start: plugins may open some.
                         async with create_task_group() as workers, shell.process.live.serving():
+                            termination.cancels(workers.cancel_scope)
                             workers.start_soon(shell.process.namer.run)
                             try:
                                 with transcript.capture(console):
@@ -302,6 +310,7 @@ async def chat(
                                 reason = await shell.run()
                             finally:
                                 workers.cancel_scope.cancel()
+                        termination.exit_if_signalled()
                         completed = True
                     except BaseExceptionGroup as exc:
                         if len(exc.exceptions) == 1:
@@ -313,14 +322,14 @@ async def chat(
                         last = await _close_home_shell(
                             shell,
                             terminal,
-                            reason=reason,
+                            reason=termination.end_reason(reason),
                             completed=completed,
                             transcript=transcript,
                             console=console,
                             on_resumable_exit=on_resumable_exit,
                         )
                 assert warming is not None, 'a finished run started warming'
-                if not last.reload_requested:
+                if not termination.restarts(last.reload_requested):
                     break
                 last.reload_requested = False
                 warming.join()
@@ -350,7 +359,7 @@ async def chat(
                     with transcript.capture(console):
                         console.print('Pax reloaded. Conversation preserved.', style=theme.color(theme.INFO))
                     fresh = True
-            if (relaunch := last.relaunch(web=served)) is not None:
+            if (relaunch := termination.restarts(last.relaunch(web=served))) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
 
@@ -736,4 +745,5 @@ def _report_project_plugins(loader: SessionPlugins[DepsT], console: Console) -> 
         console.print(
             f'Project plugins not loaded; approve one with /plugins enable NAME: {", ".join(waiting)}',
             style=theme.color(theme.INFO),
+            markup=False,
         )

@@ -57,7 +57,7 @@ from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_childre
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-sub-agents')]
 
 TEMPORAL_PORT = 7273  # avoid conflict with the other Temporal suites
 TASK_QUEUE = 'pydantic-ai-harness-subagents-queue'

@@ -31,6 +31,7 @@ from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
+    CompactionSurvival,
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -45,6 +46,7 @@ from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.spend_limits._capability import delegated_spend_limits
+from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask
 
 try:
     from pydantic_monty import ResourceLimits
@@ -76,7 +78,6 @@ from pydantic_ai_harness._sub_agent_output import (
     resumable_output_reason,
     without_resumable_outputs,
 )
-from pydantic_ai_harness._warn import renamed_duration_limit
 from pydantic_ai_harness.dynamic_workflow._output_schema import OutputSchema, output_schema_type
 
 if TYPE_CHECKING:
@@ -111,18 +112,15 @@ class WorkflowResourceLimits(TypedDict, total=False):
     Sleeping is not execution time either, so when set, the script may also sleep for up to this
     long in total."""
 
-    max_duration_secs: float
-    """Deprecated: renamed to `max_duration_seconds`."""
-
     max_memory: int
     """Maximum sandbox memory, in bytes."""
 
 
-# The keys `WorkflowResourceLimits` accepts, without the deprecated one `__post_init__` renames.
+# The keys `WorkflowResourceLimits` accepts.
 # A `total=False` TypedDict does not validate keys at runtime, so a typo (e.g. `max_durations_seconds`)
 # would otherwise merge through and be silently dropped -- quietly disabling the only guard against
 # a pure-CPU `while True`. We reject unknowns.
-_RESOURCE_LIMIT_KEYS = frozenset(WorkflowResourceLimits.__annotations__) - {'max_duration_secs'}
+_RESOURCE_LIMIT_KEYS = frozenset(WorkflowResourceLimits.__annotations__)
 # The backstop; no duration cap -- see `WorkflowResourceLimits.max_duration_seconds`.
 _DEFAULT_RESOURCE_LIMITS: WorkflowResourceLimits = {'max_memory': 256 * 1024 * 1024}
 _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES = (UsageLimitExceeded,)
@@ -512,11 +510,19 @@ def _render_catalog(catalog: Mapping[str, WorkflowAgent[AgentDepsT]], *, max_age
 
 
 @dataclass(kw_only=True)
-class AgentRevealPart(InstructionCapabilityPart, namespace='dynamic_workflow', name='agent_reveal'):
-    """The notice `DynamicWorkflow` enqueues when `reveal()` makes a sub-agent callable mid-run.
+class AgentRevealPart(
+    InstructionCapabilityPart,
+    namespace='dynamic_workflow',
+    name='agent_reveal',
+    compaction_survival=CompactionSurvival(keep_latest_by=('tool_name', 'agent_name'), lifetime='run'),
+):
+    """The notice `DynamicWorkflow` enqueues when `reveal_permanently()` makes a sub-agent callable mid-run.
 
     Its text carries the new function's signature, so the `run_workflow` description stays frozen and the prompt-cache
     prefix doesn't move. Find announcements in history by this type.
+
+    A compaction in the run that revealed the sub-agent adds the latest announcement of it again; a later run lists the
+    sub-agent in the tool description, so the announcement survives only its run.
     """
 
     tool_name: str
@@ -898,7 +904,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     agents: list[WorkflowAgent[AgentDepsT]]
     """Sub-agents callable from the orchestration script, each as an async function.
 
-    `DynamicWorkflow.reveal()` is the only supported way to add a sub-agent mid-run.
+    `DynamicWorkflow.reveal_permanently()` is the only supported way to add a sub-agent mid-run.
     The toolset observes appends to this list as the reveal channel. Any entry that
     arrives invalid is a contract violation that raises."""
 
@@ -967,7 +973,6 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     _description: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'DynamicWorkflowToolset')
         validate_workflow_settings(
             max_agent_calls=self.max_agent_calls, resource_limits=self.resource_limits, monty_sandbox=self.monty_sandbox
         )
@@ -977,7 +982,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         """Rebuild the name index and the frozen tool description from the current `agents`.
 
         Unusable entries raise `UserError`. `DynamicWorkflow.__post_init__` and
-        `DynamicWorkflow.reveal()` validate entries eagerly, so this fails only when the
+        `DynamicWorkflow.reveal_permanently()` validate entries eagerly, so this fails only when the
         lower-level toolset list was mutated outside those APIs.
         """
         by_name = index_workflow_agents(self.agents)
@@ -996,7 +1001,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
 
         Clone shallowly, keeping `agents` shared so reveals stay visible to this run,
         reset the per-run call budget, and rebuild the per-run index. Entries are
-        validated eagerly by `DynamicWorkflow.__post_init__` and `DynamicWorkflow.reveal()`,
+        validated eagerly by `DynamicWorkflow.__post_init__` and `DynamicWorkflow.reveal_permanently()`,
         so a strict rebuild here cannot fail unless this list was mutated outside those
         APIs. That is unsupported and fails fast.
         """
@@ -1196,7 +1201,14 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             model=inherited_model,
             usage=ctx.usage if self.forward_usage else None,
             usage_limits=usage_limits,
-            capabilities=[serving_model, *([deny] if deny is not None else []), *delegated_spend_limits(ctx, agent)],
+            capabilities=[
+                # The parent model wrote the task, so the sub-agent reads it as that agent's message, not its
+                # user's words, as with `SubAgents`. First, so the capabilities after it see the task that way.
+                DelegatedTask(task, task_authority='none'),
+                serving_model,
+                *([deny] if deny is not None else []),
+                *delegated_spend_limits(ctx, agent),
+            ],
         )
         try:
             # Without a schema, `output_type` is left out: core rejects it on an agent with output validators.

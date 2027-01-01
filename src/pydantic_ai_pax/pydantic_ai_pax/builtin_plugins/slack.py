@@ -68,6 +68,7 @@ class _NotSetUpError(UserError):
 class SlackPlugin(Plugin[SlackSettings, DepsT]):
     """`Slack` with a token resolved for each run; a run without one gets no Slack tools."""
 
+    _mcp_server = 'Slack'
     credentials = (_KEY_SLOT, _SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:

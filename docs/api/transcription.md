@@ -20,6 +20,8 @@
 
 ::: pydantic_ai.transcription.cohere
 
+::: pydantic_ai.transcription.fishaudio
+
 ::: pydantic_ai.transcription.test
 
 ::: pydantic_ai.transcription.wrapper

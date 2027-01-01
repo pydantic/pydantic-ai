@@ -453,9 +453,9 @@ def setting_choices(key: str, *, models: Iterable[str] = ()) -> tuple[str, ...]:
     if key == 'display.spinner':
         return tuple(BUILTIN_SPINNERS)
     if key == 'model':
-        from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
+        from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS, CODEX_MODELS
 
-        return tuple(dict.fromkeys((*CODEX_MODELS, *known_model_names(), *models)))
+        return tuple(dict.fromkeys((*CODEX_MODELS, *CLAUDE_AGENT_MODELS, *known_model_names(), *models)))
     annotation = Settings.model_fields[SETTING_FIELDS[key]].annotation if key in SETTING_FIELDS else None
     if annotation is bool:
         return ('true', 'false')

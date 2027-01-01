@@ -61,7 +61,7 @@ nothing requires an Action.
 
 For the longer argument, read [Would you deploy an agent you don't control?](https://pydantic.dev/articles/pydantic-ai-vs-claude-agent-sdk) on the Pydantic blog.
 
-*Last checked: 2026-09-26*
+*Last checked: 2026-12-22*
 
 ## Sources
 

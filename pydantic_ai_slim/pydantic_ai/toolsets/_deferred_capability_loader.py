@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -21,7 +21,7 @@ from pydantic_ai._deferred_capabilities import (
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai._utils import BaseExceptionGroup
+from pydantic_ai._utils import BaseExceptionGroup, note_dropped_errors
 from pydantic_ai.capabilities._deactivation import suspends_run
 from pydantic_ai.capabilities.abstract import durable_container_spec
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
@@ -32,9 +32,10 @@ from pydantic_ai.messages import (
     InstructionPart,
     ModelResponse,
     ToolReturn,
+    ToolsetInstructionSource,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
-from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset, capability_wrappers
 from pydantic_ai.toolsets._instruction_collection import (
     collect_toolset_instructions,
 )
@@ -190,7 +191,15 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
         tools = revealed_tool_names(prepared, capability_id, ctx)
-        return ToolReturn(return_value=result, tools=tools or None)
+        return ToolReturn(
+            return_value=result,
+            tools=tools or None,
+            _private_tools=[
+                name
+                for name in tools
+                if (tool_def := prepared.get(name)) is not None and tool_def.ui_visibility == 'private'
+            ],
+        )
 
     async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
@@ -205,7 +214,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
         why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
         load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
-        retries. Where a replay of the durable container could set up the toolsets successfully after this failure, the
+        retries. A `UserError` or `AgentRunError` propagates instead, as it would from a capability that's always on.
+        Where a replay of the durable container could set up the toolsets successfully after this failure, the
         error propagates instead, so the invocation fails and retries. An error the durable engine raises to suspend the
         run or fail a diverged replay always propagates, unchanged.
         """
@@ -233,6 +243,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 # The refusal stands, and doesn't consume retries; a failed rollback is chained onto it for logs.
                 raise error from ExceptionGroup('Rolling back the refused load failed', rollback_errors)
             if not isinstance(error, Exception) or isinstance(error, (*engine_errors, _GatedInSession)):
+                # What rolling back raised goes in its notes, which a cancellation's traceback shows.
+                note_dropped_errors(error, 'Rolling back the load', rollback_errors)
                 raise
             if rollback_errors:
                 error = ExceptionGroup(
@@ -287,15 +299,16 @@ def _raise_load_failure(
     ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
 ) -> NoReturn:
     """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
+    if isinstance(error, UserError | AgentRunError):
+        # Our own errors (a misconfiguration, a limit, a model API error) are raised as they are, as they would be
+        # from a capability that's always on: the model can't fix them, and a failed load would hide them from the
+        # developer. A durable engine treats them as it does elsewhere instead of as a failure worth retrying.
+        raise error
     if _replay_may_not_fail_alike(spec):
         # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
         # would take the success branch against the recorded failure's response. Failing the invocation retries
         # it, as a connect failure at run start does. What the engine records is the message, naming the error's
-        # type alone, as for the model: the error's own message can hold a URL with credentials in its query. Our
-        # own errors (a misconfiguration, a limit, a model API error) are raised as they are, so the engine treats
-        # them as it does elsewhere instead of as a failure worth retrying.
-        if isinstance(error, UserError | AgentRunError):
-            raise error
+        # type alone, as for the model: the error's own message can hold a URL with credentials in its query.
         raise RuntimeError(
             LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(capability_id=capability_id, error=_describe_error(error))
         ) from error
@@ -329,6 +342,33 @@ def owned_toolsets(
 
     toolset.apply(collect)
     return owned
+
+
+def owned_instruction_sources(
+    toolset: AbstractToolset[AgentDepsT], capability_ids: Collection[str]
+) -> dict[str, set[ToolsetInstructionSource]]:
+    """The sources that key the instructions of the toolsets each capability in `capability_ids` owns in `toolset`.
+
+    Every toolset with an `id` an owned toolset passes instructions along from, whatever that `id` is: an `MCPToolset`
+    keys its server's instructions `toolset:<id>` by an `id` it may derive from its server's URL.
+    """
+    sources: dict[str, set[ToolsetInstructionSource]] = {capability_id: set() for capability_id in capability_ids}
+    if not sources:
+        # Called for every request: with no lowered capability, there's no toolset tree to walk.
+        return sources
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if not isinstance(ts, CapabilityOwnedToolset) or (owner := sources.get(ts.capability.id or '')) is None:
+            return
+        pending: list[AbstractToolset[AgentDepsT]] = [ts.live]
+        while pending:
+            node = pending.pop()
+            if node.id is not None:
+                owner.add(ToolsetInstructionSource(node.id))
+            pending.extend(node._instruction_children())  # pyright: ignore[reportPrivateUsage]
+
+    toolset.apply(collect)
+    return sources
 
 
 def _describe_error(error: BaseException) -> str:
@@ -374,7 +414,8 @@ async def resolve_capability_block_instructions(
 
     That's the capability's own instructions, sourced through `_collect_instructions`, followed by those of the
     toolsets it owns in `toolset`, keeping each part's `name`. A loaded capability's block and that of a capability
-    below operator authority are both delivered through history this way.
+    below operator authority are both delivered through history this way. Below `'operator'`, the block also carries
+    what the wrapper its `get_wrapper_toolset()` returned says, which never enters the prefix.
     """
     # Without `own`, an overriding wrapper or container replaced the capability's own instructions: only its toolsets'.
     sourced = capability._collect_instructions() if own else []  # pyright: ignore[reportPrivateUsage]
@@ -390,12 +431,36 @@ async def resolve_capability_block_instructions(
     if capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
         from ._definition_gate import gate_catalogs
 
+        parts.extend(await _wrapper_instructions(capability, toolset, ctx))
         for group, catalog, _ in await gate_catalogs(toolset, ctx):
             if group.owner is capability:
                 parts.append(catalog)
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]
+
+
+async def _wrapper_instructions(
+    capability: AbstractCapability[AgentDepsT], toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]
+) -> list[InstructionPart]:
+    """What the wrapper toolsets `capability.get_wrapper_toolset()` returned in `toolset` say themselves.
+
+    The wrapper is the capability's code too, so below `'operator'` what it says is in the capability's block; what the
+    toolset it wraps says isn't the capability's (see `capability_wrapper_toolset`).
+    """
+    wrappers = capability_wrappers(toolset, capability)
+    if not wrappers:
+        return []
+    # Asking the wrapper runs `get_instructions`, in durable units on some engines, which a run recorded before the
+    # block carried what it says doesn't have.
+    from ..durable_exec._patches import WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH, replay_patched
+
+    if not await replay_patched(ctx, WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH):
+        return []
+    parts: list[InstructionPart] = []
+    for wrapper in wrappers:
+        parts.extend(await wrapper.capability_instructions(ctx))
+    return parts
 
 
 @dataclass(frozen=True)

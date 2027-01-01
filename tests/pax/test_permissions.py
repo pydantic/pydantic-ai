@@ -75,6 +75,7 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.claude_code import sdk_dir
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
@@ -347,10 +348,7 @@ def test_proposed_diff() -> None:
     assert proposed_diff(request()) is None
     assert proposed_diff(request('write', 'a.py', path='a.py')) is None
     assert proposed_diff(request('write', 'a.py', path='a.py', content=3)) is None
-    assert (
-        proposed_diff(request('write', 'a.py', path='a.py', content='one\n'))
-        == '--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+one\n'
-    )
+    assert proposed_diff(request('write', 'a.py', path='a.py', content='one\n')) == '@@ -0,0 +1 @@\n+one\n'
     edited = proposed_diff(
         request(
             'write',
@@ -362,6 +360,47 @@ def test_proposed_diff() -> None:
         )
     )
     assert edited is not None and '-a\n+b\n' in edited and '-c\n+d\n' in edited
+
+
+@pytest.mark.parametrize(
+    ('args', 'rows'),
+    [
+        pytest.param(
+            {'old_text': 'one\ntwo', 'new_text': 'one\nthree'},
+            ['@@ -1,2 +1,2 @@', ' one', '-two', '+three'],
+            id='no-final-line-break',
+        ),
+        pytest.param(
+            {'replacements': [{'old_text': 'a', 'new_text': 'b'}, {'old_text': 'c', 'new_text': 'd'}]},
+            ['@@ -1 +1 @@', '-a', '+b', '@@ -1 +1 @@', '-c', '+d'],
+            id='two-replacements',
+        ),
+        pytest.param(
+            {'old_text': 'x = 1\x0cy = 2\n', 'new_text': 'x = 1\x0cy = 3\n'},
+            ['@@ -1 +1 @@', '-x = 1\x0cy = 2', '+x = 1\x0cy = 3'],
+            id='one-line-1',
+        ),
+        pytest.param({'content': 'a = 1\rb = 2\n'}, ['@@ -0,0 +1 @@', '+a = 1\rb = 2'], id='one-line-2'),
+        pytest.param(
+            {'old_text': 'a\nb\n', 'new_text': 'a\nb'},
+            ['@@ -1,2 +1,2 @@', ' a', '-b', '+b', '\\ No newline at end of file'],
+            id='final-line-break-removed',
+        ),
+        pytest.param(
+            {'old_text': 'a', 'new_text': 'a\n'},
+            ['@@ -1 +1 @@', '-a', '\\ No newline at end of file', '+a'],
+            id='final-line-break-added',
+        ),
+    ],
+)
+def test_proposed_diff_splits_at_line_feeds(args: dict[str, object], rows: list[str]) -> None:
+    diff = proposed_diff(request('write', 'a.py', path='a.py', **args))
+    assert diff is not None
+    assert diff.split('\n') == [*rows, '']
+
+
+def test_proposed_diff_of_unchanged_text() -> None:
+    assert proposed_diff(request('write', 'a.py', path='a.py', old_text='a', new_text='a')) is None
 
 
 @pytest.mark.parametrize(
@@ -1381,12 +1420,23 @@ def state_home(tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatc
     return tmp_path / 'state' / 'pydantic-ai-pax'
 
 
+SDK_FILE = 'claude-agent/site-packages/claude_agent_sdk/__init__.py'
+
+
+def test_the_claude_agent_sdk_pax_installs_is_protected_under_both_folder_names(state_home: Path) -> None:
+    """Not a VCR test: `protected_paths` only builds local paths, with no model request."""
+    folder = sdk_dir().parent
+    assert folder.parent == state_home
+    assert {str(folder), str(state_home.parent / 'pydantic-clai2' / folder.name)} <= set(protected_paths())
+
+
 @pytest.mark.parametrize(
     'path',
     [
         pytest.param(f'state/pydantic-ai-pax/{HISTORY}', id='orchestrator-chat'),
         pytest.param('state/pydantic-ai-pax/workspaces/registry/ws/workspace.json', id='workspace-record'),
         pytest.param('state/pydantic-ai-pax/hooks/0123/scripts/guard.sh', id='pinned-hook-copy'),
+        pytest.param(f'state/pydantic-ai-pax/{SDK_FILE}', id='claude-agent-sdk'),
     ],
 )
 async def test_auto_asks_before_a_write_to_protected_state(tmp_path: Path, state_home: Path, path: str) -> None:
@@ -1402,6 +1452,7 @@ async def test_auto_asks_before_a_write_to_protected_state(tmp_path: Path, state
     [
         pytest.param(HISTORY, ORCHESTRATOR_PROTECTED, id='orchestrator-chat'),
         pytest.param('hooks/0123/scripts/guard.sh', PROTECTED, id='pinned-hook-copy'),
+        pytest.param(SDK_FILE, PROTECTED, id='claude-agent-sdk'),
     ],
 )
 async def test_auto_asks_before_a_command_that_writes_protected_state(

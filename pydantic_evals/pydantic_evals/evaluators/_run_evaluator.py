@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import traceback
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import get_current_span
 from pydantic import (
@@ -100,8 +101,15 @@ async def run_evaluator(
             try:
                 raw_results = await evaluate(ctx)
 
+                # NumPy and pandas checks return `numpy.bool_`, which validation would record as a float score.
+                converted_results = (
+                    {name: _convert_bool_like(result) for name, result in raw_results.items()}
+                    if isinstance(raw_results, Mapping)
+                    else _convert_bool_like(raw_results)
+                )
+
                 try:
-                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(raw_results)
+                    results = _EVALUATOR_OUTPUT_ADAPTER.validate_python(converted_results)
                 except ValidationError as e:
                     raise ValueError(
                         f'{evaluator!r}.evaluate returned a value of an invalid type: {raw_results!r}.'
@@ -151,6 +159,35 @@ async def run_evaluator(
 _EVALUATOR_OUTPUT_ADAPTER = TypeAdapter[EvaluatorOutput](
     EvaluatorOutput, config=ConfigDict(revalidate_instances='always')
 )
+
+
+@runtime_checkable
+class _ArrayLike(Protocol):
+    """Anything with `ndim` and `item()`, such as a NumPy scalar or array, matched without importing NumPy."""
+
+    @property
+    def ndim(self) -> int: ...
+
+    def item(self) -> object: ...
+
+
+_ValueT = TypeVar('_ValueT')
+
+
+def _convert_bool_like(value: _ValueT) -> _ValueT | bool:
+    """Convert a zero-dimensional boolean, such as `numpy.bool_`, to `bool`, also as an `EvaluationReason.value`.
+
+    Any other value is returned as it is, for validation to accept or reject.
+    """
+    if isinstance(value, EvaluationReason):
+        converted = _convert_bool_like(value.value)
+        return value if converted is value.value else replace(value, value=converted)
+    # Plain values skip the runtime protocol check.
+    if not isinstance(value, (bool, int, float, str)) and isinstance(value, _ArrayLike) and value.ndim == 0:
+        item = value.item()
+        if isinstance(item, bool):
+            return item
+    return value
 
 
 def _convert_to_mapping(

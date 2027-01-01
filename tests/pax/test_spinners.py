@@ -32,7 +32,7 @@ from pydantic_ai_pax.ui.menus.spinner_picker import SpinnerPicker, spinner_comma
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
-from pydantic_ai_pax.ui.rendering import spinners as spinners_module, theme
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import (
     BUILTIN_SPINNERS,
     DEFAULT_SPINNER,
@@ -444,12 +444,3 @@ async def test_prompt_title_follows_the_selection(width: int) -> None:
             assert plain.startswith('─ Working') and accent not in title
         async with live.opened():
             pass
-
-
-def test_make_spinner_is_a_deprecated_alias_of_build_spinner() -> None:
-    from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
-    with pytest.warns(PydanticAIDeprecationWarning, match='`make_spinner` has been renamed to `build_spinner`'):
-        from pydantic_ai_pax.ui.rendering.spinners import make_spinner
-    assert make_spinner is build_spinner
-    assert not hasattr(spinners_module, 'make_spinners')

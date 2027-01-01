@@ -8,7 +8,7 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 
 | | Strands Agents | Pydantic AI and [Harness SDK](https://pydantic.dev/docs/ai/harness/) |
 |---|---|---|
-| Language | Python (also TypeScript) | Python |
+| Language | Python (also TypeScript; Rust in developer preview) | Python |
 | License | Apache-2.0 | MIT |
 | Model providers | Many | [Many](../models/overview.md) |
 | Extensibility | Tools, hooks, plugins | [Capabilities and toolsets](../extensibility.md); [120+ with the Harness SDK](https://pydantic.dev/docs/ai/harness/) |
@@ -50,9 +50,10 @@ nothing requires an Action.
 
 **Can I control which content my agent treats as instructions?** Yes. What a capability tells the model mid-conversation is a typed part that records who wrote it (you, your user, or nobody you trust), and Pydantic AI speaks it in the voice that authority allows; what a capability enqueues can be lowered, never raised, as it moves through a run. Tool results and fetched pages stay data on every provider, and text that imitates the framework's own frames is flagged to the model. A workspace's files carry your authority unless you mark them untrusted, path by path. See [Where the content came from](../capabilities/custom.md#where-the-content-came-from) for the source and authority table, [Capability parts](../message-history.md#capability-parts) for how they are stored, and [Marking who wrote the files](../workspace-custom.md#workspace-authority).
 
-*Last checked: 2026-10-30*
+*Last checked: 2026-12-22*
 
 ## Sources
 
 - [Strands Agents documentation](https://strandsagents.com/docs/user-guide/sdk/)
 - [Strands Agents repository](https://github.com/strands-agents/harness-sdk)
+- [Strands Rust SDK v0.1.0](https://github.com/strands-agents/harness-sdk/releases/tag/rust/v0.1.0)

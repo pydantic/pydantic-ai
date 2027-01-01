@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from .._json_schema import (
+    DEFINITION_KEYS,
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
@@ -655,8 +656,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     in the top-level `instructions` field, and with
     [`openai_cache_instructions`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_cache_instructions]
     too. All of them stay there on a request that sets a concrete `openai_previous_response_id` or
-    `openai_conversation_id`, continues a compacted history, has a dynamic system prompt, or uses the `'user'` system
-    prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
+    `openai_conversation_id`, continues a provider's compaction, has a dynamic system prompt, or uses the `'user'`
+    system prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
@@ -751,6 +752,18 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI-compatible endpoints that share that profile. `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
+
+    openai_responses_background_items_expire: bool
+    """Whether the API deletes a background response's stored items soon after it completes.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` keeps a background response's empty reasoning item,
+    sends it back by its ID for 5 minutes after the response completed, and after that sends
+    the response without item IDs. `OpenAIProvider` enables it, and it is off for an Azure
+    client. Turning it off drops the empty reasoning item and always sends the response's
+    other items by their IDs, which OpenAI rejects, so only do that for another server that
+    accepts it: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.
+    """
 
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.
@@ -1113,13 +1126,29 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         # For recursive models, we need to tweak the schema to make it compatible with strict mode.
         # Because the following should never change the semantics of the schema we apply it unconditionally.
         if self.root_ref is not None:
-            result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
-            root_key = _definition_key(self.root_ref, self.defs)
-            root_schema = self.defs.get(root_key)
-            assert not isinstance(root_schema, bool)
-            result.update(root_schema or {})
+            self._merge_root_definition(result, self.root_ref)
 
         return result
+
+    def _merge_root_definition(self, result: JsonSchema, root_ref: str) -> None:
+        """Replace the root `$ref` of the walked schema `result` with the content of the definition it names."""
+        result.pop('$ref', None)  # We replace references to the root_ref with just '#' in the transform method
+        # A transformer that inlines definitions has already written a `definitions` root out.
+        if not self.prefer_inlined_defs and root_ref.startswith('#/definitions/'):
+            definition = resolve_json_pointer(result, root_ref)
+            # The root keeps the document's `definitions` and `$defs` maps, which `$ref`s are resolved against.
+            if isinstance(definition, dict) and (
+                content := {k: v for k, v in definition.items() if k not in DEFINITION_KEYS}
+            ):
+                # `transform()` moves a `$ref` that has keys next to it, `definitions` included, into `anyOf`. Beside
+                # the root's own content, that `anyOf` would only require the root to match itself.
+                if result.get('anyOf') == [{'$ref': '#'}]:
+                    del result['anyOf']
+                result.update(content)
+        else:
+            root_schema = self.defs.get(_definition_key(root_ref, self.defs))
+            assert not isinstance(root_schema, bool)
+            result.update(root_schema or {})
 
     def transform(self, schema: JsonSchema) -> JsonSchema:
         # Remove unnecessary keys

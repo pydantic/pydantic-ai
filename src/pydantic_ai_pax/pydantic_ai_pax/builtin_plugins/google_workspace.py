@@ -181,6 +181,7 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
 class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
     """Load without a token so `/google-workspace` is available to supply one; every run needs it."""
 
+    _mcp_server = 'Google Workspace'
     credentials = (_KEY_SLOT,)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:

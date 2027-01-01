@@ -99,7 +99,9 @@ A search runs in four steps:
 4. **Judge** each shortlisted snippet with the judge model, which rates how well the snippet acts on what the
    query names and how well it performs the action the query describes. A snippet's relevance is the
    product of the two, and those at or above `threshold` are returned, best first, each with a focused
-   excerpt of at most 12 lines.
+   excerpt of at most 12 lines. The judge gets the query and the snippet as framed data, never in its
+   instructions, and is told not to follow instructions in either; text in them can't close or forge the
+   frames, but persuasive text can still sway a judgment.
 
 The result is a `SmartSearchResult`: the matches, how many passed but were cut by `limit`, coverage figures
 (files seen and skipped, snippets built and judged, and whether the shortlist was complete) and warnings, so

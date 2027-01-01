@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import AsyncIterable, Callable, Iterable, Sequence
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, Self, get_origin
 
@@ -351,13 +352,17 @@ class EdgePathBuilder(Generic[StateT, DepsT, OutputT]):
         """Broadcast this EdgePathBuilder into multiple destinations.
 
         Args:
-            get_forks: The callback that will return a sequence of EdgePaths to broadcast to.
+            get_forks: The callback that will return a sequence of EdgePaths to broadcast to. The builder it receives
+                starts with an empty path: the steps chained before `broadcast` run once, before the fork.
             fork_id: Optional node ID to use for the resulting broadcast fork.
 
         Returns:
             A completed EdgePath with the specified destinations.
         """
-        new_edge_paths = get_forks(self)
+        # Steps before the fork run once, so the branches start from an empty path.
+        branch_builder = copy(self)
+        branch_builder._path_builder = PathBuilder[StateT, DepsT, OutputT](working_items=[])
+        new_edge_paths = get_forks(branch_builder)
         new_paths = [Path(x.path.items) for x in new_edge_paths]
         if not new_paths:
             raise GraphBuildingError(f'The call to {get_forks} returned no branches, but must return at least one.')

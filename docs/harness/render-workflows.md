@@ -196,6 +196,12 @@ and the calling task run raises it again: its class, or the listed class it subc
 that names it, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
 other attributes of the error are dropped.
 
+A model task's model error, such as a `ModelHTTPError`, reaches the calling task run as itself, with its fields, so
+[`ModelFallback`](../capabilities/model-fallback.md) and `on_model_request_error` hooks see it. A request the provider
+rejected ([`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError], such as a 400) isn't
+retried. Any other model error fails the task run, which `model_options` retries, and the calling task run raises the
+model error from Render's final `TaskRunError`.
+
 Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
 integration assign stable idempotency keys to chained calls.
@@ -466,8 +472,8 @@ as well, so the model never sees or chooses them. To keep a secret the model mus
 that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its
 retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in
 the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool
-gets the mask, and a warning says so: see [Secrets in tool
-arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
+gets the mask; see [Secrets in tool
+arguments](../durable_execution/overview.md#secrets-in-tool-arguments) for when a warning is issued.
 
 ## Execution limits
 

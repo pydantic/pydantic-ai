@@ -107,7 +107,7 @@ class ModelRetry(Exception):
     """The message to return to the model."""
 
     _pydantic_ai_held_to: tuple[str, Authority] | None = None
-    """The capability below `'operator'` that raised or changed this from a model request hook, and its authority."""
+    """The capability below `'operator'` that wrote this in a model request or output hook, and its authority."""
 
     def __init__(self, message: str):
         self.message = message
