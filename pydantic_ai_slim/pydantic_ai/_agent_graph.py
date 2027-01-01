@@ -3334,12 +3334,12 @@ def _forces_tool_choice_itself(request_context: ModelRequestContext) -> bool:
     That's a choice such as an output tool's, rather than one the user's `tool_choice` asks for, to a model that raises
     `ModelFeatureUnsupportedError` when the provider rejects it (see `_unforce_tool_choice`).
     """
-    # A durable hook returns its settings as JSON holds them, so a `ToolOrOutput` is a mapping here.
-    model_settings = restore_tool_choice(request_context.model_settings)
     if not unwrap_model(request_context.model)._classifies_rejected_tool_choice() or is_explicit_forcing(  # pyright: ignore[reportPrivateUsage]
-        model_settings
+        request_context.model_settings
     ):
         return False
+    # A durable hook returns its settings as JSON holds them, so a `ToolOrOutput` is a mapping here.
+    model_settings = restore_tool_choice(request_context.model_settings)
     with suppress_unsupported_setting_warnings():
         settings, params = request_context.model.prepare_request(
             model_settings, request_context.model_request_parameters

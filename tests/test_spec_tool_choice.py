@@ -93,7 +93,7 @@ def test_spec_edited_after_loading_is_read(load: Callable[[AgentSpec], None]):
     assert _seen == [_READ]
 
 
-class _ToolName(str, Enum):  # noqa: UP042 - `str()` of a `StrEnum` member is its value, which is what's under test
+class _ToolName(str, Enum):  # noqa: UP042 - must stay `(str, Enum)`: a `StrEnum` passes on main, hiding the rename
     LOOKUP = 'lookup'
 
 
