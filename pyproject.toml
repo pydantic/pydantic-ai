@@ -155,7 +155,7 @@ constraint-dependencies = [
     "lxml>=6.1.0",
     "mako>=1.4.2",
     "pillow>=13.0.0",
-    "pyarrow>=23.0.1",
+    "pyarrow>=26.0.1",
     "pyasn1>=0.6.4",
     "pymdown-extensions>=10.21.3",
     "python-dotenv>=1.2.2",
@@ -186,6 +186,9 @@ constraint-dependencies = [
     "oauthlib>=4.0.0",
     "soupsieve>=4.0.0",
     "certifi>=2026.10.19",
+    "docutils>=0.23.1",
+    # GHSA-5fhc-4v76-7q52 is in `wcmatch`, which `e2b` 2.68.1 no longer depends on.
+    "e2b>=2.68.1",
 ]
 # `gradio` (an examples dependency) caps `pillow<13`, even in its latest release, so without
 # this override the `pillow>=13.0.0` security floor above leaves `uv lock` unsatisfiable.
@@ -301,6 +304,8 @@ dev = [
     # Validates walked schemas, `TestModel` arguments, and the agent spec and dataset instances
     # `tests/spec_conformance.py` builds against their schemas.
     "jsonschema>=4.25.1",
+    # Runs the `socks5://` and `socks5h://` egress proxy tests; 1.0.0 is its first stable release.
+    "socksio>=1.0.0",
 ]
 # `strict-no-cover` is only invoked by the final coverage audit, which runs on a GitHub-hosted
 # runner. Keeping it out of `dev` means the test matrix -- twenty cells of which run on Ubicloud --
