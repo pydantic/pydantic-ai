@@ -2220,9 +2220,8 @@ class TestAgentIntegration:
             if len(messages) == 1:
                 return ModelResponse(parts=[ToolCallPart('dump', {}, tool_call_id='call:0')])
             if len(messages) == 3:
-                for part in messages[-1].parts:
-                    if isinstance(part, ToolReturnPart) and part.metadata is not None:
-                        handles.append(part.metadata['overflow_handle'])
+                returns = [p for p in messages[-1].parts if isinstance(p, ToolReturnPart)]
+                handles.extend([p.metadata['overflow_handle'] for p in returns if p.metadata is not None])
                 return ModelResponse(parts=[ToolCallPart('read_tool_result', {'handle': handles[0]})])
             return ModelResponse(parts=[TextPart('done')])
 
