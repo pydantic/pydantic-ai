@@ -93,7 +93,7 @@ async def test_side_run_gets_its_own_instructions_and_only_the_history_it_is_giv
     assert isinstance(request, ModelRequest)
     assert request.instructions == 'child instructions'
     assert side[0].conversation_id != result.conversation_id
-    assert side[0].usage is not None and result.usage.requests == 3
+    assert side[0].usage.requests == 3 and result.usage.requests == 3
 
 
 class _ConversationLog(AbstractCapability[None]):
