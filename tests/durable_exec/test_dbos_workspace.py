@@ -19,7 +19,8 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext, Tool, ToolOutput
+from pydantic_ai import Agent, RunContext, Tool, ToolKind, ToolOutput
+from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -52,7 +53,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.compaction import CompactOnRequest
 
@@ -1472,6 +1473,143 @@ async def test_dbos_parallel_compact_context_calls_of_one_response_count_once(db
     assert await handle.get_result() == 'done'
     assert compactions == [('model_requested', 'first\n\nsecond\n\nthird')] * 2
     assert compact_returns == [dict.fromkeys(('first', 'second', 'third'), SCHEDULED)] * 2
+
+
+MANY_CALL_IDS = [f'call-{number:02}' for number in range(30)]
+
+
+def _many_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if returns := _returns(messages):
+        compact_returns.append(returns)
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('echo', {'label': 'x'}, tool_call_id='x'),
+            *[_compact_call(call_id) for call_id in MANY_CALL_IDS],
+        ]
+    )
+
+
+many_agent = Agent(
+    FunctionModel(_many_model),
+    name='dbos_compaction_many',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[provider.capability(), _Compactor(), CompactOnRequest[None](max_per_run=1), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def many_workflow() -> str:
+    return (await many_agent.run('go')).output
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_many_compact_context_calls_of_one_response(dbos: DBOS) -> None:
+    """The first of many `compact_context` calls is accepted and the rest are refused, live and on a fork.
+
+    Not a VCR test: the calls come from a `FunctionModel`, and the fork replays from the DBOS system database.
+    """
+    compactions.clear()
+    compact_returns.clear()
+    provider.reset()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await many_workflow() == 'done'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    second_request = [step for step in steps if step['function_name'] == 'dbos_compaction_many__model.request'][1]
+    handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
+    assert await handle.get_result() == 'done'
+    assert compactions == [('model_requested', 'call-00')] * 2
+    first, *rest = MANY_CALL_IDS
+    expected = [(first, SCHEDULED), *[(call_id, LIMIT_REACHED) for call_id in rest]]
+    assert [list(returns.items()) for returns in compact_returns] == [expected] * 2
+
+
+def _concurrent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if _returns(messages):
+        return ModelResponse(parts=[TextPart('done')])
+    calls = [_compact_call(f'call-{number}') for number in range(5)]
+    # The run 'b' calls another tool first, so the same call ID is at another position than in the run 'a'.
+    if 'b' in str(messages[0].parts[-1]):
+        return ModelResponse(parts=[ToolCallPart('echo', {'label': 'x'}, tool_call_id='x'), *reversed(calls)])
+    return ModelResponse(parts=calls)
+
+
+concurrent_agent = Agent(
+    FunctionModel(_concurrent_model),
+    name='dbos_compaction_concurrent',
+    deps_type=type(None),
+    tools=[echo],
+    capabilities=[provider.capability(), _Compactor(), CompactOnRequest[None](max_per_run=1), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def concurrent_workflow(prompt: str) -> list[tuple[str, str]]:
+    result = await concurrent_agent.run(prompt)
+    return list(_returns(result.all_messages()).items())
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_dbos_compact_context_calls_of_concurrent_runs(dbos: DBOS) -> None:
+    """Each of two concurrent runs accepts the first `compact_context` call of its own response, live and on a fork.
+
+    Not a VCR test: the calls come from a `FunctionModel`, and the forks replay from the DBOS system database.
+    """
+    compactions.clear()
+    provider.reset()
+    ids = {prompt: str(uuid.uuid4()) for prompt in ('a', 'b')}
+
+    async def run(prompt: str) -> list[tuple[str, str]]:
+        with SetWorkflowID(ids[prompt]):
+            return await concurrent_workflow(prompt)
+
+    async def fork(prompt: str) -> list[tuple[str, str]]:
+        steps = await dbos.list_workflow_steps_async(ids[prompt])
+        requests = [step for step in steps if step['function_name'] == 'dbos_compaction_concurrent__model.request']
+        handle = await DBOS.fork_workflow_async(ids[prompt], requests[1]['function_id'])
+        return await handle.get_result()
+
+    live = await asyncio.gather(run('a'), run('b'))
+    forked = await asyncio.gather(fork('a'), fork('b'))
+
+    in_a = [(f'call-{number}', SCHEDULED if number == 0 else LIMIT_REACHED) for number in range(5)]
+    in_b = [(f'call-{number}', SCHEDULED if number == 4 else LIMIT_REACHED) for number in reversed(range(5))]
+    for results in (live, forked):
+        assert [[tuple(item) for item in returns] for returns in results] == [in_a, in_b]
+    assert sorted(compactions) == [('model_requested', 'call-0')] * 2 + [('model_requested', 'call-4')] * 2
+
+
+@pytest.mark.parametrize('tool_call_id', ['c1', None])
+async def test_compact_context_call_no_response_holds_still_requests_compaction(tool_call_id: str | None) -> None:
+    """A call a unit left to the run requests compaction even when no response in the history holds it.
+
+    Not a VCR test: the hook is called on its own, with a history that holds no response.
+    A unit test rather than a run: a context with no call ID is only reachable by building it by hand.
+    """
+    requests = CompactionRequests()
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        tool_call_id=tool_call_id,
+        _compaction_requests=requests,
+    ).with_capability_state()
+
+    async def handler(args: ValidatedToolArgs) -> str:
+        requests.defer('c1', 'the plan')
+        return SCHEDULED
+
+    await CompactOnRequest[None]().wrap_tool_execute(
+        ctx,
+        call=_compact_call('c1'),
+        tool_def=ToolDefinition(name='compact_context', tool_kind=ToolKind('compaction', 'compact_context')),
+        args={},
+        handler=handler,
+    )
+
+    assert requests.requested == RequestedCompaction(reason='model_requested', focus='the plan')
 
 
 def _invalid_first_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

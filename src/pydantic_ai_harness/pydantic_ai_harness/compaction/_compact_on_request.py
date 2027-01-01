@@ -65,6 +65,18 @@ class _Requests:
     """The request made last, until the run's next model request shows whether it compacted the history."""
 
 
+@dataclass
+class _ResponseCalls:
+    """Where each tool call of one response is."""
+
+    response: ModelResponse
+    """Held so that no other response gets its `id` while the run goes on."""
+    positions: dict[str, int]
+    """The position of each call, by call ID."""
+    firsts: list[bool]
+    """For each position, whether the call there is the first the response makes to its tool."""
+
+
 def _compaction_parts(messages: list[ModelMessage]) -> tuple[CompactionPart, ...]:
     return tuple(part for message in messages for part in message.parts if isinstance(part, CompactionPart))
 
@@ -163,6 +175,9 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     # itself decides nothing. So the default `tool_access='refuse'` keeps it out of every durable unit's payload.
     _requests: ClassVar[CapabilityState[_Requests]] = CapabilityState(_Requests)
 
+    # Worked out once per response and looked up per call, by the response's `id`. Like `_requests`, never recorded.
+    _calls: ClassVar[CapabilityState[dict[int, _ResponseCalls]]] = CapabilityState(dict[int, _ResponseCalls])
+
     def __post_init__(self) -> None:
         if self.min_tokens is not None and self.min_tokens < 1:
             raise ValueError('min_tokens must be positive.')
@@ -209,7 +224,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if call.tool_call_id in deferred.deferred:
             requests = self._requests(ctx)
             _settle(ctx, requests)
-            order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
+            place = self._call_position(ctx)
+            order = None if place is None else (ctx.run_step, place[0])
             _request(ctx, requests, deferred.deferred[call.tool_call_id], order=order)
         return result
 
@@ -238,18 +254,18 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             return result
         unit = ctx._in_unit()  # pyright: ignore[reportPrivateUsage]
         requests = self._requests(ctx)
-        order = None
+        place = None
         if unit is not ctx:
             # The run makes the request and counts it, so decide on a copy here.
             requests = replace(requests)
             # A call nested in another tool's call, under its ID, has no place of its own in the response.
             if unit.tool_name == call.tool_name:
-                order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
+                place = self._call_position(ctx)
         _settle(ctx, requests)
-        if order is None:
+        if place is None:
             used = requests.accepted + (requests.pending is not None)
         else:
-            used = requests.accepted + (not _is_first_of_its_tool(ctx, order[1]))
+            used = requests.accepted + (not place[1])
         if self.max_per_run is not None and used >= self.max_per_run:
             return f'Not compacted: the limit of {self.max_per_run} compaction requests for this run has been reached.'
         if self.min_tokens is not None:
@@ -271,6 +287,41 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             unit_requests.reject_nested()
         unit_requests.defer(call.tool_call_id, focus)
         return result
+
+    def _call_position(self, ctx: RunContext[AgentDepsT]) -> tuple[int, bool] | None:
+        """The position of the context's call in the response that holds it, and whether it counts as first of its tool.
+
+        The latest response says which positions are first of their tool. `None` for a call no response holds.
+        """
+        if (tool_call_id := ctx.tool_call_id) is None:
+            return None
+        responses = (message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
+        holder = next(
+            (
+                calls
+                for calls in (self._response_calls(ctx, response) for response in responses)
+                if tool_call_id in calls.positions
+            ),
+            None,
+        )
+        if holder is None:
+            return None
+        position = holder.positions[tool_call_id]
+        latest = next(message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
+        firsts = self._response_calls(ctx, latest).firsts
+        return position, not firsts or firsts[position]
+
+    def _response_calls(self, ctx: RunContext[AgentDepsT], response: ModelResponse) -> _ResponseCalls:
+        """Where each call of `response` is, worked out the first time it's asked for in the run."""
+        known = self._calls(ctx)
+        if (calls := known.get(id(response))) is None:
+            calls = known[id(response)] = _ResponseCalls(response, positions={}, firsts=[])
+            tool_names: set[str] = set()
+            for position, call in enumerate(response.tool_calls):
+                calls.positions.setdefault(call.tool_call_id, position)
+                calls.firsts.append(call.tool_name not in tool_names)
+                tool_names.add(call.tool_name)
+        return calls
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
@@ -309,13 +360,6 @@ def _request(
         compaction_requests.request_in_call_order(RequestedCompaction(reason='model_requested', focus=focus), order)
     if requests.pending is None:
         requests.pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
-
-
-def _is_first_of_its_tool(ctx: RunContext[Any], position: int) -> bool:
-    """Whether the call at `position` in the latest response is the first it makes to that tool."""
-    response = next(message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
-    calls = response.tool_calls
-    return all(call.tool_name != calls[position].tool_name for call in calls[:position])
 
 
 def _settle(ctx: RunContext[Any], requests: _Requests) -> None:
