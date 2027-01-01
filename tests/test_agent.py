@@ -14407,6 +14407,151 @@ async def test_run_with_deferred_tool_results_errors():
         )
 
 
+_DENIAL = ToolDenied('not this one')
+
+
+def _denial_agent() -> Agent[None, str | DeferredToolRequests]:
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        TestModel(call_tools=[]), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def approved() -> str:
+        return 'done'  # pragma: no cover
+
+    @agent.tool_plain(requires_approval=True)
+    def denied() -> str:
+        return 'done'  # pragma: no cover
+
+    return agent
+
+
+@pytest.mark.parametrize(
+    'answered_by', [pytest.param({'c1': 'alice'}, id='same answerer'), pytest.param({}, id='no answerer named')]
+)
+async def test_resume_repeating_a_recorded_denial(answered_by: dict[str, str]):
+    """Not a VCR test: the recorded denial is checked against the supplied one before any model request."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1')]),
+        ModelRequest(
+            parts=[ToolReturnPart('denied', 'not this one', 'c1', outcome='denied', answered_by='alice')],
+            state='interrupted',
+        ),
+    ]
+
+    resumed = await _denial_agent().run(
+        message_history=history,
+        deferred_tool_results=DeferredToolResults(approvals={'c1': _DENIAL}, answered_by=answered_by),
+    )
+
+    assert [
+        (part.tool_call_id, part.outcome, part.content, part.answered_by)
+        for message in resumed.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ] == [('c1', 'denied', 'not this one', 'alice')]
+    assert isinstance(resumed.all_messages()[-1], ModelResponse)
+
+
+async def test_resume_repeating_two_recorded_denials_of_one_response():
+    """Not a VCR test: the recorded denials are checked against the supplied ones before any model request."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1'), ToolCallPart('denied', {}, 'c2')]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('denied', 'not this one', 'c1', outcome='denied'),
+                ToolReturnPart('denied', 'not this one', 'c2', outcome='denied'),
+            ],
+            state='interrupted',
+        ),
+    ]
+
+    resumed = await _denial_agent().run(
+        message_history=history,
+        deferred_tool_results=DeferredToolResults(approvals={'c1': _DENIAL, 'c2': _DENIAL}),
+    )
+
+    assert [
+        (part.tool_call_id, part.outcome, part.content)
+        for message in resumed.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ] == [('c1', 'denied', 'not this one'), ('c2', 'denied', 'not this one')]
+    assert isinstance(resumed.all_messages()[-1], ModelResponse)
+
+
+@pytest.mark.parametrize(
+    'recorded,results,rejected',
+    [
+        pytest.param(
+            [ToolReturnPart('denied', 'not this one', 'c1', outcome='denied')],
+            DeferredToolResults(approvals={'c1': ToolDenied('another reason'), 'c2': True}),
+            'c1',
+            id='different message',
+        ),
+        pytest.param(
+            [ToolReturnPart('denied', 'not this one', 'c1', outcome='denied')],
+            DeferredToolResults(approvals={'c1': True, 'c2': True}),
+            'c1',
+            id='approval of a denied call',
+        ),
+        pytest.param(
+            [ToolReturnPart('denied', 'not this one', 'c1')],
+            DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}),
+            'c1',
+            id='denial of a call that ran',
+        ),
+        pytest.param(
+            [ToolReturnPart('denied', 'not this one', 'c1', outcome='denied')],
+            DeferredToolResults(approvals={'c2': True}, calls={'c1': 'not this one'}),
+            'c1',
+            id='external result over a denial',
+        ),
+        pytest.param(
+            [ToolReturnPart('denied', 'not this one', 'c1', outcome='denied')],
+            DeferredToolResults(approvals={'c2': True}, calls={'c1': None}),
+            'c1',
+            id='empty external result over a denial',
+        ),
+        pytest.param(
+            [ToolReturnPart('approved', 'not this one', 'c1', outcome='denied')],
+            DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}),
+            'c1',
+            id='denial recorded for another tool',
+        ),
+        pytest.param(
+            [ToolReturnPart('denied', 'not this one', 'c1', outcome='denied', answered_by='alice')],
+            DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}, answered_by={'c1': 'bob'}),
+            'c1',
+            id='denial by another answerer',
+        ),
+        pytest.param(
+            [
+                ToolReturnPart('denied', 'not this one', 'c1', outcome='denied'),
+                ToolReturnPart('approved', 'done', 'c2'),
+            ],
+            DeferredToolResults(approvals={'c1': _DENIAL, 'c2': True}),
+            'c2',
+            id='result resent after a repeated denial',
+        ),
+    ],
+)
+async def test_resume_cannot_change_a_recorded_result(
+    recorded: list[ToolReturnPart], results: DeferredToolResults, rejected: str
+):
+    """Not a VCR test: the run is rejected before any model request."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[ToolCallPart('denied', {}, 'c1'), ToolCallPart('approved', {}, 'c2')]),
+        ModelRequest(parts=[*recorded], state='interrupted'),
+    ]
+
+    with pytest.raises(UserError, match=f"Tool call '{rejected}' was already executed"):
+        await _denial_agent().run(message_history=history, deferred_tool_results=results)
+
+
 async def test_deferred_tool_requests_reject_duplicate_tool_call_ids():
     def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(
