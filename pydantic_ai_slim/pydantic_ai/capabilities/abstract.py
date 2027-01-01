@@ -402,6 +402,18 @@ _DeferredCallHook: TypeAlias = Literal[
 _HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook
 """A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
 its authority."""
+_ToolHook: TypeAlias = Literal[
+    'before_tool_validate',
+    'after_tool_validate',
+    'wrap_tool_validate',
+    'on_tool_validate_error',
+    'before_tool_execute',
+    'after_tool_execute',
+    'wrap_tool_execute',
+    'on_tool_execute_error',
+]
+_Hook: TypeAlias = _HeldHook | _ToolHook | Literal['wrap_run_event_stream']
+"""A hook that can be asked for by name: whether a capability implements it."""
 
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
@@ -804,23 +816,18 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Deprecated: `wrap_node_run` runs under every way of driving a run, so there is nothing left to test for.
         """
-        return self._has_wrap_node_run
+        return self._implements('wrap_node_run')
 
-    @property
-    def _has_wrap_node_run(self) -> bool:
-        return type(self).wrap_node_run is not AbstractCapability.wrap_node_run
+    def _implements(self, hook: _Hook) -> bool:
+        """Whether this capability does anything in `hook`, so that running it isn't just handing its input on.
 
-    @property
-    def _has_on_node_run_error(self) -> bool:
-        return type(self).on_node_run_error is not AbstractCapability.on_node_run_error
+        A capability that holds others, or registers functions for its hooks, answers for those too.
+        """
+        return self._overrides(hook, AbstractCapability)
 
-    @property
-    def _has_wrap_model_request(self) -> bool:
-        return type(self).wrap_model_request is not AbstractCapability.wrap_model_request
-
-    @property
-    def _has_on_model_request_error(self) -> bool:
-        return type(self).on_model_request_error is not AbstractCapability.on_model_request_error
+    def _overrides(self, hook: _Hook, base: type[AbstractCapability[Any]]) -> bool:
+        """Whether `hook` is other than `base`'s: overridden by a subclass, or assigned to this instance."""
+        return hook in vars(self) or getattr(type(self), hook) is not getattr(base, hook)
 
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:
         """Whether `on_model_request_error` acts on a failure of this attempt.
@@ -830,7 +837,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability that only handles some requests answers `False` for the others, so they keep their lazily
         opened streams. Defaults to whether the capability overrides `on_model_request_error` at all.
         """
-        return self._has_on_model_request_error
+        return self._implements('on_model_request_error')
 
     @property
     def _can_supply_model(self) -> bool:
@@ -874,18 +881,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Private: a core contract with the harness capabilities that declare it.
         """
         return False
-
-    @property
-    def _has_prepare_model_request(self) -> bool:
-        return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
-
-    @property
-    def _has_process_history(self) -> bool:
-        return type(self).process_history is not AbstractCapability.process_history
-
-    @property
-    def _has_after_model_request(self) -> bool:
-        return type(self).after_model_request is not AbstractCapability.after_model_request
 
     @property
     def _screens_request_input(self) -> bool:

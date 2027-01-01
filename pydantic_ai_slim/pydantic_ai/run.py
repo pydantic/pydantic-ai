@@ -588,12 +588,12 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         self.ctx.deps.cancellation.bind()
         cap = self.ctx.deps.root_capability
         try:
-            if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
+            if cap._implements('wrap_node_run'):  # pyright: ignore[reportPrivateUsage]
                 result = await cap.wrap_node_run(run_context, node=node, handler=step_fn)
             else:
                 result = await step_fn(node)
         except Exception as e:
-            if not cap._has_on_node_run_error:  # pyright: ignore[reportPrivateUsage]
+            if not cap._implements('on_node_run_error'):  # pyright: ignore[reportPrivateUsage]
                 raise
             result = await cap.on_node_run_error(run_context, node=node, error=e)
             # on_node_run_error recovered by returning a result.
@@ -700,7 +700,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 try:
                     result = await step_fn(lifecycle_node)
                 except Exception as e:
-                    if not cap._has_on_node_run_error:  # pyright: ignore[reportPrivateUsage]
+                    if not cap._implements('on_node_run_error'):  # pyright: ignore[reportPrivateUsage]
                         raise
                     result = await cap.on_node_run_error(run_context, node=lifecycle_node, error=e)
                     # The graph runner is in `ErrorMarker` state; update it to match the recovery.
@@ -716,7 +716,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 return result
 
             async with self._deliver_settled_events_on_failure(events_handler):
-                if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
+                if cap._implements('wrap_node_run'):  # pyright: ignore[reportPrivateUsage]
                     result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
                 else:
                     result = await lifecycle(node)

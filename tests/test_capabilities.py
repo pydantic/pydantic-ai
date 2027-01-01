@@ -78,6 +78,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     OperatorSource,
+    PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturn,
@@ -97,6 +98,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import OutputContext, ToolOutput
+from pydantic_ai.result import FinalResult
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings as _ModelSettings
 from pydantic_ai.tool_manager import ToolManager
@@ -624,6 +626,63 @@ async def test_default_node_and_model_hooks_remain_directly_callable() -> None:
     assert model_exc_info.value is error
 
 
+@pytest.mark.parametrize('capability', [_NoopCap(), Hooks[Any]()])
+async def test_default_hooks_change_nothing(capability: AbstractCapability[Any]) -> None:
+    """A subclass may call `super()`'s hook, or a wrapper a default one, though a run skips those nobody implements.
+
+    Not a VCR test: a run no longer calls these, so no request reaches them.
+    """
+    ctx = _build_run_context()
+    node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
+    request_context = ModelRequestContext(
+        model=TestModel(), messages=[], model_settings=None, model_request_parameters=ModelRequestParameters()
+    )
+    response = ModelResponse(parts=[])
+    tool_def = ToolDefinition(name='tool')
+    call = ToolCallPart('tool', {}, tool_call_id='tool-call')
+    output_context = _output_context()
+
+    async def tool_handler(args: Any) -> Any:
+        return args
+
+    event = PartStartEvent(index=0, part=TextPart('out'))
+
+    async def events() -> AsyncIterator[AgentStreamEvent]:
+        yield event
+
+    assert await capability.before_node_run(ctx, node=node) is node
+    assert await capability.after_node_run(ctx, node=node, result=node) is node
+    assert await capability.before_model_request(ctx, request_context) is request_context
+    assert await capability.prepare_model_request(ctx, request_context) is request_context
+    assert await capability.after_model_request(ctx, request_context=request_context, response=response) is response
+    assert [said async for said in capability.wrap_run_event_stream(ctx, stream=events())] == [event]
+    assert await capability.prepare_output_tools(ctx, [tool_def]) == [tool_def]
+
+    args = {'x': 1}
+    assert (
+        await capability.wrap_tool_validate(ctx, call=call, tool_def=tool_def, args=args, handler=tool_handler) is args
+    )
+    assert (
+        await capability.wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=tool_handler) is args
+    )
+
+    assert await capability.before_output_validate(ctx, output_context=output_context, output='out') == 'out'
+    assert await capability.after_output_validate(ctx, output_context=output_context, output='out') == 'out'
+    assert await capability.before_output_process(ctx, output_context=output_context, output='out') == 'out'
+    assert await capability.after_output_process(ctx, output_context=output_context, output='out') == 'out'
+    for wrap in (capability.wrap_output_validate, capability.wrap_output_process):
+        assert await wrap(ctx, output_context=output_context, output='out', handler=_validate_output) == 'out'
+
+    error = ModelRetry('failed')
+    with pytest.raises(ModelRetry) as tool_error:
+        await capability.on_tool_validate_error(ctx, call=call, tool_def=tool_def, args={}, error=error)
+    with pytest.raises(ModelRetry) as validate_error:
+        await capability.on_output_validate_error(ctx, output_context=output_context, output='out', error=error)
+    with pytest.raises(ModelRetry) as process_error:
+        await capability.on_output_process_error(ctx, output_context=output_context, output='out', error=error)
+    assert tool_error.value is validate_error.value is process_error.value is error
+
+
 async def test_inherited_noop_capability_hooks_are_absent_from_traceback() -> None:
     before_run_called = False
 
@@ -754,6 +813,178 @@ async def test_combined_capability_skips_unloaded_deferred_forward_hooks() -> No
         )
         is None
     )
+
+
+async def test_combined_capability_only_dispatches_implemented_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A capability is given a hook when its class, an assigned or registered function or what it wraps implements it.
+
+    Not a VCR test: a default hook that is skipped changes nothing a provider sees, only what is dispatched in process.
+    """
+    called: list[str] = []
+
+    @dataclass
+    class Implements(AbstractCapability):
+        async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+            called.append(self.id or 'unnamed')
+            return node
+
+    async def assigned_hook(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        called.append('assigned')
+        return node
+
+    async def registered_hook(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        called.append('registered')
+        return node
+
+    async def default_hook(
+        self: AbstractCapability[Any], ctx: RunContext[Any], *, node: AgentNode[Any]
+    ) -> AgentNode[Any]:  # pragma: no cover
+        called.append('default')
+        return node
+
+    monkeypatch.setattr(AbstractCapability, 'before_node_run', default_hook)
+    assigned = _NoopCap()
+    object.__setattr__(assigned, 'before_node_run', assigned_hook)
+    wraps = WrapperCapability(Implements(id='wrapped'))
+    direct = Implements(id='direct')
+    registered = Hooks[Any](before_node_run=registered_hook)
+    combined = CombinedCapability(
+        [_NoopCap(), WrapperCapability(_NoopCap()), Hooks[Any](), direct, wraps, assigned, registered]
+    )
+
+    ctx = _build_run_context()
+    node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
+    assert await combined.before_node_run(ctx, node=node) is node
+    assert called == ['direct', 'wrapped', 'assigned', 'registered']
+
+
+async def test_before_model_request_dispatched_outside_a_run_leaves_messages_unlinked() -> None:
+    """Not a VCR test: only a direct call passes a message list that isn't linked to a run's history."""
+    request_context = ModelRequestContext(
+        model=TestModel(), messages=[], model_settings=None, model_request_parameters=ModelRequestParameters()
+    )
+    replacement: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('replaced')])]
+
+    async def replace_messages(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        request_context.messages = replacement
+        return request_context
+
+    ctx = _build_run_context()
+    combined = CombinedCapability([Hooks[Any](before_model_request=replace_messages)])
+    assert (await combined.before_model_request(ctx, request_context)).messages is replacement
+
+
+async def test_hook_registered_by_an_earlier_capability_runs_in_the_same_dispatch() -> None:
+    """A hook registered during a dispatch runs in it, if its capability's turn hasn't come yet.
+
+    Not a VCR test: when a registered node hook first runs is in-process state, with no provider exchange to record.
+    """
+    later = Hooks[Any]()
+    called: list[str] = []
+
+    async def late_hook(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        called.append('late')
+        return node
+
+    @dataclass
+    class Registers(AbstractCapability):
+        async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+            later.on.before_node_run(late_hook)
+            return node
+
+    node = _agent_graph.UserPromptNode[Any, Any](user_prompt='test')
+    await CombinedCapability([Registers(), later]).before_node_run(_build_run_context(), node=node)
+    assert called == ['late']
+
+
+async def test_hooks_assigned_to_a_wrapper_run() -> None:
+    """An assigned hook that a wrapper is dispatched for isn't then passed over for the wrapped capability's.
+
+    Not a VCR test: the model has to fail in a set way, before any provider answers.
+    """
+
+    async def process_history(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [*messages, ModelRequest(parts=[UserPromptPart('added')])]
+
+    async def recover(ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('recovered')])
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ValueError('failed')
+
+    wrapper = WrapperCapability(_NoopCap())
+    object.__setattr__(wrapper, 'process_history', process_history)
+    object.__setattr__(wrapper, 'on_model_request_error', recover)
+
+    result = await Agent(FunctionModel(fail), capabilities=[wrapper]).run('go')
+    assert result.output == 'recovered'
+    assert any(
+        isinstance(part, UserPromptPart) and part.content == 'added' for m in result.all_messages() for part in m.parts
+    )
+
+
+@pytest.mark.parametrize('capability', [_NoopCap(), WrapperCapability(_NoopCap())])
+async def test_assigned_node_and_model_request_hooks_run(capability: AbstractCapability[Any]) -> None:
+    """Not a VCR test: the model has to fail in a set way, before any provider answers."""
+    called: list[str] = []
+
+    async def wrap_node_run(
+        ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
+    ) -> NodeResult[Any]:
+        called.append(type(node).__name__)
+        return await handler(node)
+
+    async def wrap_model_request(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        called.append('model request')
+        return await handler(request_context)
+
+    async def on_node_run_error(ctx: RunContext[Any], *, node: AgentNode[Any], error: Exception) -> NodeResult[Any]:
+        called.append(str(error))
+        return End(FinalResult(output='recovered'))
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ValueError('failed')
+
+    object.__setattr__(capability, 'wrap_node_run', wrap_node_run)
+    object.__setattr__(capability, 'wrap_model_request', wrap_model_request)
+    object.__setattr__(capability, 'on_node_run_error', on_node_run_error)
+
+    result = await Agent(FunctionModel(fail), capabilities=[capability]).run('go')
+    assert result.output == 'recovered'
+    assert called == ['UserPromptNode', 'ModelRequestNode', 'model request', 'failed']
+
+
+async def test_wrapped_combination_recovers_with_its_own_hook() -> None:
+    """Not a VCR test: the model has to fail in a set way, before any provider answers."""
+
+    class Recovers(CombinedCapability):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('recovered')])
+
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ValueError('failed')
+
+    wrapper = WrapperCapability(Recovers([_NoopCap()]))
+    result = await Agent(FunctionModel(fail), capabilities=[wrapper]).run('go')
+    assert result.output == 'recovered'
+
+
+@pytest.mark.parametrize('capability', [_NoopCap(id='plugin'), WrapperCapability(Hooks[Any](), id='plugin')])
+async def test_assigned_hook_is_held_to_its_authority(capability: AbstractCapability[Any]) -> None:
+    """Not a VCR test: the hook's response is refused in process, whatever the provider answered."""
+
+    async def after_model_request(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('replaced')])
+
+    object.__setattr__(capability, 'after_model_request', after_model_request)
+    with pytest.raises(UserError, match='return a different response from `after_model_request`'):
+        await Agent(TestModel(), capabilities=[capability.with_authority('none')]).run('go')
 
 
 async def test_combined_capability_skips_unloaded_deferred_reverse_hooks() -> None:
