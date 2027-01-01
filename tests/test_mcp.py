@@ -1663,7 +1663,7 @@ class TestMCPToolsetIntegration:
             init_timeout=READINESS_WAIT_TIMEOUT,
         )
         entered = asyncio.Event()
-        connection_tasks: set[asyncio.Task[Any]] = set()
+        connection_tasks: set[asyncio.Task[object]] = set()
 
         async def run() -> None:
             async with toolset:
