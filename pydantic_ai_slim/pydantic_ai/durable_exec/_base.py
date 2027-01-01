@@ -39,7 +39,11 @@ from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
 from pydantic_ai._enqueue import UnitSideEffects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
-from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._request_settings import (
+    merge_request_settings,
+    resolve_request_settings,
+    warn_recorded_credential_headers,
+)
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
@@ -3012,6 +3016,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         async def compact_messages_segment(
             compact_context: ModelRequestContext, instructions: str | None
         ) -> ModelResponse:
+            warn_recorded_credential_headers(compact_context.model_settings)
             async with self._model_request_dispatch_scope(ctx, active_model):
                 return await operations.compact_messages(
                     ModelCompactMessagesParams(
@@ -3028,6 +3033,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 return await count_context.model.count_tokens(
                     count_context.messages, count_context.model_settings, count_context.model_request_parameters
                 )
+            warn_recorded_credential_headers(count_context.model_settings)
             async with self._model_request_dispatch_scope(ctx, count_context.model):
                 counted = await operations.count_tokens(
                     ModelRequestParams(

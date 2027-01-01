@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, UsageLimits
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
 from pydantic_ai.messages import AgentStreamEvent
@@ -170,6 +170,73 @@ async def test_token_counts_and_native_compactions_are_sent_resolved_settings(da
     fork = await database.dbos.fork_workflow_async(workflow_id, max(step['function_id'] for step in steps) + 1)
     assert await fork.get_result() == 'done'
     assert sent == []
+
+
+_RECORDED_CREDENTIAL: ModelSettings = {'extra_headers': {'Authorization': 'x'}}
+
+
+async def test_credential_headers_warn_before_a_native_compaction_request(database: _Database) -> None:
+    """Not a VCR test: the warning is about what DBOS records, not what a provider is sent."""
+    sent: list[tuple[str, ModelSettings | None]] = []
+    agent = Agent(
+        CountingCompactingModel(sent),
+        name='dbos_recorded_credentials_native_compaction',
+        capabilities=[NativeCompaction(), DBOSDurability()],
+    )
+
+    @DBOS.workflow(name='dbos_recorded_credentials_native_compaction_workflow')
+    async def run_workflow() -> None:
+        await agent.compact_history(compactable_history(), model_settings=_RECORDED_CREDENTIAL)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', PydanticAIDeprecationWarning)
+        with pytest.raises(PydanticAIDeprecationWarning, match="The 'Authorization' header"):
+            await run_workflow()
+    assert sent == []
+
+
+async def test_credential_headers_warn_before_a_token_count_over_the_limit(database: _Database) -> None:
+    """Not a VCR test: the warning is about what DBOS records, not what a provider is sent."""
+    sent: list[tuple[str, ModelSettings | None]] = []
+    agent = Agent(
+        CountingCompactingModel(sent),
+        name='dbos_recorded_credentials_token_count',
+        capabilities=[DBOSDurability()],
+    )
+    limits = UsageLimits(input_tokens_limit=1, count_tokens_before_request=True)
+
+    @DBOS.workflow(name='dbos_recorded_credentials_token_count_workflow')
+    async def run_workflow() -> str:
+        return (await agent.run('go', model_settings=_RECORDED_CREDENTIAL, usage_limits=limits)).output
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', PydanticAIDeprecationWarning)
+        with pytest.raises(PydanticAIDeprecationWarning, match="The 'Authorization' header"):
+            await run_workflow()
+    assert sent == []
+
+
+async def test_legacy_dbos_agent_warns_only_before_the_request_a_step_records(database: _Database) -> None:
+    """The deprecated `DBOSAgent` compacts and counts from workflow code, which records no step for them.
+
+    Not a VCR test: the warning is about what DBOS records, not what a provider is sent.
+    """
+    sent: list[tuple[str, ModelSettings | None]] = []
+    agent = DBOSAgent(  # pyright: ignore[reportDeprecated]
+        Agent(CountingCompactingModel(sent), name='legacy_dbos_recorded_credentials', capabilities=[NativeCompaction()])
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', PydanticAIDeprecationWarning)
+        with pytest.raises(PydanticAIDeprecationWarning, match="The 'Authorization' header"):
+            await agent.run(
+                'go',
+                message_history=compactable_history(),
+                model_settings=_RECORDED_CREDENTIAL,
+                compact=True,
+                usage_limits=COUNTED,
+            )
+    assert [kind for kind, _ in sent] == ['compact_messages', 'count_tokens']
 
 
 @pytest.mark.parametrize('stream', [False, True])
