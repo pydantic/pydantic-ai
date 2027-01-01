@@ -20,7 +20,7 @@ Capabilities are the recommended way to extend Pydantic AI. They are useful for:
 See [Capabilities](capabilities/overview.md) for using and building capabilities, and [Hooks](hooks.md) for the lightweight decorator-based approach.
 
 !!! tip
-    If you want to contribute a capability, open a [feature request](https://github.com/pydantic/pydantic-ai/issues/new?template=feature-request.yaml) for [**Pydantic AI Harness**](harness/index.md) rather than proposing it for core. Most capabilities belong in the harness -- see [What goes where?](https://pydantic.dev/docs/ai/harness/#what-goes-where) for the distinction.
+    If you want to contribute a capability, open a [capability request](https://github.com/pydantic/pydantic-ai/issues/new?template=capability-request.yaml) for [**Pydantic AI Harness**](harness/index.md) rather than proposing it for core. Most capabilities belong in the harness -- see [What goes where?](https://pydantic.dev/docs/ai/harness/#what-goes-where) for the distinction.
 
 ## Publishing capability packages
 
