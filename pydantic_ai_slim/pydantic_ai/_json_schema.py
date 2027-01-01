@@ -133,11 +133,22 @@ def _snapshot(schema: JsonSchema) -> dict[str, object]:
     """`schema` with its containers and direct subschemas copied, and everything below them shared.
 
     Comparing two of these stops at the shared objects, which compare by identity, so it doesn't grow with the depth.
+    The `title`, `$comment` and `examples` keywords of `schema` and its direct subschemas are left out.
     """
+    annotations = {'title', '$comment', 'examples'}
     copied: dict[str, object] = {
-        key: value.copy() if isinstance(value, dict | list) else value for key, value in schema.items()
+        key: value.copy() if isinstance(value, dict | list) else value
+        for key, value in schema.items()
+        if key not in annotations
     }
-    return map_subschemas(copied, lambda _, member: member if isinstance(member, bool) else dict(member))
+    return map_subschemas(
+        copied,
+        lambda _, member: (
+            member
+            if isinstance(member, bool)
+            else {key: value for key, value in member.items() if key not in annotations}
+        ),
+    )
 
 
 def _check_schema_shape(node: Any, path: str = '') -> None:
@@ -980,7 +991,7 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     When they all resolve, they stay. If a subclass's `transform()` changes the keywords or direct subschemas of a
     definition one of them points at, or of one it leads to through `$ref`s, that `$ref` points at a second copy of the
     definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`, and `_2`, `_3` and so
-    on added where that is taken.
+    on added where that is taken. A change to `title`, `$comment` or `examples` alone makes no copy.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
