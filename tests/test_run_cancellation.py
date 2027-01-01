@@ -3707,7 +3707,10 @@ def _denial_agent() -> Agent[None, str | DeferredToolRequests]:
     return agent
 
 
-async def test_resume_repeating_a_recorded_denial():
+@pytest.mark.parametrize(
+    'answered_by', [pytest.param({'c1': 'alice'}, id='same answerer'), pytest.param({}, id='no answerer named')]
+)
+async def test_resume_repeating_a_recorded_denial(answered_by: dict[str, str]):
     """Not a VCR test: the recorded denial is checked against the supplied one before any model request."""
     history: list[ModelMessage] = [
         ModelRequest.user_text_prompt('go'),
@@ -3720,15 +3723,15 @@ async def test_resume_repeating_a_recorded_denial():
 
     resumed = await _denial_agent().run(
         message_history=history,
-        deferred_tool_results=DeferredToolResults(approvals={'c1': _DENIAL}, answered_by={'c1': 'alice'}),
+        deferred_tool_results=DeferredToolResults(approvals={'c1': _DENIAL}, answered_by=answered_by),
     )
 
     assert [
-        (part.tool_call_id, part.outcome, part.content)
+        (part.tool_call_id, part.outcome, part.content, part.answered_by)
         for message in resumed.all_messages()
         for part in message.parts
         if isinstance(part, ToolReturnPart)
-    ] == [('c1', 'denied', 'not this one')]
+    ] == [('c1', 'denied', 'not this one', 'alice')]
     assert isinstance(resumed.all_messages()[-1], ModelResponse)
 
 
@@ -3766,6 +3769,15 @@ async def test_resume_cancelled_after_recording_a_denial_takes_the_same_results_
         token.cancel()
         with pytest.raises(RunCancelled):
             await run
+
+    interrupted = messages[-1]
+    assert isinstance(interrupted, ModelRequest)
+    assert interrupted.state == 'interrupted'
+    assert [
+        (part.tool_call_id, part.outcome, part.content, part.answered_by)
+        for part in interrupted.parts
+        if isinstance(part, ToolReturnPart)
+    ] == [('c1', 'denied', 'not this one', 'alice')]
 
     resumed = await agent.run(message_history=messages, deferred_tool_results=results)
 
