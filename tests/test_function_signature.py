@@ -1617,6 +1617,50 @@ class T(TypedDict):
             ),
             id='non-string-member',
         ),
+        pytest.param(
+            {'properties': {'a': _array_or_null({'$ref': '#/$defs/Missing'})}},
+            snapshot(
+                (
+                    """\
+def tool(*, a: list[Any] | None = None) -> Any:
+    ...\
+""",
+                    [],
+                )
+            ),
+            id='ref-to-a-missing-def',
+        ),
+        pytest.param(
+            {'properties': {'a': {**_object_schema('T', 'x'), 'type': ['null', 'object', ['x']]}}},
+            snapshot(
+                (
+                    """\
+def tool(*, a: T | None = None) -> Any:
+    ...\
+""",
+                    [
+                        """\
+class T(TypedDict):
+    x: NotRequired[str]\
+"""
+                    ],
+                )
+            ),
+            id='non-string-member-beside-null',
+        ),
+        pytest.param(
+            {'properties': {'a': {'type': ['array', 1]}}},
+            snapshot(
+                (
+                    """\
+def tool(*, a: Any | Any | None = None) -> Any:
+    ...\
+""",
+                    [],
+                )
+            ),
+            id='non-string-member-without-properties',
+        ),
     ],
 )
 def test_type_list_members_leave_type_names_alone(
