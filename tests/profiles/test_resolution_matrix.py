@@ -500,6 +500,7 @@ def test_openai_gpt_5_4():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_supports_phase': True,
             'tool_addition_mode': 'with_definitions',
+            'openai_hosted_tool_search_replay_key': 'paths',
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
@@ -584,6 +585,7 @@ def test_openai_gpt_5_6():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_responses_supports_max_reasoning_effort': True,
             'openai_supports_prompt_cache_breakpoints': True,
+            'openai_hosted_tool_search_replay_key': 'paths',
             'tool_deferral_mode': 'with_tool_search',
             'openai_supports_minimal_reasoning_effort': False,
             'default_cache_retention': timedelta(seconds=1800),
@@ -651,6 +653,7 @@ def test_openai_gpt_6_astra():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_supports_prompt_cache_breakpoints': True,
             'openai_reasoning_efforts': frozenset({'high', 'low', 'max', 'medium', 'xhigh'}),
+            'openai_hosted_tool_search_replay_key': 'paths',
             'tool_deferral_mode': 'with_tool_search',
             'openai_supports_minimal_reasoning_effort': False,
             'default_cache_retention': timedelta(seconds=1800),
@@ -986,6 +989,7 @@ def test_openai_gpt_4o():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'tool_addition_mode': 'with_definitions',
+            'openai_hosted_tool_search_replay_key': 'paths',
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
@@ -1026,6 +1030,7 @@ def test_openai_o3_mini():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
             'tool_addition_mode': 'with_definitions',
+            'openai_hosted_tool_search_replay_key': 'paths',
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
@@ -1079,6 +1084,7 @@ def test_openai_codex_gpt_5_6():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
             ),
+            'openai_hosted_tool_search_replay_key': 'queries',
             'tool_addition_mode': 'with_definitions',
             'openai_unsupported_model_settings': ('max_tokens', 'temperature', 'top_p'),
             'default_cache_retention': timedelta(seconds=1800),
@@ -1455,6 +1461,7 @@ def test_gateway_gpt_oss_inline_defs():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'tool_addition_mode': 'with_definitions',
             'tool_deferral_mode': 'with_tool_search',
+            'openai_hosted_tool_search_replay_key': 'queries',
             'supports_cache': False,
             'supported_cache_retentions': (),
             'supports_audio_file_input': False,
@@ -3137,6 +3144,7 @@ def test_azure_openai_gpt_5():
             'ignores_stated_runtime_constraints': True,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -3162,6 +3170,7 @@ def test_azure_openai_gpt_oss():
             'ignore_streamed_leading_whitespace': True,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3176,6 +3185,7 @@ def test_azure_mistral_prefix():
             'tool_call_id_length': 9,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': True,
             'openai_chat_supports_max_completion_tokens': False,
         }
@@ -3192,6 +3202,7 @@ def test_azure_mistral_small_latest():
             'tool_call_id_length': 9,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': True,
             'openai_chat_supports_max_completion_tokens': False,
         }
@@ -3208,6 +3219,7 @@ def test_azure_ministral_3b():
             'tool_call_id_length': 9,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': True,
             'openai_chat_supports_max_completion_tokens': False,
         }
@@ -3226,6 +3238,7 @@ def test_azure_magistral_small_latest():
             'openai_chat_supports_max_completion_tokens': False,
             'supports_thinking': True,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': True,
             'thinking_always_enabled': True,
         }
@@ -3240,6 +3253,7 @@ def test_azure_cohere_prefix():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -3260,6 +3274,7 @@ def test_azure_grok_prefix():
             'grok_supports_stop_sequences': False,
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
+            'openai_hosted_tool_search_replay_key': 'queries',
             'may_tokenize_special_tokens_in_content': False,
         }
     )
@@ -4901,6 +4916,7 @@ def test_openai_provider_muse_route():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'tool_addition_mode': 'with_definitions',
             'tool_deferral_mode': 'with_tool_search',
+            'openai_hosted_tool_search_replay_key': 'paths',
             'supports_cache': False,
             'supported_cache_retentions': (),
             'supports_audio_file_input': False,

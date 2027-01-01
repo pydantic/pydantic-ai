@@ -91,7 +91,7 @@ from pydantic_ai.toolsets._tool_search import (
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from .cassette_utils import request_json
+from .cassette_utils import recorded_request_body, request_json
 from .conftest import RequestCapture, iter_message_parts, message, message_part, try_import
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 from .models.conftest import content_blocks
@@ -163,6 +163,7 @@ with try_import() as anthropic_available:
     from .models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as openai_available:
+    from openai import AsyncAzureOpenAI
     from openai.types.responses import (
         FunctionTool,
         ResponseFunctionToolCall,
@@ -188,10 +189,13 @@ with try_import() as openai_available:
         normalize_tool_search_args,
         tool_search_namespace_for_synthesis,
     )
+    from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
+    from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
 
     from .models.mock_openai import (
         MockOpenAIResponses,
@@ -4395,7 +4399,7 @@ async def test_openai_replays_hosted_tool_search_call_and_output(
 
     expected_call: dict[str, Any] = {
         'call_id': None,
-        'arguments': {'queries': ['get_exchange_rate']},
+        'arguments': {'paths': ['get_exchange_rate']},
         'type': 'tool_search_call',
         'execution': 'server',
         'status': call_status,
@@ -4478,7 +4482,7 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
 
     expected_call: dict[str, Any] = {
         'call_id': 'ts_old',
-        'arguments': {'queries': ['get_exchange_rate']},
+        'arguments': {'paths': ['get_exchange_rate']},
         'type': 'tool_search_call',
         'execution': 'server',
         'status': 'completed',
@@ -4486,6 +4490,81 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
     if send_item_ids:
         expected_call['id'] = 'ts_old'
     assert openai_messages == [expected_call]
+
+
+async def test_openai_hosted_tool_search_replay_key_follows_provider_profile() -> None:
+    """Each real route replays a hosted search under its own profile's key.
+
+    `OpenAIProvider` and the Gateway's OpenAI route send `paths`; an Azure client on
+    `OpenAIProvider`, `AzureProvider`, `OpenAIProvider(base_url=...)` with
+    `AzureProvider.model_profile`, Doubleword and Codex send `queries`.
+    Checked through the mapper on each route's own hosted response because no recording covers
+    most of these surfaces.
+    """
+
+    def azure_client() -> AsyncAzureOpenAI:
+        return AsyncAzureOpenAI(
+            azure_endpoint='https://example.openai.azure.com', api_version='2025-04-01-preview', api_key='unused'
+        )
+
+    codex_credentials = OpenAICodexCredentials(access_token='unused', refresh_token='unused', account_id='unused')
+    cases: list[tuple[OpenAIResponsesModel, str]] = [
+        (OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key='unused')), 'paths'),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4', provider=OpenAIProvider(api_key='unused', base_url='https://proxy.example/v1')
+            ),
+            'paths',
+        ),
+        (OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=azure_client())), 'queries'),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4',
+                provider=AzureProvider(
+                    azure_endpoint='https://example.openai.azure.com',
+                    api_version='2025-04-01-preview',
+                    api_key='unused',
+                ),
+            ),
+            'queries',
+        ),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4',
+                provider=OpenAIProvider(
+                    base_url='https://your-resource.services.ai.azure.com/openai/v1/', api_key='unused'
+                ),
+                profile=AzureProvider.model_profile('gpt-5.4'),
+            ),
+            'queries',
+        ),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4', provider=gateway_provider('openai', api_key='unused', base_url=_GATEWAY_BASE_URL)
+            ),
+            'paths',
+        ),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4', provider=gateway_provider('doubleword', api_key='unused', base_url=_GATEWAY_BASE_URL)
+            ),
+            'queries',
+        ),
+        (OpenAICodexModel('gpt-5.4', provider=OpenAICodexProvider(credentials=codex_credentials)), 'queries'),
+    ]
+    calls, outputs = _openai_hosted_tool_search_items()
+    for model, expected_key in cases:
+        response = model._process_response(  # pyright: ignore[reportPrivateUsage]
+            response_message([calls[0], outputs[0]]), OpenAIResponsesModelSettings(), ModelRequestParameters()
+        )
+        history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([response]))
+        _, openai_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            history,
+            OpenAIResponsesModelSettings(),
+            ModelRequestParameters(),
+        )
+        [call] = [item for item in openai_messages if isinstance(item, dict) and item.get('type') == 'tool_search_call']
+        assert call.get('arguments') == {expected_key: ['get_exchange_rate']}, model
 
 
 async def test_openai_replay_falls_back_from_invalid_provider_call_id() -> None:
@@ -4595,10 +4674,17 @@ async def test_openai_native_tool_search_round_trip(allow_model_requests: None, 
 
 @pytest.mark.vcr
 async def test_openai_hosted_tool_search_stateless_continuation(
-    allow_model_requests: None, openai_api_key: str
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
 ) -> None:
-    """A tool loaded without being called remains callable through stateless history replay."""
-    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key))
+    """A tool loaded without being called remains callable through stateless history replay.
+
+    The captured second request pins the replayed hosted search on the wire, so the
+    server-executed arguments drifting from `paths` back to `queries` is caught here
+    rather than only in a recording.
+    """
+    model = OpenAIResponsesModel(
+        'gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
     agent = Agent(model=model)
 
     @agent.tool_plain(defer_loading=True)
@@ -4635,6 +4721,14 @@ async def test_openai_hosted_tool_search_stateless_continuation(
     ]
     assert len(rate_returns) == 1
     assert rate_returns[0].content == 'USD/EUR: 0.92'
+
+    second_body = request_capture.body('/responses', index=1)
+    server_search_calls = [
+        item
+        for item in cast(list[dict[str, Any]], second_body['input'])
+        if item.get('type') == 'tool_search_call' and item.get('execution') == 'server'
+    ]
+    assert [call.get('arguments') for call in server_search_calls] == [{'paths': ['get_exchange_rate']}]
 
 
 @pytest.mark.vcr
@@ -4690,7 +4784,7 @@ async def test_openai_hosted_tool_search_stateless_continuation_without_item_ids
     interactions = cast(list[dict[str, Any]], cassette['interactions'])
     replayed = [
         item
-        for item in interactions[1]['request']['parsed_body']['input']
+        for item in recorded_request_body(interactions[1]['request'])['input']
         if item.get('type') in ('tool_search_call', 'tool_search_output')
     ]
     assert [(item['type'], 'id' in item, item.get('call_id')) for item in replayed] == [
@@ -7997,6 +8091,8 @@ async def test_openai_promotes_local_search_history_with_default_native_strategy
     )
     assert len(tool_search_outputs) == 1
     assert tool_search_calls[0].get('execution') == 'client'
+    # Client-executed searches follow the registered schema, so they keep `queries`.
+    assert tool_search_calls[0].get('arguments') == {'queries': ['weather']}
     assert tool_search_outputs[0].get('execution') == 'client'
 
     # Output carries the discovered tool's full schema for OpenAI to "rediscover".
