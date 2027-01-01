@@ -1426,7 +1426,7 @@ class TestMCPToolsetIntegration:
 
     @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
     async def test_exit_leaving_other_users_does_not_wait_for_their_connect(self):
-        """An exit that isn't the last one returns, cancelled or not, while another user's connect never finishes."""
+        """An exit that isn't the last one returns while another user's connect never finishes."""
         connecting = asyncio.Event()
 
         @asynccontextmanager
@@ -1549,15 +1549,19 @@ class TestMCPToolsetIntegration:
                 await all_closed.wait()
 
     @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
-    @pytest.mark.parametrize('ticks', range(8))
-    async def test_second_last_exit_returns_behind_a_hung_close(self, ticks: int):
-        """A cancelled exit queued behind another one's close that hangs returns instead of waiting for it."""
+    async def test_second_last_exit_returns_behind_a_hung_close(self):
+        """A cancelled exit queued behind another one's close that hangs returns instead of waiting for it.
+
+        Not a VCR test: the server is in-process and the subject is task cancellation.
+        """
+        shutting_down = asyncio.Event()
         finish_shutdown = asyncio.Event()
         shutdown_over = asyncio.Event()
 
         @asynccontextmanager
         async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
             yield {}
+            shutting_down.set()
             try:
                 await finish_shutdown.wait()
             finally:
@@ -1582,20 +1586,24 @@ class TestMCPToolsetIntegration:
         second = asyncio.create_task(enter_and_exit())
         go.set()
         try:
-            # real-wait: each iteration yields one scheduler tick, so the second exit is cancelled at each one
-            for _ in range(ticks):
-                await asyncio.sleep(0)
-            second.cancel()
-            done, _ = await asyncio.wait((second,), timeout=READINESS_WAIT_TIMEOUT)
-            assert done
+            # The first exit found the lock held by the second entry, whose own exit is now closing the session.
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await shutting_down.wait()
             first.cancel()
             done, _ = await asyncio.wait((first,), timeout=READINESS_WAIT_TIMEOUT)
             assert done
+            assert first.cancelled()
+            assert not second.done()
+            second.cancel()
+            done, _ = await asyncio.wait((second,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
             assert not toolset.is_running
+            assert not toolset.client.is_connected()
             # Neither exit waited for FastMCP to give up on the hung shutdown.
             assert not shutdown_over.is_set()
         finally:
             finish_shutdown.set()
+            await asyncio.gather(first, second, return_exceptions=True)
             await shutdown_over.wait()
 
     @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
