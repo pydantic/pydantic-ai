@@ -7,12 +7,16 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, M
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, assert_never, cast
+from typing import Annotated, Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import TypeAdapter
+from pydantic import (
+    AfterValidator,
+    TypeAdapter,
+    ValidationError,
+)
 from pydantic_core import to_json
 
 from pydantic_ai import (
@@ -150,6 +154,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
+from .revalidation_errors import assert_holds_no_input, text_without_url_version, upper_once
 from .test_durable_unit_side_effects import JournalDurability as ReplayingJournalDurability
 
 JOURNAL_OPERATION_NAMES = {
@@ -3842,3 +3847,30 @@ def test_journal_with_a_record_keeps_its_files():
     assert loaded == result
     assert loaded.result['files'][2].force_download == 'allow-local'
     assert type(loaded.result['rows'][0]) is dict
+
+
+class _Shout(AbstractCapability[object]):
+    id = 'shout'
+
+    @durable_operation('shout')
+    async def shout(self, ctx: RunContext[object], text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        await self.shout(ctx, 'secret words')
+
+
+async def test_durable_operation_argument_error_leaves_out_the_input() -> None:
+    """Not a VCR test: the model is never requested. An operation's arguments are validated again in its unit."""
+    agent = Agent(TestModel(), name='shouting', capabilities=[JournalDurability(), _Shout()])
+
+    with pytest.raises(ValidationError) as exc_info:
+        await agent.run('go')
+
+    assert_holds_no_input(exc_info.value)
+    assert text_without_url_version(exc_info.value) == snapshot("""\
+1 validation error for shout
+text
+  Value error, already normalized [type=value_error]
+    For further information visit https://errors.pydantic.dev/VERSION/v/value_error\
+""")
