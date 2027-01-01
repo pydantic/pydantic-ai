@@ -101,6 +101,7 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
+from ..tool_choice_read_back import TOOL_CHOICE_SITES, tool_choice_agent
 from .revalidation_errors import assert_holds_no_input
 
 with try_import() as imports_successful:
@@ -258,6 +259,27 @@ class ContentFlagScenario:
 
 
 @dataclass
+class ToolChoiceScenario:
+    """A durable task whose durable hook and model record the `tool_choice` they get."""
+
+    run: Standalone[Prompt, dict[str, str]]
+    seen: list[tuple[str, object]]
+    workflows: list[object]
+
+
+def _build_tool_choice(hatchet: Hatchet) -> ToolChoiceScenario:
+    seen: list[tuple[str, object]] = []
+    durability = HatchetDurability(hatchet)
+    agent = tool_choice_agent('hatchet_tool_choice', durability, seen)
+
+    @hatchet.durable_task(name='pydantic_ai_test_tool_choice', input_validator=Prompt, idempotency=one_run_per_prompt())
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        return {'output': (await agent.run(input.prompt)).output}
+
+    return ToolChoiceScenario(run=run, seen=seen, workflows=[run, *durability.workflows])
+
+
+@dataclass
 class App:
     hatchet: Hatchet
     calls: Calls
@@ -285,6 +307,7 @@ class App:
     content_flags: dict[bool, ContentFlagScenario]
     cut_short: Scenario
     replay_patch: Scenario
+    tool_choice: ToolChoiceScenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -403,6 +426,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         },
         cut_short=_build_cut_short(hatchet),
         replay_patch=_build_replay_patch(hatchet),
+        tool_choice=_build_tool_choice(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -428,6 +452,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
         *app.cut_short.workflows,
         *app.replay_patch.workflows,
+        *app.tool_choice.workflows,
     ]
     return app, workflows
 
@@ -1784,6 +1809,16 @@ async def test_strict_deps_cross_the_task_boundary(app: App):
     """`deps` cross as JSON, so a strict model's fields that JSON holds as strings, like a date, are read back."""
     assert await _run(app, 'strict_deps') == {'output': 'which_day=2026-01-01'}
     assert app.scenarios['strict_deps'].calls == ['date']
+
+
+async def test_tool_choice_is_read_back(app: App):
+    """A `ToolOrOutput` in the settings reaches a durable hook and the model as one.
+
+    Not a VCR test: what's under test is the type that crosses the task boundary, which no provider sees.
+    """
+    ref = await start(app.tool_choice.run)
+    assert await asyncio.wait_for(ref.aio_result(), READINESS_WAIT_TIMEOUT) == {'output': 'done'}
+    assert app.tool_choice.seen == TOOL_CHOICE_SITES
 
 
 def test_request_sets_cross_sorted():

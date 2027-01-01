@@ -230,7 +230,7 @@ The [`AgentSpec`][pydantic_ai.agent.AgentSpec] model represents the full spec st
 | `name` | `str \| None` | Agent name |
 | `description` | `str \| None` | Agent description (supports [templates](#template-strings)) |
 | `instructions` | `str \| list[str] \| None` | [Instructions](agent.md#instructions) (supports [templates](#template-strings)) |
-| `model_settings` | `dict \| None` | [Model settings](agent.md#model-run-settings). Write a [`ToolOrOutput`](tools-advanced.md#tool-choice) `tool_choice` as `{function_tools: [...]}` |
+| `model_settings` | `dict \| None` | [Model settings](agent.md#model-run-settings). Write a [`ToolOrOutput`](tools-advanced.md#tool-choice) `tool_choice` as `{'function_tools': ['my_tool']}` |
 | `capabilities` | `list` | [Capabilities](capabilities/overview.md) (see [spec syntax](#capability-spec-syntax)) |
 | `deps_schema` | `dict \| None` | JSON Schema for [template string](#template-strings) validation (see below) |
 | `output_schema` | `dict \| None` | JSON Schema for [structured output](output.md) (see below) |
