@@ -66,6 +66,7 @@ class _PreparedConversation:
     messages: tuple[ModelMessage, ...]
     orig_positions: tuple[int, ...]
     positions: dict[str, int]
+    title: str | None = None
 
 
 def _unclaimed_messages(
@@ -91,7 +92,9 @@ def _unclaimed_messages(
     return messages, first_index
 
 
-def _prepare_conversation(entries: list[ConversationEntry], run_id: str | None) -> _PreparedConversation:
+def _prepare_conversation(
+    entries: list[ConversationEntry], run_id: str | None, title: str | None = None
+) -> _PreparedConversation:
     searchable = [(entry, message) for entry in entries for message in without_compaction_artifacts([entry.message])]
     kept = drop_rewritten_state([message for _, message in searchable], history=[entry.message for entry in entries])
     entry_ids: list[str] = []
@@ -109,6 +112,7 @@ def _prepare_conversation(entries: list[ConversationEntry], run_id: str | None) 
         messages=tuple(messages),
         orig_positions=tuple(orig_positions),
         positions=positions,
+        title=title,
     )
 
 
@@ -169,6 +173,8 @@ def _match_from_owner(
         conversation_id=conversation_id,
         run_id=prepared.messages[pos].run_id,
         first_index=prepared.orig_positions[start],
+        timestamp=prepared.messages[pos].timestamp,
+        title=prepared.title,
     )
 
 
@@ -255,9 +261,9 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 limit=limit,
                 context_lines=context_lines,
             )
-        loaded, stopped_early = await self._load(scope, conversation_id, run_id)
+        loaded, titles, stopped_early = await self._load(scope, conversation_id, run_id)
         # Rendering and ranking are CPU work, so they run off the event loop.
-        return await anyio.to_thread.run_sync(self._rank, query, loaded, stopped_early, limit, context_lines)
+        return await anyio.to_thread.run_sync(self._rank, query, loaded, titles, stopped_early, limit, context_lines)
 
     async def _search_indexed(
         self,
@@ -287,8 +293,10 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                 UserWarning,
                 stacklevel=2,
             )
-            loaded, stopped_early = await self._load(scope, conversation_id, run_id)
-            return await anyio.to_thread.run_sync(self._rank, query, loaded, stopped_early, limit, context_lines)
+            loaded, titles, stopped_early = await self._load(scope, conversation_id, run_id)
+            return await anyio.to_thread.run_sync(
+                self._rank, query, loaded, titles, stopped_early, limit, context_lines
+            )
         if limit == 0 or not result.candidates:
             return HistoryMatches((), searched_messages=result.indexed_live, total_messages=result.total_live)
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
@@ -464,21 +472,45 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
         if conversation_id in cache:
             return cache[conversation_id]
         entries = await self._store.load_entries(conversation_id, scope=scope)
-        prepared = None if entries is None else await anyio.to_thread.run_sync(_prepare_conversation, entries, run_id)
+        if entries is None:
+            cache[conversation_id] = None
+            return None
+        record = await self._store.read_record(conversation_id)
+        if record is None or (scope is not None and record.scope != scope):
+            cache[conversation_id] = None
+            return None
+        prepared = await anyio.to_thread.run_sync(_prepare_conversation, entries, run_id, record.title)
         cache[conversation_id] = prepared
         return prepared
 
-    async def _load(self, scope: str | None, conversation_id: str | None, run_id: str | None) -> tuple[_Loaded, bool]:
+    async def _load_conversation(
+        self, scope: str | None, conversation_id: str, run_id: str | None
+    ) -> tuple[_Loaded, dict[str, str | None], bool]:
+        entries = await self._store.load_entries(conversation_id, scope=scope)
+        if entries is None:
+            return [], {}, False
+        record = await self._store.read_record(conversation_id)
+        if record is None or (scope is not None and record.scope != scope):
+            return [], {}, False
+        messages, first_index = _unclaimed_messages(entries, set(), run_id)
+        return (
+            ([(conversation_id, messages, first_index)] if messages else []),
+            {conversation_id: record.title},
+            False,
+        )
+
+    async def _load(
+        self, scope: str | None, conversation_id: str | None, run_id: str | None
+    ) -> tuple[_Loaded, dict[str, str | None], bool]:
         if conversation_id is not None:
-            entries = await self._store.load_entries(conversation_id, scope=scope) or []
-            messages, first_index = _unclaimed_messages(entries, set(), run_id)
-            return ([(conversation_id, messages, first_index)] if messages else []), False
+            return await self._load_conversation(scope, conversation_id, run_id)
 
         records = await self._store.list_conversations(scope=scope)
         # Break equal-timestamp ties deterministically so forks and the scan window stay stable across backends.
         records = sorted(records, key=lambda record: (record.updated_at, record.conversation_id), reverse=True)
 
         loaded: _Loaded = []
+        titles: dict[str, str | None] = {}
         # A fork shares its entries with the conversation it came from. The most recently saved one keeps them.
         seen: set[str] = set()
         loaded_count = 0
@@ -494,11 +526,20 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
             messages, first_index = _unclaimed_messages(entries, seen, run_id)
             if messages:
                 loaded.append((record.conversation_id, messages, first_index))
+                titles[record.conversation_id] = record.title
                 loaded_count += len(messages)
         loaded.reverse()
-        return loaded, stopped_early
+        return loaded, titles, stopped_early
 
-    def _rank(self, query: str, loaded: _Loaded, stopped_early: bool, limit: int, context_lines: int) -> HistoryMatches:
+    def _rank(
+        self,
+        query: str,
+        loaded: _Loaded,
+        titles: Mapping[str, str | None],
+        stopped_early: bool,
+        limit: int,
+        context_lines: int,
+    ) -> HistoryMatches:
         sections, total_messages = newest_sections(loaded, self._max_scanned_messages)
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
         _, windows = rank_windows(query, sections, params, limit=limit, context_lines=context_lines)
@@ -509,6 +550,8 @@ class ConversationStoreHistorySource(Generic[AgentDepsT]):
                     conversation_id=section.label,
                     run_id=section.messages[match].run_id,
                     first_index=section.first_index + window.start,
+                    timestamp=section.messages[match].timestamp,
+                    title=titles.get(section.label),
                 )
                 for section, window, match, _ in windows
             ),

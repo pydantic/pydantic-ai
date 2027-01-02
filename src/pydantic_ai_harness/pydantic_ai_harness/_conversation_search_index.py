@@ -62,6 +62,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     VideoUrl,
 )
+from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_SEARCH_KIND
 from pydantic_ai_harness._history_bm25 import TOKENIZE_RE, Bm25Params, bm25_score, bm25_scores, compute_idf, tokenize
 from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
 from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, ResetNoticePart
@@ -320,6 +321,31 @@ def index_probe_messages() -> list[ModelMessage]:
                     record_id='probe',
                 ),
                 CurrentStatePart(content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
+            ]
+        ),
+        # Search tool calls and returns are excluded from indexing; probe both so a release that changes
+        # echo filtering invalidates existing indexes.
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name='probe',
+                    args={'probe': 1},
+                    tool_call_id='probe',
+                    tool_kind=CONVERSATION_SEARCH_KIND.id,
+                )
+            ],
+            model_name='probe',
+            timestamp=at,
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='probe',
+                    content='probe',
+                    tool_call_id='probe',
+                    tool_kind=CONVERSATION_SEARCH_KIND.id,
+                    timestamp=at,
+                )
             ]
         ),
     ]

@@ -96,6 +96,13 @@ class HistoryMatch:
     first_index: int | None = None
     """The position of `messages[0]` in its history, to number the excerpt. `None` leaves it unnumbered."""
 
+    timestamp: datetime | None = None
+    """When the matched message (or, for `LogfireHistorySource`, the run span that added it) was recorded, if known.
+    Shown in the excerpt header in UTC."""
+
+    title: str | None = None
+    """The conversation's title, if the source knows it. Sanitized and shown at the end of the excerpt header."""
+
 
 class HistoryMatches(list[HistoryMatch]):
     """The matches of a search that may have left messages out, such as one bounded to the newest messages.

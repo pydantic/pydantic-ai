@@ -10,11 +10,13 @@ from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
 
 from pydantic_ai.agent.abstract import AgentInstructions
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, durable_operation
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness._conversation_search_kinds import CONVERSATION_SEARCH_KIND
 from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
@@ -24,6 +26,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SearchWhen,
     check_scope,
     check_search_when,
+    with_searched_at,
 )
 
 _WHOLE_HISTORY_NOTE = (
@@ -210,9 +213,29 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         toolset = self._build_toolset(ConversationSearchToolset[AgentDepsT])
         # The toolset is new for every search, so the "already warned" state lives here instead.
+        # Call `_search` directly: `search_conversation_history` on the outer `_OperationToolset` already
+        # validated `query` and prepends `Searched at:` from the live `ctx.messages` outside the durable unit.
         toolset._scan_limit_warned = self._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
-        result = await toolset.search_conversation_history(ctx, query, run_id)
+        result = await toolset._search(ctx, query, run_id)  # pyright: ignore[reportPrivateUsage]
         self._scan_limit_warned = toolset._scan_limit_warned  # pyright: ignore[reportPrivateUsage]
+        return result
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        """Stamp `Searched at:` in workflow context when the tool ran inside an activity without `ctx.messages`.
+
+        `ConversationSearchToolset.search_conversation_history` also stamps it so direct toolset callers and
+        hook-bypassing routes (such as Code Mode) still get the header; `with_searched_at` is idempotent.
+        """
+        if tool_def.tool_kind == CONVERSATION_SEARCH_KIND.id and isinstance(result, str):
+            return with_searched_at(ctx, result)
         return result
 
     def _build_toolset(self, toolset_type: type[ToolsetT]) -> ToolsetT:

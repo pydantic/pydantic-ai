@@ -162,5 +162,7 @@ async def test_search_under_temporal() -> None:
                 execution_timeout=timedelta(seconds=60),
             )
     assert outputs == ['ok', 'ok']
+    assert ada_out.startswith('Searched at: ')
+    assert bob_out.startswith('Searched at: ')
     assert 'ada-chat' in ada_out and 'bob-chat' not in ada_out
     assert 'bob-chat' in bob_out and 'ada-chat' not in bob_out

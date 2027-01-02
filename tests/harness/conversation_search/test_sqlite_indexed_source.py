@@ -71,7 +71,7 @@ def _user(content: str) -> ModelRequest:
 
 
 def _reply(content: str) -> ModelResponse:
-    return ModelResponse(parts=[TextPart(content=content)])
+    return ModelResponse(parts=[TextPart(content=content)], timestamp=_started(0))
 
 
 def _secret(value: str) -> StatePart:
@@ -98,7 +98,10 @@ async def _seed_run(
 async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
     """Conversations exercising dedup, merged requests, instruction changes, clipping, an empty run, and state."""
     user = _user('the ZEBRA passphrase is 42, and snake_case names stay whole')
-    call = ModelResponse(parts=[ToolCallPart(tool_name='finish', args={'task': 'zebra'}, tool_call_id='t1')])
+    call = ModelResponse(
+        parts=[ToolCallPart(tool_name='finish', args={'task': 'zebra'}, tool_call_id='t1')],
+        timestamp=_started(0),
+    )
     tool_return = ModelRequest(parts=[ToolReturnPart(tool_name='finish', content='ok', tool_call_id='t1')])
     changed = replace(
         tool_return,
@@ -401,7 +404,7 @@ class TestSqliteIndexedHistorySource:
         await _seed_run(store, 'r2', [_user('another pelican')], minute=2)
 
         rendered = await _search(toolset, 'pelican', run_id=None)
-        assert rendered.count('[run:') == 2
+        assert rendered.count(' | run: ') == 1 and rendered.count('[run: ') == 1
         assert 'a PELICAN' in rendered
         assert 'another pelican' in rendered
 
@@ -1752,7 +1755,10 @@ class TestStoredMessages:
         first, again = ({'animal': 'wombat', 'n': 1}, {'n': 1, 'animal': 'wombat'})
         for store in (memory, sqlite):
             for minute, args in enumerate((first, again), start=1):
-                call = ModelResponse(parts=[ToolCallPart(tool_name='look', args=args, tool_call_id='t1')])
+                call = ModelResponse(
+                    parts=[ToolCallPart(tool_name='look', args=args, tool_call_id='t1')],
+                    timestamp=_started(0),
+                )
                 await _seed_run(store, f'r{minute}', [question, call], conversation_id='c1', minute=minute)
 
         expected = _excerpts(await _search(_toolset(memory, context_lines=0), 'wombat'))
@@ -2155,3 +2161,62 @@ class TestDeltaSnapshots:
         # Only the runs are indexed again: each stored message's keys are kept.
         assert _rows(database, 'SELECT * FROM conversation_search_stored ORDER BY sha256') == stored
         assert _rows(database, format_sql) == [(format_version,)]
+
+    async def test_echo_exclusion_and_middle_window_timestamp(self, tmp_path: Path) -> None:
+        database = tmp_path / 'echo.db'
+        store = SqliteStepStore(database=database)
+        t0 = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+        t1 = datetime(2026, 11, 18, 14, 32, tzinfo=UTC)
+        t2 = datetime(2026, 11, 20, 16, 45, tzinfo=UTC)
+        t3 = datetime(2026, 11, 21, 10, 0, tzinfo=UTC)
+        await _seed_run(
+            store,
+            'r1',
+            [
+                ModelRequest(parts=[UserPromptPart('opening context')], timestamp=t0),
+                ModelRequest(parts=[UserPromptPart('real QUARTZ note')], timestamp=t1),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='search_conversation_history',
+                            args={'query': 'ECHO_NEEDLE'},
+                            tool_call_id='s1',
+                            tool_kind='conversation_search.search_conversation_history',
+                        )
+                    ],
+                    timestamp=t2,
+                ),
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name='search_conversation_history',
+                            content='ECHO_NEEDLE recalled',
+                            tool_call_id='s1',
+                            tool_kind='conversation_search.search_conversation_history',
+                        )
+                    ],
+                    timestamp=t3,
+                ),
+            ],
+            conversation_id='c1',
+            minute=1,
+        )
+        toolset = _toolset(store, context_lines=1)
+        assert 'No matches' in await _search(toolset, 'ECHO_NEEDLE')
+        rendered = await _search(toolset, 'QUARTZ')
+        # Match is at message 1 (t1) inside messages 0-2, not message 0 (t0).
+        assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-2]\n' in rendered
+        assert 'ECHO_NEEDLE' not in rendered
+        # Wider window (`messages 0-3`) spans both the tagged call (msg 2) and tagged return (msg 3): both are stripped.
+        wide = await _search(_toolset(store, context_lines=2), 'QUARTZ')
+        assert '[matched 2026-11-18 14:32 UTC | run: r1 | conversation: c1 | messages 0-3]\n' in wide
+        assert 'search_conversation_history' not in wide
+        assert 'ECHO_NEEDLE' not in wide
+
+    async def test_format_fingerprint_invalidates_pre_echo_index(self, tmp_path: Path) -> None:
+        database = tmp_path / 'fingerprint.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('hello world')], conversation_id='c1', minute=1)
+        assert 'hello world' in await _search(_toolset(store), 'hello')
+        [(format_version,)] = _rows(database, "SELECT value FROM conversation_search_meta WHERE key = 'format'")
+        assert not str(format_version).endswith('22a46a245e60c135')
