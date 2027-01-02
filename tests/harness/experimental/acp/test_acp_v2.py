@@ -240,9 +240,149 @@ class TestV2LifecycleAndStreaming:
 
         assert idle.stop_reason == 'end_turn'
         assert idle.usage is not None
-        assert isinstance(client.updates[0], v2_schema.RunningSessionStateUpdate)
+        assert client.updates[:2] == [
+            v2_schema.UserMessageUpdate(message_id=receipt.message_id, content=[_v2_text('hi')]),
+            v2_schema.RunningSessionStateUpdate(),
+        ]
         assert client.thoughts() == 'pondering deeply'
         assert client.texts() == 'hello world'
+
+    async def test_live_user_message_carries_the_receipt_id_and_the_whole_prompt(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('one'), _v2_text('two')])
+        await client.wait_for_idle()
+
+        assert client.updates[:2] == [
+            v2_schema.UserMessageUpdate(message_id=receipt.message_id, content=[_v2_text('one'), _v2_text('two')]),
+            v2_schema.RunningSessionStateUpdate(),
+        ]
+
+    async def test_queued_prompt_is_echoed_when_its_turn_starts(self) -> None:
+        release = asyncio.Event()
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            await release.wait()
+            yield 'done'
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        first = await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        second = await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+        release.set()
+        await client.wait_for_idle(count=2)
+
+        echoes_and_idles = [
+            u for u in client.updates if isinstance(u, (v2_schema.UserMessageUpdate, v2_schema.IdleSessionStateUpdate))
+        ]
+        assert [type(u) for u in echoes_and_idles] == [
+            v2_schema.UserMessageUpdate,
+            v2_schema.IdleSessionStateUpdate,
+        ] * 2
+        assert [u.message_id for u in echoes_and_idles if isinstance(u, v2_schema.UserMessageUpdate)] == [
+            first.message_id,
+            second.message_id,
+        ]
+
+    async def test_cancel_while_sending_the_live_user_message_ends_cancelled(self) -> None:
+        sending = asyncio.Event()
+
+        class StallingClient(V2WireClient):
+            async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+                await super().session_update(session_id, update, **kwargs)
+                if isinstance(update, v2_schema.UserMessageUpdate):
+                    sending.set()
+                    await asyncio.Event().wait()
+
+        adapter = PydanticAIACPv2Agent(Agent(TestModel()))
+        client = StallingClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await asyncio.wait_for(sending.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel_session(sid)
+
+        assert (await client.wait_for_idle()).stop_reason == 'cancelled'
+
+    async def test_cancel_during_a_replay_does_not_wait_for_the_replay(self) -> None:
+        replaying, release_replay = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                await asyncio.Event().wait()
+            yield 'ok'
+
+        class SlowReplayClient(V2WireClient):
+            resume: asyncio.Task[object] | None = None
+
+            async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+                await super().session_update(session_id, update, **kwargs)
+                if asyncio.current_task() is self.resume:
+                    replaying.set()
+                    await release_replay.wait()
+
+        adapter = PydanticAIACPv2Agent(Agent(FunctionModel(stream_function=stream)))
+        client = SlowReplayClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('old')])
+        await client.wait_for_idle()
+        client.resume = asyncio.create_task(
+            adapter.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
+        )
+        await asyncio.wait_for(replaying.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('new')])
+        await anyio.wait_all_tasks_blocked()
+        await asyncio.wait_for(adapter.cancel_session(sid), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert (await client.wait_for_idle(count=2)).stop_reason == 'cancelled'
+        assert not client.resume.done()
+        assert v2_schema.UserMessageUpdate(message_id=receipt.message_id, content=[_v2_text('new')]) in client.updates
+        release_replay.set()
+        await asyncio.wait_for(client.resume, timeout=READINESS_WAIT_TIMEOUT)
+
+    async def test_resume_while_sending_the_live_user_message_replays_the_prompt_after_it(self) -> None:
+        sending, release = asyncio.Event(), asyncio.Event()
+
+        class SlowEchoClient(V2WireClient):
+            async def session_update(self, session_id: str, update: v2_schema.SessionUpdate, **kwargs: object) -> None:
+                await super().session_update(session_id, update, **kwargs)
+                if isinstance(update, v2_schema.UserMessageUpdate):
+                    sending.set()
+                    await release.wait()
+
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')))
+        client = SlowEchoClient()
+        sid = await _start_v2(adapter, client)
+        receipt = await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await asyncio.wait_for(sending.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
+        release.set()
+        await client.wait_for_idle()
+
+        assert client.updates[:3] == [
+            v2_schema.UserMessageUpdate(message_id=receipt.message_id, content=[_v2_text('one')]),
+            v2_schema.UserMessageChunk(message_id=receipt.message_id, content=_v2_text('one')),
+            v2_schema.SessionReplayComplete(),
+        ]
+
+    async def test_resume_replay_emits_one_user_message_chunk_per_prompt(self) -> None:
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(custom_output_text='ok')), session_store=InMemorySessionStore())
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('one')])
+        await client.wait_for_idle()
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+        await client.wait_for_idle(count=2)
+        client.updates.clear()
+
+        await adapter.resume_session(session_id=sid, cwd='/ws', replay_from=v2_schema.ReplayFromStartVariant())
+
+        chunks = [u for u in client.updates if isinstance(u, v2_schema.UserMessageChunk)]
+        assert [chunk.content for chunk in chunks] == [_v2_text('one'), _v2_text('two')]
 
     async def test_structured_output_emits_json_text(self) -> None:
         class Answer(BaseModel):
