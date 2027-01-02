@@ -5957,9 +5957,16 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
     async def _land_pre_cancellation(self) -> None:
         """Land the cancel of an already-cancelled token, so a run that must not start runs no run hooks.
 
-        Registering such a token cancels this task, which takes effect at the next checkpoint.
+        Registering such a token cancels this task, which takes effect at the next checkpoint. A durable container
+        keeps its hooks: landing the cancel earlier would change which operations the engine records. The deprecated
+        wrapper agents have no durability capability, so `in_durable_context` doesn't cover them, but the
+        capabilities of their in-container runs report the container.
         """
-        if self.cancellation_token is not None and self.cancellation_token.cancelled:
+        if (
+            self.cancellation_token is not None
+            and self.cancellation_token.cancelled
+            and durable_container_spec([self.run_capability]) is None
+        ):
             await anyio.lowlevel.checkpoint()
 
     @asynccontextmanager
@@ -6080,8 +6087,6 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Build RunContext for run lifecycle hooks
             run_ctx = _agent_graph.build_run_context(agent_run.ctx)
             if not run_ctx.in_durable_context:
-                # Not in a durable container, where landing the cancellation earlier would change which operations
-                # the engine records.
                 await self._land_pre_cancellation()
                 # A model the run uses without entering it keeps its HTTP client between runs, which needs replacing
                 # when this run is on another event loop. A durable run sends its requests from the engine's

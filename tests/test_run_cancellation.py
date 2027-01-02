@@ -57,6 +57,7 @@ from pydantic_ai.capabilities import (
     WrapModelRequestHandler,
     WrapRunHandler,
 )
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
@@ -577,6 +578,30 @@ def test_pre_cancelled_token_skips_run_hooks_run_sync():
 
     agent.run_sync('hello', cancellation_token=CancellationToken())
     assert recorder.events == _ALL_RUN_HOOKS
+
+
+class _InContainer(AbstractCapability[object]):
+    """Reports a durable container without being a durability capability, as a deprecated wrapper agent's run does."""
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec:
+        return DurabilityEngineSpec(engine_name='Replaying', durable_unit_noun='step', durable_container_noun='handler')
+
+
+async def test_pre_cancelled_token_keeps_run_hooks_in_a_wrapper_durable_container():
+    """A `TemporalAgent` workflow has no durability capability, and its recorded runs started the run hooks.
+
+    Skipping them there would drop the operations they record, so replay would diverge.
+
+    Not a VCR test: the run is cancelled before any model request.
+    """
+    recorder = _RunHookRecorder()
+    agent = Agent(TestModel(), capabilities=[recorder, _InContainer()])
+    token = CancellationToken()
+    token.cancel()
+
+    with pytest.raises(RunCancelled):
+        await agent.run('hello', cancellation_token=token)
+    assert recorder.events == ['wrap_run:enter', 'before_run:enter', 'wrap_run:exit']
 
 
 @pytest.fixture(scope='module')
