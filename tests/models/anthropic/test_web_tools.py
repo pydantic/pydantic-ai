@@ -1387,9 +1387,10 @@ async def test_anthropic_citations_of_an_uploaded_file_keep_their_file_id(allow_
 
 
 async def test_anthropic_citation_of_sent_document_can_name_a_fetched_page(allow_model_requests: None):
-    """Pins a known limit, not wanted behavior: a cited sent document gets an earlier page's URL if their text matches.
+    """Pins a known limit (https://github.com/pydantic/pydantic-ai/issues/20827), not wanted behavior.
 
-    The raw citation keeps the `document_index` of the sent document.
+    A citation of a sent plain-text document gets an earlier fetched page's URL when both have the same text at the
+    cited range, because `document_index` isn't matched against the request's documents. The raw citation keeps it.
 
     Not a VCR test: it needs Anthropic to cite one of two identical texts, and a recording pins only one answer.
     """
@@ -1399,8 +1400,8 @@ async def test_anthropic_citation_of_sent_document_can_name_a_fetched_page(allow
         ModelResponse(
             parts=[
                 NativeToolReturnPart(
-                    'web_fetch',
-                    {
+                    tool_name='web_fetch',
+                    content={
                         'type': 'web_fetch_result',
                         'url': 'https://example.com/',
                         'content': {
@@ -1408,7 +1409,7 @@ async def test_anthropic_citation_of_sent_document_can_name_a_fetched_page(allow
                             'source': {'type': 'text', 'media_type': 'text/plain', 'data': quote},
                         },
                     },
-                    'srvtoolu_1',
+                    tool_call_id='srvtoolu_1',
                     provider_name='anthropic',
                 )
             ],
