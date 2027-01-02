@@ -274,7 +274,8 @@ Gotchas:
 - `include_self=True` passed in `agent.run(capabilities=...)` raises `UserError`; bind it on the `Agent`.
 - Not agent-spec serializable (holds live agents). Events: `DelegationStartedEvent` (not
   `DelegationStartEvent`) and `DelegationFinishedEvent` (not `DelegationEndEvent`), whose `outcome`
-  is `ok`/`timeout`/`budget`/`failed`/`contained`.
+  is `ok`/`timeout`/`budget`/`failed`/`contained`. To show them in an AG-UI 1.0 frontend, use
+  `pydantic_ai_harness.sub_agents.ag_ui.SubAgentsAGUIAdapter` in place of `AGUIAdapter`.
 
 ### What a sub-agent is told
 

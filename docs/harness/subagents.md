@@ -337,6 +337,31 @@ agent = Agent(
 
 For the child run's model streaming, pass an `event_stream_handler`. See [capability events](../capabilities/overview.md#capability-events) for how `@on_event` works.
 
+### Showing delegations in an AG-UI frontend
+
+[`AGUIAdapter`](../ui/ag-ui.md) doesn't send capability events, so a client sees a delegation only as a tool call. `SubAgentsAGUIAdapter` takes the same arguments and also sends AG-UI's `SUBAGENT_STARTED`, then `SUBAGENT_FINISHED` or `SUBAGENT_ERROR`, for each delegation:
+
+```python {title="subagents_ag_ui.py"}
+from fastapi import FastAPI
+from starlette.requests import Request
+from starlette.responses import Response
+
+from pydantic_ai import Agent
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents.ag_ui import SubAgentsAGUIAdapter
+
+researcher = Agent('{{ anthropic:large }}', name='researcher')
+agent = Agent('{{ anthropic:large }}', capabilities=[SubAgents(agents=[SubAgent(researcher)])])
+app = FastAPI()
+
+
+@app.post('/')
+async def run_agent(request: Request) -> Response:
+    return await SubAgentsAGUIAdapter.dispatch_request(request, agent=agent)
+```
+
+The events carry the sub-agent's name, the delegate tool's call ID and the outcome, not the task or the output. They need `ag-ui-protocol` 1.0 or newer, and go only to a client that declares AG-UI 1.0, as an older one rejects event types it doesn't know. The sub-agent's own text and tool calls aren't sent. A delegation whose tool call is [`'private'`](../ui/overview.md#tool-visibility) isn't sent either. With `task_control`, the events don't say which call they belong to, so once a run has made any private tool call, none of its later delegations are sent.
+
 ## Telemetry
 
 `SubAgents` opens no span for plain delegation: the child run is a core agent run, with its own spans under the parent's `execute_tool delegate_task` span. With content recorded, the child's report is that span's `gen_ai.tool.call.result`, and the parent's next model request span shows it as the tool's return in `gen_ai.input.messages`. A timeout or a reached budget returns a successful steering message, so that span alone doesn't say the delegation went wrong. `SubAgents` records how it ended on the `execute_tool delegate_task` span, so "which sub-agents time out, and on which model" is one query whether or not the run records content:
