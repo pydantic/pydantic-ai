@@ -55,6 +55,22 @@ Stage 2 lists, Stage 2 wins.
 - A constraint that blocks a deliverable the maintainer asked for. Raise it; do not decline on your
   own.
 
+## How to ask the maintainer
+
+Keep the question visible until the maintainer answers it, and do everything that the answer does not
+block. When you ask in a PR comment, also raise the question as below, with a link to the comment.
+
+- **The answer does not block you:** ask through a tool of your harness that keeps the question open while
+  you work, and keep working. When your harness has no such tool, finish the work that the answer does not
+  block, then make the question the standalone last line of your message.
+- **You cannot continue without the answer:** use your harness's structured question tool
+  (`AskUserQuestion` in Claude Code).
+
+When a manager drives you, put the question in your report to the manager instead.
+
+Pydantic team members: also read `open-source-process/2027-01-01 asking a maintainer.md` in the
+pydantic-ai-notes checkout.
+
 ## Scope: fold, split or stop
 
 These rules bound what joins a PR after it opens and, under the bundle step in [bundle.md](bundle.md), before its first push. PR size is not the measure: a PR grows only along

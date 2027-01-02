@@ -30,7 +30,7 @@ If the answer is a command, path, or snippet, it goes first. Prose after, if at 
 
 ### 2. Every ask is a structured question
 
-When you need the user to decide, choose, or approve, or even just be aware of something very important ("confirm I read"), raise it with your harness's structured question tool (AskUserQuestion in Claude Code) — never as a question embedded in prose. If your harness has no such tool, the ask is the entire last line of the message, standing alone. One decision inside a paragraph is a decision missed.
+When you need the user to decide, choose, or approve, or even just be aware of something very important ("confirm I read"), raise it with your harness's structured question tool (AskUserQuestion in Claude Code) — never as a question embedded in prose. If your harness has no such tool, the ask is the entire last line of the message, standing alone. One decision inside a paragraph is a decision missed. When the answer does not block your next step, ask through a tool of your harness that keeps the question open while you work, if it has one, and keep working. For a question to the maintainer of a PR, follow [How to ask the maintainer](../pushing-commits-to-the-repo/decisions.md#how-to-ask-the-maintainer).
 
 Applies to real ambiguity too: don't guess and rewrite later. One structured question beats a wrong assumption.
 

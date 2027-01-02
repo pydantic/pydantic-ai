@@ -38,6 +38,11 @@ contents from the count. For a feature or behavior change, use this order:
    later pushes. Put a minimal runnable playground in `<details>` only when it helps reviewers
    reproduce the behavior.
 5. **What changes for existing users** — State the effect in one sentence. `Nothing` is valid.
+   When the PR changes what a model request or a tool call sends, or what a tool result stores, also say
+   what happens to a durable run that is in flight across the upgrade. Check each engine in the list that
+   starts "Where each engine stands" in `pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md` → "Building a
+   new durable execution engine", and start with Hatchet and Prefect, which also compare recorded inputs.
+   Mark each statement that you read in the code and did not run.
 
 Use one collapsed `<details>` section per goal only when the PR has multiple independent goals.
 For a trivial PR, use the issue link, the opening explanation, and the test plan.
