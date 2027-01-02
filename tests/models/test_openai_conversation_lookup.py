@@ -134,6 +134,7 @@ async def test_openai_conversation_id_continues_from_cut_off_response_the_conver
     )
 
 
+@pytest.mark.moves_cache_prefix(reason='the resend puts outputs before the new prompt of a refused request')
 async def test_openai_conversation_id_answers_calls_the_history_lost(
     allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
 ):
@@ -1634,7 +1635,7 @@ _ITEM: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 _ITEMS: TypeAdapter[list[dict[str, object]]] = TypeAdapter(list[dict[str, object]])
 
 
-def call_item(call_id: str) -> dict[str, object]:
+def _call_item(call_id: str) -> dict[str, object]:
     return {
         'type': 'function_call',
         'id': f'fc_{call_id}',
@@ -1684,7 +1685,7 @@ class _Turn:
 
 
 @dataclass
-class WaitingCallServer:
+class _WaitingCallServer:
     """The Responses and Conversations endpoints, keeping what each conversation holds.
 
     A response's input and output join its conversation only once it completes. A request is refused with a 400 while
@@ -1834,8 +1835,8 @@ def _lookup_agent(model: OpenAIResponsesModel | FallbackModel) -> Agent[None, st
     return agent
 
 
-async def cut_off_history(
-    server: WaitingCallServer,
+async def _cut_off_history(
+    server: _WaitingCallServer,
     model: OpenAIResponsesModel,
     *output: dict[str, object],
     read: int = 1,
@@ -1886,10 +1887,12 @@ async def test_openai_conversation_id_answers_calls_the_history_lacks(
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer(rejects_waiting_calls=rejects_waiting_calls)
+    server = _WaitingCallServer(rejects_waiting_calls=rejects_waiting_calls)
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'), call_item('call_3'))
+        history = await _cut_off_history(
+            server, model, _call_item('call_1'), _call_item('call_2'), _call_item('call_3')
+        )
         agent = _lookup_agent(model)
         if how == 'run':
             result = await agent.run('Continue', message_history=history)
@@ -1933,7 +1936,7 @@ class _LostCalls:
     [
         pytest.param(
             _LostCalls(
-                [call_item(f'call_{i}') for i in range(1, 8)],
+                [_call_item(f'call_{i}') for i in range(1, 8)],
                 read=2,
                 returned=('call_1', 'call_2'),
                 expected=['out:call_1', 'out:call_2', *(f'out:call_{i}' for i in range(3, 8)), 'user'],
@@ -1942,7 +1945,7 @@ class _LostCalls:
         ),
         pytest.param(
             _LostCalls(
-                [_message_item('Looking', 'msg_pre'), call_item('call_1'), call_item('call_2')],
+                [_message_item('Looking', 'msg_pre'), _call_item('call_1'), _call_item('call_2')],
                 returned=(),
                 expected=['out:call_1', 'out:call_2', 'user'],
             ),
@@ -1950,14 +1953,14 @@ class _LostCalls:
         ),
         pytest.param(
             _LostCalls(
-                [call_item('call_1'), _SEARCH_ITEM, call_item('call_2')],
+                [_call_item('call_1'), _SEARCH_ITEM, _call_item('call_2')],
                 expected=['out:call_1', 'out:call_2', 'user'],
             ),
             id='native-tool-item',
         ),
         pytest.param(
             _LostCalls(
-                [call_item('call_1'), call_item('call_2'), call_item('call_3')],
+                [_call_item('call_1'), _call_item('call_2'), _call_item('call_3')],
                 deleted='call_3',
                 expected=['out:call_1', 'out:call_2', 'user'],
             ),
@@ -1965,7 +1968,7 @@ class _LostCalls:
         ),
         pytest.param(
             _LostCalls(
-                [call_item('call_1'), call_item('call_2'), call_item('call_3')],
+                [_call_item('call_1'), _call_item('call_2'), _call_item('call_3')],
                 added=[_output_item('call_2')],
                 expected=['out:call_1', 'out:call_3', 'user'],
             ),
@@ -1973,7 +1976,7 @@ class _LostCalls:
         ),
         pytest.param(
             _LostCalls(
-                [call_item('call_1'), call_item('call_2')],
+                [_call_item('call_1'), _call_item('call_2')],
                 status='incomplete',
                 expected=['out:call_1', 'out:call_2', 'user'],
             ),
@@ -1988,10 +1991,10 @@ async def test_openai_conversation_id_answers_the_waiting_calls_of_the_cut_off_r
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
+    server = _WaitingCallServer()
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, *case.output, read=case.read)
+        history = await _cut_off_history(server, model, *case.output, read=case.read)
         conversation = server.conversations['conv_1']
         conversation[:] = [item for item in conversation if case.deleted is None or item.get('call_id') != case.deleted]
         conversation.extend(case.added)
@@ -2013,14 +2016,14 @@ async def test_openai_conversation_id_answers_calls_behind_a_later_cut_off_respo
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer(rejects_waiting_calls=False)
+    server = _WaitingCallServer(rejects_waiting_calls=False)
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
-        history = await cut_off_history(
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
+        history = await _cut_off_history(
             server,
             model,
-            call_item('call_9'),
+            _call_item('call_9'),
             response_id='resp_later',
             stored=False,
             history=[*history, ModelRequest(parts=[_returned('call_1')])],
@@ -2043,12 +2046,12 @@ async def test_openai_conversation_id_leaves_an_accepted_request_as_it_is(allow_
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
-    output = [call_item('call_1'), call_item('call_2')]
+    server = _WaitingCallServer()
+    output = [_call_item('call_1'), _call_item('call_2')]
     if shape in ('not-stored', 'no-more-calls'):
-        output = [call_item('call_1')]
+        output = [_call_item('call_1')]
     elif shape == 'native-item-only':
-        output = [call_item('call_1'), _SEARCH_ITEM]
+        output = [_call_item('call_1'), _SEARCH_ITEM]
     parts: list[ModelRequestPart] = [_returned('call_1')]
     if shape == 'later-return':
         parts.append(_returned('call_2', 'late result'))
@@ -2056,7 +2059,7 @@ async def test_openai_conversation_id_leaves_an_accepted_request_as_it_is(allow_
         parts.append(ToolReturnPart('lookup', 'try again', 'call_2', outcome='retried'))
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, *output, stored=shape != 'not-stored')
+        history = await _cut_off_history(server, model, *output, stored=shape != 'not-stored')
         if shape == 'answered-by-another-client':
             server.conversations['conv_1'].append(_output_item('call_2'))
         await model.request([*history, _continue(*parts)], _CONVERSATION, _LOOKUP_PARAMETERS)
@@ -2070,10 +2073,10 @@ async def test_openai_conversation_id_count_tokens_adds_no_outputs(allow_model_r
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
+    server = _WaitingCallServer()
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
         await model.count_tokens([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
 
     assert server.requests == ['list', 'count']
@@ -2088,11 +2091,11 @@ async def test_openai_conversation_id_raises_a_refusal_it_does_not_recover_from(
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
+    server = _WaitingCallServer()
     profile = OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=shape != 'gate-off')
     async with server.client() as client:
         model = _server_model(client, profile)
-        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
         cut_off = message(history, ModelResponse, index=-1)
         details = cut_off.provider_details or {}
         if shape == 'incomplete':
@@ -2134,13 +2137,13 @@ async def test_openai_conversation_id_raises_the_first_refusal_when_recovery_fai
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
-    output = [call_item('call_1'), call_item('call_2')]
+    server = _WaitingCallServer()
+    output = [_call_item('call_1'), _call_item('call_2')]
     if failure in ('unrelated-refusal', 'another-clients-call-waits'):
-        output = [call_item('call_1')]
+        output = [_call_item('call_1')]
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, *output)
+        history = await _cut_off_history(server, model, *output)
         if failure == 'retrieve-not-found':
             server.retrieve_reply = httpx2.Response(404, json={'error': {'message': 'Response not found.'}})
         elif failure == 'retrieve-text':
@@ -2152,7 +2155,7 @@ async def test_openai_conversation_id_raises_the_first_refusal_when_recovery_fai
         elif failure == 'unrelated-refusal':
             server.refuse_every_request = 'Unsupported parameter.'
         elif failure in ('another-clients-call-waits', 'resend-refused'):
-            server.conversations['conv_1'].append(call_item('call_other'))
+            server.conversations['conv_1'].append(_call_item('call_other'))
         with pytest.raises(ModelHTTPError) as exc_info:
             await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
 
@@ -2169,7 +2172,7 @@ async def test_openai_conversation_id_raises_the_first_refusal_when_azure_filter
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
+    server = _WaitingCallServer()
 
     async def filter_the_resend(request: httpx2.Request) -> httpx2.Response:
         if request.method == 'POST' and len(server.refusals) == 1:
@@ -2185,7 +2188,7 @@ async def test_openai_conversation_id_raises_the_first_refusal_when_azure_filter
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(filter_the_resend)),
     ) as client:
         model = _server_model(client, OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=True))
-        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
         with pytest.raises(ModelHTTPError) as exc_info:
             await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
 
@@ -2199,10 +2202,10 @@ async def test_openai_conversation_id_recovery_keeps_a_fallback_model_on_the_fir
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
+    server = _WaitingCallServer()
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
         agent = _lookup_agent(FallbackModel(model, TestModel(custom_output_text='from the fallback')))
         result = await agent.run('Continue', message_history=history)
 
@@ -2215,17 +2218,17 @@ async def test_openai_conversation_id_recovered_run_can_pause_for_approval(allow
 
     Not a VCR test: no provider drops a stream on demand.
     """
-    server = WaitingCallServer()
+    server = _WaitingCallServer()
     async with server.client() as client:
         model = _server_model(client)
-        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
         agent = Agent(model, model_settings=_CONVERSATION, output_type=[str, DeferredToolRequests])
 
         @agent.tool_plain(requires_approval=True)
         def lookup() -> str:
             return 'approved value'
 
-        server.turns.append(_Turn([call_item('call_7')]))
+        server.turns.append(_Turn([_call_item('call_7')]))
         paused = await agent.run('Continue', message_history=history)
         assert isinstance(paused.output, DeferredToolRequests)
         resumed = await agent.run(
