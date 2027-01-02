@@ -1,0 +1,122 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://bedrock-runtime.us-east-1.amazonaws.com/model/minimax.minimax-m2/converse
+    headers:
+      amz-sdk-invocation-id:
+      - e6464996-81bc-4eea-9c6c-739791b2826d
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "739"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: "Call the tool to save a tree: root n is 1, its next node has n 2, and that node's next node has n 3."
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: _save_tree
+              inputSchema:
+                json:
+                  properties:
+                    "n":
+                      type: integer
+                    next:
+                      default: null
+                      anyOf:
+                      - $ref: "#/$defs/_RecursiveNode"
+                      - type: "null"
+                  required:
+                  - "n"
+                  type: object
+                  additionalProperties: false
+                  $defs:
+                    _RecursiveNode:
+                      properties:
+                        "n":
+                          type: integer
+                        next:
+                          default: null
+                          anyOf:
+                          - $ref: "#/$defs/_RecursiveNode"
+                          - type: "null"
+                      required:
+                      - "n"
+                      type: object
+                      additionalProperties: false
+              strict: true
+  response:
+    status: 200
+    headers:
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 3211
+        output:
+          message:
+            content:
+            - reasoningContent:
+                reasoningText:
+                  text: |
+                    Alright, I need to help the user save a tree structure with the given information. Let me analyze what they're asking for.
+
+                    The user wants to create a tree with three nodes:
+                    1. Root node with value n=1
+                    2. A child node with value n=2 that comes after the root
+                    3. A child node with value n=3 that comes after the second node
+
+                    This looks like a linked list structure rather than a traditional tree, but I won't question the terminology since the user specifically asked for a "tree." The `_save_tree` tool seems to be designed to handle this kind of structure based on its definition.
+
+                    Looking at the tool parameters, it requires an object with at least a required property 'n', which represents the node's value. There's also an optional 'next' property which can contain another node of the same type or null.
+
+                    So I need to structure this as a nested object where:
+                    - The outer object represents node 1
+                    - Its 'next' property points to another object representing node 2
+                    - Node 2's 'next' property points to node 3
+                    - Node 3's 'next' property would be null (not specified but that's the default)
+
+                    I need to call the `_save_tree` tool with a JSON object that represents this structure. The correct format would be:
+                    ```json
+                    {
+                      "n": 1,
+                      "next": {
+                        "n": 2,
+                        "next": {
+                          "n": 3
+                        }
+                      }
+                    }
+                    ```
+
+                    This nesting properly represents the chain: node 1 → node 2 → node 3.
+
+                    Let me use the _save_tree tool with this structure to save the tree as requested by the user. I'll format my response using the tool_calls XML tags as instructed in my system message.
+            - toolUse:
+                input:
+                  "n": 1
+                  next: "{\"n\": 2, \"next\": {\"n\": 3}}"
+                name: _save_tree
+                toolUseId: tooluse_ejtpT9DV2RvAQUlINGBXzF
+            role: assistant
+        stopReason: tool_use
+        usage:
+          inputTokens: 309
+          outputTokens: 418
+          serverToolUsage: {}
+          totalTokens: 727
+  recorded_at: 2027-01-02T02:15:57.071071+00:00

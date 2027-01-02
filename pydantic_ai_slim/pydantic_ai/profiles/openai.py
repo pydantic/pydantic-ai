@@ -773,7 +773,11 @@ class OpenAIModelProfile(ModelProfile, total=False):
     It also covers a deleted image generation call: a request answered with 404 naming one it sent is sent once more
     without image generation calls, keeping any `previous_response_id`. Conversation requests raise the error.
 
-    None of these resends runs when `extra_body` sets `previous_response_id`, `input` or `conversation`."""
+    None of the three resends above runs when `extra_body` sets `previous_response_id`, `input` or `conversation`.
+
+    The flag also covers a request in an `openai_conversation_id` conversation refused with a 400 after a cut-off
+    response: the function calls of that response that the history lacks are answered as interrupted, and the request
+    is sent once more. That request isn't sent again when `extra_body` sets `conversation` or `input`."""
 
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.

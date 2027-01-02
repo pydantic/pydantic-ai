@@ -10,7 +10,7 @@ from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import map_decode_errors
-from pydantic_ai.models._google_common import caller_api_version
+from pydantic_ai.models._google_common import caller_api_version, map_google_credential_error
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
@@ -20,6 +20,7 @@ from .result import EmbeddingResult, EmbedInputType
 from .settings import EmbeddingSettings
 
 try:
+    from google.auth.exceptions import RefreshError, TransportError
     from google.genai import Client, errors
     from google.genai.types import (
         Content,
@@ -61,6 +62,8 @@ def _map_api_errors(model_name: str) -> Generator[None]:
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
         timeout = isinstance(e, httpx2.TimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
+    except (TransportError, RefreshError) as e:
+        raise map_google_credential_error(model_name, e) from e
 
 
 LatestGoogleGLAEmbeddingModelNames = Literal[

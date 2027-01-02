@@ -5196,7 +5196,8 @@ async def test_xai_builtin_tool_failed_in_history(allow_model_requests: None):
                             {
                                 'id': 'code_fail_1',
                                 'type': 'TOOL_CALL_TYPE_CODE_EXECUTION_TOOL',
-                                'status': 'TOOL_CALL_STATUS_COMPLETED',
+                                'status': 'TOOL_CALL_STATUS_FAILED',
+                                'error_message': 'Execution timeout',
                                 'function': {'name': 'code_execution', 'arguments': '{"code":"print(\\"test\\")"}'},
                             }
                         ],
@@ -6520,7 +6521,7 @@ async def test_xai_builtin_tool_failed_without_error_in_history(allow_model_requ
                             {
                                 'id': 'fail_no_error_1',
                                 'type': 'TOOL_CALL_TYPE_CODE_EXECUTION_TOOL',
-                                'status': 'TOOL_CALL_STATUS_COMPLETED',
+                                'status': 'TOOL_CALL_STATUS_FAILED',
                                 'function': {'name': 'code_execution', 'arguments': '{}'},
                             }
                         ],
@@ -6533,6 +6534,77 @@ async def test_xai_builtin_tool_failed_without_error_in_history(allow_model_requ
                 'use_encrypted_content': False,
                 'include': [],
             }
+        ]
+    )
+
+
+async def test_xai_builtin_tool_failed_with_encrypted_content_in_history(allow_model_requests: None):
+    """The replayed call and its encrypted tool result agree that the call failed.
+
+    Not a VCR test: no recording of a failed result with encrypted content exists, so the history is hand-built.
+    """
+    mock_client = MockXai.create_mock([create_response(content='I see it failed')])
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, capabilities=[NativeTool(CodeExecutionTool())])
+
+    message_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Run code')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    tool_name='code_execution',
+                    args={},
+                    tool_call_id='fail_encrypted_1',
+                    provider_name='xai',
+                ),
+                NativeToolReturnPart(
+                    tool_name='code_execution',
+                    content=None,
+                    tool_call_id='fail_encrypted_1',
+                    provider_name='xai',
+                    provider_details={
+                        'status': 'failed',
+                        'error': 'Execution timeout',
+                        'encrypted_content': 'encrypted-result',
+                    },
+                ),
+            ],
+            model_name=XAI_NON_REASONING_MODEL,
+        ),
+    ]
+
+    await agent.run('What happened?', message_history=message_history)
+
+    assert get_mock_chat_create_kwargs(mock_client)[0]['messages'][1:3] == snapshot(
+        [
+            {
+                'content': [{'text': ''}],
+                'role': 'ROLE_ASSISTANT',
+                'tool_calls': [
+                    {
+                        'id': 'fail_encrypted_1',
+                        'type': 'TOOL_CALL_TYPE_CODE_EXECUTION_TOOL',
+                        'status': 'TOOL_CALL_STATUS_FAILED',
+                        'error_message': 'Execution timeout',
+                        'function': {'name': 'code_execution', 'arguments': '{}'},
+                    }
+                ],
+            },
+            {
+                'content': [{'text': ''}],
+                'role': 'ROLE_TOOL',
+                'tool_calls': [
+                    {
+                        'id': 'fail_encrypted_1',
+                        'type': 'TOOL_CALL_TYPE_CODE_EXECUTION_TOOL',
+                        'status': 'TOOL_CALL_STATUS_FAILED',
+                        'error_message': 'Execution timeout',
+                        'function': {'name': 'code_execution', 'arguments': '{}'},
+                    }
+                ],
+                'encrypted_content': 'encrypted-result',
+                'tool_call_id': 'fail_encrypted_1',
+            },
         ]
     )
 

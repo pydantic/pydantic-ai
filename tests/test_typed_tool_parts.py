@@ -7,6 +7,7 @@ no recording can reach that.
 from __future__ import annotations
 
 import pickle
+import re
 import sys
 import textwrap
 import warnings
@@ -1023,6 +1024,161 @@ def _returns_tool_return(sku: str) -> ToolReturn[LookupResult]:
 
 def _returns_tree(sku: str) -> _StockTree:
     return {'in_stock': sku == 'A-1', 'parts': []}
+
+
+class _OptionalArgs(TypedDict):
+    sku: NotRequired[str]
+
+
+optional_args_kind = ToolKind('test', 'optional-args', args=_OptionalArgs)
+
+_STRING_SKU: dict[str, object] = {'type': 'object', 'properties': {'sku': {'type': 'string'}}, 'required': ['sku']}
+
+_UNTYPED_OPTION_FIRST: dict[str, object] = {'anyOf': [{}, True]}
+
+
+def _returns(in_stock: object, **keywords: object) -> dict[str, object]:
+    return {'type': 'object', 'properties': {'in_stock': in_stock}, 'required': ['in_stock'], **keywords}
+
+
+def _takes(sku: object, **keywords: object) -> dict[str, object]:
+    return {'type': 'object', 'properties': {'sku': sku}, 'required': ['sku'], **keywords}
+
+
+def _ref(target: object, **keywords: object) -> dict[str, object]:
+    return {'$defs': {'X': target}, '$ref': '#/$defs/X', **keywords}
+
+
+async def _run_with_schema(
+    kind_id: str, payload: Literal['args', 'content'], schema: dict[str, object], problem: str | None
+) -> None:
+    async def set_schema(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
+        if payload == 'args':
+            return replace(tool_def, parameters_json_schema=schema)
+        return replace(tool_def, return_schema=schema)
+
+    agent = Agent(TestModel(call_tools=[]), tools=[Tool(_lookup, tool_kind=kind_id, prepare=set_schema)])
+    if problem is None:
+        await agent.run('go')
+    else:
+        with pytest.raises(UserError, match=re.escape(problem)):
+            await agent.run('go')
+
+
+@pytest.mark.parametrize(
+    'kind_id,payload,schema,problem',
+    [
+        pytest.param(lookup_kind.id, 'args', _STRING_SKU, None, id='args-fit'),
+        pytest.param(lookup_kind.id, 'args', _ref(_STRING_SKU), "it has no 'sku' parameter", id='args-ref-required'),
+        pytest.param(optional_args_kind.id, 'args', _ref(_STRING_SKU), None, id='args-ref-optional'),
+        pytest.param(lookup_kind.id, 'content', _ref(_returns({'type': 'boolean'})), None, id='ref-fits'),
+        pytest.param(
+            lookup_kind.id, 'content', _ref({'type': 'string'}), 'it returns string, not object', id='ref-type'
+        ),
+        pytest.param(
+            lookup_kind.id, 'content', _ref({'type': 'object', 'properties': {}}), "no 'in_stock' field", id='ref-field'
+        ),
+        pytest.param(
+            lookup_kind.id,
+            'content',
+            _ref({'type': 'object', 'properties': {'in_stock': {'type': 'boolean'}}}, required=['in_stock']),
+            "'in_stock' field is not required",
+            id='ref-sibling-required',
+        ),
+        pytest.param(lookup_kind.id, 'content', {'$defs': {}, '$ref': '#/$defs/X'}, None, id='ref-missing-entry'),
+        pytest.param(lookup_kind.id, 'content', {'properties': ['other']}, "no 'in_stock' field", id='properties-list'),
+        pytest.param(lookup_kind.id, 'content', {'properties': 'other'}, "no 'in_stock' field", id='properties-string'),
+        pytest.param(
+            lookup_kind.id, 'content', _returns({'type': 'boolean'}, required='in_stock'), None, id='required-string'
+        ),
+        pytest.param(lookup_kind.id, 'content', _returns({}, required={'in_stock': 1}), None, id='required-object'),
+        pytest.param(lookup_kind.id, 'content', _returns({}, required=0), 'is not required', id='required-zero'),
+        pytest.param(
+            lookup_kind.id, 'content', {'properties': {}, 'required': 5}, "no 'in_stock' field", id='required-unread'
+        ),
+        pytest.param(
+            lookup_kind.id,
+            'content',
+            _returns({'type': {'string': 1}}),
+            'of type string, not boolean',
+            id='type-object',
+        ),
+        pytest.param(lookup_kind.id, 'content', _returns({'type': ['boolean', 1]}), None, id='type-list-overlaps'),
+        pytest.param(
+            lookup_kind.id,
+            'content',
+            _returns({'anyOf': [], 'type': 'string'}),
+            'of type string, not boolean',
+            id='anyof-empty',
+        ),
+        pytest.param(lookup_kind.id, 'content', _returns(_UNTYPED_OPTION_FIRST), None, id='anyof-untyped-first'),
+    ],
+)
+async def test_which_schemas_the_kind_check_refuses(
+    kind_id: str, payload: Literal['args', 'content'], schema: dict[str, object], problem: str | None
+) -> None:
+    """Pins which of these schemas the check accepts and which it refuses.
+
+    A fix for a gap they show, such as a `$ref` in an arguments schema, changes its row on purpose.
+
+    Not a VCR test: the check runs before any model request, on schemas set locally.
+    """
+    await _run_with_schema(kind_id, payload, schema, problem)
+
+
+_UNREADABLE_PROPERTIES: dict[str, object] = {
+    'true': True,
+    'false': False,
+    'null': None,
+    'anyof-true': {'anyOf': [True, {'type': 'boolean'}]},
+    'anyof-number': {'anyOf': 5},
+    'anyof-string': {'anyOf': 'x'},
+    'type-number': {'type': 5},
+    'type-nested-list': {'type': [['boolean']]},
+    'type-numbers': {'type': [1]},
+}
+
+_UNREADABLE_RETURNS: dict[str, dict[str, object]] = {
+    'required-number': _returns({}, required=5),
+    'required-true': _returns({}, required=True),
+    'properties-number': {'properties': 5},
+    'properties-list': {'properties': ['in_stock']},
+    'properties-string': {'properties': 'in_stock'},
+    'top-type-number': {'type': 5},
+    'defs-null': {'$defs': None, '$ref': '#/$defs/X'},
+    'defs-list': {'$defs': [], '$ref': '#/$defs/X'},
+    'defs-entry-true': _ref(True),
+    'defs-entry-false': _ref(False),
+    'defs-entry-null': _ref(None),
+}
+
+
+@pytest.mark.parametrize(
+    'payload,schema,problem',
+    [
+        *[
+            pytest.param('content', _returns(value), None, id=f'content-{key}')
+            for key, value in _UNREADABLE_PROPERTIES.items()
+        ],
+        *[pytest.param('args', _takes(value), None, id=f'args-{key}') for key, value in _UNREADABLE_PROPERTIES.items()],
+        *[pytest.param('content', schema, None, id=f'content-{key}') for key, schema in _UNREADABLE_RETURNS.items()],
+        pytest.param('args', _takes({}, required=5), None, id='args-required-number'),
+        pytest.param('args', {'properties': 5}, None, id='args-properties-number'),
+        pytest.param('args', {'properties': ['sku']}, None, id='args-properties-list'),
+        pytest.param('content', _returns(True, required=[]), "'in_stock' field is not required", id='not-required'),
+        pytest.param('content', _ref(True, type='string'), 'it returns string, not object', id='ref-sibling-type'),
+        pytest.param('content', _returns({'type': 'string'}, required=5), 'of type string, not boolean', id='type'),
+        pytest.param('args', _takes({'type': 'integer'}, required=5), 'of type integer, not string', id='args-type'),
+    ],
+)
+async def test_the_kind_check_leaves_an_unreadable_part_unchecked(
+    payload: Literal['args', 'content'], schema: dict[str, object], problem: str | None
+) -> None:
+    """A part the check can't read, such as a boolean subschema, is not checked, and the readable parts still are.
+
+    Not a VCR test: the check runs before any model request, on schemas set locally.
+    """
+    await _run_with_schema(lookup_kind.id, payload, schema, problem)
 
 
 @pytest.mark.parametrize('function', [_returns_untyped, _returns_optional, _returns_tool_return, _returns_tree])

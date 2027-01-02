@@ -13,7 +13,7 @@ import pydantic
 import pydantic_core
 from pydantic import ValidationError
 
-from . import _run_user, _usage_attribution, _usage_reservations, messages as _messages
+from . import _run_user, _usage_attribution, _usage_reservations, _utils, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._instrumentation import record_denied_tool_call
@@ -274,7 +274,8 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
     required field of the tool's, and where both give a field a JSON `type`, the types must overlap. A
     return schema whose top-level type rules out the shape's is reported as such; one that isn't an
     object with properties (a union, say) isn't checked field by field. Cached per shape and serialized
-    schema, as tools are collected on every step.
+    schema, as tools are collected on every step. What depends on a part of the tool's schema that can't be read,
+    like a boolean subschema, isn't checked.
     """
     declared = pydantic.TypeAdapter(shape).json_schema()
     schema: dict[str, Any] = pydantic_core.from_json(json_schema)
@@ -285,8 +286,25 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
             return (f'it returns {"/".join(sorted(actual))}, not {"/".join(sorted(expected))}',)
         if 'properties' not in schema:
             return ()
-    properties: dict[str, Any] = schema.get('properties') or {}
+    return _field_problems(declared, schema, payload)
+
+
+def _field_problems(
+    declared: dict[str, Any], schema: dict[str, Any], payload: Literal['args', 'content']
+) -> tuple[str, ...]:
+    """Each way the fields of the tool's schema fail to fit the fields the declared shape has."""
+    properties: object = schema.get('properties') or {}
+    if not _utils.is_str_dict(properties):
+        # A list or string that names none of the declared fields is reported as missing them all.
+        if not (_utils.is_list(properties) or isinstance(properties, str)) or any(
+            name in properties for name in declared.get('properties', {})
+        ):
+            return ()
+        properties = {}
     required: list[str] = schema.get('required') or []
+    # A non-zero number or `true` can't be searched for a field, so no field is reported as not required.
+    if isinstance(schema.get('required') or [], (int, float)):
+        required = declared.get('required', [])
     field = 'parameter' if payload == 'args' else 'field'
     owner = 'its' if payload == 'args' else "its return value's"
     return (
@@ -299,7 +317,9 @@ def _resolve_top_level_ref(schema: dict[str, Any]) -> dict[str, Any]:
     """The `$defs` entry a schema's top-level `$ref` points at, or the schema itself."""
     ref = schema.get('$ref')
     if isinstance(ref, str) and ref.startswith('#/$defs/'):
-        return schema.get('$defs', {}).get(ref.removeprefix('#/$defs/'), schema)
+        defs = schema.get('$defs', {})
+        if _utils.is_str_dict(defs) and _utils.is_str_dict(target := defs.get(ref.removeprefix('#/$defs/'))):
+            return target
     return schema
 
 
@@ -337,17 +357,26 @@ def _field_type_problems(declared: dict[str, Any], properties: dict[str, Any], *
     return problems
 
 
-def _json_types(property_schema: dict[str, Any]) -> set[str]:
+def _json_types(property_schema: object) -> set[str]:
     """The JSON types a property schema names at its top level or across a top-level `anyOf`; empty if unknown.
 
-    An `anyOf` option without a `type` (a reference to a model, say) makes the types unknown.
+    An `anyOf` option without a `type` (a reference to a model, say) makes the types unknown, as does anything
+    that can't be read, like a boolean subschema.
     """
+    if not _utils.is_str_dict(property_schema):
+        return set()
+    options = property_schema.get('anyOf') or [property_schema]
+    if not _utils.is_list(options):
+        return set()
     types: set[str] = set()
-    for option in property_schema.get('anyOf') or [property_schema]:
-        type_ = option.get('type')
+    for option in options:
+        type_ = option.get('type') if _utils.is_str_dict(option) else None
         if not type_:
             return set()
-        types.update([type_] if isinstance(type_, str) else type_)
+        names = [type_] if isinstance(type_, str) else type_
+        if not (_utils.is_list(names) or _utils.is_str_dict(names)) or not all(isinstance(name, str) for name in names):
+            return set()
+        types.update(names)
     if 'number' in types:
         types.add('integer')
     return types

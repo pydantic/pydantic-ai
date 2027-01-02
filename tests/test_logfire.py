@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import base64
 import copy
+import importlib.metadata
 import json
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -17,6 +18,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
+from packaging.version import Version
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
@@ -6178,9 +6180,12 @@ def test_exception_events_honor_include_content(
     # exported span dicts above, so it is checked separately.
     errored = [span for span in capfire.exporter.exported_spans if span.status.status_code is StatusCode.ERROR]
     assert [span.name for span in errored] == [name for name, _, _ in _EXPECTED_EXCEPTION_EVENTS[failure]]
-    # Only the run span carries a description: `use_span` set one, the tool spans never did.
+    # Since OpenTelemetry 1.46.0, a repeated `ERROR` status keeps the description Logfire gave tool spans.
+    tool_spans_described = Version(importlib.metadata.version('opentelemetry-sdk')) >= Version('1.46.0')
     assert [span.status.description for span in errored] == [
-        (IsStr(regex=r'\w+: [\s\S]+') if include_content else None) if name.startswith('invoke_agent') else None
+        IsStr(regex=r'\w+: [\s\S]+')
+        if include_content and (tool_spans_described or name.startswith('invoke_agent'))
+        else None
         for name, _, _ in _EXPECTED_EXCEPTION_EVENTS[failure]
     ]
     if include_content and failure == 'exception':
