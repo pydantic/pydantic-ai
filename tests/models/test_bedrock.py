@@ -9064,10 +9064,21 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
 
 
 @pytest.fixture
-def single_attempt_bedrock_provider(env: TestEnv, request: pytest.FixtureRequest) -> BedrockProvider:
-    """`bedrock_provider` with botocore's retries off, so recording a test sends one request."""
+def single_attempt_bedrock_provider(env: TestEnv) -> Iterator[BedrockProvider]:
+    """A provider with its own client and botocore's retries off, so recording a test sends one request.
+
+    The session-scoped `bedrock_provider` can't be used: an earlier test may already have built its client.
+    """
     env.set('AWS_MAX_ATTEMPTS', '1')
-    return request.getfixturevalue('bedrock_provider')
+    # The dummy keys are for playback; recording reads the real ones from the environment.
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id=os.getenv('AWS_ACCESS_KEY_ID', 'AKIA6666666666666666'),
+        aws_secret_access_key=os.getenv('AWS_SECRET_ACCESS_KEY', '6666666666666666666666666666666666666666'),
+        aws_session_token=os.getenv('AWS_SESSION_TOKEN'),
+    )
+    yield provider
+    provider.client.close()
 
 
 @pytest.mark.vcr()
