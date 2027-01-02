@@ -12,10 +12,10 @@ import functools
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, TypeAlias, assert_never
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias, assert_never
 
 from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
-from pydantic_core import core_schema, to_json
+from pydantic_core import SchemaSerializer, core_schema, to_json
 from typing_extensions import TypeIs
 
 from pydantic_ai._utils import is_async_callable, run_in_executor
@@ -374,10 +374,22 @@ class RecordedVerdict:
     a JSON transport flattened is rebuilt as the value it replaces, and only then.
     """
 
+    __pydantic_serializer__: ClassVar[SchemaSerializer]
+    """What `pydantic_core.to_json` uses when it is given no type, as by Temporal's payload converter."""
+
     verdict: GuardrailResult | None = None
     position: int = 0
     replacement_type: str | None = None
     raised: RaisedGuardError | None = None
+
+
+# Given no type, `pydantic-core` looks `__pydantic_serializer__` up on the value it serializes. Without one, `to_json`
+# reaches the unset `replacement` and the `live` exception, and fails on them. Building it from the declared type
+# leaves both out as the type says to.
+RecordedVerdict.__pydantic_serializer__ = SchemaSerializer(
+    TypeAdapter(RecordedVerdict).core_schema,
+    config=core_schema.CoreConfig(ser_json_inf_nan='constants'),  # `to_json`'s own default
+)
 
 
 async def record_verdict(evaluation: Awaitable[tuple[GuardrailResult, int]]) -> RecordedVerdict:
