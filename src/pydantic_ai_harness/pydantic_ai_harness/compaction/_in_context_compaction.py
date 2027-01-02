@@ -7,6 +7,7 @@ import re
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import groupby, islice
 from typing import Literal, cast
@@ -19,6 +20,7 @@ from pydantic_ai._usage_attribution import record_usage
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import has_yaml_structured_suffix, is_text_like_media_type
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities.compaction import _record_usages  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
@@ -320,6 +322,8 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, None)):
             _count_unused(ctx, response)
             return None
+        if (records := _record_usages.get()) is not None:
+            records.record_notes.append((response.usage, deepcopy(response.usage)))
         record_span_attributes(
             {
                 'compaction.input_tokens': response.usage.input_tokens,
@@ -478,6 +482,9 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
         with suppress(LookupError):
             usage.cost = response.cost().total_price
     record_usage(ctx.usage, usage)
+    # Ahead of the limit checks: the call is billed even when it takes the run over a limit.
+    if (records := _record_usages.get()) is not None:
+        records.billed_unused.append((usage, usage))
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)

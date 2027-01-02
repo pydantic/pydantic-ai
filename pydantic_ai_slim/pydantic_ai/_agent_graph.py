@@ -97,7 +97,14 @@ from pydantic_ai.capabilities.combined import (
     CombinedCapability,
     native_tool_capability_id,
 )
-from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities.compaction import (
+    CompactionModelRequest,
+    CompactionRequest,
+    CompactionResult,
+    _record_usages,  # pyright: ignore[reportPrivateUsage]
+    _RecordUsages,  # pyright: ignore[reportPrivateUsage]
+    _take_back_record,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.models import (
     CompletedStreamedResponse,
@@ -6643,12 +6650,21 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Counted before the hooks run: holding a hook's in-place edit to the standing system prompt changes the history
         # it was given too, which would then no longer open with that prompt either.
         standing = _standing_prompt_count(view.messages)
+        result = None
+        records = _RecordUsages()
+        records_token = _record_usages.set(records)
         try:
             result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
             # A failed attempt, like an error from the model it's for, so `ModelFallback` can move on to another one.
             compaction.error = error
             return
+        finally:
+            _take_back_record(result)
+            _record_usages.reset(records_token)
+            request_context._usage_response_ledger.compaction_unused.extend(  # pyright: ignore[reportPrivateUsage]
+                charge for _, charge in records.billed_unused
+            )
         if result is None:
             return
         kept_from = _check_compaction_result(result, view.messages, standing)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -143,3 +144,44 @@ class CompactionResult:
     For example what a later request needs to know about the compaction, like the provider-side state it relies on.
     It's serialized with the run result, so keep it to JSON-compatible values.
     """
+
+
+@dataclass
+class _RecordUsages:
+    """The usage of the record requests made while core runs one compaction."""
+
+    billed_unused: list[tuple[RequestUsage, RequestUsage]] = field(
+        default_factory=list[tuple[RequestUsage, RequestUsage]]
+    )
+    """Each billed model call of a handler whose response isn't used, already counted in the run's usage.
+
+    A handler's usage object and the usage to charge for it. Core records the latter on the model request's context, for
+    `SpendLimits` to accrue.
+    """
+    record_notes: list[tuple[RequestUsage, RequestUsage]] = field(
+        default_factory=list[tuple[RequestUsage, RequestUsage]]
+    )
+    """The usage object of each compaction record a handler returned, with a copy of it as returned.
+
+    `TieredCompaction` moves one to `billed_unused` when a later tier raises, so the record isn't used.
+    """
+
+
+_record_usages: ContextVar[_RecordUsages | None] = ContextVar('pydantic_ai.compaction_record_usages', default=None)
+"""Set by core around the `compact_history` hooks, so it reaches them whichever request object a handler is given."""
+
+
+def _take_back_record(result: CompactionResult | None) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Note as used again the record `result` returns, if it was noted as unused.
+
+    A capability can keep a result that a later `TieredCompaction` tier discarded and return it after all.
+    """
+    if (records := _record_usages.get()) is None:
+        return
+    for index, (usage, charge) in enumerate(records.billed_unused):
+        if result is not None and usage is result.usage:
+            # A pending note means this result is another call's, answered with the same cached response.
+            if not any(noted is usage for noted, _ in records.record_notes):
+                del records.billed_unused[index]
+                records.record_notes.append((usage, charge))
+            return

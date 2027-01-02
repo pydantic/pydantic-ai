@@ -14,8 +14,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 from pydantic import TypeAdapter
 
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, DurableTraits, durable_operation
 from pydantic_ai.durable_exec import BaseDurabilityCapability
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UsageLimitUnavailableWarning, UserError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequestAttempt, ModelResponse
 from pydantic_ai.models._continuation import (
@@ -25,6 +26,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._run_capability import find_capabilities
 from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
@@ -62,6 +64,21 @@ PriceFunc = Callable[[ModelResponse], Decimal | None]
 _RUN_SCOPED_WINDOWS = ('run', 'conversation')
 _UNPRICED_POLICIES = frozenset({'zero', 'raise'})
 _ATTEMPTS_ADAPTER = TypeAdapter(list[ModelRequestAttempt])
+
+_UNUSED_COMPACTION_PATCH = 'pydantic_ai_harness.spend_limits.unused_compaction'
+"""Accruing the compaction records a model request step billed and didn't use.
+
+They change what the step's first accrual records: a run recorded before replays without them.
+"""
+
+
+def _add_unused(
+    usd: Decimal, tokens: int, requests: int, unused: Sequence[tuple[int, Decimal]]
+) -> tuple[Decimal, int, int]:
+    """One accrual's `usd`, `tokens` and `requests`, plus those of each unused compaction record it carries."""
+    with money_precision():
+        usd = sum((cost for _, cost in unused), usd)
+    return usd, tokens + sum(record_tokens for record_tokens, _ in unused), requests + len(unused)
 
 
 @dataclass
@@ -261,6 +278,10 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         """Keep the established innermost placement around the model-request lifecycle."""
         return CapabilityOrdering(position='innermost')
 
+    def durable_traits(self) -> DurableTraits:
+        """The replay patch for unused compaction records, asked before any is accrued."""
+        return DurableTraits(replay_patches=(_UNUSED_COMPACTION_PATCH,))
+
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Offer `get_spend` when `tools` names it."""
         if 'get_spend' not in self.tools:
@@ -302,11 +323,16 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         failed, whether or not a hook then recovered from the error. A response a hook rejected to
         make another attempt, as the `ModelFallback` capability does, is accrued as a failed attempt too.
 
+        An `InContextCompaction` record that was billed but isn't used has no response of its own to accrue, so its
+        tokens, cost and request are added to the step's first billed response's first accrual, when its token
+        counts are non-negative integers and its recorded cost is complete, finite and non-negative. `price` isn't called for it.
+
         The segments of a continuation chain are observed too, so the merged response they
         produce can be accrued boundary by boundary: see `_accrue_response`.
         """
         usage_response_offset = len(request_context._usage_responses)  # pyright: ignore[reportPrivateUsage]
         usage_attempt_offset = len(request_context._usage_attempts)  # pyright: ignore[reportPrivateUsage]
+        unused_offset = len(request_context._compaction_unused_usages)  # pyright: ignore[reportPrivateUsage]
         segments: list[ModelResponse] = []
         response: ModelResponse | None = None
         try:
@@ -319,6 +345,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
             # A response a hook rejected to make another attempt, such as one the `ModelFallback` capability rejected,
             # is a failed attempt like one a `FallbackModel` rejected, though core lists it as a billed response.
             rejected = request_context._rejected_usage_responses  # pyright: ignore[reportPrivateUsage]
+            unused = await self._chargeable_unused(ctx, request_context._compaction_unused_usages[unused_offset:])  # pyright: ignore[reportPrivateUsage]
             errors: list[Exception | None] = []
             for response_index, usage_response in enumerate(usage_responses, start=usage_response_offset):
                 response_token = cache(partial(self._dedup_token, ctx, usage_response, response_index))
@@ -336,6 +363,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                         response_token,
                         boundary_tokens,
                         failed_attempt=any(usage_response is response for response in rejected),
+                        unused=unused if response_index == usage_response_offset else (),
                     )
                 )
             unanswered = request_context._usage_attempts[usage_attempt_offset:]  # pyright: ignore[reportPrivateUsage]
@@ -353,6 +381,26 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         assert response is not None
         return response
 
+    async def _chargeable_unused(
+        self, ctx: RunContext[AgentDepsT], usages: Sequence[RequestUsage]
+    ) -> list[tuple[int, Decimal]]:
+        """The tokens and cost of each of `usages` to accrue: those with valid token counts and a complete, valid cost."""
+        charged = [
+            (usage.total_tokens, cost)
+            for usage in usages
+            # `isinstance`, as a model can report a token count or cost of another type, which is left uncharged.
+            if isinstance(usage.input_tokens, int)
+            and isinstance(usage.output_tokens, int)
+            and min(usage.input_tokens, usage.output_tokens) >= 0
+            and isinstance(cost := usage.cost, Decimal)
+            and cost.is_finite()
+            and cost >= 0
+            and not usage.unmeasured_requests
+        ]
+        if charged and await replay_patched(ctx, _UNUSED_COMPACTION_PATCH):
+            return charged
+        return []
+
     async def _accrue_safely(
         self,
         ctx: RunContext[AgentDepsT],
@@ -361,13 +409,16 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         boundaries: Sequence[tuple[ModelResponse, Callable[[], str]]] = (),
         *,
         failed_attempt: bool = False,
+        unused: Sequence[tuple[int, Decimal]] = (),
     ) -> Exception | None:
         """Accrue one billed response, returning rather than raising what went wrong.
 
         One failure must not stop the other responses of the lifecycle from accruing.
         """
         try:
-            error = await self._accrue_response(ctx, response, token, boundaries, failed_attempt=failed_attempt)
+            error = await self._accrue_response(
+                ctx, response, token, boundaries, failed_attempt=failed_attempt, unused=unused
+            )
             if (
                 error is None
                 and response.usage.unmeasured_requests
@@ -392,6 +443,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         boundaries: Sequence[tuple[ModelResponse, Callable[[], str]]] = (),
         *,
         failed_attempt: bool = False,
+        unused: Sequence[tuple[int, Decimal]] = (),
     ) -> Exception | None:
         """Accrue one billed response, then report it once.
 
@@ -405,6 +457,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         Accruing the whole merged response in one call would replay the recorded accrual in
         its place instead.
 
+        The first accrual also carries `unused`, the tokens, cost and request of each unused compaction record.
+
         The request and, when `response` is unpriced, the unpriced request are counted with
         the first accrual. A boundary that cannot be priced adds no USD and `response` catches
         up, so pricing errors and `on_unpriced` apply to `response` alone. USD growth is floored
@@ -416,7 +470,9 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         """
         usd, priced, price_error = self._price_of(response, failed_attempt=failed_attempt)
         keyed = await self._accrued_keys(ctx)
-        accrued = await self._accrue_boundaries(keyed, response, token, boundaries, usd=usd, priced=priced)
+        accrued = await self._accrue_boundaries(
+            keyed, response, token, boundaries, usd=usd, priced=priced, unused=unused
+        )
         # Resolved only once the response is accrued, so a failing ceiling callable cannot drop the spend.
         statuses = [_status(budget, key, accrued[key], resolve_ceilings(budget, ctx)) for budget, key in keyed]
 
@@ -478,10 +534,12 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         *,
         usd: Decimal,
         priced: bool,
+        unused: Sequence[tuple[int, Decimal]],
     ) -> Mapping[str, Spent]:
         """Accrue each boundary's growth and then `response`'s, returning the totals after the last accrual.
 
-        `_accrue_response` describes how the growth is computed and when a boundary is skipped.
+        `_accrue_response` describes how the growth is computed and when a boundary is skipped. The first accrual
+        also carries `unused`, the tokens, cost and request of each unused compaction record.
         """
         applied_usd, applied_tokens = Decimal(0), 0
         accrued: Mapping[str, Spent] | None = None
@@ -494,6 +552,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
             if accrued is not None and not (usd_growth or tokens_growth):
                 continue
             first = accrued is None
+            amount, tokens, requests = _add_unused(usd_growth, tokens_growth, int(first), unused)
             entries: dict[str, SpendEntry] = {}
             for budget, key in keyed:
                 # Budgets sharing a name, window, and scope share a counter, which is
@@ -502,9 +561,9 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 if key not in entries:
                     entries[key] = SpendEntry(
                         key=key,
-                        usd=usd_growth,
-                        tokens=tokens_growth,
-                        requests=1 if first else 0,
+                        usd=amount,
+                        tokens=tokens,
+                        requests=requests,
                         unpriced=0 if priced or not first else 1,
                         ttl=budget.ttl,
                         token=boundary_token(),
@@ -523,6 +582,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
             with money_precision():
                 applied_usd += usd_growth
             applied_tokens += tokens_growth
+            unused = ()
         assert accrued is not None
         return accrued
 
