@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import UserError
+from .. import _model_errors
+from ..exceptions import ModelAPIError, UserError
 from ..native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, merge_profile
@@ -19,9 +20,27 @@ from ..providers._model_deprecations import GEMINI_API_MODEL_DEPRECATIONS, GOOGL
 from ..settings import ThinkingEffort
 
 if TYPE_CHECKING:
+    from google.auth.exceptions import RefreshError, TransportError
     from google.genai import Client
 
     from . import Model, ModelRequestParameters
+
+
+def map_google_credential_error(model_name: str, error: TransportError | RefreshError) -> ModelAPIError:
+    """Map a failed credential refresh, which `google.genai` surfaces as google-auth's own error (#17379).
+
+    See `google_credential_error` for the transient/permanent split.
+    """
+    # Imported here because this module loads without `google-genai` installed.
+    from google.auth.exceptions import RefreshError, TransportError
+
+    return _model_errors.google_credential_error(
+        model_name,
+        error,
+        permanent=isinstance(error, RefreshError)
+        and not error.retryable  # pyright: ignore[reportUnknownMemberType]
+        and not isinstance(error.__cause__, TransportError),
+    )
 
 
 def character_index(text: str, byte_index: int) -> int | None:

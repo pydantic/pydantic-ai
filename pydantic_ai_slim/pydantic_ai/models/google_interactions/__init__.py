@@ -89,6 +89,7 @@ from .._tool_choice import resolve_tool_choice
 from .._transport_errors import redact_echoed_header_value
 
 try:
+    from google.auth.exceptions import RefreshError, TransportError
     from google.genai import Client, __version__ as _genai_version, interactions as gi
 
     # Interactions uses separate compatibility errors that the public google.genai.errors does not export.
@@ -402,10 +403,11 @@ class GoogleInteractionsModel(Model[Client]):
         model_settings, params = self.prepare_request(model_settings, model_request_parameters)
         request, steps = await self._build_request(messages, model_settings or {}, params)
         with self._map_api_errors():
-            await self._prepare_client()
-            response = await self.client.aio.interactions.create(
-                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
-            )
+            with self._map_credential_errors():
+                await self._prepare_client()
+                response = await self.client.aio.interactions.create(
+                    request=self._create_request(request), **self._http_options(model_settings or {}, steps)
+                )
         if not isinstance(response, gi.Interaction):
             raise UnexpectedModelBehavior('Expected a non-streaming Google interaction.')
         return process_response(
@@ -430,10 +432,11 @@ class GoogleInteractionsModel(Model[Client]):
         request, steps = await self._build_request(messages, model_settings or {}, params)
         request['stream'] = True
         with self._map_api_errors():
-            await self._prepare_client()
-            response = await self.client.aio.interactions.create(
-                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
-            )
+            with self._map_credential_errors():
+                await self._prepare_client()
+                response = await self.client.aio.interactions.create(
+                    request=self._create_request(request), **self._http_options(model_settings or {}, steps)
+                )
             if isinstance(response, gi.Interaction):
                 raise UnexpectedModelBehavior('Expected a streaming Google interaction.')
             stream = GoogleInteractionsStreamedResponse(
@@ -455,6 +458,18 @@ class GoogleInteractionsModel(Model[Client]):
                 yield stream
             finally:
                 await stream.close_stream()
+
+    @contextmanager
+    def _map_credential_errors(self) -> Generator[None]:
+        """Map a failed credential refresh while a request is sent.
+
+        This is separate from `_map_api_errors`, which also spans the `yield` of `request_stream`, where a caller's
+        own google-auth errors must pass through unchanged.
+        """
+        try:
+            yield
+        except (TransportError, RefreshError) as e:
+            raise _google_common.map_google_credential_error(self.model_name, e) from e
 
     @contextmanager
     def _map_api_errors(self) -> Generator[None]:
@@ -483,6 +498,8 @@ class GoogleInteractionsModel(Model[Client]):
                 raise self._status_error(error.response.status_code, error.body, headers, str(error)) from exc
             elif isinstance(error, APIError):
                 raise _model_errors.stream_error(self.model_name, str(error), error.body) from exc
+            elif isinstance(error, TransportError | RefreshError):
+                raise _google_common.map_google_credential_error(self.model_name, error) from exc
             raise
 
     def _status_error(
