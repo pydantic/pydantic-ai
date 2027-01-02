@@ -425,25 +425,14 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        token = _schema_conversion.set(_SchemaConversion())
         try:
-            # Process parameter schema with its own $defs
-            param_defs = parameters_schema.get('$defs', {})
-            param_referenced: dict[str, TypeSignature] = {}
-            _process_schema_defs(param_defs, param_referenced, name)
-            params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
-
-            # Process return schema independently (its own $defs)
-            resolved_return_type: TypeExpr = _ANY
-            return_referenced: dict[str, TypeSignature] = {}
-            if return_schema is not None:
-                return_defs = return_schema.get('$defs', {})
-                _process_schema_defs(return_defs, return_referenced, name)
-                resolved_return_type = _schema_to_type_expr(
-                    return_schema, return_defs, return_referenced, name, path='Return'
-                )
-        finally:
-            _schema_conversion.reset(token)
+            converted = _convert_schemas(name, parameters_schema, return_schema, _SchemaConversion())
+        except RecursionError:
+            # Typing the members of type lists recurses into their subschemas, which a deeply nested schema can't afford.
+            converted = _convert_schemas(
+                name, parameters_schema, return_schema, _SchemaConversion(plain_type_lists=True)
+            )
+        params, resolved_return_type, param_referenced, return_referenced = converted
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -619,6 +608,12 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
+# Set while converting an `array` member of a type list, or an `object` member without `properties`. Types are
+# registered by `title` or path and the first one wins, so such a member registers no type, which keeps it from taking
+# a name from an object elsewhere in the schema. An object inside it renders unnamed, except a `$ref` to a def that has
+# its own name.
+_unnamed_objects: ContextVar[bool] = ContextVar('_unnamed_objects', default=False)
+
 # The most inline `$ref` resolutions one `from_schema` call takes. A chain of defs that each refer to the next twice
 # takes 2**(n + 1) - 1 of them for n levels, and the work and the rendered text grow with their number, so a `$ref`
 # past the budget resolves to `Any` where it is. Each resolution counts as one whatever the def renders to, so the
@@ -633,9 +628,40 @@ class _SchemaConversion:
     count: int = 0
     rendered: dict[int, tuple[TypeExpr, str]] = field(default_factory=dict[int, tuple[TypeExpr, str]])
     """The text of each union and generic type expression rendered so far and not yet used by its parent, by `id`."""
+    def_types: set[int] = field(default_factory=set[int])
+    """The `id` of each type registered under the name of the def it was built from."""
+    plain_type_lists: bool = False
+    """Whether every type list goes by its type names, except an object with `properties`, which stands alone."""
 
 
 _schema_conversion: ContextVar[_SchemaConversion] = ContextVar('_schema_conversion')
+
+
+def _convert_schemas(
+    name: str,
+    parameters_schema: dict[str, Any],
+    return_schema: dict[str, Any] | None,
+    conversion: _SchemaConversion,
+) -> tuple[dict[str, FunctionParam], TypeExpr, dict[str, TypeSignature], dict[str, TypeSignature]]:
+    """The params, return type, and the types each of the two refers to."""
+    token = _schema_conversion.set(conversion)
+    try:
+        # Process parameter schema with its own $defs
+        param_defs = parameters_schema.get('$defs', {})
+        param_referenced: dict[str, TypeSignature] = {}
+        _process_schema_defs(param_defs, param_referenced, name)
+        params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
+
+        # Process return schema independently (its own $defs)
+        return_type: TypeExpr = _ANY
+        return_referenced: dict[str, TypeSignature] = {}
+        if return_schema is not None:
+            return_defs = return_schema.get('$defs', {})
+            _process_schema_defs(return_defs, return_referenced, name)
+            return_type = _schema_to_type_expr(return_schema, return_defs, return_referenced, name, path='Return')
+        return params, return_type, param_referenced, return_referenced
+    finally:
+        _schema_conversion.reset(token)
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -695,7 +721,9 @@ def _process_schema_defs(
         def_schema = _normalize_schema_node(def_schema_raw)
         if def_schema.get('type') == 'object' and 'properties' in def_schema:
             if def_name not in referenced_types:
-                _build_and_register_type(def_name, def_schema, defs, referenced_types, tool_name, def_name)
+                _build_and_register_type(
+                    def_name, def_schema, defs, referenced_types, tool_name, def_name, from_def=True
+                )
 
 
 def _build_params_from_schema(
@@ -825,11 +853,15 @@ def _ref_to_expr(
 ) -> TypeExpr:
     """Convert a `$ref` to a TypeExpr."""
     ref_name = ref.split('/')[-1]
+    if (expr := _unnamed_ref_to_expr(ref_name, defs, referenced_types)) is not None:
+        return expr
+    # Only an inline def gets this far while objects render unnamed, and it is resolved even when its name is taken.
+    registered = {} if _unnamed_objects.get() else referenced_types
     # Ensure referenced def generates TypeSignature if needed
-    if ref_name in defs and ref_name not in referenced_types:
+    if ref_name in defs and ref_name not in registered:
         ref_schema = _normalize_schema_node(defs[ref_name])
         if ref_schema.get('type') == 'object' and 'properties' in ref_schema:
-            _build_and_register_type(ref_name, ref_schema, defs, referenced_types, tool_name, path)
+            _build_and_register_type(ref_name, ref_schema, defs, referenced_types, tool_name, path, from_def=True)
         elif '$ref' not in ref_schema:
             # Only object defs become TypedDicts. Pydantic emits enums, constrained
             # aliases, list aliases and unions as non-object defs, which would render as
@@ -853,6 +885,25 @@ def _ref_to_expr(
     if ref_name in referenced_types:
         return referenced_types[ref_name]
     return TypeSignature(name=ref_name)
+
+
+def _unnamed_ref_to_expr(
+    ref_name: str, defs: dict[str, dict[str, Any]], referenced_types: dict[str, TypeSignature]
+) -> TypeExpr | None:
+    """What a `$ref` renders as where no type is registered, or `None` if it resolves as it does elsewhere."""
+    if not _unnamed_objects.get():
+        return None
+    if ref_name not in defs:
+        return _ANY
+    ref_schema = _normalize_schema_node(defs[ref_name])
+    if ref_schema.get('type') == 'object' and 'properties' in ref_schema:
+        # The def's own type can be read. Another schema's type under the same name would describe the wrong fields.
+        built = referenced_types.get(ref_name)
+        if built is not None and id(built) in _schema_conversion.get().def_types:
+            return built
+        return GenericTypeExpr(base='dict', args=[SimpleTypeExpr('str'), _ANY])
+    # An alias of another def has only a name to offer.
+    return _ANY if '$ref' in ref_schema else None
 
 
 def _type_to_expr(
@@ -915,6 +966,8 @@ def _object_to_expr(
 ) -> TypeExpr:
     """Convert an object schema to a TypeExpr."""
     if 'properties' in schema:
+        if _unnamed_objects.get():
+            return GenericTypeExpr(base='dict', args=[SimpleTypeExpr('str'), _ANY])
         # Use `title` from the schema if available and is a valid Python identifier
         # (preserves real class names like `User`), otherwise fall back to a path-based name
         title = schema.get('title')
@@ -942,14 +995,49 @@ def _type_list_to_expr(
     path: str,
 ) -> TypeExpr:
     """Handle type lists like ['string', 'null']."""
-    # Check if this is object with properties + null
+    # The annotation says every member is a string, but nothing has validated the schema.
+    if _schema_conversion.get().plain_type_lists or not all(isinstance(t, str) for t in schema_type):
+        return _type_names_to_expr(schema_type, schema, defs, referenced_types, tool_name, path)
+    type_exprs: list[TypeExpr] = []
+    # JSON Schema forbids repeated members, but schemas with them reach us. Drop them before converting: converting a
+    # repeated `array` or `object` member walks its subschema again, which is exponential in the nesting depth.
+    for member in dict.fromkeys(schema_type):
+        # `items` and the like are read from the schema that holds the list.
+        if member == 'object' and 'properties' in schema:
+            type_exprs.append(_object_to_expr(schema, defs, referenced_types, tool_name, path))
+        elif member not in ('array', 'object'):
+            type_exprs.append(_json_type_to_python(member))
+        else:
+            token = _unnamed_objects.set(True)
+            try:
+                type_exprs.append(_type_to_expr(member, schema, defs, referenced_types, tool_name, path))
+            finally:
+                _unnamed_objects.reset(token)
+    return _join_type_list(type_exprs)
+
+
+def _type_names_to_expr(
+    schema_type: list[str],
+    schema: dict[str, Any],
+    defs: dict[str, dict[str, Any]],
+    referenced_types: dict[str, TypeSignature],
+    tool_name: str,
+    path: str,
+) -> TypeExpr:
+    """A type list that goes by its type names: one with a non-string member, or in a schema nested too deeply to type.
+
+    An object with `properties` stands alone.
+    """
     if 'object' in schema_type and 'properties' in schema:
         base_expr = _type_to_expr('object', schema, defs, referenced_types, tool_name, path)
         if 'null' in schema_type:
             return UnionTypeExpr(members=[base_expr, _NONE])
         return base_expr
+    return _join_type_list([_json_type_to_python(t) for t in schema_type])
 
-    type_exprs: list[TypeExpr] = [_json_type_to_python(t) for t in schema_type]
+
+def _join_type_list(type_exprs: list[TypeExpr]) -> TypeExpr:
+    """The union of a type list's converted members, with `None` last when it is one of two."""
     type_exprs = [t for t in type_exprs if str(t)]
     if len(type_exprs) == 2 and any(str(t) == 'None' for t in type_exprs):
         non_none = [t for t in type_exprs if str(t) != 'None'][0]
@@ -1027,6 +1115,8 @@ def _build_and_register_type(
     referenced_types: dict[str, TypeSignature],
     tool_name: str,
     path: str,
+    *,
+    from_def: bool = False,
 ) -> TypeSignature:
     """Build a TypeSignature, registering a placeholder first to prevent infinite recursion.
 
@@ -1037,6 +1127,9 @@ def _build_and_register_type(
     """
     placeholder = TypeSignature(name=name)
     referenced_types[name] = placeholder
+    if from_def:
+        # Recorded before the build, so a self-referential def can read its own type.
+        _schema_conversion.get().def_types.add(id(placeholder))
     built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
     placeholder.fields = built.fields
     placeholder.description = built.description
