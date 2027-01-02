@@ -413,6 +413,7 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or `headers` function), run in
   the handler on every invocation, so keep them deterministic given the run's `deps` and leave their
   I/O to the steps.
+- A `@durable_operation` model request hook, such as `before_model_request`, records the model settings, so pass `model_settings['timeout']` as a number of seconds rather than an `httpx.Timeout`, which makes the hook fail with `PydanticSerializationError: Unable to serialize unknown type: <class 'httpx.Timeout'>`. To set separate connect and read timeouts, set them on the [HTTP client you pass to the provider](https://pydantic.dev/docs/ai/models/overview/#configuring-the-http-client) instead.
 - **Step results must survive the SDK serializer.** Results are checkpointed through the Lambda
   SDK's serializer. Tool results are encoded by Pydantic first, so structured returns such as
   `ToolReturn` and `BinaryContent` round-trip; a value Pydantic cannot serialize does not.

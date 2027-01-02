@@ -288,6 +288,10 @@ class ModelSettings(TypedDict, total=False):
     `httpx2.Timeout` on the paths whose SDK expects one. `httpx2.Timeout` is deliberately not part of
     this contract, because some SDKs behind these settings still reject it.
 
+    An `httpx.Timeout` can't be serialized, so pass a number of seconds with Temporal, Hatchet, Azure Durable Task
+    or Render Workflows. With AWS Lambda, Absurd or pgtask, pass a number of seconds when the agent has a
+    `@durable_operation` model request hook. Otherwise, the model request or the hook raises an error.
+
     On an HTTP client Pydantic AI created (including one from
     [`create_async_httpx2_client()`][pydantic_ai.models.create_async_httpx2_client]), a number of
     seconds (or an `httpx.Timeout` whose phases are all equal) can shorten but never lengthen the

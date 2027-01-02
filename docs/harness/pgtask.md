@@ -173,6 +173,7 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of
   the call's arguments as the model or the snippet sent them, before defaults are filled in, so adding an optional
   parameter or changing a default doesn't fail in-flight tasks.
+- A `@durable_operation` model request hook, such as `before_model_request`, records the model settings, so pass [`model_settings['timeout']`][pydantic_ai.settings.ModelSettings.timeout] as a number of seconds rather than an `httpx.Timeout`, which makes the hook fail with `PydanticSerializationError: Unable to serialize unknown type: <class 'httpx.Timeout'>`. To set separate connect and read timeouts, set them on the [HTTP client you pass to the provider](../models/overview.md#configuring-the-http-client) instead.
 - Tool results are saved as JSON, so tools must return values that can be converted to JSON. A
   result that can't be fails the task, and pgtask retries it until `max_attempts` runs out. If a
   saved result no longer matches the type the call returns, the run fails with
