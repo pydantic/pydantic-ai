@@ -62,7 +62,8 @@ or a tool parameter — there, write `Annotated[str, Intent]` so type checkers s
 `UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking. Keys can be whole
 numbers (all of them) for an `int` output, with `int` in place of `str` in the `Annotated`: a pick-one, whose
 options have no order. For ordered levels on one scale (scored by a decision model rather than picked from), use
-`Rubric([...])` or `Rubric({1: ..., 2: ...})`, or mix `UseAsRubric` into an `IntEnum`.
+`Rubric([...])` or `Rubric({1: ..., 2: ...})`, or mix `UseAsRubric` into an `IntEnum`. `Annotated[float, MyRubric]` gets the unrounded position instead of
+the nearest level.
 
 ```python
 from pydantic_ai import Agent, Choices
