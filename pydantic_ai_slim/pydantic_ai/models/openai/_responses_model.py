@@ -2219,8 +2219,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         A lost call is a function call of `response`, according to OpenAI, that waits in the conversation's newest
         items, and that neither the history holds nor `sent_input` answers. The retrieve is needed because a listed
-        item doesn't say which response made it: a call another client left waiting isn't ours to answer. Outputs
-        the conversation already holds for `response`'s calls are left out, as OpenAI takes each only once.
+        item doesn't say which response made it: a call another client left waiting isn't ours to answer. The
+        response has to belong to the conversation. Outputs the conversation already holds for the retrieved
+        response's calls are left out, as OpenAI takes each only once.
         """
         extra_headers, timeout = self._build_request_options(model_settings)
         client = with_max_retries(self.client, model_settings)
@@ -2234,16 +2235,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         retrieved = await client.responses.retrieve(
             response.provider_response_id, extra_headers=extra_headers, timeout=timeout
         )
+        call_ids = [item.call_id for item in retrieved.output if isinstance(item, responses.ResponseFunctionToolCall)]
         lost_outputs = [
-            FunctionCallOutput(
-                type='function_call_output', call_id=item.call_id, output=INTERRUPTED_TOOL_RETURN_CONTENT
-            )
-            for item in retrieved.output
-            if isinstance(item, responses.ResponseFunctionToolCall) and item.call_id in waiting
+            FunctionCallOutput(type='function_call_output', call_id=call_id, output=INTERRUPTED_TOOL_RETURN_CONTENT)
+            for call_id in call_ids
+            if call_id in waiting
         ]
-        if not lost_outputs:
+        if not lost_outputs or retrieved.conversation is None or retrieved.conversation.id != conversation_id:
             return None
-        held_call_ids = own_call_ids & {
+        held_call_ids = set(call_ids) & {
             item.call_id for item in items.data if isinstance(item, responses.ResponseFunctionToolCallOutputItem)
         }
         kept_input = [

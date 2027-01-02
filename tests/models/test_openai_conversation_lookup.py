@@ -2216,6 +2216,49 @@ async def test_openai_conversation_id_raises_the_error_of_an_accepted_resend(all
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('conversation', [{'id': 'conv_2'}, None], ids=['other', 'missing'])
+async def test_openai_conversation_id_requires_the_response_to_belong_to_the_conversation(
+    allow_model_requests: None, conversation: dict[str, str] | None
+):
+    """The response has to belong to the conversation.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
+        server.retrieve_reply = httpx2.Response(
+            200, json={**server.responses['resp_cut'], 'conversation': conversation}
+        )
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert exc_info.value.body == {'message': server.refusals[0], 'type': 'invalid_request_error'}
+    assert server.requests == ['list', 'create', 'list', 'retrieve']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_leaves_out_held_outputs_of_the_responses_calls(allow_model_requests: None):
+    """An output the conversation holds for a call of the response isn't sent again, whether or not the history holds
+    the call. Outputs for other calls stay in the request.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await _cut_off_history(
+            server, model, _call_item('call_1'), _call_item('call_2'), _call_item('call_3')
+        )
+        server.conversations['conv_1'] += [_output_item('call_2'), _call_item('call_other'), _output_item('call_other')]
+        request = _continue(_returned('call_1'), _returned('call_2'), _returned('call_other'))
+        await model.request([*history, request], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert _sent(server.bodies[-1]) == ['out:call_1', 'out:call_3', 'out:call_other', 'user']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 @pytest.mark.parametrize(
     'failure',
     [
