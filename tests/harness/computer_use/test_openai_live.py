@@ -348,8 +348,8 @@ async def test_gpt_compacts_computer_and_function_calls_through_the_compact_endp
 
     assert isinstance(compacted.parts[0], CompactionPart)
     compact = request_capture.body('/responses/compact')
-    # The compact endpoint accepts the function calls when only the computer tool is declared.
-    assert compact['tools'] == [{'type': 'computer'}]
+    # Both tools are declared, as in the run's own requests.
+    assert [tool.get('name', tool['type']) for tool in json_objects(compact['tools'])] == ['computer', 'note']
     kinds = _kinds(compact)
     assert 'computer_call_output' in kinds and 'function_call' in kinds and 'function_call_output' in kinds
 

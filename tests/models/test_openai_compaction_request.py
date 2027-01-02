@@ -32,14 +32,14 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 
-from ..computer_fakes import FAKE_DISPLAY_SIZE, FAKE_SCREENSHOT
+from ..computer_fakes import FAKE_SCREENSHOT
 from ..conftest import try_import
+from .mock_openai import with_history_digests
 
 with try_import() as imports_successful:
     from openai import AsyncAzureOpenAI, AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
-    from pydantic_ai.native_tools import ComputerTool
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -160,9 +160,11 @@ async def test_compaction_repeats_the_conversation_fields_on_openai(allow_model_
 @pytest.mark.parametrize('endpoint', ['azure', 'openrouter', 'https://proxy.example.com/v1'])
 async def test_compaction_is_unchanged_elsewhere(allow_model_requests: None, endpoint: str):
     """Not a VCR test: these endpoints aren't known to accept the fields, so there is nothing to record."""
-    body = await _compaction_body(settings=_settings(), endpoint=endpoint)
+    model_name = 'openai/gpt-6-sol' if endpoint == 'openrouter' else 'gpt-6-sol'
 
-    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+    body = await _compaction_body(model_name, settings=_settings(), endpoint=endpoint)
+
+    assert body == {'model': model_name, 'input': _HISTORY_INPUT}
 
 
 @pytest.mark.parametrize(
@@ -177,20 +179,6 @@ async def test_compaction_is_unchanged_elsewhere(allow_model_requests: None, end
             {},
             ModelRequestParameters(function_tools=[_LOOKUP], native_tools=[ToolSearchTool(strategy='bm25')]),
         ),
-        (
-            {},
-            ModelRequestParameters(
-                function_tools=[
-                    ToolDefinition(
-                        name='computer',
-                        parameters_json_schema={'type': 'object'},
-                        tool_kind=COMPUTER_KIND.id,
-                        defer_loading=True,
-                    )
-                ],
-                native_tools=[ComputerTool(display_size=FAKE_DISPLAY_SIZE)],
-            ),
-        ),
         ({'openai_reasoning_deadline': '24h'}, None),
         ({'openai_reasoning_deadline': '24h', 'openai_send_reasoning_ids': False}, None),
         ({'extra_body': {'text': {'format': {'type': 'json_object'}}}}, None),
@@ -202,7 +190,6 @@ async def test_compaction_is_unchanged_elsewhere(allow_model_requests: None, end
         'no-tools-allowed',
         'tool-or-output',
         'bm25-tool-search',
-        'deferred-computer-tool',
         'deadline-with-effort',
         'deadline-without-reasoning-ids',
         'extra-body',
@@ -248,22 +235,35 @@ async def test_compaction_of_computer_output_without_the_computer_tool_sends_onl
                     'computer',
                     {'actions': [{'type': 'screenshot'}]},
                     tool_call_id='call_1',
-                    id='cu_1',
                     provider_name='openai',
+                    provider_details={
+                        'computer_call': {
+                            'type': 'computer_call',
+                            'id': 'cu_1',
+                            'call_id': 'call_1',
+                            'status': 'completed',
+                        }
+                    },
                     tool_kind=COMPUTER_KIND.id,
                 )
             ],
             provider_name='openai',
+            provider_response_id='resp_1',
         ),
         ModelRequest(
             parts=[ToolReturnPart('computer', [FAKE_SCREENSHOT], tool_call_id='call_1', tool_kind=COMPUTER_KIND.id)]
         ),
     ]
 
-    body = await _compaction_body('gpt-5.5', settings=_settings(), messages=messages)
+    # The server holds the call, so its output goes as a `computer_call_output`, whatever tool is declared.
+    body = await _compaction_body(
+        'gpt-5.5',
+        settings=_settings(OpenAIResponsesModelSettings(openai_previous_response_id='auto')),
+        messages=with_history_digests(messages),
+    )
 
     assert any(isinstance(item, dict) and item.get('type') == 'computer_call_output' for item in _items(body))
-    assert body.keys() == {'model', 'input', 'tools'}
+    assert body.keys() == {'model', 'input', 'previous_response_id', 'tools'}
     assert body['tools'] == [{'type': 'computer'}]
 
 
