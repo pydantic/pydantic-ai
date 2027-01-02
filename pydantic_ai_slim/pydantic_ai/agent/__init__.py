@@ -1473,6 +1473,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         capability_namespace: CapabilityNamespace | None = None,
         custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1502,6 +1503,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         capability_namespace: CapabilityNamespace | None = None,
         custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1589,7 +1591,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         capability_namespace: CapabilityNamespace | None = None,
         custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
-        output_type: OutputSpec[Any] = str,
+        output_type: OutputSpec[Any] | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1630,7 +1632,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 [model spec](../agent-spec.md#models-with-a-configured-provider)'s `provider`
                 beyond the built-in providers.
             model: Override the model from the spec. When given, the spec's model is not built.
-            output_type: The type of the output data, defaults to `str`.
+            output_type: The type of the output data, overrides spec `output_schema` if provided.
+                If neither is provided, the output type is `str`.
             instructions: Instructions for the agent.
             system_prompt: Static system prompts.
             name: The agent name, overrides spec `name` if provided.
@@ -1657,7 +1660,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         validated_spec, template_context = _validate_spec(spec, deps_type)
 
         effective_output_type: OutputSpec[Any]
-        if output_type is not str:
+        if output_type is not None:
             effective_output_type = output_type
         elif validated_spec.output_schema is not None:
             effective_output_type = StructuredDict(validated_spec.output_schema)
@@ -1715,6 +1718,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         capability_namespace: CapabilityNamespace | None = None,
         custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1745,6 +1749,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         capability_namespace: CapabilityNamespace | None = None,
         custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1835,7 +1840,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         capability_namespace: CapabilityNamespace | None = None,
         custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
-        output_type: OutputSpec[Any] = str,
+        output_type: OutputSpec[Any] | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1866,12 +1871,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec = AgentSpec.from_file(path, fmt=fmt)
         agent = cls.from_spec(
             spec,
+            # Keep this first: pyright expands union arguments in order to match overloads, and gives up on
+            # `model`'s large `KnownModelName` union before it reaches `output_type`.
+            output_type=output_type,
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
             capability_namespace=capability_namespace,
             custom_provider_types=custom_provider_types,
             model=model,
-            output_type=output_type,
             instructions=instructions,
             system_prompt=system_prompt,
             name=name,

@@ -633,6 +633,46 @@ def test_agent_from_spec_output_type_takes_precedence():
     assert agent.output_type == MyOutput
 
 
+@pytest.mark.parametrize('with_schema', [True, False], ids=['schema', 'no-schema'])
+@pytest.mark.parametrize('via', ['from_spec', 'from_file'])
+def test_agent_from_spec_explicit_str_output_type(tmp_path: Path, via: str, with_schema: bool):
+    """An explicit `output_type=str` takes precedence over the spec's `output_schema`.
+
+    Not a VCR test: the output type is settled at construction, before any model request.
+    """
+    schema = {'type': 'object', 'properties': {'name': {'type': 'string'}}} if with_schema else None
+    spec = AgentSpec(model='test', output_schema=schema)
+    spec_path = tmp_path / 'agent.yaml'
+    spec.to_file(spec_path)
+
+    if via == 'from_spec':
+        agent = Agent.from_spec(spec, output_type=str)
+    else:
+        agent = Agent.from_file(spec_path, output_type=str)
+
+    assert agent.output_type is str
+
+
+@pytest.mark.parametrize('with_schema', [True, False], ids=['schema', 'no-schema'])
+@pytest.mark.parametrize('via', ['from_spec', 'from_file'])
+def test_agent_from_spec_default_output_type(tmp_path: Path, via: str, with_schema: bool):
+    """Without `output_type`, the spec's `output_schema` sets the output type, and `str` is the fallback.
+
+    Not a VCR test: the output type is settled at construction, before any model request.
+    """
+    schema = {'type': 'object', 'properties': {'name': {'type': 'string'}}} if with_schema else None
+    spec = AgentSpec(model='test', output_schema=schema)
+    spec_path = tmp_path / 'agent.yaml'
+    spec.to_file(spec_path)
+
+    agent = Agent.from_spec(spec) if via == 'from_spec' else Agent.from_file(spec_path)
+
+    if with_schema:
+        assert isinstance(agent.output_type, type) and issubclass(agent.output_type, dict)
+    else:
+        assert agent.output_type is str
+
+
 def test_agent_from_spec_output_schema_invalid():
     """Test Agent.from_spec with a non-object output_schema raises UserError."""
     with pytest.raises(UserError, match='Schema must be an object'):
