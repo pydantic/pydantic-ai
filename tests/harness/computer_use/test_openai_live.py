@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterable
+from dataclasses import replace
 
 import pytest
 from pydantic import JsonValue
@@ -338,18 +339,21 @@ async def test_gpt_compacts_computer_and_function_calls_through_the_compact_endp
         'Take a screenshot, then call `note` with "seen", click at x=100 y=200, and reply "done". Do nothing else.'
     )
     assert provider.actions == [Click(x=100, y=200)]
+    # The run's tools, in the order it declares them.
+    computer = _computer_request()
+    params = replace(computer, function_tools=[Tool(note).tool_def, *computer.function_tools])
     context = ModelRequestContext(
         model=model,
-        messages=model.prepare_messages(result.all_messages(), _computer_request('note')),
+        messages=model.prepare_messages(result.all_messages(), params),
         model_settings=None,
-        model_request_parameters=_computer_request('note'),
+        model_request_parameters=params,
     )
     compacted = await model.compact_messages(context)
 
     assert isinstance(compacted.parts[0], CompactionPart)
     compact = request_capture.body('/responses/compact')
     # Both tools are declared, as in the run's own requests.
-    assert [tool.get('name', tool['type']) for tool in json_objects(compact['tools'])] == ['computer', 'note']
+    assert compact['tools'] == request_capture.bodies('/responses')[0]['tools']
     kinds = _kinds(compact)
     assert 'computer_call_output' in kinds and 'function_call' in kinds and 'function_call_output' in kinds
 

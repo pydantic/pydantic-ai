@@ -5,6 +5,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import functools
 import importlib
+import json
 import warnings
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -991,7 +992,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         tools: list[responses.ToolParam] = []
         reasoning: Reasoning | Omit = OMIT
         extra_body: dict[str, object] = {}
-        conversation = self._compact_conversation_fields(history, model_settings, model_request_parameters)
+        # A focus replaces the instructions, so the request can't read the conversation's prompt cache anyway.
+        conversation = (
+            self._compact_conversation_fields(history, model_settings, model_request_parameters)
+            if instructions_override is None
+            else None
+        )
         # Without the computer tool among them, the conversation's tools can't go with a computer call's output.
         if conversation is not None and (
             not has_computer_call_output or any(tool['type'] == 'computer' for tool in conversation.tools)
@@ -1036,43 +1042,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         model_request_parameters: ModelRequestParameters,
     ) -> _CompactConversationFields | None:
         """The conversation's fields for its compaction request, or `None` to send none of them."""
-        supported = self.profile.get('openai_responses_compact_supports_conversation_fields')
-        if supported is None:
-            # A host default, as other endpoints served through this class don't all take these fields on `/compact`.
-            supported = HTTPX2URL(self.base_url).host == 'api.openai.com'
-        if not supported:
+        if not self._compact_takes_conversation_fields(model_settings, model_request_parameters):
             return None
-        # Resolving a `tool_choice` can raise or warn, and a reasoning deadline adds a tool and can raise.
-        if model_settings.get('tool_choice') not in (None, 'auto') or model_settings.get('openai_reasoning_deadline'):
+        if self._compact_would_declare_differently(history, model_settings, model_request_parameters):
             return None
-        # Not known to be accepted by the endpoint: a `text.format`, which native and JSON object output send.
-        output_mode = model_request_parameters.output_mode
-        if output_mode == 'native' or (
-            output_mode == 'prompted' and self.profile.get('supports_json_object_output', False)
-        ):
+        tools = self._compact_tools(model_settings, model_request_parameters)
+        if tools is None:
             return None
-        # `extra_body` replaces these fields in the conversation's requests, and isn't sent to `/compact`.
-        run_extra_body = model_settings.get('extra_body')
-        if _utils.is_body_mapping(run_extra_body) and not run_extra_body.keys().isdisjoint(
-            ('tools', 'reasoning', 'text', 'parallel_tool_calls')
-        ):
-            return None
-
-        wire_request_parameters = self._wire_request_parameters(
-            self._trim_before_compaction(history),
-            'auto',
-            model_request_parameters,
-            self.profile,
-            uses_server_side_state=model_settings.get('openai_previous_response_id') is not None
-            or model_settings.get('openai_conversation_id') is not None,
-        )
-        try:
-            function_tools, _ = self._get_responses_tool_choice('auto', model_settings, wire_request_parameters)
-            tools = self._get_native_tools(wire_request_parameters)
-        except UserError:
-            # A tool the conversation's requests can't send is their error to raise, not compaction's.
-            return None
-        tools += [*model_settings.get('openai_native_tools', ()), *function_tools]
 
         extra_body: dict[str, object] = {}
         if verbosity := model_settings.get('openai_text_verbosity'):
@@ -1086,7 +1062,80 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             extra_body['parallel_tool_calls'] = parallel_tool_calls
         # The current effort: the endpoint takes no `configuration_update` items to change it from an earlier one.
         reasoning = self._translate_thinking(model_settings, model_request_parameters)
+        try:
+            # Compaction hasn't sent these before, so one that can't be serialized must not fail it.
+            json.dumps([tools, None if isinstance(reasoning, Omit) else reasoning, extra_body], allow_nan=False)
+        except (TypeError, ValueError):
+            return None
         return _CompactConversationFields(tools=tools, reasoning=reasoning, extra_body=extra_body)
+
+    def _compact_takes_conversation_fields(
+        self, model_settings: OpenAIResponsesModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> bool:
+        """Whether the endpoint and these settings allow the conversation's fields on a compaction request."""
+        supported = self.profile.get('openai_responses_compact_supports_conversation_fields')
+        if supported is None:
+            # A host default, as other endpoints served through this class don't all take these fields on `/compact`.
+            supported = HTTPX2URL(self.base_url).host == 'api.openai.com'
+        if not supported:
+            return False
+        # Resolving a `tool_choice` can raise or warn, and a reasoning deadline adds a tool and can raise.
+        if model_settings.get('tool_choice') not in (None, 'auto') or model_settings.get('openai_reasoning_deadline'):
+            return False
+        # Not known to be accepted by the endpoint: a `text.format`, which native and JSON object output send.
+        output_mode = model_request_parameters.output_mode
+        if output_mode == 'native' or (
+            output_mode == 'prompted' and self.profile.get('supports_json_object_output', False)
+        ):
+            return False
+        # `extra_body` replaces these fields in the conversation's requests, and isn't sent to `/compact`.
+        run_extra_body = model_settings.get('extra_body')
+        return not _utils.is_body_mapping(run_extra_body) or run_extra_body.keys().isdisjoint(
+            ('tools', 'reasoning', 'text', 'parallel_tool_calls')
+        )
+
+    def _compact_would_declare_differently(
+        self,
+        history: list[ModelMessage],
+        model_settings: OpenAIResponsesModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> bool:
+        """Whether compaction leaves the conversation's tools out for how they're declared."""
+        # Tool search, and MCP tools, which `MCPToolset` marks with these metadata keys.
+        if any(
+            tool.tool_kind == 'tool-search' or {'meta', 'annotations', 'task'} <= (tool.metadata or {}).keys()
+            for tool in model_request_parameters.tool_defs.values()
+        ):
+            return True
+        # A tool whose reveal the trimmed history doesn't hold would be declared in `tools`, next to the declaration
+        # the input may still carry, and unlike in the conversation's requests.
+        wire_request_parameters = self._wire_request_parameters(
+            self._trim_before_compaction(history),
+            'auto',
+            model_request_parameters,
+            self.profile,
+            uses_server_side_state=model_settings.get('openai_previous_response_id') is not None
+            or model_settings.get('openai_conversation_id') is not None,
+        )
+        return wire_request_parameters is not model_request_parameters
+
+    def _compact_tools(
+        self, model_settings: OpenAIResponsesModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> list[responses.ToolParam] | None:
+        """The conversation's `tools`, or `None` unless every one is a function or computer tool."""
+        native_settings = model_settings.get('openai_native_tools', ())
+        # Compaction has never read this setting, so a value of the wrong type must not raise here.
+        if not isinstance(native_settings, (list, tuple)):
+            return None
+        try:
+            function_tools, _ = self._get_responses_tool_choice('auto', model_settings, model_request_parameters)
+            tools = [*self._get_native_tools(model_request_parameters), *native_settings, *function_tools]
+        except UserError:
+            # A tool the conversation's requests can't send is their error to raise, not compaction's.
+            return None
+        if any(not _utils.is_body_mapping(tool) or tool.get('type') not in ('function', 'computer') for tool in tools):
+            return None
+        return tools
 
     async def request(
         self,

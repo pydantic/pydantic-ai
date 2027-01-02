@@ -45,7 +45,20 @@ def compact_conversation(ctx: RunContext[Any], focus: str | None = None) -> str:
     return 'The conversation will be compacted before your next turn.'
 ```
 
-The compaction request follows the conversation's own request, so the provider can read the prompt cache the conversation's last request wrote. On Anthropic, it's sent with the conversation's settings, tools and instructions. On the OpenAI API (`api.openai.com`), it's sent with the instructions, tools, reasoning settings, text verbosity and `parallel_tool_calls`. It gets none of the last four when the conversation asks for a JSON output format, sets a `tool_choice` other than `'auto'` or an `openai_reasoning_deadline`, overrides one of them in `extra_body`, or has a tool its own requests would refuse. Azure OpenAI and other OpenAI-compatible endpoints are sent the instructions but none of those fields. The [`openai_responses_compact_supports_conversation_fields`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_compact_supports_conversation_fields] profile flag overrides which endpoints get them: `True` sends them to an endpoint that takes them, and `False` leaves them out on `api.openai.com`, which keeps the compaction request's input tokens down at the cost of the cache read.
+The compaction request follows the request about to be sent, so the provider can read the prompt cache the conversation wrote. On Anthropic, it's sent with that request's settings, tools and instructions. On the OpenAI API (`api.openai.com`), it's sent with the instructions, and with the tools, reasoning settings, text verbosity and `parallel_tool_calls` of the request about to be sent. Azure OpenAI and other OpenAI-compatible endpoints, regional hosts such as `eu.api.openai.com` included, are sent the instructions but none of those four. The [`openai_responses_compact_supports_conversation_fields`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_compact_supports_conversation_fields] profile flag overrides which endpoints get them: `True` sends them to an endpoint that takes them, and `False` leaves them out on `api.openai.com`, which keeps the compaction request's input tokens down at the cost of the cache read.
+
+OpenAI also gets none of the four, whatever the flag says, when:
+
+- the output is sent as a `text.format`, as native and JSON object output are;
+- `tool_choice` is anything but `'auto'`, or `openai_reasoning_deadline` is set;
+- `extra_body` sets one of the four;
+- any tool is other than a function tool or the computer tool, tool search and MCP tools included, or is one the conversation's own request would refuse;
+- a deferred or revealed tool would be declared again in `tools`;
+- a `focus` replaces the instructions;
+- `openai_native_tools` or a tool schema holds a value that can't be sent;
+- the history holds a computer call's output and the computer tool is no longer declared, in which case only that tool is sent.
+
+Even with the four fields, the compaction misses the cache after a change of reasoning effort or text verbosity. So does the part of the prefix holding stable instructions that the request sends as `input` items, as on `gpt-6.2-sol` without server-side state: compaction sends them as top-level `instructions`.
 
 The compaction summarizes everything before the turn being answered, which it keeps as it was: the latest request, and the response whose tool calls it answers. The compacted history is the provider's [`CompactionPart`][pydantic_ai.messages.CompactionPart], in the `ModelResponse` it arrived in, followed by that turn. Like any `compact_history` hook, it compacts the history as the request shows it, and the run keeps the persistent originals of the turn it kept; see [request-only changes and compaction](custom.md#request-only-changes-and-compaction). Under [`ModelFallback`](model-fallback.md), it compacts for the model that will serve the request, not the run's model; a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] isn't compacted for, as which of its models answers isn't known in advance.
 

@@ -15,8 +15,11 @@ import httpx2
 import pytest
 from pydantic import JsonValue
 
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import NativeCompaction
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -28,6 +31,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
@@ -40,11 +44,17 @@ with try_import() as imports_successful:
     from openai import AsyncAzureOpenAI, AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.native_tools import MCPServerTool, WebSearchTool
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+with try_import() as mcp_imports_successful:
+    from fastmcp.server import FastMCP
+
+    from pydantic_ai.mcp import MCPToolset
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
@@ -68,6 +78,7 @@ async def _compaction_body(
     messages: list[ModelMessage] | None = None,
     endpoint: str = 'openai',
     profile: OpenAIModelProfile | None = None,
+    focus: str | None = None,
 ) -> dict[str, JsonValue]:
     """The JSON body the compaction request puts on the wire."""
     bodies: list[dict[str, JsonValue]] = []
@@ -113,7 +124,8 @@ async def _compaction_body(
             messages=_HISTORY if messages is None else messages,
             model_settings=settings,
             model_request_parameters=params or ModelRequestParameters(function_tools=[_LOOKUP]),
-        )
+        ),
+        instructions=focus,
     )
     (body,) = bodies
     return body
@@ -365,3 +377,169 @@ async def test_compaction_sends_no_cache_option_or_service_tier(
     assert body.keys().isdisjoint(
         {'prompt_cache_options', 'prompt_cache_retention', 'prompt_cache_key', 'service_tier', 'tool_choice'}
     )
+
+
+@pytest.mark.parametrize(
+    'settings,params',
+    [
+        (None, ModelRequestParameters(function_tools=[_LOOKUP], native_tools=[WebSearchTool()])),
+        (None, ModelRequestParameters(function_tools=[_LOOKUP], native_tools=[ToolSearchTool()])),
+        (
+            None,
+            ModelRequestParameters(
+                function_tools=[_LOOKUP], native_tools=[MCPServerTool(id='docs', url='https://example.com/mcp')]
+            ),
+        ),
+        (None, ModelRequestParameters(function_tools=[_LOOKUP], allow_image_output=True)),
+        (OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}]), None),
+        (None, ModelRequestParameters(function_tools=[replace(_LOOKUP, tool_kind='tool-search')])),
+    ],
+    ids=['web-search', 'tool-search', 'mcp-server', 'image-output', 'native-tools-setting', 'local-tool-search'],
+)
+async def test_compaction_is_unchanged_with_a_tool_that_is_not_a_function(
+    allow_model_requests: None, settings: OpenAIResponsesModelSettings | None, params: ModelRequestParameters | None
+):
+    """Not a VCR test: the endpoint isn't known to accept these tools, so there is nothing to record."""
+    body = await _compaction_body(settings=_settings(settings), params=params)
+
+    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+
+
+@pytest.mark.skipif(not mcp_imports_successful(), reason='mcp not installed')
+async def test_compaction_is_unchanged_with_an_mcp_toolset(allow_model_requests: None):
+    """Not a VCR test: it checks the omitted fields for the definitions `MCPToolset` really produces."""
+    server = FastMCP()
+
+    @server.tool()
+    def ping() -> str:
+        return 'pong'
+
+    test_model = TestModel(call_tools=[])
+    await Agent(test_model, toolsets=[MCPToolset(server)]).run('Hello')
+    params = test_model.last_model_request_parameters
+    assert params is not None and [tool.name for tool in params.function_tools] == ['ping']
+
+    body = await _compaction_body(settings=_settings(), params=params)
+
+    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+
+
+@pytest.mark.parametrize(
+    'messages',
+    [
+        [
+            ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['lookup'])]),
+            ModelResponse(
+                parts=[CompactionPart(content='Said hello.', provider_name='anthropic')], provider_name='anthropic'
+            ),
+            *_HISTORY,
+        ],
+        _HISTORY,
+    ],
+    ids=['before-a-foreign-compaction', 'in-the-kept-turn'],
+)
+async def test_compaction_does_not_redeclare_a_revealed_tool(allow_model_requests: None, messages: list[ModelMessage]):
+    """Not a VCR test: it pins the fields omitted for a history shape."""
+    body = await _compaction_body(
+        'gpt-5.4-mini',
+        settings=_settings(),
+        params=ModelRequestParameters(
+            function_tools=[replace(_LOOKUP, defer_loading=True)], revealed_tool_names={'lookup'}
+        ),
+        messages=messages,
+    )
+
+    assert body.keys() == {'model', 'input'}
+
+
+async def test_compaction_with_a_focus_is_unchanged(allow_model_requests: None):
+    """Not a VCR test: it pins the omitted fields."""
+    body = await _compaction_body(settings=_settings(), focus='Keep the room number.')
+
+    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT, 'instructions': 'Keep the room number.'}
+
+
+@pytest.mark.parametrize(
+    'settings,params',
+    [
+        (OpenAIResponsesModelSettings(openai_native_tools=None), None),  # pyright: ignore[reportArgumentType]
+        (OpenAIResponsesModelSettings(openai_native_tools=[{}]), None),  # pyright: ignore[reportArgumentType]
+        (
+            None,
+            ModelRequestParameters(
+                function_tools=[replace(_LOOKUP, parameters_json_schema={'type': 'object', 'default': object()})]
+            ),
+        ),
+    ],
+    ids=['native-tools-none', 'native-tool-without-type', 'unserializable-schema'],
+)
+async def test_compaction_tolerates_values_it_never_sent(
+    allow_model_requests: None, settings: OpenAIResponsesModelSettings | None, params: ModelRequestParameters | None
+):
+    """Not a VCR test: no request can be recorded for a value of the wrong type."""
+    body = await _compaction_body(settings=_settings(settings), params=params)
+
+    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+
+
+async def test_compaction_of_a_non_reasoning_model_sends_no_reasoning_or_text(allow_model_requests: None):
+    """Not a VCR test: it pins the omitted fields."""
+    body = await _compaction_body('gpt-4.1', settings=OpenAIResponsesModelSettings(thinking='low'))
+
+    assert body.keys() == {'model', 'input', 'tools'}
+
+
+async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model_requests: None):
+    """Not a VCR test: it compares the two bodies of one run, which cassette matching doesn't."""
+    bodies: dict[str, dict[str, JsonValue]] = {}
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        kind = request.url.path.rsplit('/', 1)[-1]
+        bodies[kind] = json.loads(request.content)
+        message: dict[str, object] = {
+            'id': 'msg_1',
+            'type': 'message',
+            'role': 'assistant',
+            'status': 'completed',
+            'content': [{'type': 'output_text', 'text': 'Yes.', 'annotations': []}],
+        }
+        item: dict[str, object] = {'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'x'}
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'resp_1',
+                'object': 'response.compaction' if kind == 'compact' else 'response',
+                'created_at': 0,
+                'model': 'gpt-6-sol',
+                'status': 'completed',
+                'output': [item if kind == 'compact' else message],
+                'parallel_tool_calls': True,
+                'tool_choice': 'auto',
+                'tools': [],
+                'usage': {
+                    'input_tokens': 1,
+                    'output_tokens': 1,
+                    'total_tokens': 2,
+                    'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
+                    'output_tokens_details': {'reasoning_tokens': 0},
+                },
+            },
+        )
+
+    client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+    agent = Agent(
+        OpenAIResponsesModel('gpt-6-sol', provider=OpenAIProvider(openai_client=client)),
+        capabilities=[NativeCompaction()],
+        model_settings=_settings(),
+    )
+
+    @agent.tool_plain
+    def room_rate(room: int) -> int:
+        return 100  # pragma: no cover
+
+    await agent.run('And parking?', message_history=_HISTORY, compact=True)
+
+    fields = ('tools', 'reasoning', 'text', 'parallel_tool_calls')
+    assert {name: bodies['compact'].get(name) for name in fields} == {
+        name: bodies['responses'][name] for name in fields
+    }
