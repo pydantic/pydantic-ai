@@ -57,6 +57,8 @@ from ._durable_cases import BuiltInEngineSuite, suite_cases
 # Module scope registers the DBOS workflows, which DBOS requires before launch.
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo, WorkflowHandleAsync
+    from sqlalchemy.engine.interfaces import DBAPIConnection
+    from sqlalchemy.pool import ConnectionPoolEntry
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from tests.dbos_utils import launch_dbos
@@ -64,8 +66,18 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 
+def _skip_disk_sync(connection: DBAPIConnection, record: ConnectionPoolEntry) -> None:
+    connection.cursor().execute('PRAGMA synchronous=OFF')
+
+
 def _launch(directory: Path, name: str) -> DBOS:
-    config: DBOSConfig = {'name': name, 'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}'}
+    config: DBOSConfig = {
+        'name': name,
+        'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}',
+        # A commit otherwise waits for the disk, which on a slow one takes a test over its time budget. Every crash
+        # here is in-process, so no test needs a commit to survive a power loss.
+        'db_engine_kwargs': {'pool_events': [(_skip_disk_sync, 'connect')]},
+    }
     return launch_dbos(config)
 
 
