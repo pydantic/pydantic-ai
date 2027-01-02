@@ -123,8 +123,6 @@ T = TypeVar('T', infer_variance=True)
 
 # === Graph runner ===
 
-_STOP_ASYNC_ITERATION_MESSAGE = '`StopAsyncIteration` was raised by a graph node'
-
 
 @dataclass(init=False)
 class EndMarker(Generic[OutputT]):
@@ -604,10 +602,17 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
         """
         try:
             return await self._advance()
-        except StopAsyncIteration as exc:
-            # An exhausted iterator raises it too, which does end the iteration.
-            if isinstance(self._next, ErrorMarker) and self._next.error is exc:
-                raise exceptions.GraphRuntimeError(_STOP_ASYNC_ITERATION_MESSAGE) from exc
+        except (StopAsyncIteration, RuntimeError) as exc:
+            # An exhausted iterator raises `StopAsyncIteration` too, which does end the iteration. A further call raises
+            # a node's error again from inside the iterator, where Python turns it into a `RuntimeError` caused by it.
+            if (
+                isinstance(self._next, ErrorMarker)
+                and isinstance(self._next.error, StopAsyncIteration)
+                and self._next.error in (exc, exc.__cause__)
+            ):
+                raise exceptions.GraphRuntimeError(
+                    '`StopAsyncIteration` was raised by a graph node'
+                ) from self._next.error
             raise
         finally:
             del self

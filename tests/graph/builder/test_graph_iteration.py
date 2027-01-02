@@ -1104,8 +1104,12 @@ async def test_async_for_raises_on_node_stop_async_iteration(node: RaisingNode):
         with pytest.raises(GraphRuntimeError, match='`StopAsyncIteration`') as exc_info:
             async for _ in run:
                 pass
+        assert exc_info.value.__cause__ is error
 
-    assert exc_info.value.__cause__ is error
+        with pytest.raises(GraphRuntimeError, match='`StopAsyncIteration`') as again:
+            await anext(run)
+        assert again.value.__cause__ is error
+
     assert run.output is None
 
 
