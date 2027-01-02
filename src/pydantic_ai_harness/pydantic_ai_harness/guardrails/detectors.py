@@ -31,6 +31,7 @@ for narrowing the defaults.
 from __future__ import annotations
 
 import re
+import string
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
@@ -217,6 +218,10 @@ def _luhn(digits: str) -> bool:
     return len(values) >= 12 and total % 10 == 0
 
 
+_LETTER_VALUES = str.maketrans({letter: str(value) for value, letter in enumerate(string.ascii_uppercase, 10)})
+"""The digits ISO 7064 reads each letter as, from A as 10."""
+
+
 def _iban_mod97(candidate: str) -> bool:
     """Whether a candidate satisfies the ISO 7064 mod-97 check every IBAN carries.
 
@@ -229,7 +234,7 @@ def _iban_mod97(candidate: str) -> bool:
     if not 15 <= len(compact) <= 34:
         return False
     rotated = compact[4:] + compact[:4]
-    return int(''.join(str(int(character, 36)) for character in rotated)) % 97 == 1
+    return int(rotated.translate(_LETTER_VALUES)) % 97 == 1
 
 
 _VALIDATORS: Mapping[str, Callable[[str], bool]] = {'credit_card': _luhn, 'iban': _iban_mod97}
@@ -293,11 +298,84 @@ def _require_text(value: object) -> str:
     return value
 
 
+_EXTRA_PIECE_SHAPES: Mapping[Callable[[str], bool], re.Pattern[str]] = {
+    # Printed card groups hold four or more digits, except the last, so short-number lists stay.
+    # No listed card network uses 20 or 21, so years stay:
+    # <https://en.wikipedia.org/w/index.php?title=Payment_card_number&oldid=1388918296>.
+    _luhn: re.compile(r'(?!2[01])(?:\d{4,}[ -])*\d+'),
+}
+"""The shape, by validator, that a piece of a match must also have. A validator absent here accepts any."""
+
+
+def _longest_valid_end(
+    source: str, start: int, end: int, pattern: re.Pattern[str], valid: Callable[[str], bool]
+) -> int | None:
+    """Where the longest piece of `source[start:end]` that matches and passes ends, cutting at spaces and dashes."""
+    # Mod-97 rejects most cuts for less than the IBAN match costs. Luhn costs more than the card match.
+    checksum_first = valid is _iban_mod97
+    while end > start:
+        if (
+            (not checksum_first or valid(source[start:end]))
+            and pattern.fullmatch(source, start, end)
+            and (checksum_first or valid(source[start:end]))
+        ):
+            return end
+        end = max(source.rfind(' ', start, end), source.rfind('-', start, end))
+    return None
+
+
+_Cuts = dict[tuple[re.Pattern[str], str, int], int | None]
+"""The length of the piece that passes, by pattern, match text and length searched, within one `detect` call.
+
+The passes and the folded text mostly repeat the same matches. It holds the user's text, so it must not outlive the call.
+"""
+
+
+def _remembered_valid_end(match: re.Match[str], end: int, valid: Callable[[str], bool], cuts: _Cuts) -> int | None:
+    """`_longest_valid_end` for `match` searched up to `end`, worked out once per match text in `cuts`."""
+    start = match.start()
+    key = (match.re, match.group(), end - start)
+    if key not in cuts:
+        found = _longest_valid_end(match.string, start, end, match.re, valid)
+        cuts[key] = None if found is None else found - start
+    length = cuts[key]
+    return None if length is None else start + length
+
+
+def _validated_spans(
+    source: str, pattern: re.Pattern[str], valid: Callable[[str], bool], cuts: _Cuts
+) -> list[tuple[int, int]]:
+    """The spans of values that pass `valid`, including those a greedy match runs past.
+
+    A digit group or a word beside a card number or IBAN widens the match, and the validator rejects
+    it. So the search resumes at every group and keeps the longest piece from there that passes.
+    Resuming after a passing piece instead would skip a second value it overlaps by chance. A whole
+    match that starts after the previous one ends needs only the validator, not the piece shape.
+    """
+    shape = _EXTRA_PIECE_SHAPES.get(valid)
+    spans: list[tuple[int, int]] = []
+    position = previous_end = 0
+    while (match := pattern.search(source, position)) is not None:
+        start, end = match.span()
+        position = start + 1
+        after_previous = start >= previous_end
+        if after_previous:
+            previous_end = end
+        cut = end
+        if shape is not None and not (after_previous and valid(match.group())):
+            shaped = shape.match(source, start, end)
+            cut = shaped.end() if shaped else start
+        if (cut := _remembered_valid_end(match, cut, valid, cuts)) is not None:
+            spans.append((start, cut))
+    return spans
+
+
 def _spans(
     text: str,
     folding: tuple[str, FoldMap],
     pattern: re.Pattern[str],
     valid: Callable[[str], bool] | None,
+    cuts: _Cuts,
 ) -> list[tuple[int, int]]:
     """The spans of `text` that `pattern` validly matches, on `text` itself or on its `folding`.
 
@@ -305,12 +383,14 @@ def _spans(
     """
     folded, fold_map = folding
 
-    def found(source: str) -> list[re.Match[str]]:
-        return [m for m in pattern.finditer(source) if m.end() > m.start() and (valid is None or valid(m.group()))]
+    def found(source: str) -> list[tuple[int, int]]:
+        if valid is None:
+            return [m.span() for m in pattern.finditer(source) if m.end() > m.start()]
+        return _validated_spans(source, pattern, valid, cuts)
 
-    spans = [m.span() for m in found(text)]
+    spans = found(text)
     if folded != text:
-        spans += [fold_map.source(*m.span()) for m in found(folded)]
+        spans += [fold_map.source(*span) for span in found(folded)]
     return spans
 
 
@@ -324,7 +404,7 @@ def _unscanned(max_added_chars: int) -> GuardrailResult:
 
 
 def _redact_once(
-    text: str, compiled: _Compiled, placeholder: str, opaque: list[tuple[int, int]]
+    text: str, compiled: _Compiled, placeholder: str, opaque: list[tuple[int, int]], cuts: _Cuts
 ) -> tuple[str, list[tuple[int, int]]]:
     """`text` with every match on it and its fold merged and replaced, and the placeholders' spans in the result.
 
@@ -341,7 +421,7 @@ def _redact_once(
     matches = sorted(
         (start, rank, end, name)
         for rank, (name, pattern, valid) in enumerate(compiled)
-        for start, end in _spans(text, folding, pattern, valid)
+        for start, end in _spans(text, folding, pattern, valid, cuts)
         if clear(start, end)
     )
     replaced: list[tuple[int, int, str]] = []
@@ -381,8 +461,9 @@ def _redactor(compiled: _Compiled, placeholder: str, max_added_chars: int) -> Te
         if adds_past(text, max_added_chars):
             return _unscanned(max_added_chars)
         opaque: list[tuple[int, int]] = []
+        cuts: _Cuts = {}
         for _ in compiled:
-            redacted, opaque = _redact_once(cleaned, compiled, placeholder, opaque)
+            redacted, opaque = _redact_once(cleaned, compiled, placeholder, opaque, cuts)
             if redacted == cleaned:
                 break
             cleaned = redacted
