@@ -619,8 +619,10 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         approval, so a client that repeats an answer still resumes the run.
 
         Raises `UserError` for a payload that fails validation, for a `ResumeEntry.interrupt_id`
-        that carries no recognizable prefix, and for an `interrupt_id` whose entries map to
-        different approvals, since no single answer can be taken from them. All three are resolved
+        that carries no recognizable prefix, for an `interrupt_id` whose entries map to
+        different approvals, since no single answer can be taken from them, and, with a client-held
+        history, for a `resume` that leaves a tool call the history ends with unanswered, since the
+        AG-UI spec doesn't support partial resumes. All of these are resolved
         inside the run stream (see
         [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so they reach the client
         as a `RunErrorEvent` rather than escaping the streaming response.
@@ -641,6 +643,21 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                 raise UserError(
                     f'ResumeEntry.interrupt_id {entry.interrupt_id!r} appears more than once in `resume` with '
                     'different answers; each interrupt takes one answer.'
+                )
+        # A client-held history's unanswered tail calls would otherwise be stripped as dangling, silently dropping the
+        # interrupts `resume` left out. With the history on the server, the agent itself rejects the partial answer.
+        # A frontend tool's call is answered by a tool message, not an interrupt, so it's left to that stripping.
+        if self.conversation_store is None and self.manage_message_history == 'client':
+            frontend_tools = {tool.name for tool in self.run_input.tools or ()}
+            if unanswered := [
+                call.tool_call_id
+                for call in pending_tool_calls(self.messages)
+                if call.tool_call_id not in approvals and call.tool_name not in frontend_tools
+            ]:
+                raise UserError(
+                    f'`resume` leaves {len(unanswered)} pending tool call(s) unanswered: '
+                    f'{", ".join(repr(tool_call_id) for tool_call_id in unanswered)}. A `resume` has to answer '
+                    'every interrupt the previous run ended with; partial resumes are not supported.'
                 )
         return DeferredToolResults(approvals=approvals)
 
