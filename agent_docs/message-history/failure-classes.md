@@ -37,8 +37,8 @@ Text from a user, tool, file, model or client reaches the model in the operator'
 
 - The system prompt dropped by a compaction when the first request has no user prompt (#15941, fixed by #15945), by `ReinjectSystemPrompt` (#10389), by server-mode UI handling (#13798).
 - `scope='request'` lost on re-evaluation (#15884); an empty append window not ended (#10766); one receipt and system prompt multiplied by repeated summaries (#9716).
-- An adapter that copies every request's recorded `instructions` into one prompt (`MCPSamplingModel`, #8768, open).
-- **Guard**: `tests/test_instruction_updates.py`, `tests/test_instruction_ids.py`, `tests/test_dynamic_system_prompt_changes.py`, `tests/models/test_request_scoped_system_prompts.py`, and `tests/harness/compaction/test_standing_system_prompt.py`.
+- An adapter that copies every request's recorded `instructions` into one prompt (`MCPSamplingModel`, #8768, fixed by #20728).
+- **Guard**: `tests/test_instruction_updates.py`, `tests/test_instruction_ids.py`, `tests/test_dynamic_system_prompt_changes.py`, `tests/models/test_request_scoped_system_prompts.py`, `tests/models/test_mcp_sampling.py`, and `tests/harness/compaction/test_standing_system_prompt.py`.
 
 ### 5. A stale copy is followed
 

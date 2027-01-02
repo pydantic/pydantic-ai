@@ -237,7 +237,6 @@ RAISES_WITHOUT_FLAG: dict[tuple[str, str], str] = {}
 
 CHAT_IMAGE_OUTPUT_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14790'
 CACHE_POINT_HINT = 'documented: "Models that don\'t support caching will filter these out" (`CachePoint`)'
-MCP_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/8768'
 
 CACHE_POINT_FILTERED = frozenset(
     {
@@ -280,8 +279,6 @@ DROPPED_BECAUSE: dict[tuple[str, str], str] = {
         '(`profiles/claude_agent.py`)'
     ),
     ('HuggingFaceModel', 'native_output'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14789',
-    ('MCPSamplingModel', 'prompted_output'): f'{MCP_GAP} (rides on `instruction_parts`)',
-    ('MCPSamplingModel', 'instruction_parts'): MCP_GAP,
     (
         'MCPSamplingModel',
         'replayed_signed_thinking',
