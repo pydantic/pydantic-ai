@@ -723,6 +723,16 @@ class OpenAIModelProfile(ModelProfile, total=False):
     `profile=` or in a provider subclass's `model_profile`.
     """
 
+    openai_responses_compact_supports_conversation_fields: bool | None
+    """Whether `/responses/compact` takes the conversation's `tools`, `reasoning`, `text` and `parallel_tool_calls`.
+
+    When `True`, a compaction request repeats them, so it can read the conversation's prompt cache, except where
+    [compaction](https://pydantic.dev/docs/ai/capabilities/compaction/) leaves them out whatever the endpoint. When
+    `False`, it sends none of them. When unset or `None`, they're sent on `api.openai.com` only, by the host of the
+    SDK client's base URL, and not to services and proxies reached through `OpenAIProvider`. An explicit value wins,
+    set either in the model's `profile=` or in a provider subclass's `model_profile`.
+    """
+
     openai_responses_requires_streaming: bool
     """Whether the Responses endpoint serves streaming responses only. Default: `False`.
 

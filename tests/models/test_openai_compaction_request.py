@@ -41,6 +41,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -66,6 +67,7 @@ async def _compaction_body(
     params: ModelRequestParameters | None = None,
     messages: list[ModelMessage] | None = None,
     endpoint: str = 'openai',
+    profile: OpenAIModelProfile | None = None,
 ) -> dict[str, JsonValue]:
     """The JSON body the compaction request puts on the wire."""
     bodies: list[dict[str, JsonValue]] = []
@@ -104,7 +106,7 @@ async def _compaction_body(
     else:
         base_url = _OPENAI if endpoint == 'openai' else endpoint
         provider = OpenAIProvider(openai_client=AsyncOpenAI(api_key='test', base_url=base_url, http_client=http_client))
-    model = OpenAIResponsesModel(model_name, provider=provider)
+    model = OpenAIResponsesModel(model_name, provider=provider, profile=profile)
     await model.compact_messages(
         ModelRequestContext(
             model=model,
@@ -165,6 +167,28 @@ async def test_compaction_is_unchanged_elsewhere(allow_model_requests: None, end
     body = await _compaction_body(model_name, settings=_settings(), endpoint=endpoint)
 
     assert body == {'model': model_name, 'input': _HISTORY_INPUT}
+
+
+@pytest.mark.parametrize(
+    'flag,endpoint,sends_fields',
+    [
+        (True, 'https://proxy.example.com/v1', True),
+        (False, 'openai', False),
+        (None, 'openai', True),
+        (None, 'https://proxy.example.com/v1', False),
+    ],
+    ids=['on-elsewhere', 'off-on-openai', 'unset-on-openai', 'unset-elsewhere'],
+)
+async def test_compaction_profile_flag_overrides_the_host(
+    allow_model_requests: None, flag: bool | None, endpoint: str, sends_fields: bool
+):
+    """Not a VCR test: it pins which fields are omitted, and no endpoint but OpenAI's can be recorded."""
+    profile = OpenAIModelProfile(openai_responses_compact_supports_conversation_fields=flag)
+
+    body = await _compaction_body(settings=_settings(), endpoint=endpoint, profile=profile)
+
+    fields = {'tools', 'reasoning', 'text', 'parallel_tool_calls'} if sends_fields else set[str]()
+    assert body.keys() == {'model', 'input', *fields}
 
 
 @pytest.mark.parametrize(

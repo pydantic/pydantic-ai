@@ -1036,8 +1036,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         model_request_parameters: ModelRequestParameters,
     ) -> _CompactConversationFields | None:
         """The conversation's fields for its compaction request, or `None` to send none of them."""
-        # A host check, as other endpoints served through this class don't all take these fields on `/compact`.
-        if HTTPX2URL(self.base_url).host != 'api.openai.com':
+        supported = self.profile.get('openai_responses_compact_supports_conversation_fields')
+        if supported is None:
+            # A host default, as other endpoints served through this class don't all take these fields on `/compact`.
+            supported = HTTPX2URL(self.base_url).host == 'api.openai.com'
+        if not supported:
             return None
         # Resolving a `tool_choice` can raise or warn, and a reasoning deadline adds a tool and can raise.
         if model_settings.get('tool_choice') not in (None, 'auto') or model_settings.get('openai_reasoning_deadline'):
