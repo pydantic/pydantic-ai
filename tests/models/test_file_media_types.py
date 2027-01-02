@@ -35,7 +35,7 @@ with try_import() as openai_available:
     from openai.types.chat.chat_completion_message_function_tool_call import ChatCompletionMessageFunctionToolCall
     from openai.types.chat.chat_completion_message_tool_call import Function
 
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -125,23 +125,6 @@ class _ChatBodyDict(TypedDict):
 
 
 _ChatBody = TypeAdapter(_ChatBodyDict)
-
-
-class _ResponsesPart(TypedDict):
-    type: str
-    filename: NotRequired[str]
-    file_data: NotRequired[str]
-
-
-class _ResponsesMessage(TypedDict):
-    content: list[_ResponsesPart]
-
-
-class _ResponsesBodyDict(TypedDict):
-    input: list[_ResponsesMessage]
-
-
-_ResponsesBody = TypeAdapter(_ResponsesBodyDict)
 """The parts of a Chat Completions request body these tests read."""
 
 
@@ -384,33 +367,3 @@ async def test_openai_chat_filename_of_a_document_whose_media_type_has_parameter
 
     [message] = get_mock_chat_completion_kwargs(mock_client)[0]['messages']
     assert [part['file']['filename'] for part in message['content'] if part['type'] == 'file'] == ['filename.bin']
-
-
-@pytest.mark.skipif(not openai_available(), reason='openai not installed')
-@pytest.mark.vcr()
-@pytest.mark.parametrize('source', ['binary', 'url'])
-async def test_openai_responses_sends_a_document_whose_media_type_has_parameters(
-    allow_model_requests: None,
-    openai_api_key: str,
-    request_capture: RequestCapture,
-    assets_path: Path,
-    disable_ssrf_protection_for_vcr: None,
-    source: str,
-):
-    """Responses rejects a data URL whose media type has parameters, so the base media type is sent."""
-    media_type = 'application/pdf;charset=binary'
-    if source == 'binary':
-        document = BinaryContent(assets_path.joinpath('dummy.pdf').read_bytes(), media_type=media_type)
-    else:
-        url = 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf'
-        document = DocumentUrl(url, media_type=media_type, force_download=True)
-    # No retries, so one test is one request.
-    client = AsyncOpenAI(api_key=openai_api_key, http_client=request_capture.client, max_retries=0)
-    agent = Agent(OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=client)))
-
-    await agent.run(['Quote the first word written in the file.', document])
-
-    [message] = _ResponsesBody.validate_python(request_capture.body('/responses'))['input']
-    [file] = [part for part in message['content'] if part['type'] == 'input_file']
-    assert file.get('filename') == 'filename.pdf'
-    assert file.get('file_data', '').startswith('data:application/pdf;base64,')

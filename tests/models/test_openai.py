@@ -1590,8 +1590,8 @@ async def test_document_url_force_download_responses() -> None:
 
     with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
-            'data': 'JVBERi0xLjQK',
-            'data_type': 'application/pdf',
+            'data': 'data:application/pdf;base64,JVBERi0xLjQK',
+            'data_type': 'pdf',
         }
 
         messages = [
