@@ -321,7 +321,20 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
-    "CompactionRequests.request": {
+    "CompactionRequests.defer": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read",
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.defer",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
+    "CompactionRequests.reject_nested": {
       "engines": [
         "durable_exec"
       ],
@@ -329,7 +342,31 @@
         "override"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.reject_nested"
+      ]
+    },
+    "CompactionRequests.request": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read",
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
+    "CompactionRequests.request_in_call_order": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
       ]
     },
     "RequestedCompaction": {
@@ -337,10 +374,78 @@
         "durable_exec"
       ],
       "kinds": [
-        "annotation_only"
+        "import"
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    },
+    "RequestedCompaction.capabilities": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request"
+      ]
+    },
+    "RequestedCompaction.focus": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
+    "RequestedCompaction.reason": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
+    "_StoredRequest": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    },
+    "_StoredRequest.focus": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request"
+      ]
+    },
+    "_StoredRequest.reason": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request"
       ]
     },
     "compaction_only_run": {
@@ -527,6 +632,30 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
       ]
     },
+    "UnitSideEffects.compaction_deferred": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.defer",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
+    "UnitSideEffects.compaction_requests": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.request",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
     "UnitSideEffects.emitted": {
       "engines": [
         "durable_exec"
@@ -569,6 +698,39 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects"
+      ]
+    },
+    "_DeferredRequest": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    },
+    "_DeferredRequest.focus": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::CompactionRequestGuard.defer"
+      ]
+    },
+    "recorded_unit_side_effects": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
     "recording_unit_side_effects": {
@@ -1235,6 +1397,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.restore",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::guard_run_context"
       ]
     },
@@ -2265,6 +2428,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.serialize_run_context",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::apply_unit_side_effects",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability._prepare_event_dispatch",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability._refuses_output_while_pending",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::_call_child_workflow",

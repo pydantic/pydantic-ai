@@ -16,10 +16,12 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
 
 from pydantic import Discriminator, Field
+from typing_extensions import TypedDict
 
 from ._appended_messages import append_to_history
 from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
 from ._capability_state import CapabilityStateWrite, StateCopies
+from ._compaction_requests import _StoredRequest  # pyright: ignore[reportPrivateUsage]
 from ._framing import resembles_frame
 from ._utils import fill_run_metadata, is_str_dict, stable_capability_id
 from ._uuid import uuid7
@@ -813,9 +815,15 @@ def set_pending_priority(messages: list[PendingMessage], enqueue_id: str, priori
     return False
 
 
+class _DeferredRequest(TypedDict):
+    """An accepted compaction request a durable unit left to the run, which chooses its reason."""
+
+    focus: str | None
+
+
 @dataclass
 class UnitSideEffects:
-    """What code inside a durable unit enqueued and emitted, carried in the unit's recorded result.
+    """What code inside a durable unit enqueued, emitted and requested, carried in the unit's recorded result.
 
     A durable unit's recorded result is replayed on recovery (DBOS), cache hit (Prefect), or across the
     activity boundary (Temporal) without re-running its code. So messages can't reach the run while the unit
@@ -838,6 +846,12 @@ class UnitSideEffects:
     """What the unit changed of `tool_access='copy'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
     state key. The container writes each change back unless the run's value changed since the unit started."""
 
+    compaction_requests: Annotated[tuple[_StoredRequest, ...], Field(exclude_if=lambda requests: not requests)] = ()
+    """Each `ctx.request_compaction()`, in a unit that records them."""
+
+    compaction_deferred: Annotated[_DeferredRequest | None, Field(exclude_if=lambda deferred: deferred is None)] = None
+    """The compaction request a hook in the unit left to the run, if it left one."""
+
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
     """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
 
@@ -853,7 +867,8 @@ class UnitSideEffects:
     """
 
     def __bool__(self) -> bool:
-        return bool(self.enqueued or self.emitted or self.capability_state)
+        changed = self.enqueued or self.emitted or self.capability_state
+        return bool(changed or self.compaction_requests or self.compaction_deferred is not None)
 
 
 RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]

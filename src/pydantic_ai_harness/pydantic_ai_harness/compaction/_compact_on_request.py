@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from pydantic_ai import ToolKind
+from pydantic_ai._compaction_requests import RequestedCompaction
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelResponse, ToolCallPart
@@ -16,7 +17,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 
 if TYPE_CHECKING:
-    from pydantic_ai.capabilities import ValidatedToolArgs
+    from pydantic_ai.capabilities import ValidatedToolArgs, WrapToolExecuteHandler
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.toolsets import AgentToolset
 
@@ -62,6 +63,27 @@ class _Requests:
     """How many of the run's requests a compaction served, kept or billed."""
     pending: _PendingRequest | None = None
     """The request made last, until the run's next model request shows whether it compacted the history."""
+
+
+@dataclass
+class _ResponseCalls:
+    """Where each tool call of one response is."""
+
+    step: int = -1
+    """The run step the response was worked out in, or `-1` before any is."""
+    positions: dict[str, int] = field(default_factory=dict[str, int])
+    """The position of each call, by call ID."""
+    firsts: list[bool] = field(default_factory=list[bool])
+    """For each position, whether the call there is the first the response makes to its tool."""
+
+    def read(self, step: int, response: ModelResponse) -> None:
+        """Replace the entry with the calls of `response`."""
+        self.step, self.positions, self.firsts = step, {}, []
+        tool_names: set[str] = set()
+        for position, call in enumerate(response.tool_calls):
+            self.positions.setdefault(call.tool_call_id, position)
+            self.firsts.append(call.tool_name not in tool_names)
+            tool_names.add(call.tool_name)
 
 
 def _compaction_parts(messages: list[ModelMessage]) -> tuple[CompactionPart, ...]:
@@ -112,9 +134,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     merges into it, keeping the model's reason and focus.
 
     Under durable execution the tool runs as the engine's tool call unit, and the request is made by this
-    capability's `after_tool_execute` hook in workflow code, so the compaction is the run's own durable
-    compaction step: a handler's model calls, like `SummarizingCompaction`'s `summarize`, run as its
-    durable operations.
+    capability's hooks in workflow code, so the compaction is the run's own durable compaction step: a handler's
+    model calls, like `SummarizingCompaction`'s `summarize`, run as its durable operations. The hook is
+    `after_tool_execute`, or `wrap_tool_execute` once the unit returns, where the call's other hooks run inside the
+    unit, as for concurrent calls under DBOS with a workspace.
 
     Example:
         ```python
@@ -143,6 +166,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     made model requests, like a summary that was paid for and then discarded for not being smaller. One that
     compacted nothing without a model request, because a `CompactionStartEvent` listener cancelled it, no
     capability could compact, or the strategy declined, doesn't count. Calls merged into one compaction count once.
+
+    Where a response's calls run in durable units of their own, as concurrent calls under DBOS with a workspace,
+    the last request left goes to the first `compact_context` call of the response, even if that call never runs,
+    for example because its arguments are invalid.
     """
 
     tokenizer: Callable[[str], int] | None = field(default=None, kw_only=True)
@@ -156,6 +183,9 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
     # Only hooks read and change it, in the run's own code, which a durable engine replays: the `compact_context` tool
     # itself decides nothing. So the default `tool_access='refuse'` keeps it out of every durable unit's payload.
     _requests: ClassVar[CapabilityState[_Requests]] = CapabilityState(_Requests)
+
+    # Worked out once per response and looked up per call. Like `_requests`, never recorded.
+    _calls: ClassVar[CapabilityState[_ResponseCalls]] = CapabilityState(_ResponseCalls)
 
     def __post_init__(self) -> None:
         if self.min_tokens is not None and self.min_tokens < 1:
@@ -183,6 +213,32 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             self._toolset = FunctionToolset([tool], id=self.id or 'compact_on_request')
         return self._toolset
 
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        """Make the request of a `compact_context` call that `after_tool_execute` accepted inside a durable unit."""
+        if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
+            return await handler(args)
+        deferred = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
+        if deferred is None:
+            return await handler(args)
+        # An earlier attempt of this call ID can have raised after leaving its request to the run.
+        deferred.deferred.pop(call.tool_call_id, None)
+        result = await handler(args)
+        if call.tool_call_id in deferred.deferred:
+            requests = self._requests(ctx)
+            _settle(ctx, requests)
+            place = self._call_position(ctx)
+            order = None if place is None else (ctx.run_step, place[0])
+            _request(ctx, requests, deferred.deferred[call.tool_call_id], order=order)
+        return result
+
     async def after_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -197,12 +253,31 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         The decision is made here rather than in the tool function: under durable execution the tool
         can run in an activity that sees neither the message history nor this run's state, while
         hooks run with the run itself.
+
+        Inside a durable unit the request is left to `wrap_tool_execute`, which runs in the run's own code. If the
+        unit raises after that, as when a later `after_tool_execute` hook raises `ModelRetry`, the request is
+        dropped. Calls run in units of their own are decided by the order the model made them. The calls of one
+        response share a compaction, so they count once: when only one request is left, the first of them gets it,
+        and otherwise all are accepted. The first keeps that place even if it never completes, such as with invalid
+        arguments, so the model's retry of it gets its turn.
         """
         if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
             return result
+        unit = ctx._in_unit()  # pyright: ignore[reportPrivateUsage]
         requests = self._requests(ctx)
+        place = None
+        if unit is not ctx:
+            # The run makes the request and counts it, so decide on a copy here.
+            requests = replace(requests)
+            # A call nested in another tool's call, under its ID, has no place of its own in the response.
+            if unit.tool_name == call.tool_name:
+                place = self._call_position(ctx)
         _settle(ctx, requests)
-        if self.max_per_run is not None and requests.accepted + (requests.pending is not None) >= self.max_per_run:
+        if place is None:
+            used = requests.accepted + (requests.pending is not None)
+        else:
+            used = requests.accepted + (not place[1])
+        if self.max_per_run is not None and used >= self.max_per_run:
             return f'Not compacted: the limit of {self.max_per_run} compaction requests for this run has been reached.'
         if self.min_tokens is not None:
             tokens = estimate_context_tokens(ctx.messages, self.tokenizer)
@@ -212,10 +287,34 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
                     f'{self.min_tokens}, so compacting would save little.'
                 )
         focus = args.get('focus')
-        ctx.request_compaction(reason='model_requested', focus=focus if isinstance(focus, str) and focus else None)
-        if requests.pending is None:
-            requests.pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
+        focus = focus if isinstance(focus, str) and focus else None
+        if unit is ctx:
+            _request(ctx, requests, focus)
+            return result
+        unit_requests = unit._compaction_requests  # pyright: ignore[reportPrivateUsage]
+        assert unit_requests is not None, 'a durable unit of a run has compaction requests of its own'
+        # A nested call is never taken up by the outer call's `wrap_tool_execute`.
+        if unit.tool_name != call.tool_name:
+            unit_requests.reject_nested()
+        unit_requests.defer(call.tool_call_id, focus)
         return result
+
+    def _call_position(self, ctx: RunContext[AgentDepsT]) -> tuple[int, bool] | None:
+        """The position of the context's call in the response that holds it, and whether it counts as first of its tool.
+
+        The response is worked out once and reused for its other calls. `None` for a call no response holds.
+        """
+        if (tool_call_id := ctx.tool_call_id) is None:
+            return None
+        calls = self._calls(ctx)
+        if calls.step != ctx.run_step or tool_call_id not in calls.positions:
+            responses = (message for message in reversed(ctx.messages) if isinstance(message, ModelResponse))
+            holder = next((r for r in responses if any(c.tool_call_id == tool_call_id for c in r.tool_calls)), None)
+            if holder is None:
+                return None
+            calls.read(ctx.run_step, holder)
+        position = calls.positions[tool_call_id]
+        return position, calls.firsts[position]
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
@@ -240,6 +339,20 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if pending is not None and pending.requests_before is not None and pending.billed is None:
             requests.pending = replace(pending, billed=ctx.usage.requests > pending.requests_before)
         return response
+
+
+def _request(
+    ctx: RunContext[Any], requests: _Requests, focus: str | None, *, order: tuple[int, int] | None = None
+) -> None:
+    """Request compaction, merged by the call's place in the response when `order` gives it, and count it."""
+    if order is None:
+        ctx.request_compaction(reason='model_requested', focus=focus)
+    else:
+        compaction_requests = ctx._compaction_requests  # pyright: ignore[reportPrivateUsage]
+        assert compaction_requests is not None
+        compaction_requests.request_in_call_order(RequestedCompaction(reason='model_requested', focus=focus), order)
+    if requests.pending is None:
+        requests.pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
 
 
 def _settle(ctx: RunContext[Any], requests: _Requests) -> None:

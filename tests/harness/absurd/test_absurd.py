@@ -78,12 +78,14 @@ from pydantic_ai_harness.absurd._operation_backend import (
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
 from .._background_job import BackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from .._tool_calls import StartSecondCallFirst
+from .._wrapper_answered_compaction import SCHEDULED, WrapperAnsweredCompaction
 from ._task import checkpoints, reenter_running_task, running_task_context, tool_result, wake_sleeping_task
 
 
@@ -2029,3 +2031,45 @@ async def test_replay_patch_recording_that_failed_fails_the_attempt(
     assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
         'pydantic_ai:patch:tests:replay_patch'
     ]
+
+
+WRAPPER_ANSWERED_CASES = [
+    pytest.param(('first',), None, [], {'first': 'cached'}, id='lone'),
+    pytest.param(
+        ('first', 'second'),
+        None,
+        ['second'],
+        {'first': 'cached', 'second': SCHEDULED},
+        id='parallel',
+        marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY),
+    ),
+    pytest.param(
+        ('first', 'second'),
+        1,
+        ['second'],
+        {'first': 'cached', 'second': SCHEDULED},
+        id='parallel-one',
+        marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY),
+    ),
+]
+
+
+@pytest.mark.parametrize('call_ids,max_per_run,compacted,returns', WRAPPER_ANSWERED_CASES)
+async def test_compact_context_call_an_inner_capability_answers_is_not_requested(
+    absurd: AsyncAbsurd,
+    call_ids: tuple[str, ...],
+    max_per_run: int | None,
+    compacted: list[str],
+    returns: dict[str, str],
+) -> None:
+    scenario = WrapperAnsweredCompaction(call_ids, max_per_run=max_per_run)
+    agent = Agent(
+        scenario.model,
+        name='wrapper_answered',
+        deps_type=type(None),
+        capabilities=[*scenario.capabilities, AbsurdDurability()],
+    )
+    async with running_task_context(absurd):
+        assert (await agent.run('go')).output == 'done'
+    assert scenario.compacted == compacted
+    assert scenario.returns == returns

@@ -84,11 +84,27 @@ def _reason_rank(reason: _messages.CompactionReason) -> int:
         return len(_COMPACTION_REASON_PRIORITY)
 
 
+def _merge(pending: RequestedCompaction | None, requested: RequestedCompaction) -> RequestedCompaction:
+    """The request left pending when `requested` is made while `pending` is, as `CompactionRequests.request` says."""
+    if pending is None:
+        return requested
+    reason = requested.reason if _reason_rank(requested.reason) < _reason_rank(pending.reason) else pending.reason
+    focuses = [focus for focus in (pending.focus, requested.focus) if focus]
+    focus = '\n\n'.join(dict.fromkeys(focuses)) or None
+    if pending.capabilities is None or requested.capabilities is None:
+        return RequestedCompaction(reason=reason, focus=focus)
+    capabilities = (
+        *pending.capabilities,
+        *(new for new in requested.capabilities if not any(new is old for old in pending.capabilities)),
+    )
+    fallback = pending.fallback or requested.fallback
+    return RequestedCompaction(reason=reason, focus=focus, capabilities=capabilities, fallback=fallback)
+
+
 @dataclasses.dataclass
 class CompactionRequests:
     """A run's pending compaction request, shared by reference by every `RunContext` of the run."""
 
-    requested: RequestedCompaction | None = None
     warned_unserved: bool = False
     """Whether the run already warned that a request was dropped because no capability compacts."""
     warned_unserved_capabilities: bool = False
@@ -96,6 +112,34 @@ class CompactionRequests:
 
     A flag of its own, so that warning doesn't silence the one above, about a run where nothing can compact.
     """
+    _pending: RequestedCompaction | None = dataclasses.field(default=None, init=False)
+    """The pending request, without what `_unmerged` says is still to be merged into it. Read `requested`."""
+    _in_call_order: list[tuple[tuple[int, int], RequestedCompaction]] = dataclasses.field(
+        default_factory=list[tuple[tuple[int, int], RequestedCompaction]], init=False, repr=False, compare=False
+    )
+    """The requests `request_in_call_order` was given, with each tool call's run step and position."""
+    _before_call_order: RequestedCompaction | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """The request that was pending when the first of `_in_call_order` was made."""
+    _merged_in_call_order: RequestedCompaction | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """What `_in_call_order` last merged into, to tell whether anything has changed the pending request since."""
+    _unmerged: bool = dataclasses.field(default=False, init=False, repr=False, compare=False)
+    """Whether `_in_call_order` has requests that `_pending` doesn't yet hold."""
+
+    deferred: dict[str, str | None] = dataclasses.field(
+        default_factory=dict[str, str | None], init=False, repr=False, compare=False
+    )
+    """The focus of each tool call whose accepted request a durable unit left to the run, by the call's ID."""
+
+    def defer(self, tool_call_id: str, focus: str | None) -> None:
+        """Leave the compaction request of the call to the run's code."""
+        self.deferred[tool_call_id] = focus
+
+    def reject_nested(self) -> None:
+        """Do nothing here. Inside a durable unit, raise for a request from a call nested under the ID of the unit's call."""
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source: type[Any], handler: GetCoreSchemaHandler) -> CoreSchema:
@@ -112,13 +156,13 @@ class CompactionRequests:
     @classmethod
     def _from_stored(cls, stored: _StoredRequests) -> CompactionRequests:
         requested = stored.get('requested')
-        return cls(
-            requested=None
-            if requested is None
-            else RequestedCompaction(reason=requested['reason'], focus=requested.get('focus')),
+        requests = cls(
             warned_unserved=stored.get('warned_unserved', False),
             warned_unserved_capabilities=stored.get('warned_unserved_capabilities', False),
         )
+        if requested is not None:
+            requests.request(RequestedCompaction(reason=requested['reason'], focus=requested.get('focus')))
+        return requests
 
     def _to_stored(self) -> _StoredRequests:
         """The state to store, without a pending request scoped to capabilities.
@@ -139,6 +183,17 @@ class CompactionRequests:
             warned_unserved_capabilities=self.warned_unserved_capabilities,
         )
 
+    @property
+    def requested(self) -> RequestedCompaction | None:
+        """The pending request, if any."""
+        if self._unmerged:
+            merged = self._before_call_order
+            for _, ordered in sorted(self._in_call_order, key=lambda item: item[0]):
+                merged = _merge(merged, ordered)
+            self._pending = self._merged_in_call_order = merged
+            self._unmerged = False
+        return self._pending
+
     def request(self, requested: RequestedCompaction) -> None:
         """Make `requested` pending, merged into the request already pending, if any.
 
@@ -147,27 +202,25 @@ class CompactionRequests:
         Any capability may serve it when either may be served by any; otherwise the capabilities of both may, and the
         other capabilities after them when either allowed a fallback.
         """
-        pending = self.requested
-        if pending is None:
-            self.requested = requested
-            return
-        reason = requested.reason if _reason_rank(requested.reason) < _reason_rank(pending.reason) else pending.reason
-        focuses = [focus for focus in (pending.focus, requested.focus) if focus]
-        focus = '\n\n'.join(dict.fromkeys(focuses)) or None
-        if pending.capabilities is None or requested.capabilities is None:
-            self.requested = RequestedCompaction(reason=reason, focus=focus)
-            return
-        capabilities = (
-            *pending.capabilities,
-            *(new for new in requested.capabilities if not any(new is old for old in pending.capabilities)),
-        )
-        fallback = pending.fallback or requested.fallback
-        self.requested = RequestedCompaction(reason=reason, focus=focus, capabilities=capabilities, fallback=fallback)
+        self._pending = _merge(self.requested, requested)
+
+    def request_in_call_order(self, requested: RequestedCompaction, call_order: tuple[int, int]) -> None:
+        """Make `requested` pending, merged in the order of the tool calls that made the requests.
+
+        For requests from durable units, which parallel tool calls can finish in any order, and in a different one
+        when the run is replayed. They're merged when the pending request is next read, so that a response with
+        many calls merges them once rather than after each one.
+        """
+        if not self._unmerged and (self._pending is None or self._pending is not self._merged_in_call_order):
+            self._before_call_order = self._pending
+            self._in_call_order = []
+        self._in_call_order.append((call_order, requested))
+        self._unmerged = True
 
     def settle(self, requested: RequestedCompaction) -> None:
         """Drop `requested` once it's been acted on, unless a later request was merged into it in the meantime."""
         if self.requested is requested:
-            self.requested = None
+            self._pending = None
 
     def drop_unserved(self, requested: RequestedCompaction) -> None:
         """Drop `requested`, which no capability of the run can serve, warning the first time in the run."""

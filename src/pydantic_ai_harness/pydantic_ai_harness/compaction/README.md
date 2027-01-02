@@ -463,7 +463,10 @@ The tool return tells the model when a request is refused:
   for the next model request, and one whose compaction made model requests and was then discarded,
   like a summary that wasn't smaller. A request that compacted nothing without a model request,
   because a `CompactionStartEvent` listener cancelled it, nothing could compact or the strategy
-  declined, doesn't count, and calls merged into one compaction count once.
+  declined, doesn't count, and calls merged into one compaction count once. When DBOS runs a
+  response's calls at the same time in a run with a workspace, the last request left goes to the
+  first `compact_context` call of the response, even if that call never runs, for example because its
+  arguments are invalid.
 
 Otherwise it says compaction is scheduled, even when nothing on the agent can compact. With no
 capability that has a `compact_history` hook, or only one that isn't loaded yet, Pydantic AI drops
@@ -476,9 +479,11 @@ model request, compact once: the requests merge, keeping the model's reason and 
 
 Under durable execution, the guards and the request run in a capability hook in workflow code, not
 the tool function, because the tool may run in an activity that sees neither the history nor the
-run's state. The compaction is the run's own durable compaction step, so a strategy's model calls,
-like `SummarizingCompaction`'s `summarize`, run as its durable operations, with the run's
-capabilities and tracer, under Temporal too.
+run's state. When DBOS runs calls at the same time in a run with a workspace, the guards run in the
+call's own workflow, and the run makes the request once the call returns. The compaction is the
+run's own durable compaction step, so a strategy's model calls, like `SummarizingCompaction`'s
+`summarize`, run as its durable operations, with the run's capabilities and tracer, under Temporal
+too.
 
 **Upgrading with durable runs in flight.** Earlier releases ran the strategy as a `compact` durable
 operation of `CompactOnRequest`: a DBOS step, or a Temporal activity. That operation no longer

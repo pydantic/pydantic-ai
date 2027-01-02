@@ -695,7 +695,14 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         async def record() -> CallToolResult:
             ran.append(True)
             # `ctx` is the call's own, which the tool receives, so guarding it records what the tool enqueues.
-            with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
+            unit_workflow_id = DBOS.workflow_id
+            with guarding_run_context(
+                ctx,
+                unit_noun='tool call workflow',
+                container_noun='workflow',
+                # Only the unit workflow's own code: a step or workflow it starts replays without its requests.
+                record_compaction_requests=lambda: DBOS.workflow_id == unit_workflow_id and DBOS.step_id is None,
+            ):
                 return await record_tool_call_result(body())
 
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the

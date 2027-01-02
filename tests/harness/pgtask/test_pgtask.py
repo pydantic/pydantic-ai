@@ -48,6 +48,7 @@ from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability, ReplayDivergenceError
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
@@ -55,6 +56,7 @@ from ...conftest import try_import
 from .._background_job import BackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from .._tool_calls import StartSecondCallFirst
+from .._wrapper_answered_compaction import SCHEDULED, WrapperAnsweredCompaction
 from ._task import PGTaskDatabase, checkpoints, run_in_task, tool_result
 
 with try_import() as code_mode_available:
@@ -1618,3 +1620,48 @@ async def test_gathered_sub_agents_keep_their_own_steps_on_retry(pgtask_db: PGTa
     assert sorted(model_calls) == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
     scopes = {name.split('.unit-')[1] for name, _ in await checkpoints(pgtask_db, task_id) if '.unit-' in name}
     assert len(scopes) == 2
+
+
+WRAPPER_ANSWERED_CASES = [
+    pytest.param(('first',), None, [], {'first': 'cached'}, id='lone'),
+    pytest.param(
+        ('first', 'second'),
+        None,
+        ['second'],
+        {'first': 'cached', 'second': SCHEDULED},
+        id='parallel',
+        marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY),
+    ),
+    pytest.param(
+        ('first', 'second'),
+        1,
+        ['second'],
+        {'first': 'cached', 'second': SCHEDULED},
+        id='parallel-one',
+        marks=pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY),
+    ),
+]
+
+
+@pytest.mark.parametrize('call_ids,max_per_run,compacted,returns', WRAPPER_ANSWERED_CASES)
+async def test_compact_context_call_an_inner_capability_answers_is_not_requested(
+    pgtask_db: PGTaskDatabase,
+    call_ids: tuple[str, ...],
+    max_per_run: int | None,
+    compacted: list[str],
+    returns: dict[str, str],
+) -> None:
+    scenario = WrapperAnsweredCompaction(call_ids, max_per_run=max_per_run)
+    agent = Agent(
+        scenario.model,
+        name='wrapper_answered',
+        deps_type=type(None),
+        capabilities=[*scenario.capabilities, PGTaskDurability()],
+    )
+
+    async def body(attempt: int) -> None:
+        assert (await agent.run('go')).output == 'done'
+
+    await run_in_task(pgtask_db, body)
+    assert scenario.compacted == compacted
+    assert scenario.returns == returns
