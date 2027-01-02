@@ -34,6 +34,7 @@ from pydantic_ai import (
     CapabilityEvent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     CompactionPart,
     CompactionStartEvent,
     CustomEvent,
@@ -10742,6 +10743,77 @@ async def test_dbos_durability_compaction_runs_model_calls_as_steps(
     ]
     patch_step = ['DBOS.patch-pydantic_ai:compacted_size'] if patched else []
     assert steps == [*model_steps[:2], *patch_step, *model_steps[2:]]
+
+
+@pytest.mark.parametrize('patched', [True, False])
+async def test_dbos_lowered_statement_estimate_patch(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """A lowered statement from an earlier window puts this history over the threshold, where it wasn't counted before.
+
+    A workflow recorded before replays without the patch, so it doesn't compact where it didn't.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    class Summarize(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+            summary = await request.conversation_request.model.request(
+                [ModelRequest(parts=[UserPromptPart('Summarize the conversation.')])],
+                None,
+                ModelRequestParameters(),
+            )
+            part = CompactionPart(content=summary.text)
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='summarize'
+            )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        name=f'durability_lowered_estimate_{patched}',
+        deps_type=type(None),
+        capabilities=[CompactionThreshold(tokens=500), Summarize(), DBOSDurability()],
+    )
+    statement = InstructionDeltaPart(
+        id=InstructionId(CapabilityInstructionSource(''), name='notes'),
+        content='word ' * 800,
+        source=CapabilitySource(capability_id=':notes', authority='user'),
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), statement]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('Hi'), InstructionBaselinePart(instructions=[])]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+
+    @DBOS.workflow(name=f'lowered_estimate_{patched}')
+    async def run_durable_agent() -> list[str]:
+        result = await agent.run('And now?', message_history=history)
+        return [record.reason for record in result.compactions]
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    if not patched:
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        reasons = await run_durable_agent()
+    assert reasons == (['threshold'] if patched else [])
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+    expected = {
+        True: [
+            'DBOS.patch-pydantic_ai:lowered_statement_estimate',
+            f'{agent.name}__model.request',
+            'DBOS.patch-pydantic_ai:compacted_size',
+            f'{agent.name}__model.request',
+        ],
+        False: [f'{agent.name}__model.request'],
+    }
+    assert steps == expected[patched]
 
 
 async def test_dbos_server_compaction_drops_earlier_history_from_the_model_step(

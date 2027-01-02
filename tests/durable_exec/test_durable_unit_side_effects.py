@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, cast
@@ -61,7 +61,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -123,8 +123,8 @@ class JournalDurability(BaseDurabilityCapability[Any]):
     # The body's error is raised here, and a failed unit isn't journaled, so a replay runs it again.
     _delivers_failed_unit_side_effects = True
 
-    def __init__(self, journal: dict[tuple[str, int], object]) -> None:
-        super().__init__()
+    def __init__(self, journal: dict[tuple[str, int], object], *, models: Mapping[str, Model] | None = None) -> None:
+        super().__init__(models=models)
         self.journal = journal
         self.positions: dict[str, int] = {}
 

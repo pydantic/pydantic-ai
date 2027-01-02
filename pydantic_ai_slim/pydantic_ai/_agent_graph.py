@@ -172,6 +172,8 @@ from ._instructions import (
     LoadedInstructionValues,
     LoweredCapabilities,
     instruction_window,
+    is_lowered_statement,
+    is_window_boundary,
     loaded_instruction_withdrawal,
     loaded_part_capability_id,
     lowered_block_id,
@@ -187,6 +189,7 @@ from ._run_context import (
     AnchoredEvidence,
     ContextValues,
     EventStreamBuffer,
+    LoweredEstimateAnswer,
     dispatch_event_stream,
     recorded_workspace_ref,
     run_step_scope,
@@ -1711,6 +1714,9 @@ class GraphAgentState:
     Their requests leave it unforced from then on; see `_unforce_tool_choice`."""
     compactions: list[_messages.CompactionRecord] = dataclasses.field(default_factory=list[_messages.CompactionRecord])
     """The compactions this run kept, in order; see [`AgentRunResult.compactions`][pydantic_ai.agent.AgentRunResult.compactions]."""
+    lowered_estimate: LoweredEstimateAnswer = dataclasses.field(default_factory=LoweredEstimateAnswer)
+    """Internal: the run's answer to which count the token estimate takes, shared by reference into every
+    `RunContext` this run as the private `_lowered_estimate` field."""
     compaction_requests: CompactionRequests = dataclasses.field(default_factory=CompactionRequests)
     """Internal: the run's pending [`request_compaction`][pydantic_ai.tools.RunContext.request_compaction], shared by
     reference into every `RunContext` this run as the private `_compaction_requests` field."""
@@ -6378,6 +6384,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         the tracked resumed request that `_first_new_message_index` locates on later steps.
         """
         root_capability = ctx.deps.root_capability
+        # The step's instructions are recorded by now, which may have opened a window.
+        await ask_lowered_estimate_patch(run_context, request_context.messages)
         # Before the `prepare_model_request` hooks, which may do I/O, and again after them, before compacting, counting
         # tokens or sending the attempt, which may all call a model.
         await ctx.deps.cancellation.deliver_requested()
@@ -6629,6 +6637,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 requests.settle(requested)
             return
 
+        # The compaction adds a window boundary after whatever statements the history holds.
+        await ask_lowered_estimate_patch(run_context, history, compacting=True)
         compaction.requested = pending
         request = CompactionRequest(
             reason=requested.reason,
@@ -8158,6 +8168,32 @@ def _raise_if_cut_off_output(
         raise exceptions.OutputTokenLimitExceeded(_output.truncated_output_message(max_tokens)) from error.__cause__
 
 
+async def ask_lowered_estimate_patch(
+    run_context: RunContext[DepsT], messages: Sequence[_messages.ModelMessage], *, compacting: bool = False
+) -> None:
+    """Ask the durable engine which count the token estimate takes, once the two counts can differ.
+
+    They differ only for a lowered statement with a window boundary after it, which `compacting` is about to add.
+    Only async core code asks, at points that come at the same place of the run every time: the estimate itself is
+    synchronous, and is also called from tool hooks. See `LOWERED_STATEMENT_ESTIMATE_PATCH`.
+    """
+    answer = run_context._lowered_estimate  # pyright: ignore[reportPrivateUsage]
+    if answer.counts_lowered is not None:
+        return
+    stated = False
+    for part in (part for message in messages for part in message.parts):
+        if stated and is_window_boundary(part):
+            break
+        stated = stated or is_lowered_statement(part)
+    else:
+        if not (compacting and stated):
+            return
+    from .durable_exec._base import LOWERED_STATEMENT_ESTIMATE_PATCH
+    from .durable_exec._patches import replay_patched
+
+    answer.counts_lowered = await replay_patched(run_context, LOWERED_STATEMENT_ESTIMATE_PATCH)
+
+
 def build_run_context(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], *, for_teardown: bool = False
 ) -> RunContext[DepsT]:
@@ -8194,6 +8230,7 @@ def build_run_context(
         _run_state=ctx.deps.run_state,
         pending_messages=ctx.state.pending_messages,
         _compaction_requests=ctx.state.compaction_requests,
+        _lowered_estimate=ctx.state.lowered_estimate,
         _cancellation=ctx.deps.cancellation,
         _in_flight=ctx.deps.in_flight,
         _durable_operations=ctx.deps.durable_operations,
@@ -8215,7 +8252,8 @@ def build_run_context(
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `_activated_capabilities`, `_run_state`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
+    # `_activated_capabilities`, `_run_state`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`,
+    # `_lowered_estimate`, `_cancellation`,
     # `_in_flight`, `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking

@@ -7,7 +7,9 @@ Under durable execution, `CompactionThreshold` decides in workflow code, from th
 estimate, whether to compact. A workflow recorded by one release and replayed by another has to make the same
 decision, so the estimate is pinned: `tests/test_token_estimate.py` checks it against exact values. A change to what
 it returns ships behind a patch ID in `durable_exec/_base.py`, which each engine with a patch primitive checks, so a
-history recorded before the change replays with the estimate it was recorded with.
+history recorded before the change replays with the estimate it was recorded with. The estimate is synchronous, so it
+never asks the engine itself: it reads the answer the current run recorded, which selects the count a replayed run gets.
+Outside a run, and before a run has asked, it counts as the current release does.
 """
 
 from __future__ import annotations
@@ -19,7 +21,8 @@ from json import dumps
 from typing import TYPE_CHECKING, assert_never
 
 from ._context_size import compacted_size, compaction_kept_responses, context_input_tokens, context_tokens
-from ._instructions import instruction_window_start, is_loaded_block, window_boundary_index
+from ._instructions import instruction_window_start, is_loaded_block, is_lowered_statement, window_boundary_index
+from ._run_context import LoweredEstimateAnswer, get_current_run_context
 from .messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -126,13 +129,20 @@ def _message_segments(messages: Sequence[ModelMessage]) -> list[list[str]]:
     characters would be a number with no relation to what the provider bills.
     """
     # Core omits the changes from before the current instruction window, down to the part that opened it,
-    # except a loaded capability's statements, which it keeps sending until a compaction ends the load.
+    # except the statements of a loaded capability and of one below operator authority, which it keeps sending
+    # until a compaction.
     baseline_index = instruction_window_start(messages)
     loads_start = _post_compaction_window_start(messages)
+    run_context = get_current_run_context()
+    # From `__dict__`, as a context rebuilt inside a durable unit doesn't carry the field and raises on reading it.
+    answer: LoweredEstimateAnswer | None = run_context.__dict__.get('_lowered_estimate') if run_context else None
+    count_lowered = answer is None or answer.counts_lowered is not False
     per_message: list[list[str]] = []
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest):
-            per_message.append(_request_segments(message, index, baseline_index, loads_start))
+            per_message.append(
+                _request_segments(message, index, baseline_index, loads_start, count_lowered=count_lowered)
+            )
         else:
             segments: list[str] = []
             for response_part in message.parts:
@@ -142,7 +152,7 @@ def _message_segments(messages: Sequence[ModelMessage]) -> list[list[str]]:
 
 
 def _request_segments(
-    message: ModelRequest, index: int, baseline_index: int, loads_start: tuple[int, int]
+    message: ModelRequest, index: int, baseline_index: int, loads_start: tuple[int, int], *, count_lowered: bool
 ) -> list[str]:
     """The text segments of the request at *index*, without the instruction changes core omits."""
     opened_at = window_boundary_index(message) if index == baseline_index else -1
@@ -151,7 +161,10 @@ def _request_segments(
         if (
             isinstance(request_part, InstructionDeltaPart)
             and (index < baseline_index or part_index <= opened_at)
-            and not (is_loaded_block(request_part.id) and (index, part_index) >= loads_start)
+            and not (
+                (is_loaded_block(request_part.id) or (count_lowered and is_lowered_statement(request_part)))
+                and (index, part_index) >= loads_start
+            )
         ):
             continue
         segments.extend(_request_part_text(request_part))

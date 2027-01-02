@@ -1272,6 +1272,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'root_capability',  # live capability chain, not serializable; reattached from the bound agent by deserialize_run_context
         'pending_messages',  # live run queue, meaningless outside the running agent; replaced by an EnqueueGuard
         '_compaction_requests',  # live run state; `request_compaction` raises inside an activity
+        '_lowered_estimate',  # workflow-side answer for the token estimate; an activity counts as the current release does
         # Run-local cache of history-derived state; a durable unit's context starts its own, seeded with the
         # `_code_unloaded_capability_ids` snapshot when there is one
         '_code_unloaded_cache',

@@ -427,6 +427,15 @@ COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 The record changes the token estimate of a history reloaded after it, so a run recorded before it replays without one.
 """
 
+LOWERED_STATEMENT_ESTIMATE_PATCH = 'pydantic_ai:lowered_statement_estimate'
+"""Patch ID marking durable histories in which the token estimate counts every lowered statement still being sent.
+
+Statements of instructions below `'operator'` authority from before the current instruction window are sent until a
+compaction, and were once left out of the estimate, so a run recorded before keeps that count and compacts when it
+did. Asked only once a history holds such a statement followed by a window boundary, or compacts with one, so other
+runs record no marker. pgtask answers `False` when first asked after a suspension, so that task keeps the old count.
+"""
+
 DEFERRED_WRAPPER_GATE_PATCH = 'pydantic_ai:deferred_wrapper_gate'
 """Patch ID marking durable histories in which a deferred capability's wrapper toolset is gated on its load.
 

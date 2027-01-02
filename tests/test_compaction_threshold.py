@@ -15,6 +15,7 @@ import pytest
 from pydantic_ai import (
     Agent,
     CompactionPart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -36,6 +37,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UserError
+from pydantic_ai.messages import CapabilityInstructionSource, CapabilitySource, InstructionBaselinePart, InstructionId
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.profiles import ModelProfile
@@ -94,6 +96,29 @@ def agent_with(model: FunctionModel, threshold: CompactionThreshold, handler: Ab
         return 'found'
 
     return agent
+
+
+async def test_counts_a_lowered_statement_from_an_earlier_window():
+    """A lowered statement from before the current instruction window is still sent, so it can pass the threshold.
+
+    Not a VCR test: no provider response shows what the threshold measured.
+    """
+    statement = InstructionDeltaPart(
+        id=InstructionId(CapabilityInstructionSource(''), name='notes'),
+        content='word ' * 800,
+        source=CapabilitySource(capability_id=':notes', authority='user'),
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), statement]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('Hi'), InstructionBaselinePart(instructions=[])]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    agent = agent_with(tool_then_text(20), CompactionThreshold(tokens=500), KeepLatestTurn())
+
+    result = await agent.run('And now?', message_history=history)
+
+    assert [record.reason for record in result.compactions] == ['threshold']
 
 
 @pytest.mark.parametrize(('input_tokens', 'compacted'), [(900, True), (800, False)])

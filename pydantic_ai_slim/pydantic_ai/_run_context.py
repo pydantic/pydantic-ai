@@ -287,6 +287,17 @@ class _PermissionLayers:
     layers: list[dict[str, Any]] | None = None
 
 
+@dataclasses.dataclass
+class LoweredEstimateAnswer:
+    """Whether a run's token estimate counts the lowered statements from before the current instruction window.
+
+    `None` until the run asks its durable engine (see `LOWERED_STATEMENT_ESTIMATE_PATCH`). Only `False`, an engine
+    replaying a run recorded before the change, keeps the count without them.
+    """
+
+    counts_lowered: bool | None = None
+
+
 @dataclasses.dataclass(repr=False, kw_only=True)
 class RunContext(Generic[RunContextAgentDepsT]):
     """Information about the current call."""
@@ -475,6 +486,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
         default_factory=dict[int, _messages.AgentStreamEvent], repr=False
     )
     """Legacy `hooks.on.event` replacements, shared across the run."""
+
+    _lowered_estimate: LoweredEstimateAnswer = field(default_factory=lambda: LoweredEstimateAnswer(), repr=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The run's answer to which count the token estimate takes, the same object in every `RunContext` of the run.
+    """
 
     _compaction_requests: CompactionRequests | None = field(default=None, repr=False)
     """Private implementation detail — not part of the public API; do not read or write.
