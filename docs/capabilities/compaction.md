@@ -45,7 +45,7 @@ def compact_conversation(ctx: RunContext[Any], focus: str | None = None) -> str:
     return 'The conversation will be compacted before your next turn.'
 ```
 
-The compaction request follows the request about to be sent, so the provider can read the prompt cache the conversation wrote. On Anthropic, it's sent with that request's settings, tools and instructions. On the OpenAI API (`api.openai.com`), it's sent with the instructions, and with the tools, reasoning settings, text verbosity and `parallel_tool_calls` of the request about to be sent. Azure OpenAI and other OpenAI-compatible endpoints, regional hosts such as `eu.api.openai.com` included, are sent the instructions but none of those four. The [`openai_responses_compact_supports_conversation_fields`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_compact_supports_conversation_fields] profile flag overrides which endpoints get them: `True` sends them to an endpoint that takes them, and `False` leaves them out on `api.openai.com`, which keeps the compaction request's input tokens down at the cost of the cache read.
+The compaction request follows the request about to be sent, so the provider can read the prompt cache the conversation wrote. On Anthropic, it's sent with that request's settings, tools and instructions. On OpenAI, it's sent with the instructions, and, by default only for `gpt-6.1-sol` on `api.openai.com`, with the tools, reasoning settings, text verbosity and `parallel_tool_calls` of the request about to be sent. Other models, Azure OpenAI and other OpenAI-compatible endpoints, regional hosts such as `eu.api.openai.com` included, are sent the instructions but none of those four. The [`openai_responses_compact_supports_conversation_fields`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_compact_supports_conversation_fields] profile flag overrides which models and endpoints get them: `True` sends them to one that takes them, and `False` leaves them out where they're sent by default, which keeps the compaction request's input tokens down at the cost of the cache read.
 
 OpenAI also gets none of the four, whatever the flag says, when:
 
@@ -53,12 +53,14 @@ OpenAI also gets none of the four, whatever the flag says, when:
 - `tool_choice` is anything but `'auto'`, or `openai_reasoning_deadline` is set;
 - `extra_body` sets one of the four;
 - any tool is other than a function tool or the computer tool, tool search and OpenAI's own MCP tool ([`MCPServerTool`][pydantic_ai.native_tools.MCPServerTool]) included, or is one the conversation's own request would refuse;
-- a deferred or revealed tool would be declared again in `tools`;
+- a deferred, revealed or newly added tool would be declared in `tools` unlike in the request about to be sent;
 - a `focus` replaces the instructions;
-- `openai_native_tools` or a tool schema holds a value that can't be sent;
-- the history holds a computer call's output and the computer tool is no longer declared, in which case only that tool is sent.
+- `openai_native_tools` isn't a list or tuple of plain dicts, or a tool holds a value that isn't plain JSON;
+- `thinking` holds an unknown value.
 
-Even with the four fields, the compaction misses the cache after a change of reasoning effort or text verbosity. Stable instructions that a request sends as `input` items stay top-level `instructions` on compaction.
+When the history holds a computer call's output, the computer tool alone is still sent in each of these cases.
+
+Even with the four fields, the compaction misses the cache after a change of tools, reasoning effort or text verbosity since the last request. Instructions that compaction places elsewhere than the request does also miss the cache.
 
 The compaction summarizes everything before the turn being answered, which it keeps as it was: the latest request, and the response whose tool calls it answers. The compacted history is the provider's [`CompactionPart`][pydantic_ai.messages.CompactionPart], in the `ModelResponse` it arrived in, followed by that turn. Like any `compact_history` hook, it compacts the history as the request shows it, and the run keeps the persistent originals of the turn it kept; see [request-only changes and compaction](custom.md#request-only-changes-and-compaction). Under [`ModelFallback`](model-fallback.md), it compacts for the model that will serve the request, not the run's model; a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] isn't compacted for, as which of its models answers isn't known in advance.
 

@@ -729,9 +729,9 @@ class OpenAIModelProfile(ModelProfile, total=False):
     When `True`, a compaction request carries those of the request about to be sent, so it can read the
     conversation's prompt cache, except in the cases
     [compaction](https://pydantic.dev/docs/ai/capabilities/compaction/) leaves them out whatever the endpoint. When
-    `False`, it sends none of them. When unset or `None`, they're sent on `api.openai.com` only, by the host of the
-    SDK client's base URL: not to regional hosts such as `eu.api.openai.com`, nor to services and proxies reached
-    through `OpenAIProvider`, which need `True`. An explicit value wins, set either in the model's `profile=` or in a
+    `False`, it sends none of them. When unset or `None`, they're sent only for `gpt-6.1-sol` and its dated snapshots
+    on `api.openai.com`, by the host of the SDK client's base URL: not for other models, regional hosts such as
+    `eu.api.openai.com`, or services and proxies reached through `OpenAIProvider`, which need `True`. An explicit value wins, set either in the model's `profile=` or in a
     provider subclass's `model_profile`.
     """
 

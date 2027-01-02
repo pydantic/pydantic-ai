@@ -168,12 +168,8 @@ async def test_compacting_response_scoped_computer_call_ids_enables_the_computer
 
     (output,) = [item for item in sent['input'] if item.get('type') == 'computer_call_output']
     assert output['call_id'] == 'call_1'
-    # The compact endpoint refuses a `computer_call_output` unless the request enables the computer tool. A run that
-    # declares the tool sends it as its own requests do.
-    if native:
-        assert sent['tools'] == [{'type': 'computer'}]
-    else:
-        assert sent['extra_body'] == {'tools': [{'type': 'computer'}]}
+    # The compact endpoint refuses a `computer_call_output` unless the request enables the computer tool.
+    assert sent['extra_body'] == {'tools': [{'type': 'computer'}]}
 
 
 async def test_compacting_a_held_computer_call_with_a_model_without_the_tool_sends_the_whole_history(

@@ -16,7 +16,7 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import NativeCompaction
+from pydantic_ai.capabilities import NativeCompaction, NativeTool
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.messages import (
     CompactionPart,
@@ -32,20 +32,20 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.native_tools import FileSearchTool, MCPServerTool, WebSearchTool
+from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 
 from ..computer_fakes import FAKE_SCREENSHOT
-from ..conftest import try_import
+from ..conftest import RequestCapture, try_import
 from .mock_openai import with_history_digests
 
 with try_import() as imports_successful:
     from openai import AsyncAzureOpenAI, AsyncOpenAI
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
-    from pydantic_ai.native_tools import MCPServerTool, WebSearchTool
-    from pydantic_ai.native_tools._tool_search import ToolSearchTool
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -71,7 +71,7 @@ _HISTORY_INPUT: list[JsonValue] = [{'role': 'user', 'content': 'Hello'}, {'role'
 
 
 async def _compaction_body(
-    model_name: str = 'gpt-6-sol',
+    model_name: str = 'gpt-6.1-sol',
     *,
     settings: OpenAIResponsesModelSettings | None = None,
     params: ModelRequestParameters | None = None,
@@ -154,7 +154,7 @@ async def test_compaction_repeats_the_conversation_fields_on_openai(allow_model_
     body = await _compaction_body(settings=_settings())
 
     assert body == {
-        'model': 'gpt-6-sol',
+        'model': 'gpt-6.1-sol',
         'input': _HISTORY_INPUT,
         'tools': [
             {
@@ -174,7 +174,7 @@ async def test_compaction_repeats_the_conversation_fields_on_openai(allow_model_
 @pytest.mark.parametrize('endpoint', ['azure', 'openrouter', 'https://proxy.example.com/v1'])
 async def test_compaction_is_unchanged_elsewhere(allow_model_requests: None, endpoint: str):
     """Not a VCR test: these endpoints aren't known to accept the fields, so there is nothing to record."""
-    model_name = 'openai/gpt-6-sol' if endpoint == 'openrouter' else 'gpt-6-sol'
+    model_name = 'openai/gpt-6.1-sol' if endpoint == 'openrouter' else 'gpt-6.1-sol'
 
     body = await _compaction_body(model_name, settings=_settings(), endpoint=endpoint)
 
@@ -239,7 +239,7 @@ async def test_compaction_is_unchanged_for_a_tool_setting(
         warnings.simplefilter('always')
         body = await _compaction_body(settings=_settings(settings), params=params)
 
-    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+    assert body == {'model': 'gpt-6.1-sol', 'input': _HISTORY_INPUT}
     assert [str(warning.message) for warning in caught if 'tool' in str(warning.message)] == []
 
 
@@ -350,21 +350,19 @@ async def test_compaction_never_sends_the_opening_effort_after_a_change(allow_mo
 
     body = await _compaction_body(settings=OpenAIResponsesModelSettings(thinking='high'), messages=messages)
 
-    reasoning = body.get('reasoning', {})
+    reasoning = body['reasoning']
     assert isinstance(reasoning, dict)
-    assert reasoning.get('effort', 'high') == 'high'
+    assert reasoning['effort'] == 'high'
     assert not any(isinstance(item, dict) and item.get('type') == 'configuration_update' for item in _items(body))
 
 
 @pytest.mark.parametrize(
     'settings',
     [
-        OpenAIResponsesModelSettings(cache={'messages': False, 'retention': '12h'}),
-        OpenAIResponsesModelSettings(cache={'retention': '12h'}),
-        OpenAIResponsesModelSettings(
-            openai_cache_instructions=True, openai_prompt_cache_options={'mode': 'explicit', 'ttl': '30m'}
-        ),
-        OpenAIResponsesModelSettings(openai_service_tier='priority', openai_prompt_cache_key='conversation-1'),
+        {'cache': {'messages': False, 'retention': '12h'}},
+        {'cache': {'retention': '12h'}},
+        {'openai_cache_instructions': True, 'openai_prompt_cache_options': {'mode': 'explicit', 'ttl': '30m'}},
+        {'openai_service_tier': 'priority', 'openai_prompt_cache_key': 'conversation-1'},
     ],
     ids=['prefix-only', 'whole-12h', 'explicit-with-instructions', 'tier-and-key'],
 )
@@ -391,7 +389,7 @@ async def test_compaction_sends_no_cache_option_or_service_tier(
             ),
         ),
         (None, ModelRequestParameters(function_tools=[_LOOKUP], allow_image_output=True)),
-        (OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}]), None),
+        ({'openai_native_tools': [{'type': 'web_search'}]}, None),
         (None, ModelRequestParameters(function_tools=[replace(_LOOKUP, tool_kind='tool-search')])),
     ],
     ids=['web-search', 'tool-search', 'mcp-server', 'image-output', 'native-tools-setting', 'local-tool-search'],
@@ -402,7 +400,7 @@ async def test_compaction_is_unchanged_with_a_tool_that_is_not_a_function(
     """Not a VCR test: the endpoint isn't known to accept these tools, so there is nothing to record."""
     body = await _compaction_body(settings=_settings(settings), params=params)
 
-    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+    assert body == {'model': 'gpt-6.1-sol', 'input': _HISTORY_INPUT}
 
 
 @pytest.mark.skipif(not mcp_imports_successful(), reason='mcp not installed')
@@ -422,7 +420,7 @@ async def test_compaction_repeats_the_tools_of_an_mcp_toolset(allow_model_reques
     body = await _compaction_body(settings=_settings(), params=params)
 
     assert body == {
-        'model': 'gpt-6-sol',
+        'model': 'gpt-6.1-sol',
         'input': _HISTORY_INPUT,
         'tools': [
             {
@@ -457,6 +455,7 @@ async def test_compaction_does_not_redeclare_a_revealed_tool(allow_model_request
     """Not a VCR test: it pins the fields omitted for a history shape."""
     body = await _compaction_body(
         'gpt-5.4-mini',
+        profile={'openai_responses_compact_supports_conversation_fields': True},
         settings=_settings(),
         params=ModelRequestParameters(
             function_tools=[replace(_LOOKUP, defer_loading=True)], revealed_tool_names={'lookup'}
@@ -471,22 +470,33 @@ async def test_compaction_with_a_focus_is_unchanged(allow_model_requests: None):
     """Not a VCR test: it pins the omitted fields."""
     body = await _compaction_body(settings=_settings(), focus='Keep the room number.')
 
-    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT, 'instructions': 'Keep the room number.'}
+    assert body == {'model': 'gpt-6.1-sol', 'input': _HISTORY_INPUT, 'instructions': 'Keep the room number.'}
+
+
+def _deep_tool() -> dict[str, object]:
+    parameters: dict[str, object] = {}
+    inner = parameters
+    for _ in range(100_000):
+        child: dict[str, object] = {}
+        inner['x'] = child
+        inner = child
+    return {'type': 'function', 'name': 'deep', 'parameters': parameters}
 
 
 @pytest.mark.parametrize(
     'settings,params',
     [
-        (OpenAIResponsesModelSettings(openai_native_tools=None), None),  # pyright: ignore[reportArgumentType]
-        (OpenAIResponsesModelSettings(openai_native_tools=[{}]), None),  # pyright: ignore[reportArgumentType]
+        ({'openai_native_tools': None}, None),
+        ({'openai_native_tools': [{'name': 'untyped'}]}, None),
         (
             None,
             ModelRequestParameters(
                 function_tools=[replace(_LOOKUP, parameters_json_schema={'type': 'object', 'default': object()})]
             ),
         ),
+        ({'openai_native_tools': [_deep_tool()]}, None),
     ],
-    ids=['native-tools-none', 'native-tool-without-type', 'unserializable-schema'],
+    ids=['native-tools-none', 'native-tool-without-type', 'unserializable-schema', 'deeply-nested-tool'],
 )
 async def test_compaction_tolerates_values_it_never_sent(
     allow_model_requests: None, settings: OpenAIResponsesModelSettings | None, params: ModelRequestParameters | None
@@ -494,12 +504,16 @@ async def test_compaction_tolerates_values_it_never_sent(
     """Not a VCR test: no request can be recorded for a value of the wrong type."""
     body = await _compaction_body(settings=_settings(settings), params=params)
 
-    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+    assert body == {'model': 'gpt-6.1-sol', 'input': _HISTORY_INPUT}
 
 
 async def test_compaction_of_a_non_reasoning_model_sends_no_reasoning_or_text(allow_model_requests: None):
     """Not a VCR test: it pins the omitted fields."""
-    body = await _compaction_body('gpt-4.1', settings=OpenAIResponsesModelSettings(thinking='low'))
+    body = await _compaction_body(
+        'gpt-4.1',
+        settings=OpenAIResponsesModelSettings(thinking='low'),
+        profile={'openai_responses_compact_supports_conversation_fields': True},
+    )
 
     assert body.keys() == {'model', 'input', 'tools'}
 
@@ -525,7 +539,7 @@ async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model
                 'id': 'resp_1',
                 'object': 'response.compaction' if kind == 'compact' else 'response',
                 'created_at': 0,
-                'model': 'gpt-6-sol',
+                'model': 'gpt-6.1-sol',
                 'status': 'completed',
                 'output': [item if kind == 'compact' else message],
                 'parallel_tool_calls': True,
@@ -543,7 +557,7 @@ async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model
 
     client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
     agent = Agent(
-        OpenAIResponsesModel('gpt-6-sol', provider=OpenAIProvider(openai_client=client)),
+        OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=client)),
         capabilities=[NativeCompaction()],
         model_settings=_settings(),
     )
@@ -558,3 +572,126 @@ async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model
     assert {name: bodies['compact'].get(name) for name in fields} == {
         name: bodies['responses'][name] for name in fields
     }
+
+
+@pytest.mark.parametrize(
+    'model_name,sends_fields',
+    [
+        ('gpt-6.1-sol', True),
+        ('gpt-6.1-sol-2026-12-01', True),
+        ('gpt-6.1', False),
+        ('gpt-6.1-sol-pro', False),
+        ('gpt-6.2-sol', False),
+        ('gpt-5.4-mini', False),
+    ],
+)
+async def test_compaction_sends_the_fields_by_default_for_one_model(
+    allow_model_requests: None, model_name: str, sends_fields: bool
+):
+    """Not a VCR test: it pins which models get the fields."""
+    body = await _compaction_body(model_name, settings=_settings())
+
+    assert ('tools' in body) is sends_fields
+
+
+async def test_compaction_does_not_declare_a_tool_the_history_has_not_added(allow_model_requests: None):
+    """Not a VCR test: it pins the fields omitted while a tool is joining the run."""
+    params = ModelRequestParameters(function_tools=[_LOOKUP, _OTHER], introduced_tool_names={'other'})
+
+    body = await _compaction_body(settings=_settings(), params=params)
+
+    assert body == {'model': 'gpt-6.1-sol', 'input': _HISTORY_INPUT}
+
+
+@pytest.mark.parametrize(
+    'settings,native_tool,description',
+    [
+        (None, None, 'bad \ud800'),
+        ({'openai_text_verbosity': '\ud800'}, None, None),
+        ({'thinking': 'bogus'}, None, None),
+        (None, WebSearchTool(user_location={'type': 'approximate', 'city': 'Bogota'}), None),  # pyright: ignore[reportArgumentType]
+        (None, FileSearchTool(file_store_ids=None), None),  # pyright: ignore[reportArgumentType]
+        (None, MCPServerTool(id='docs', url=None), None),  # pyright: ignore[reportArgumentType]
+    ],
+    ids=[
+        'surrogate-description',
+        'surrogate-verbosity',
+        'unknown-thinking',
+        'web-search-location',
+        'file-search-ids',
+        'mcp-server-url',
+    ],
+)
+async def test_compact_history_does_not_raise_on_values_it_never_sent(
+    allow_model_requests: None,
+    settings: OpenAIResponsesModelSettings | None,
+    native_tool: WebSearchTool | FileSearchTool | MCPServerTool | None,
+    description: str | None,
+):
+    """Not a VCR test: no request can be recorded for a value that can't be sent."""
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'resp_compact',
+                'object': 'response.compaction',
+                'created_at': 0,
+                'output': [{'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'x'}],
+                'usage': {
+                    'input_tokens': 1,
+                    'output_tokens': 1,
+                    'total_tokens': 2,
+                    'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
+                    'output_tokens_details': {'reasoning_tokens': 0},
+                },
+            },
+        )
+
+    client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+    agent = Agent(
+        OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=client)),
+        capabilities=[NativeCompaction(), *([] if native_tool is None else [NativeTool(native_tool)])],
+        model_settings=settings,
+    )
+
+    @agent.tool_plain(description=description)
+    def lookup() -> str:
+        return 'x'  # pragma: no cover
+
+    await agent.compact_history(_HISTORY)
+
+    (body,) = bodies
+    assert body.keys() == {'model', 'input'}
+
+
+@pytest.mark.vcr
+async def test_compaction_after_a_run_against_the_api(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+):
+    model = OpenAIResponsesModel(
+        'gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
+    agent = Agent(
+        model,
+        instructions='You are the concierge of a hotel. Answer in one short sentence.',
+        capabilities=[NativeCompaction()],
+        model_settings=OpenAIResponsesModelSettings(
+            thinking='low', openai_text_verbosity='low', parallel_tool_calls=False
+        ),
+    )
+
+    @agent.tool_plain
+    def room_rate(room: int) -> int:
+        """The nightly rate of a room."""
+        return 100  # pragma: no cover
+
+    result = await agent.run('Is breakfast included?')
+    await agent.compact_history(result.all_messages())
+
+    (run,) = request_capture.bodies('/responses')
+    (compaction,) = request_capture.bodies('/responses/compact')
+    fields = ('tools', 'reasoning', 'text', 'parallel_tool_calls')
+    assert {name: compaction.get(name) for name in fields} == {name: run[name] for name in fields}
