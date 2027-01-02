@@ -352,6 +352,21 @@ def test_openrouter_model_profile_requires_provider_prefix() -> None:
         provider.model_profile('gpt-4o')
 
 
+@pytest.mark.parametrize(
+    ('schema', 'expected'),
+    [
+        ({'const': None}, {'type': 'null'}),
+        ({'const': None, 'type': 'null'}, {'type': 'null'}),
+        ({'const': None, 'type': ['string', 'null']}, {'type': 'null'}),
+        ({'const': None, 'type': 'string'}, {'type': 'string'}),
+        ({'anyOf': [{'type': 'string'}, {'const': None}]}, {'type': 'string', 'nullable': True}),
+    ],
+)
+def test_openrouter_google_const_null(schema: JsonSchema, expected: JsonSchema):
+    """Not a VCR test: cassettes match on method and URI, so a recording wouldn't check the declared schema."""
+    assert _OpenRouterGoogleJsonSchemaTransformer(schema).walk() == expected
+
+
 def test_openrouter_google_json_schema_transformer():
     """Test _OpenRouterGoogleJsonSchemaTransformer covers all transformation cases."""
     schema = {
