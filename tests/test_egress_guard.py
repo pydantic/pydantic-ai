@@ -471,6 +471,10 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_harness/opensandbox_sandbox/_backend.py::OpenSandboxBackend._create.create': _SANDBOX,
     'pydantic_ai_harness/opensandbox_sandbox/_backend.py::OpenSandboxBackend._find_created': _SANDBOX,
     'pydantic_ai_harness/opensandbox_sandbox/_backend.py::destroy_sandbox': _SANDBOX,
+    'pydantic_ai_harness/peers/_socket.py::_Transport.exchange': Site(
+        'application',
+        'Connects to a Unix socket in the directory the application gives `LocalSocketPeerNetwork`, not to a host.',
+    ),
     'pydantic_ai_harness/playwright/_toolset.py::PlaywrightBrowserSession.__aenter__': Site(
         'refused',
         'Part of `PlaywrightBrowser`, which raises `UserError` under `Egress`.',
