@@ -40,6 +40,12 @@ WebSocket transport probe (2026-09-15), and the live service on the dates given 
   not pass `env`; it runs the command under the POSIX `env` utility instead, which adds the
   variables to the Sprite's own environment:
   https://sprites.dev/api/sprites/exec
+* The exec API's `env` parameter, like the argv, goes in the WebSocket URL, where proxies and request
+  logs record it. So the variables travel as stdin data frames, which the SDK sends before the EOF
+  the wrapper waits on, and the wrapper runs the command under `env` with them. The wrapper refuses to
+  run the command when they don't arrive whole. `test_commands_get_a_usable_environment` in the live
+  tier is what checks a real Sprite delivers stdin data to a non-TTY exec; it passed on this path on
+  2026-12-21.
 * A disconnect does not stop a non-TTY command at once; it keeps running for
   `max_run_after_disconnect` (10 seconds by default; `0` means no limit, as the TTY default shows).
   The backend asks for one second, so closing the socket on a timeout or cancellation ends the
@@ -57,11 +63,13 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import io
 import logging
 import math
 import os
 import posixpath
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -773,14 +781,15 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         capture = f'/tmp/pydantic-ai-stderr-{uuid.uuid4().hex}'
         # `env` runs inside the wrapper: a `sh` such as dash drops variables whose names are not shell
         # identifiers from the environment it passes on.
-        args = _ending_with(marker, capture, self._command_args(command, shell, env))
+        argv, stdin, token = self._command_args(command, shell, env)
+        args = _ending_with(marker, capture, token, argv)
 
         # Acquiring the Sprite and each exec handshake attempt have their own bounds: the command's deadline
         # starts once its socket is open, so a slow handshake or a retry does not use it up.
         if sandbox is None:
             sandbox = await self._get_sandbox()
         deadline = anyio.CancelScope()
-        exec_command = _ExecCommand(sandbox.command(*args, cwd=directory), marker)
+        exec_command = _ExecCommand(_command(sandbox, args, directory, stdin), marker)
         code = -1
         interrupted = False
         try:
@@ -790,7 +799,7 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
                 for delay in (*_HANDSHAKE_RETRY_DELAYS, None):  # pragma: no branch - each breaks or raises
                     if await _start_or_back_off(exec_command, delay):
                         break
-                    exec_command = _ExecCommand(sandbox.command(*args, cwd=directory), marker)
+                    exec_command = _ExecCommand(_command(sandbox, args, directory, stdin), marker)
                 if timeout is not None:
                     deadline.deadline = anyio.current_time() + timeout
                 try:
@@ -823,9 +832,12 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         await _check_sprite_deleted(sandbox, deadline=deadline.deadline, finished=finished)
         return result
 
-    def _command_args(self, command: WorkspaceCommand, shell: bool, env: Mapping[str, str] | None) -> list[str]:
-        """`command`'s argv, run with the backend's environment and `env` over it."""
-        return _with_env(command_argv(command, shell), {**self._env, **(env or {})})
+    def _command_args(
+        self, command: WorkspaceCommand, shell: bool, env: Mapping[str, str] | None
+    ) -> tuple[list[str], bytes | None, str]:
+        """`command`'s argv, and the stdin and token that carry the backend's environment with `env` over it."""
+        stdin, token = _env_on_stdin({**self._env, **(env or {})})
+        return command_argv(command, shell), stdin, token
 
     async def _timed_out(
         self, exec_command: _ExecCommand, marker: str, capture: str, timeout: float, *, capture_stderr: bool
@@ -969,11 +981,17 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
             return await _ShellFilesystem(self).exists(path)
 
 
-def _ending_with(marker: str, capture: str, args: list[str]) -> list[str]:
+def _ending_with(marker: str, capture: str, token: str, args: list[str]) -> list[str]:
     """`args` run under a `sh` that reports their stdout, a `marker` line, then their stderr, all on stdout.
 
     The `sh` first reads stdin to its EOF, which the client sends once its socket is open: output
-    printed before the client's stream attaches is lost, beyond a short replay.
+    printed before the client's stream attaches is lost, beyond a short replay. Unless the `token` is
+    `-` (no environment), stdin carries `_env_on_stdin`'s words, which must end with it: they become the
+    start of the command, so it runs under `env`. Without the token at the end, the environment didn't
+    arrive whole, and the `sh` exits 125 without running the command rather than run it without its
+    environment. It still prints the marker, with its message after it as the command's stderr: a wrapper
+    that never reports is taken for one a deletion ended, which waits out `_DELETION_WAIT`. The token is
+    never empty: the exec URL carries argv as query values, and an empty one can be dropped on the way.
 
     The live Sprite's stderr stream is not dependable: the same command's stderr arrived on the stderr
     stream in one run and on the stdout stream in the next, whole lines included (2026-09-25), while
@@ -985,10 +1003,16 @@ def _ending_with(marker: str, capture: str, args: list[str]) -> list[str]:
     `exit`) runs the program on `PATH` and cannot end the wrapper before it reports.
     """
     script = (
-        'cat >/dev/null; err=$1; shift; : >"$err" || exit 125; '
+        'env_words=$(cat); err=$1; token=$2; shift 2; '
+        'if [ "$token" != - ]; then case $env_words in '
+        '*" $token") words=${env_words%" $token"}; eval "set -- $words"\' "$@"\';; '
+        f'*) printf "\\n%s\\n" {marker}; '
+        "echo 'the environment of the command did not arrive on stdin, so it did not run'; exit 125;; "
+        'esac; fi; unset env_words words; '
+        ': >"$err" || exit 125; '
         f'(exec "$@") 2>"$err"; status=$?; printf "\\n%s\\n" {marker}; cat "$err"; rm -f "$err"; exit "$status"'
     )
-    return ['sh', '-c', script, 'sh', capture, *args]
+    return ['sh', '-c', script, 'sh', capture, token, *args]
 
 
 def _split_output(stdout: bytes, stderr: bytes, marker: str) -> tuple[str, str]:
@@ -1002,17 +1026,28 @@ def _split_output(stdout: bytes, stderr: bytes, marker: str) -> tuple[str, str]:
     return head, tail + _decode(stderr)
 
 
-def _with_env(args: list[str], env: dict[str, str]) -> list[str]:
-    """`args` run under the POSIX `env` utility, which adds `env` to the Sprite's own environment."""
+def _env_on_stdin(env: dict[str, str]) -> tuple[bytes | None, str]:
+    """The stdin that has `_ending_with`'s wrapper run its command under `env`, and the token that ends it.
+
+    The words run the POSIX `env` utility, which adds `env` to the Sprite's own environment. They travel
+    on stdin because the exec API takes argv in its WebSocket URL, which proxies and request logs record.
+    """
     if not env:
-        return args
+        return None, '-'
     for key, value in env.items():
         if not key or '=' in key or '\0' in key or '\0' in value:
             raise ValueError(
                 f'illegal environment variable {key!r}: a name is non-empty without "=" or NUL, a value without NUL'
             )
+    token = uuid.uuid4().hex
     # `--` ends `env`'s options, so a name starting with `-` is not read as one.
-    return ['env', '--', *(f'{key}={value}' for key, value in env.items()), *args]
+    words = shlex.join(['env', '--', *(f'{key}={value}' for key, value in env.items())])
+    return f'{words} {token}'.encode(errors='surrogateescape'), token
+
+
+def _command(sandbox: AsyncSprite, args: list[str], directory: str | None, stdin: bytes | None) -> AsyncCmd:
+    """The exec command for `args`, with a fresh copy of `stdin` for each attempt."""
+    return sandbox.command(*args, cwd=directory, stdin=None if stdin is None else io.BytesIO(stdin))
 
 
 def _decode(data: bytes) -> str:

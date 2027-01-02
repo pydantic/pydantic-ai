@@ -17,7 +17,7 @@ from pydantic import BaseModel, create_model
 
 from pydantic_ai import Agent, DeprecatedModelWarning, ExternalToolset, Tool, ToolDefinition
 from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError, ModelSchemaTooComplexError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._anthropic_schema_limits import exceeded_limit, is_schema_too_complex_error
 from pydantic_ai.models.fallback import FallbackModel
@@ -31,14 +31,16 @@ from pydantic_ai.toolsets import AbstractToolset
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
 from ..conftest import message_shape
-from ..test_anthropic import MockAnthropic, completion_message
+from ..mock_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic import (
         AsyncAnthropic,
+        AsyncAnthropicAWS,
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,
     )
     from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaToolUseBlock, BetaUsage
@@ -294,7 +296,8 @@ async def test_default_output_over_limits_doesnt_warn_about_strict_mode(allow_mo
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        # `claude-sonnet-4-5` is deprecated, which `replay_deprecated_models` ignores until `simplefilter` overrides it.
+        # `claude-sonnet-4-5` is deprecated, which the session-level `filterwarnings` lines from
+        # `_configure_deprecated_model_warning_filters` ignore until `simplefilter` overrides them.
         warnings.filterwarnings('ignore', category=DeprecatedModelWarning)
         result = await Agent(model, output_type=inventory).run('Count.', model_settings={'thinking': True})
 
@@ -337,6 +340,53 @@ def test_strict_schema_limits_per_client(client: Callable[[], Any], enforced: bo
         assert prepared.output_mode == 'native'
 
 
+@pytest.mark.parametrize(
+    ('client', 'limits'),
+    [
+        pytest.param(lambda: AsyncAnthropic(api_key='test'), (256, None, None), id='anthropic'),
+        pytest.param(
+            lambda: AsyncAnthropicBedrock(api_key='test', aws_region='us-east-1'), (20, 24, 16), id='bedrock-invoke'
+        ),
+        pytest.param(
+            lambda: AsyncAnthropicBedrockMantle(api_key='test', aws_region='us-east-1'),
+            (20, 24, 16),
+            id='bedrock-mantle',
+        ),
+        pytest.param(
+            lambda: AsyncAnthropicGoogleCloud(
+                project='test', location='us-east5', workspace_id='ws-test', skip_auth=True
+            ),
+            (20, 24, 16),
+            id='google-cloud',
+        ),
+        pytest.param(
+            lambda: AsyncAnthropicAWS(api_key='test', aws_region='us-east-1', workspace_id='ws-test'),
+            (20, 24, 16),
+            id='claude-platform-aws',
+        ),
+        pytest.param(
+            lambda: AsyncAnthropicVertex(project_id='test', region='us-east5', access_token='test'),
+            (20, 24, 16),
+            id='vertex',
+        ),
+        pytest.param(lambda: AsyncAnthropicFoundry(api_key='test', resource='test'), (20, 24, 16), id='foundry'),
+    ],
+)
+def test_raised_strict_schema_limits_per_client(client: Callable[[], Any], limits: tuple[int, int | None, int | None]):
+    """Claude 5.6's raised limits are kept only on the plain client they were verified live on.
+
+    The Google Cloud, Bedrock, Bedrock Mantle, Claude Platform on AWS, Vertex, and Foundry clients keep the
+    standard limits until theirs are verified. A unit test, as it checks profile resolution, which sends no request.
+    """
+    model = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client()))
+
+    assert (
+        model.profile.get('anthropic_max_strict_tools'),
+        model.profile.get('anthropic_max_strict_optional_parameters'),
+        model.profile.get('anthropic_max_strict_union_parameters'),
+    ) == limits
+
+
 def test_unverified_client_can_opt_in_to_strict_schema_limits():
     """A Vertex or Foundry user whose deployment enforces the limits can opt in through the model's `profile`.
 
@@ -350,6 +400,63 @@ def test_unverified_client_can_opt_in_to_strict_schema_limits():
     )
 
     assert model.profile.get('anthropic_enforces_strict_schema_limits') is True
+
+
+@pytest.mark.parametrize(
+    'client',
+    [
+        pytest.param(
+            lambda: AsyncAnthropicVertex(project_id='test', region='us-east5', access_token='test'), id='vertex'
+        ),
+        pytest.param(lambda: AsyncAnthropicFoundry(api_key='test', resource='test'), id='foundry'),
+    ],
+)
+def test_raised_strict_schema_limits_enforced_on_opt_in_per_client(client: Callable[[], Any]):
+    """A Vertex or Foundry user who opts in gets the standard limits checked on a 5.6 model, not the raised ones.
+
+    An over-standard-limit strict request raises before it is sent, instead of going to the API under the raised
+    limits. A unit test, as it checks profile resolution and `prepare_request`, which sends no request.
+    """
+    model = AnthropicModel(
+        'claude-opus-5-6',
+        provider=AnthropicProvider(anthropic_client=client()),
+        profile=AnthropicModelProfile(anthropic_enforces_strict_schema_limits=True),
+    )
+    params = ModelRequestParameters(
+        output_mode='native', output_object=OutputObjectDefinition(json_schema=Survey.model_json_schema())
+    )
+
+    assert model.profile.get('anthropic_enforces_strict_schema_limits') is True
+    assert (
+        model.profile.get('anthropic_max_strict_tools'),
+        model.profile.get('anthropic_max_strict_optional_parameters'),
+        model.profile.get('anthropic_max_strict_union_parameters'),
+    ) == (20, 24, 16)
+    with pytest.raises(ModelRequestRejectedError, match='17 parameters with union types'):
+        model.prepare_request(None, params)
+
+
+def test_user_profile_can_raise_strict_schema_limits_on_unverified_client():
+    """A user's own `profile=` can still raise the limits on a client that keeps the standard ones by default.
+
+    A unit test, as it checks profile resolution, which sends no request.
+    """
+    client = AsyncAnthropicVertex(project_id='test', region='us-east5', access_token='test')
+    model = AnthropicModel(
+        'claude-opus-5-6',
+        provider=AnthropicProvider(anthropic_client=client),
+        profile=AnthropicModelProfile(
+            anthropic_max_strict_tools=256,
+            anthropic_max_strict_optional_parameters=None,
+            anthropic_max_strict_union_parameters=None,
+        ),
+    )
+
+    assert (
+        model.profile.get('anthropic_max_strict_tools'),
+        model.profile.get('anthropic_max_strict_optional_parameters'),
+        model.profile.get('anthropic_max_strict_union_parameters'),
+    ) == (256, None, None)
 
 
 async def test_schema_too_complex_error_has_hint(allow_model_requests: None, anthropic_model: ANTHROPIC_MODEL_FIXTURE):
@@ -428,6 +535,7 @@ class CountCase:
     tools: list[dict[str, Any]]
     output: dict[str, Any] | None
     exceeded: str | None
+    limits: tuple[int, int | None, int | None] = (20, 24, 16)
 
 
 # Each schema was sent to the Messages API in strict mode on 2026-10-26, and the API's own count decided `exceeded`.
@@ -501,6 +609,19 @@ COUNT_CASES = {
     ),
     'strict-tools-at-limit': CountCase([_LOOKUP] * 20, None, None),
     'strict-tools-over-limit': CountCase([_LOOKUP] * 21, None, '21 strict tools, over the limit of 20'),
+    # Claude 5.6's raised limits, verified live on the Claude API (2026-12-21): 25 strict tools and 30 optional
+    # parameters accepted where Opus 5.5 is rejected. Recursive schemas are still refused, as on earlier models.
+    'raised-strict-tools-fit': CountCase([_LOOKUP] * 25, None, None, limits=(256, None, None)),
+    'raised-strict-tools-over-limit': CountCase(
+        [_LOOKUP] * 257, None, '257 strict tools, over the limit of 256', limits=(256, None, None)
+    ),
+    'raised-optional-dont-count': CountCase([], _optional(30), None, limits=(256, None, None)),
+    'raised-recursive-still-rejected': CountCase(
+        [_object({'children': {'type': 'array', 'items': {'$ref': '#'}}}, ['children'])],
+        None,
+        'a recursive schema, which strict mode does not support',
+        limits=(256, None, None),
+    ),
     'counted-across-schemas': CountCase([_optional(13)], _optional(12), '25 optional parameters, over the limit of 24'),
     'recursive-definition': CountCase(
         [],
@@ -548,7 +669,16 @@ def test_exceeded_limit(case: CountCase):
 
     A unit test, as the cases pin the counting rules themselves.
     """
-    assert exceeded_limit(case.tools, case.output) == case.exceeded
+    assert (
+        exceeded_limit(
+            case.tools,
+            case.output,
+            max_strict_tools=case.limits[0],
+            max_optional_parameters=case.limits[1],
+            max_union_parameters=case.limits[2],
+        )
+        == case.exceeded
+    )
 
 
 @pytest.mark.parametrize(
@@ -567,3 +697,91 @@ def test_is_schema_too_complex_error(message: object, expected: bool):
     A unit test, as it pins message matching; the hinted 400s themselves are recorded in the cassettes above.
     """
     assert is_schema_too_complex_error(message) is expected
+
+
+async def test_claude_opus_5_6_raised_strict_tool_limit_live(allow_model_requests: None, anthropic_api_key: str):
+    """25 strict tools fit Claude Opus 5.6's raised limit of 256, where Opus 5.5 rejects over 20.
+
+    Recorded against the live API; the raised limit is wired through the provider's profile.
+    """
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+    tools = [
+        ToolDefinition(
+            name=f'tool_{i}',
+            description=f'Use {i}',
+            strict=True,
+            parameters_json_schema={
+                'type': 'object',
+                'properties': {'x': {'type': 'string'}},
+                'required': ['x'],
+                'additionalProperties': False,
+            },
+        )
+        for i in range(25)
+    ]
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='Call tool_0 with x set to hello.')])],
+        {'max_tokens': 256},
+        ModelRequestParameters(function_tools=tools),
+    )
+
+    assert response.finish_reason != 'error'
+
+
+async def test_claude_sonnet_5_6_raised_strict_tool_limit_live(allow_model_requests: None, anthropic_api_key: str):
+    """25 strict tools fit Claude Sonnet 5.6's raised limit of 256, where Sonnet 5.5 rejects over 20.
+
+    Recorded against the live API; the raised limit is wired through the provider's profile.
+    """
+    m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+    tools = [
+        ToolDefinition(
+            name=f'tool_{i}',
+            description=f'Use {i}',
+            strict=True,
+            parameters_json_schema={
+                'type': 'object',
+                'properties': {'x': {'type': 'string'}},
+                'required': ['x'],
+                'additionalProperties': False,
+            },
+        )
+        for i in range(25)
+    ]
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='Call tool_0 with x set to hello.')])],
+        {'max_tokens': 256},
+        ModelRequestParameters(function_tools=tools),
+    )
+
+    assert response.finish_reason != 'error'
+
+
+async def test_claude_sonnet_5_6_raised_optional_parameter_limit_live(
+    allow_model_requests: None, anthropic_api_key: str
+):
+    """30 optional parameters fit Claude Sonnet 5.6's raised limits, where Sonnet 5.5 rejects over 24.
+
+    Recorded against the live API; the raised limit is wired through the provider's profile.
+    """
+    from pydantic_ai.models import OutputObjectDefinition
+
+    m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+    optional_schema = {
+        'type': 'object',
+        'properties': {f'p{i}': {'type': 'string'} for i in range(30)},
+        'additionalProperties': False,
+    }
+    params = ModelRequestParameters(
+        output_mode='native', output_object=OutputObjectDefinition(json_schema=optional_schema, strict=True)
+    )
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='Return a JSON object with p0 set to the word hi.')])],
+        {'max_tokens': 512},
+        params,
+    )
+
+    assert response.finish_reason != 'error'

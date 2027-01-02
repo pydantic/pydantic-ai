@@ -4,8 +4,6 @@ Choose the model for an agent run from a named menu, using another Pydantic AI m
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/model_router/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://ai.pydantic.dev/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Model Router: choose a model from a named menu
@@ -80,7 +78,7 @@ The router agent is given the run's message history as its own `message_history`
 
 That input is not bounded. In `'per_step'` mode each routing request grows with the conversation, so a long run eventually spends more on routing than the choice is worth, and a history that outgrows the router's context window fails the request and falls back to `default`. Pair `'per_step'` routing with [compaction](https://ai.pydantic.dev/harness/compaction/) to bound it: the compacted history is what the router reads, which is usually what you wanted it to read anyway.
 
-Routing reads that history one step behind compaction. Pydantic AI selects the step's model before `before_model_request` runs, and `before_model_request` is where compaction rewrites the history, so on the step that compacts, the router is handed the history compaction is about to replace (the largest the history ever gets). Size the router's context window against the point compaction triggers, not against the compacted result.
+Routing reads that history one step behind compaction. Pydantic AI selects the step's model before `process_history` and `before_model_request` run, and those are where compaction rewrites the history, so on the step that compacts, the router is handed the history compaction is about to replace (the largest the history ever gets). Size the router's context window against the point compaction triggers, not against the compacted result.
 
 ## When routing runs
 

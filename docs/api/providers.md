@@ -40,6 +40,8 @@
 
 ::: pydantic_ai.providers.deepgram
 
+::: pydantic_ai.providers.fishaudio
+
 ::: pydantic_ai.providers.deepseek
 
 ::: pydantic_ai.providers.bedrock
@@ -103,6 +105,8 @@
 ::: pydantic_ai.providers.alibaba.AlibabaProvider
 
 ::: pydantic_ai.providers.sambanova.SambaNovaProvider
+
+::: pydantic_ai.providers.sarvam.SarvamProvider
 
 ::: pydantic_ai.providers.stav.StavProvider
 

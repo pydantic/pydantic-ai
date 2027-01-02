@@ -132,6 +132,7 @@ class OrdinalAuth(Generic[DepsT]):
 class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
     """`Ordinal` and its settings menu; without a terminal, refuses to load when its chosen key is missing."""
 
+    _mcp_server = 'Ordinal'
     credentials = (_KEY_SLOT, SIGN_IN)
 
     def __init__(self, host: PluginHost[DepsT], settings: OrdinalSettings) -> None:

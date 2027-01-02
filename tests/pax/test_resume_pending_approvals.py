@@ -16,7 +16,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenied, ToolFailed
+from pydantic_ai import Agent, DeferredToolRequests, RunContext, SkipModelRequest, Tool, ToolDenied, ToolFailed
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
@@ -302,6 +302,43 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         store = resumed.session.pending_deferred_store
         assert store is not None
         assert await store.get(conversation_id) is None
+
+
+async def test_resume_whose_approved_call_raises_a_skip_keeps_no_refusal(tmp_path: Path) -> None:
+    """A skip an approved call raises on resume isn't a refusal of a prompt, so the history doesn't keep its response.
+
+    The resumed run runs the call before its first request, so no response of its own exists yet, but its history
+    ends on the tool results, not on a prompt. Kept after the unanswered call, the response would leave that call
+    without a result for the next turn.
+    """
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    conversation_id = await _crash_while_waiting_approval(
+        workspace, tmp_path / 'before', tmp_path / 'after', _removing_agent([])
+    )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        # The resumed run fails in the approved call, before it asks the model anything.
+        return ModelResponse(parts=[TextPart('unreachable')])
+
+    def run_command(command: str) -> str:
+        raise SkipModelRequest(ModelResponse(parts=[TextPart('a sub-agent refused')]))
+
+    tool = Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
+    agent = Agent(streamed(respond), deps_type=type(None), tools=[tool])
+
+    async def approve(held: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision(approved=True)
+
+    resumed, _ = _shell(workspace, tmp_path / 'after', agent, plugins=(approval_handler(approve),))
+    resumed.send_input(f'/resume {conversation_id}')
+    resumed.send_input('/exit')
+    assert await resumed.run() == 'exit'
+    messages = list(resumed.session.messages)
+    await resumed.close('exit')
+
+    assert 'a sub-agent refused' not in repr(messages)
+    assert not isinstance(messages[-1], ModelResponse)
 
 
 async def test_resume_under_wider_permissions_runs_without_asking(tmp_path: Path) -> None:

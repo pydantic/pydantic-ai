@@ -9,8 +9,6 @@ Run your agent's commands and file edits in an isolated [E2B](https://e2b.dev) c
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/e2b_sandbox/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: E2B Sandbox: your agent's commands run in an E2B cloud sandbox
@@ -289,8 +287,6 @@ The preview is public. With `network_options={'allow_public_traffic': False}`, r
 | `desktop` | Give the sandbox a screen for [`ComputerUse`](computer-use.md): `True` for 1280x800, or a `(width, height)`. The size applies when the screen first starts. Without a `template`, a new sandbox uses E2B's `desktop` template. Default: `False`. |
 
 `template`, `allow_internet_access` and `network_options` only shape a new sandbox. The other options also apply when you reattach, and `destroy` uses `client`.
-
-`network` is the deprecated name of `network_options` and still works, with a warning.
 
 ## Limits
 

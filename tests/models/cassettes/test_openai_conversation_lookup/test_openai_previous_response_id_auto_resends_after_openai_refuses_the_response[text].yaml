@@ -1,0 +1,234 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "554"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.1-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Reply with the single word: done."
+        previous_response_id: resp_0f3a9c1e7b5d2a4800695c1e2b3d4c81969e0a1b2c3d4e5f60
+        prompt_cache_options:
+          comparison_response_id: resp_0f3a9c1e7b5d2a4800695c1e2b3d4c81969e0a1b2c3d4e5f60
+        reasoning:
+          context: all_turns
+        tool_choice: none
+        tools:
+        - name: lookup
+          parameters:
+            additionalProperties: false
+            properties: {}
+            type: object
+          type: function
+          description: null
+          strict: false
+  response:
+    status: 400
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "19"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        error:
+          code: previous_response_not_found
+          message: >-
+            Previous response with id
+            'resp_0f3a9c1e7b5d2a4800695c1e2b3d4c81969e0a1b2c3d4e5f60' not found.
+          param: previous_response_id
+          type: invalid_request_error
+  recorded_at: 2027-01-02T00:10:23.063131+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "599"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.1-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Look up a value
+        - role: assistant
+          id: msg_0f3a9c1e7b5d2a4800695c1e2c9f7481969e0a1b2c3d4e5f60
+          content:
+          - text: Partial
+            type: output_text
+            annotations: []
+          type: message
+          status: completed
+        - role: user
+          content: "Reply with the single word: done."
+        reasoning:
+          context: all_turns
+        tool_choice: none
+        tools:
+        - name: lookup
+          parameters:
+            additionalProperties: false
+            properties: {}
+            type: object
+          type: function
+          description: null
+          strict: false
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "939"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1798848623
+        created_at: 1798848623
+        error: null
+        frequency_penalty: 0.0
+        id: resp_0f3a9c1e7b5d2a48006b38406f2e5481968075fdda78e1e4a5
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.1-sol
+        moderation: null
+        object: response
+        output:
+        - content:
+          - annotations: []
+            logprobs: []
+            text: done
+            type: output_text
+          id: msg_0f3a9c1e7b5d2a48006b38406fd85481969cfa07a35d044a0b
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: none
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - description: null
+          name: lookup
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties: {}
+            type: object
+          strict: false
+          type: function
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 51
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 5
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 56
+        user: null
+        metadata: {}
+  recorded_at: 2027-01-02T00:10:24.152529+00:00

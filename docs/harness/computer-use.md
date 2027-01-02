@@ -11,8 +11,6 @@ the result.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/computer_use/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Computer Use: control a workspace desktop through the computer tool
@@ -192,7 +190,14 @@ For the `zoom` and `cursor_position` actions, also implement
 - If the screen changes size, a call that gives positions is refused until the model takes a new screenshot.
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
-- A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
+- A drag must finish within one run, approvals included: when a run ends, or `ComputerUse` is unloaded, held mouse buttons are released.
+- A run that has a shell tool is told how to start programs from it, in an append-mode instruction block, so a
+  shell that joins mid-run arrives as a change and the instructions the conversation started with stay the same.
+  Every `ComputerUse` run's history therefore holds an
+  [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart], as a
+  [`LabelCrossModelHistory`](label-cross-model-history.md) run's does: code that calls
+  [`Model.compact_messages`][pydantic_ai.models.Model.compact_messages] directly should pass it
+  [`model.prepare_messages(...)`][pydantic_ai.models.Model.prepare_messages] first.
 
 ## Telemetry
 

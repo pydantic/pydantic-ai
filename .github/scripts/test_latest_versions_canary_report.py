@@ -769,6 +769,9 @@ def test_canary_resolves_once_and_splits_suites_and_shards_without_dropping_test
     assert '-o junit_family=xunit1 tests/durable_exec' in test_step.run
     assert '-o junit_family=xunit1 -m temporal' in test_step.run
     assert 'shard_durations.py select' in test_step.run
+    # `select` prints no paths: without both flags every shard would run the whole suite.
+    assert '--ignore-file "${RUNNER_TEMP}/shard-ignore.txt"' in test_step.run
+    assert '--shard-ignore-file="${RUNNER_TEMP}/shard-ignore.txt"' in test_step.run
 
 
 def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Path, root: Path):

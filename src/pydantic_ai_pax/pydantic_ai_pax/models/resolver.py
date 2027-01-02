@@ -14,15 +14,17 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai_pax.config import AccountSettings, Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import CONNECTIONS, COPILOT_ENV_TOKENS, LOGINS, hosted
+from pydantic_ai_pax.models import CONNECTIONS, COPILOT_ENV_TOKENS, LOGINS, claude_code, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
 from pydantic_ai_pax.plugins import (
     ModelProvider,
     PluginLogin,
+    _runs_already,  # pyright: ignore[reportPrivateUsage] -- same package
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, SettingsMenu
 
 if TYPE_CHECKING:
+    from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai_pax.auth import CodexAuth
     from pydantic_ai_pax.models.accounts import Account
@@ -48,6 +50,7 @@ def no_api_key(provider: str) -> UserError:
 
 def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> None:
     """Fail when `/model settings` saved a `base_url` or `api_key` that `provider`'s models are not built with."""
+    plugin = plugin or provider == claude_code.ACCOUNT  # Claude Code signs in for itself, as a plugin does.
     if plugin and 'base_url' in built:
         raise no_endpoint(provider)
     if 'api_key' in built:
@@ -91,6 +94,24 @@ def _saved_base_url(store: SettingsStore, name: str) -> str | None:
     return None
 
 
+def _saved_settings_refused(store: SettingsStore, name: str) -> bool:
+    """Whether building `name` on its one account fails for a `base_url` or `api_key` saved for it."""
+    built: dict[str, str] = {}
+    if _saved_api_key(store, name) is not None:
+        built['api_key'] = ''
+    if _saved_base_url(store, name) is not None:
+        built['base_url'] = ''
+    if not built:
+        return False
+    provider = parse_model(name).provider
+    try:
+        # A plugin can't take a prefix Pax already runs, so any other prefix is a plugin's.
+        _check_built(provider, built, plugin=not _runs_already(provider))
+    except UserError:
+        return True
+    return False
+
+
 def saved_key_names() -> frozenset[str]:
     """The names of the `/keys` entries, read once; none when the key store can't be read."""
     from pydantic_ai_pax.config.api_keys import load_keys
@@ -111,22 +132,89 @@ def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str,
     return None
 
 
-def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, keys: Collection[str]) -> bool:
+def _credential_usable(account_name: str, *, keys: Collection[str], checked: dict[str, bool]) -> bool:
+    """Whether `account_name` has stored credentials whose `KeyReference`, if any, still exists in `keys`.
+
+    Each distinct `account_name` is read once per filter pass, cached in `checked`.
+    """
+    if (cached := checked.get(account_name)) is not None:
+        return cached
+    from keyring.errors import KeyringError
+
+    from pydantic_ai_pax.config.api_keys import referenced_key_name
+    from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials
+
+    usable = False
+    if has_credentials(account=account_name):
+        try:
+            raw = load_credentials(account=account_name)
+            key_name = None if raw is None else referenced_key_name(raw)
+            usable = raw is not None and (key_name is None or key_name in keys)
+        except (KeyringError, UserError, OSError, ValueError):
+            usable = False
+    checked[account_name] = usable
+    return usable
+
+
+def _default_account_has_credentials(
+    ref: ModelRef,
+    *,
+    store: SettingsStore,
+    has_override_key: bool,
+    keys: Collection[str],
+    checked: dict[str, bool],
+) -> bool:
+    """Whether the default account of `ref.provider` has usable credentials."""
+    from pydantic_ai_pax.config.credential_store import has_credentials
+
+    if ref.provider == claude_code.ACCOUNT:
+        # Claude Code keeps its own login: Pax records the account at `/login`, as it does a plugin's.
+        return any(
+            row.provider == ref.provider and row.profile is None and row.plugin_login is not None
+            for row in store.accounts()
+        )
+    if ref.provider == 'github-copilot':
+        return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
+    if ref.provider in LOGINS:
+        return has_credentials(account=ref.provider)
+    if ref.provider in CONNECTIONS:
+        if has_override_key:
+            return has_credentials(account=ref.provider)
+        return _credential_usable(ref.provider, keys=keys, checked=checked)
+    if ref.provider in hosted.ENDPOINTS and not has_override_key and has_credentials(account=ref.provider):
+        return _credential_usable(ref.provider, keys=keys, checked=checked)
+    return True
+
+
+def _account_has_credentials(
+    store: SettingsStore,
+    ref: ModelRef,
+    *,
+    name: str,
+    keys: Collection[str],
+    checked: dict[str, bool],
+) -> bool:
     """Whether the single account named by `ref` has stored, env, or model-level credentials."""
     from pydantic_ai_pax.config.credential_store import has_credentials
     from pydantic_ai_pax.models.profiles import account
 
+    has_override_key = False
     if (key := _saved_api_key(store, name)) is not None and ref.provider not in LOGINS:
         keyed = _saved_key_runs(store, ref, name=name, key=key, keys=keys)
         if keyed is not None:
             return keyed
+        has_override_key = True
     if ref.profile in (None, DEFAULT):
-        if ref.provider == 'github-copilot':
-            return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
-        if ref.provider in (*LOGINS, *CONNECTIONS):
-            return has_credentials(account=ref.provider)
-        return True
-    return has_credentials(account=account(ref.provider, ref.profile)) or any(
+        return _default_account_has_credentials(
+            ref, store=store, has_override_key=has_override_key, keys=keys, checked=checked
+        )
+    acct = account(ref.provider, ref.profile)
+    stored = (
+        has_credentials(account=acct)
+        if has_override_key or ref.provider in LOGINS
+        else _credential_usable(acct, keys=keys, checked=checked)
+    )
+    return stored or any(
         row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
         for row in store.accounts()
     )
@@ -149,17 +237,35 @@ def _pooling(
 
 
 def _pool_has_credentials(
-    store: SettingsStore, ref: ModelRef, *, pool_accounts: bool, listed_accounts: Sequence[AccountSettings]
+    store: SettingsStore,
+    ref: ModelRef,
+    *,
+    pool_accounts: bool,
+    listed_accounts: Sequence[AccountSettings],
+    keys: Collection[str],
+    checked: dict[str, bool],
 ) -> bool | None:
     """`bool` when `ref` resolves through account pooling, else `None` to check a single account."""
     from pydantic_ai_pax.models.accounts import pool
 
     mode = _pooling(ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
-    if mode == 'all':
-        return bool(pool(store, ref.provider, listed_accounts))
-    if mode == 'several' and len(pool(store, ref.provider, listed_accounts)) > 1:
-        return True
-    return None
+    if mode is None:
+        return None
+    members = pool(store, ref.provider, listed_accounts)
+    if mode == 'several' and len(members) <= 1:
+        return None
+    usable = False
+    for member in members:
+        pinned = member.pinned(ref.name)
+        if _saved_settings_refused(store, pinned):
+            # Like `ModelResolver._usable`, a pool skips a plugin account that can't be built, and fails on any other.
+            if member.plugin_login is None:
+                return False
+        elif _account_has_credentials(store, parse_model(pinned), name=pinned, keys=keys, checked=checked):
+            usable = True
+        else:
+            return False
+    return usable
 
 
 def model_has_credentials(
@@ -170,16 +276,19 @@ def model_has_credentials(
     listed_accounts: Sequence[AccountSettings] = (),
     chains: Mapping[str, Sequence[str]] | None = None,
     keys: Collection[str] | None = None,
+    checked_accounts: dict[str, bool] | None = None,
 ) -> bool:
     """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
 
     Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
     `keys` are the `/keys` entry names, as `saved_key_names` reads them once for a pass over many models.
+    `checked_accounts` caches each account's decrypted credential check across one filter pass.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
     all_chains = store.chains() if chains is None else chains
     keys = saved_key_names() if keys is None else keys
+    checked = {} if checked_accounts is None else checked_accounts
     try:
         _check_saved(store, name)
     except (UserError, ValueError):
@@ -195,6 +304,7 @@ def model_has_credentials(
                 listed_accounts=listed_accounts,
                 chains=all_chains,
                 keys=keys,
+                checked_accounts=checked,
             )
             for member in members
         )
@@ -202,16 +312,28 @@ def model_has_credentials(
     ref = parse_model(name)
     if not ref.provider:
         return True
-    if _saved_api_key(store, name) is not None:
-        try:
-            _check_built(ref.provider, {'api_key': ''}, plugin=False)
-        except UserError:
-            return False
     if (
-        pooled := _pool_has_credentials(store, ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
+        pooled := _pool_has_credentials(
+            store,
+            ref,
+            pool_accounts=pool_accounts,
+            listed_accounts=listed_accounts,
+            keys=keys,
+            checked=checked,
+        )
     ) is not None:
         return pooled
-    return _account_has_credentials(store, ref, name=name, keys=keys)
+    return not _saved_settings_refused(store, name) and _account_has_credentials(
+        store, ref, name=name, keys=keys, checked=checked
+    )
+
+
+def fallback_model(first: Model | str, *rest: Model | str) -> 'FallbackModel':
+    """A `FallbackModel` that also falls back on a refusal, for running a chain or pool outside a session."""
+    from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
+    from pydantic_ai.models.fallback import FallbackModel
+
+    return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError))
 
 
 class CodexProviderHold:
@@ -328,16 +450,13 @@ class ModelResolver:
     async def resolve(self, name: str) -> Model | str:
         """Build `PROVIDER[@PROFILE]:NAME` or `chain:NAME`; a core model without a profile stays a string.
 
-        A name that runs on several models, as `expand` lists them, is a `FallbackModel` that also falls
-        back on a refusal, for running outside a session, whose runs use the `ModelFallback` capability.
+        A name that runs on several models, as `expand` lists them, is a `fallback_model`, for running outside a
+        session, whose runs use the `ModelFallback` capability.
         """
-        from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
-        from pydantic_ai.models.fallback import FallbackModel
-
         probed: dict[str, Model | str] = {}
         names = await self._expand(name, probed)
         first, *rest = [probed.pop(model, None) or await self._one_account(model) for model in names]
-        return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError)) if rest else first
+        return fallback_model(first, *rest) if rest else first
 
     async def expand(self, name: str) -> list[str]:
         """The models `name` runs on in order, each on one account: a chain's, or every pooled account's.
@@ -418,10 +537,18 @@ class ModelResolver:
 
                 limit_retry_after(model=model)
             return model
+        if ref.provider == claude_code.ACCOUNT:
+            return await to_thread.run_sync(partial(claude_code.model, name), abandon_on_cancel=True)
         if ref.profile is not None or built or ref.provider in hosted.ENDPOINTS:
             from pydantic_ai_pax.models import key_profiles
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
+        from pydantic_ai_pax.models.model_catalog import check_installed
+
+        try:
+            await to_thread.run_sync(check_installed, name, abandon_on_cancel=True)
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
         return name
 
     async def _built(self, name: str) -> dict[str, str]:

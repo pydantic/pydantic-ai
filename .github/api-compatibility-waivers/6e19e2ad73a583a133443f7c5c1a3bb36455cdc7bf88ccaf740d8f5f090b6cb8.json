@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "`Timers` binds the run to its registry in `on_activate` and unbinds it in `on_deactivate` instead of `wrap_run`, so a copy loaded mid-run with `defer_loading=True` can use its tools. `Timers.wrap_run` still resolves to the `AbstractCapability` base hook, so a subclass that calls `super().wrap_run(...)` keeps working.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19424"
+}

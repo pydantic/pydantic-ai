@@ -11,6 +11,7 @@ import posixpath
 import re
 import shutil
 import stat
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -760,6 +761,54 @@ async def test_shell_symlink_write_is_atomic_and_preserves_target_mode(tmp_path:
 
 
 @posix_only
+@pytest.mark.parametrize(
+    ('size', 'lose_after', 'keep'),
+    [
+        pytest.param(150 * 1024, 1, None, id='first-chunk-removed'),
+        pytest.param(150 * 1024, 3, None, id='several-chunks-removed'),
+        pytest.param(150 * 1024, 4, 0, id='emptied'),
+        # A multiple of 4 characters, so what is left is valid base64.
+        pytest.param(40 * 1024, 1, 1024, id='only-chunk-cut'),
+    ],
+)
+async def test_shell_write_refuses_a_staged_file_that_lost_data(
+    tmp_path: Path, size: int, lose_after: int, keep: int | None
+) -> None:
+    """A machine that restarts between two commands can lose what the earlier ones staged."""
+
+    class LosingBackend(RunOnlyWorkspaceBackend):
+        chunks = 0
+
+        async def run(
+            self,
+            command: str | Sequence[str],
+            *,
+            shell: bool = False,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            result = await super().run(command, shell=shell, env=env, timeout=timeout)
+            if isinstance(command, str) and "printf '%s'" in command:
+                self.chunks += 1
+                if self.chunks == lose_after:
+                    (staged,) = [path async for path in anyio.Path(tmp_path).glob('.pydantic-ai-*')]
+                    if keep is None:
+                        await staged.unlink()
+                    else:
+                        await anyio.to_thread.run_sync(os.truncate, staged, keep)
+            return result
+
+    target = tmp_path / 'data.bin'
+    target.write_bytes(b'original')
+    backend = LosingBackend(LocalWorkspaceBackend(tmp_path))
+    with pytest.raises(WorkspaceError, match='lost part of the data'):
+        await Workspace(backend).write_bytes('data.bin', os.urandom(size))
+    assert backend.chunks >= lose_after
+    assert target.read_bytes() == b'original'
+    assert [path.name for path in tmp_path.iterdir()] == ['data.bin']
+
+
+@posix_only
 @pytest.mark.parametrize('cleanup_fails', [False, True])
 async def test_shell_write_preserves_the_original_error_when_cleanup_fails(tmp_path: Path, cleanup_fails: bool) -> None:
     cleanup_attempted = False
@@ -1102,8 +1151,26 @@ async def test_path_authority_keys_resolve_through_links(authority_root: Path) -
         ('operator', {'vendor': 'user'}, 'vendor/ours', 'user'),
         # A raising entry under the directory doesn't raise the rest of it.
         ('none', {'vendor/ours': 'operator'}, 'vendor', 'none'),
-        # Entries match ignoring case.
+        # Entries match ignoring case and Unicode normalization.
         ('operator', {'Vendor/Ours': 'none'}, 'vendor', 'none'),
+        (
+            'operator',
+            {unicodedata.normalize('NFD', 'données/ours'): 'none'},
+            unicodedata.normalize('NFC', 'données'),
+            'none',
+        ),
+        (
+            'operator',
+            {unicodedata.normalize('NFC', 'données/ours'): 'none'},
+            unicodedata.normalize('NFD', 'données'),
+            'none',
+        ),
+        (
+            'operator',
+            {unicodedata.normalize('NFD', 'DONNÉES/ours'): 'none'},
+            unicodedata.normalize('NFC', 'données'),
+            'none',
+        ),
         # Outside the working directory, `'none'` unless an entry contains it.
         ('operator', {}, '..', 'none'),
     ],
@@ -1207,6 +1274,79 @@ async def test_another_spelling_of_a_lower_path_is_lowered_too(authority_root: P
         )
         == 'none'
     )
+
+
+@posix_only
+async def test_another_unicode_normalization_of_a_lower_path_is_lowered_too(authority_root: Path) -> None:
+    root = authority_root
+    nfc, nfd = unicodedata.normalize('NFC', 'données'), unicodedata.normalize('NFD', 'données')
+    assert nfc != nfd
+    # On a filesystem that ignores normalization (macOS by default) these are one directory; on this one they're
+    # siblings, which only get lowered.
+    ws = _authority_workspace(root, authority={nfc: 'none'})
+    assert await ws.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await ws.authority_of(str(root / nfd / 'authored')) == 'none'
+    assert await ws.authority_of(f'{nfd.upper()}/AGENTS.md') == 'none'
+    assert await ws.authority_of(f'{nfc}/AGENTS.md') == 'none'
+    assert await ws.authority_of('AGENTS.md') == 'operator'
+    assert await _authority_workspace(root, authority={nfd: 'none'}).authority_of(f'{nfc}/AGENTS.md') == 'none'
+    # Normalizing never raises: an NFD spelling of an NFC `'operator'` key stays at the default.
+    lowered = _authority_workspace(root, {'.': 'none', nfc: 'operator'})
+    assert await lowered.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await lowered.authority_of(f'{nfc}/AGENTS.md') == 'operator'
+
+
+def _canonical(path: str) -> str:
+    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())
+
+
+class _AliasingWorkspace(FakeWorkspace):
+    """A filesystem that ignores case and Unicode normalization but keeps the spelling it's given, like macOS's.
+
+    Its working directory has an accented name, and one symlink leads elsewhere.
+    """
+
+    root = unicodedata.normalize('NFC', '/données')
+
+    def __init__(self, link: str, target: str) -> None:
+        super().__init__('aliasing')
+        self.link = link
+        self.target = target
+
+    async def working_dir(self) -> str:
+        return self.root
+
+    async def realpath(self, path: str) -> str:
+        path = await super().realpath(path)
+        parts = path.split('/')
+        depth = len(self.link.split('/'))
+        if _canonical('/'.join(parts[:depth])) == _canonical(self.link):
+            return posixpath.join(self.target, *parts[depth:])
+        return path
+
+
+@pytest.mark.parametrize(
+    'spelling',
+    [unicodedata.normalize('NFD', '/données'), '/DONNÉES'],
+    ids=['nfd', 'upper'],
+)
+async def test_a_link_written_in_another_spelling_of_the_working_directory_is_seen(spelling: str) -> None:
+    root = _AliasingWorkspace.root
+    backend = _AliasingWorkspace(f'{root}/vendor/ln', f'{root}/trusted')
+    ws = AuthorityWorkspace(Workspace(backend), authority={'vendor': 'none'})
+
+    assert await ws.authority_of(f'{root}/trusted/a.py') == 'operator'
+    assert await ws.authority_of(f'{root}/vendor/ln/a.py') == 'none'
+    assert await ws.authority_of(f'{spelling}/vendor/ln/a.py') == 'none'
+
+
+async def test_a_raising_key_written_in_another_spelling_is_still_capped_by_a_lower_path() -> None:
+    root = _AliasingWorkspace.root
+    backend = _AliasingWorkspace(f'{root}/vendor/ln', '/elsewhere')
+    nfd_link = unicodedata.normalize('NFD', f'{root}/vendor/ln')
+    for link in (f'{root}/vendor/ln', nfd_link):
+        ws = AuthorityWorkspace(Workspace(backend), authority={'.': 'none', 'vendor': 'none', link: 'operator'})
+        assert await ws.authority_of('/elsewhere/a.py') == 'none'
 
 
 @posix_only
@@ -2443,6 +2583,34 @@ async def test_shell_remove_refuses_canonical_root_via_alias(tmp_path: Path) -> 
     workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(root)))
     with pytest.raises(ValueError, match='workspace root'):
         await workspace.remove(str(alias_parent / 'root'))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
+async def test_shell_remove_refuses_the_root_in_any_case(tmp_path: Path) -> None:
+    """A filesystem that ignores case (the macOS default) also names a root at `<base>/ws` as `<base>/WS` (#17416)."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(root)))
+    for path in (base / 'WS', base.parent / base.name.upper()):
+        with pytest.raises(ValueError, match='workspace root'):
+            await workspace.remove(str(path))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
+async def test_move_and_copy_refuse_the_root_in_any_case(tmp_path: Path) -> None:
+    """`normcase` folds case on Windows only, but the macOS default filesystem ignores case too."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(LocalWorkspaceBackend(root))
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='the workspace root or its ancestor'):
+            await operation(str(base / 'WS'), str(base / 'elsewhere'))
     assert (root / 'safe').read_bytes() == b'safe'
 
 

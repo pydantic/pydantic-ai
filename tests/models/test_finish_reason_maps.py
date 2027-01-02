@@ -140,6 +140,17 @@ _GOOGLE_STRING_KEYED_FINISH_REASONS: dict[str, Exempt] = {
     ),
 }
 """`_FINISH_REASON_MAP` keys an older google-genai's `FinishReason` doesn't list; exempt only while it doesn't."""
+_ANTHROPIC_STRING_KEYED_STOP_REASONS: dict[str, Exempt] = {
+    'schema_enforcement_failed': Exempt(
+        'Claude 5.6 structured outputs end with it; `anthropic` lists it from 2.24, and the map keys it by string so '
+        'an earlier release maps it.'
+    ),
+    'server_timeout': Exempt(
+        'Resumable Messages requests end with it at the server timeout; `anthropic` lists it from 2.25, and the map '
+        'keys it by string so an earlier release maps it.'
+    ),
+}
+"""`FINISH_REASON_MAP` keys an older anthropic's `BetaStopReason` doesn't list; exempt only while it doesn't."""
 _PENDING = Exempt('A pending status: the response has no finish reason yet, and `response_status_to_state` carries it.')
 _OPENAI_STYLE = Exempt(
     'The chat-completion API types `finish_reason` as `str` and returns OpenAI-style values, as the '
@@ -151,6 +162,11 @@ MAPS: dict[str, Case | Exempt] = {
         source='anthropic.types.beta.BetaStopReason',
         sdk_values=lambda: literal_values(BetaStopReason),
         map_items=lambda: anthropic_map.items(),
+        unlisted={
+            value: exempt
+            for value, exempt in _ANTHROPIC_STRING_KEYED_STOP_REASONS.items()
+            if anthropic_available() and value not in literal_values(BetaStopReason)
+        },
         marks=requires(anthropic_available, 'anthropic'),
     ),
     'pydantic_ai.models.bedrock._FINISH_REASON_MAP': Case(

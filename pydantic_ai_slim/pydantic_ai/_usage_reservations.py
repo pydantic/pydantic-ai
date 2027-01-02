@@ -39,6 +39,8 @@ __all__ = (
     'reserved_requests',
     'reserved_tool_calls',
     'reserved_usage_limits',
+    'reserves',
+    'reserving_all',
 )
 
 
@@ -118,12 +120,36 @@ def claimed_request(usage: RunUsage) -> Generator[None]:
         _claim.reset(token)
 
 
+_reserving_all: ContextVar[bool] = ContextVar('pydantic_ai.reserving_all', default=False)
+"""Whether runs started here reserve their requests and tool calls even when their own limits don't cap them."""
+
+
+@contextmanager
+def reserving_all() -> Generator[None]:
+    """Reserve the requests and tool calls of runs started in this block even when their own limits don't cap them.
+
+    For a run whose usage a limit above it reads while it runs, like a delegate that counts its usage separately
+    under a parent run's `request_limit` or `tool_calls_limit`: its request or calls in flight then count against that
+    limit, as reserved ones do, and are released at the moment they're counted.
+    """
+    token = _reserving_all.set(True)
+    try:
+        yield
+    finally:
+        _reserving_all.reset(token)
+
+
+def reserves(limit: int | None) -> bool:
+    """Whether a run reserves what `limit` caps: when it's set, or inside `reserving_all`."""
+    return limit is not None or _reserving_all.get()
+
+
 def reserved_tool_calls(usage: RunUsage) -> int:
     """How many tool calls runs sharing `usage` have approved but not yet counted in `usage.tool_calls`.
 
-    Only runs with a `tool_calls_limit` reserve their calls. A run that gives a delegate its own budget on top of
-    `usage` starts that budget from `usage.tool_calls + reserved_tool_calls(usage)`, so the calls already in flight,
-    like the one running the delegate, don't come out of it.
+    Only runs with a `tool_calls_limit`, or started inside `reserving_all`, reserve their calls. A run that gives a
+    delegate its own budget on top of `usage` starts that budget from `usage.tool_calls + reserved_tool_calls(usage)`,
+    so the calls already in flight, like the one running the delegate, don't come out of it.
     """
     entry = _reserved.get(id(usage))
     return entry.tool_calls if entry is not None else 0
@@ -132,9 +158,9 @@ def reserved_tool_calls(usage: RunUsage) -> int:
 def reserved_requests(usage: RunUsage) -> int:
     """How many model requests runs sharing `usage` have approved but not yet counted in `usage.requests`.
 
-    Only runs with a `request_limit` reserve their requests. A run that gives a delegate its own budget on top of
-    `usage` starts that budget from `usage.requests + reserved_requests(usage)`, so the request already in flight,
-    like the one whose hook runs the delegate, doesn't come out of it.
+    Only runs with a `request_limit`, or started inside `reserving_all`, reserve their requests. A run that gives
+    a delegate its own budget on top of `usage` starts that budget from `usage.requests + reserved_requests(usage)`,
+    so the request already in flight, like the one whose hook runs the delegate, doesn't come out of it.
     """
     entry = _reserved.get(id(usage))
     return entry.requests if entry is not None else 0
@@ -215,7 +241,7 @@ class RequestReservation:
         if claim is not None and claim.usage is self.usage and not claim.spent:
             claim.spent = True
             return
-        if usage_limits.request_limit is not None:
+        if reserves(usage_limits.request_limit):
             self._held = True
             _reserve(self.usage, requests=1)
 

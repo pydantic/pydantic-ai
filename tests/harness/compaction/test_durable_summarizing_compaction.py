@@ -10,6 +10,7 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
@@ -19,6 +20,7 @@ from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, Mod
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.compaction import SummarizingCompaction
+from tests.harness._nested_settings import nested
 
 try:
     from logfire.testing import CaptureLogfire
@@ -36,8 +38,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         'name': 'durable_summarizing_compaction',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:
@@ -214,7 +215,7 @@ async def test_dbos_summary_inherits_allowlisted_run_settings(dbos: DBOS) -> Non
         assert await _settings_workflow() == 'done'
 
     assert _settings_observed == [
-        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
+        nested(ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none')),
         ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
     ]
 
@@ -235,6 +236,6 @@ async def test_dbos_records_the_summary_calls_on_the_span_on_replay(dbos: DBOS, 
     fork = await dbos.fork_workflow_async(workflow_id, summarize + 1)
     assert await fork.get_result() == 'done'
 
-    assert _summary_calls == 4
+    assert _summary_calls == 6
     spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-    assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [4, 4]
+    assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [6, 6]

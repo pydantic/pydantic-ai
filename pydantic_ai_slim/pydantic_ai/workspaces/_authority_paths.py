@@ -2,6 +2,7 @@
 
 from __future__ import annotations as _annotations
 
+import unicodedata
 import warnings
 from collections.abc import Iterable, Mapping
 from typing import TypeAlias
@@ -82,6 +83,16 @@ def is_within(path: str, directory: str, *, sep: str = '/') -> bool:
     return path == directory or path.startswith(directory.rstrip(sep) + sep)
 
 
+def is_within_any_spelling(path: str, directory: str, *, sep: str = '/') -> bool:
+    """Whether `path` is `directory` or in it, as written or ignoring case and Unicode normalization.
+
+    Only for checks where matching more paths can lower a level, never raise one.
+    """
+    return is_within(path, directory, sep=sep) or is_within(
+        _normalize_caseless(path), _normalize_caseless(directory), sep=sep
+    )
+
+
 def longest_match(
     location: str, path_authority: Mapping[str, Authority], default: Authority, *, sep: str = '/'
 ) -> Authority:
@@ -92,15 +103,28 @@ def longest_match(
 def layer_authority(location: str, layer: AuthorityLayer, *, sep: str = '/') -> Authority:
     """The level one wrapper gives a location: its longest matching path's, else its own.
 
-    Paths also match case-folded, keeping the lower level, so on a case-insensitive filesystem (macOS by
-    default) another spelling of a lower path can't escape it. On a case-sensitive one, this can only lower
-    a level, never raise one.
+    Paths also match case-folded, and case-folded after Unicode normalization, keeping the lowest level, so on a
+    filesystem that ignores case or normalization (macOS by default) another spelling of a lower path can't escape
+    it. On one that tells them apart, this can only lower a level, never raise one.
     """
     level, path_authority = layer
     folded = merge_path_authority((path.casefold(), path_level) for path, path_level in path_authority.items())
+    normalized = merge_path_authority(
+        (_normalize_caseless(path), path_level) for path, path_level in path_authority.items()
+    )
     return lowest_authority(
         (
             longest_match(location, path_authority, level, sep=sep),
             longest_match(location.casefold(), folded, level, sep=sep),
+            longest_match(_normalize_caseless(location), normalized, level, sep=sep),
         )
     )
+
+
+def _normalize_caseless(path: str) -> str:
+    """`path` case-folded and in Unicode NFD, so an NFC and an NFD spelling of a name compare equal.
+
+    This is the Unicode standard's canonical caseless match: normalize, fold, and normalize again, since folding
+    can undo the first normalization.
+    """
+    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())

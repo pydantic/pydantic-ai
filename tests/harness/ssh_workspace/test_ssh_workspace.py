@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from pydantic_ai.workspaces import (
     CommandResult,
     ReadOnlyWorkspace,
     Workspace,
+    WorkspaceCommand,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
@@ -85,6 +86,39 @@ async def test_env_layers_the_call_over_the_backend(tools: FakeRemoteTools) -> N
     assert result.stdout == "call|it's $HOME"
     with pytest.raises(ValueError, match='invalid environment variable name'):
         await backend.run(['true'], env={'NOT-A-NAME': 'x'})
+
+
+@pytest.mark.parametrize('size', [10, 40_000], ids=['short', 'over-one-chunk'])
+async def test_env_values_stay_off_the_local_command_line(
+    tools: FakeRemoteTools, monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    """Every local user can read a process's arguments (`ps`), so the values reach the feeder in its environment."""
+    backend = SSHWorkspaceBackend('box', env={'TOKEN': 'backend-secret'})
+    runner = backend._runner  # pyright: ignore[reportPrivateUsage]
+    run = runner.run
+    argvs: list[str] = []
+
+    async def recording_run(
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        argvs.append(command if isinstance(command, str) else ' '.join(command))
+        return await run(command, shell=shell, env=env, timeout=timeout)
+
+    monkeypatch.setattr(runner, 'run', recording_run)
+    key = 'call-secret-' + 'k' * size
+
+    result = await backend.run(
+        ['sh', '-c', 'printf "%s|%s|%s" "$TOKEN" "${#KEY}" "$(env | grep -c __PYDANTIC)"'], env={'KEY': key}
+    )
+
+    assert result.stdout == f'backend-secret|{len(key)}|0'
+    assert argvs
+    assert not any('secret' in argv for argv in argvs)
+    assert not any('__PYDANTIC' in command for command in tools.ssh_commands)
 
 
 async def test_a_remote_exit_255_is_a_result_not_a_connection_failure(tools: FakeRemoteTools) -> None:

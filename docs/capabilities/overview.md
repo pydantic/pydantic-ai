@@ -53,6 +53,7 @@ Where the agent runs commands and keeps files: this machine, a container, or a s
 | [Sprites Sandbox](https://pydantic.dev/docs/ai/harness/sprites-sandbox/) | Harness | Commands and files in a persistent [Fly.io Sprite](https://sprites.dev) |
 | [boxd Sandbox](https://pydantic.dev/docs/ai/harness/boxd-sandbox/) | Harness | Commands and files in an isolated [boxd](https://boxd.sh) cloud machine |
 | [Bedrock AgentCore Sandbox](https://pydantic.dev/docs/ai/harness/bedrock-agentcore-sandbox/) | Harness | Commands and files in an [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/) Code Interpreter session in your AWS account |
+| [Azure Container Apps Sandbox](https://pydantic.dev/docs/ai/harness/azure-container-apps-sandbox/) | Harness | Commands and files in an [Azure Container Apps](https://learn.microsoft.com/azure/container-apps/sandboxes-overview) sandbox in your Azure subscription |
 | [SSH Workspace](https://pydantic.dev/docs/ai/harness/ssh-workspace/) | Harness | Commands and files on a remote host over your `ssh` client, as your SSH user; not sandboxed there |
 | [Bubblewrapped Workspace](https://pydantic.dev/docs/ai/harness/bubblewrap-sandbox/) | Harness | Wraps another workspace capability so its commands run in a Linux [bubblewrap](https://github.com/containers/bubblewrap) wrapper on that workspace's host (best-effort convenience, not a security boundary) |
 
@@ -172,6 +173,7 @@ Bounding what the agent may do, and keeping it on-instructions.
 | Capability | Package | What it does |
 |---|---|---|
 | [Guardrails](https://pydantic.dev/docs/ai/harness/guardrails/) | Harness | Validate/block/redact user input, tool calls, tool results, and output, including secret masking and parallel async guards |
+| [Network Egress](../egress.md) | Core | Route outbound URL fetches and media downloads through one egress proxy, failing closed |
 | [Goal](https://pydantic.dev/docs/ai/harness/goal/) | Harness | Require a caller-defined completion check before an unattended run ends |
 | [Prompt Injection Defender](https://pydantic.dev/docs/ai/harness/prompt-injection-defender/) | Harness | Classify local tool results for indirect prompt injection and optionally withhold high-risk results |
 | [Artifact Scanning](https://pydantic.dev/docs/ai/harness/artifact-scanning/) | Harness | Scan memory files and skills for prompt injection, credential exfiltration, and hidden content before they are stored or loaded |
@@ -282,7 +284,7 @@ Add `defer_loading=True` and the bundle becomes an [on-demand capability](on-dem
 
 ## Capability events
 
-Reusable capabilities can publish typed [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent]s for coordination and observability. Give an event family a stable namespace, define each payload as a dataclass, and emit it from an async capability hook or capability-contributed tool by awaiting [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]:
+Reusable capabilities can publish typed [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent]s for coordination and observability. Give an event family a stable namespace, define each payload as a dataclass, and emit it from an async capability hook, capability-contributed tool or the capability's [wrapper toolset](custom.md#toolset-wrapping) by awaiting [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]:
 
 ```python {title="capability_events.py"}
 from dataclasses import dataclass
@@ -454,6 +456,18 @@ For immediate dispatch, Pydantic AI buffers the event before invoking listeners,
 
 !!! note
     Any `on_event` listener automatically enables streaming for an otherwise non-streaming `agent.run()`: model requests are made with the provider's streaming API so events exist to listen to. Providers treat streaming and non-streaming requests the same in almost all respects, but if you need to guarantee non-streamed requests, don't attach listeners.
+
+## Seeing what a capability did {#seeing-what-a-capability-did}
+
+With [Logfire](../logfire.md) set up through `logfire.instrument_pydantic_ai()`, a run's trace shows which capabilities it had and what they did:
+
+- The agent run span lists the run's capabilities in `pydantic_ai.capabilities`, and each model request span lists the ones in force on that step in `pydantic_ai.active_capabilities`.
+- A decision or a piece of work a capability records is a span of its own, tagged with `pydantic_ai.capability.id`, under the span that was current when it recorded it, such as the model request or tool call it acted on.
+- What a capability told the model is in the `gen_ai.input.messages` of the model request that sent it, with a note saying who wrote it when your code didn't.
+
+Content, including the messages, is recorded by default. Pass `include_content=False` to leave it out. See [Reading a capability's trace](custom.md#reading-a-capabilitys-trace) for an example.
+
+Some capabilities' effects are easy to miss. Their pages say what to look for in the trace: [compaction](compaction.md#compaction-events), [system reminders](../harness/system-reminders.md#telemetry), [tool approvals](../logfire.md#approval-decisions) and [permissions](../harness/permissions.md#telemetry), the [tool call judge](../harness/tool-call-judge.md#observability) and [trajectory judge](../harness/trajectory-judge.md#telemetry), [sub-agents](../harness/subagents.md#telemetry), and [state](custom.md#how-state-is-recorded).
 
 ## Provider-adaptive tools
 

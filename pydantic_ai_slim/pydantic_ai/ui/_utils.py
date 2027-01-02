@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from pydantic_core import PydanticCustomError
 
 from pydantic_ai import messages as _messages
-from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
+from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCP_RESULT_METADATA_KEY, MCPAppToolResult
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     BaseToolReturnPart,
@@ -192,8 +192,8 @@ def client_tool_return(part: _ReturnPartT, visibility: ToolUIVisibility) -> _Ret
     """`part` as a client is sent it under `visibility`: `None` when it is `'private'`.
 
     A `'redacted'` return's content becomes the placeholder, a retry loses the feedback it carries, a native return
-    loses the provider's details, and the MCP Apps record, which holds the full result, leaves the metadata. The rest
-    of the metadata stays: the events a tool puts there are the channel it chose for the client.
+    loses the provider's details, and the MCP Apps and MCP result records, which hold raw tool output, leave the
+    metadata. The rest of the metadata stays: the events a tool puts there are the channel it chose for the client.
     """
     match visibility:
         case 'public':
@@ -203,8 +203,12 @@ def client_tool_return(part: _ReturnPartT, visibility: ToolUIVisibility) -> _Ret
         case 'redacted':
             placeholder = '[REDACTED]'
             metadata = part.metadata
-            if is_str_dict(metadata) and MCP_APP_METADATA_KEY in metadata:
-                metadata = {key: value for key, value in metadata.items() if key != MCP_APP_METADATA_KEY} or None
+            if is_str_dict(metadata) and (MCP_APP_METADATA_KEY in metadata or MCP_RESULT_METADATA_KEY in metadata):
+                metadata = {
+                    key: value
+                    for key, value in metadata.items()
+                    if key not in (MCP_APP_METADATA_KEY, MCP_RESULT_METADATA_KEY)
+                } or None
             match part:
                 case ToolReturnPart():
                     return replace(part, content=placeholder, metadata=metadata, retry=None)
@@ -311,8 +315,9 @@ def record_unloaded_tool_ui_visibilities(
 def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVisibility]:
     """The `ui_visibility` stamps `messages` hold for each function tool, by name.
 
-    Read from its calls and returns, and from what an unloaded capability's record keeps of its tools. A tool
-    stamped `'private'` anywhere is `'private'`, so every availability record naming it is hidden alike.
+    Read from its calls and returns, from what an unloaded capability's record keeps of its tools, and from the tools
+    a reveal records as `'private'`. A tool stamped `'private'` anywhere is `'private'`, so every availability record
+    naming it is hidden alike.
     """
     visibility_by_tool_name: dict[str, ToolUIVisibility] = {}
     for message in messages:
@@ -321,6 +326,9 @@ def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVi
                 record_tool_ui_visibility(visibility_by_tool_name, part.tool_name, part.ui_visibility)
             elif isinstance(part, CapabilityLoadDeltaPart):
                 record_unloaded_tool_ui_visibilities(visibility_by_tool_name, part)
+            elif isinstance(part, ToolAvailabilityDeltaPart):
+                for name in part._private_tools:  # pyright: ignore[reportPrivateUsage]
+                    record_tool_ui_visibility(visibility_by_tool_name, name, 'private')
     return visibility_by_tool_name
 
 
@@ -331,15 +339,21 @@ def client_tool_availability_delta(
 ) -> ToolAvailabilityDeltaPart | None:
     """`part` as a client is sent it: its reveals of tools that aren't `'private'`, and `None` if there are none.
 
-    A tool's visibility is its stamp in `visibility_by_tool_name`, else `default_ui_visibility`. A removal is the
+    A tool the part records as `'private'` is `'private'`; any other tool's visibility is its stamp in
+    `visibility_by_tool_name`, else `default_ui_visibility`. A removal is the
     server's record, which a client is never sent, so a record of removals alone sends nothing.
     """
-    added = [name for name in part.tools_added if visibility_by_tool_name.get(name, default_ui_visibility) != 'private']
+    private = set(part._private_tools)  # pyright: ignore[reportPrivateUsage]
+    added = [
+        name
+        for name in part.tools_added
+        if name not in private and visibility_by_tool_name.get(name, default_ui_visibility) != 'private'
+    ]
     if not added:
         return None
     if len(added) == len(part.tools_added) and not part.tools_removed:
         return part
-    return replace(part, tools_added=added, tools_removed=[])
+    return replace(part, tools_added=added, tools_removed=[], _private_tools=[])
 
 
 def client_view(messages: Sequence[ModelMessage], default_ui_visibility: ToolUIVisibility) -> list[ModelMessage]:

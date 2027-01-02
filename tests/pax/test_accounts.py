@@ -161,6 +161,10 @@ def test_remember_and_sign_out(tmp_path: Path) -> None:
     assert sign_out(store, by_login['openai-codex@work']) == 'Signed out of openai-codex@work.'
     assert not has_credentials(account='openai-codex@work')
     assert 'its own logout' in sign_out(store, by_login['claude@work'])
+    save_credentials(account='openai-codex@bad', value='{"token":')
+    remember(store, login='openai-codex', profile='bad')
+    bad = next(item for item in accounts(store) if item.login == 'openai-codex@bad')
+    assert sign_out(store, bad) == 'Signed out of openai-codex@bad.'
     assert [item.login for item in accounts(store)] == ['solo']
 
 
@@ -179,6 +183,7 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
     assert [(choice.kind, choice.login, choice.provider) for choice in choices] == [
         ('subscription', 'openai-codex', 'openai-codex'),
         ('subscription', 'github-copilot', 'github-copilot'),
+        ('subscription', 'claude-agent', 'claude-agent'),
         ('plugin', 'claude', 'claude-code'),
         ('plugin', 'solo', 'solo'),
         ('connection', 'openrouter', 'openrouter'),
@@ -187,7 +192,7 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
         ('api key', 'anthropic', 'anthropic'),
         ('api key', 'openai', 'openai'),
     ]
-    assert [choice.profiles for choice in choices[2:4]] == [True, False]
+    assert [choice.profiles for choice in choices[3:5]] == [True, False]
     assert not choices[-1].has_default and choices[0].has_default
 
 

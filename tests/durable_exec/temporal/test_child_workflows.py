@@ -14,9 +14,13 @@ from pydantic_ai import (
     Agent,
     DeferredToolRequests,
     FunctionToolset,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
     ToolCallPart,
     ToolDefinition,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec._operation import ToolsetCallToolId
@@ -30,14 +34,17 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 
 from ..._inline_snapshot import snapshot
+from ..._timeouts import READINESS_WAIT_TIMEOUT
 
 try:
     from temporalio import activity, workflow
+    from temporalio.api.enums.v1 import EventType
     from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
     from temporalio.common import RetryPolicy
     from temporalio.contrib.pydantic import pydantic_data_converter
@@ -340,6 +347,71 @@ async def test_child_workflow_failure_reaches_parent_hook_as_child_workflow_erro
         )
 
     assert tool_returns == ['failed: ValueError: Something broke in the child.']
+
+
+enqueue_then_raise_child_toolset = FunctionToolset[None](id='enqueue_then_raise_child_tools')
+
+
+@enqueue_then_raise_child_toolset.tool(metadata={'temporal': {'child_workflow': _CHILD_WORKFLOW}})
+async def enqueue_then_raise_child_tool(ctx: RunContext[None], kind: str) -> str:
+    ctx.enqueue('The child found the service down.')
+    if kind == 'application':
+        raise ApplicationError('The service is down.', type='ServiceDown')
+    raise ValueError('Something broke.')
+
+
+def _call_child_tool_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        [prompt] = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
+        return ModelResponse(parts=[ToolCallPart('enqueue_then_raise_child_tool', {'kind': prompt})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+enqueue_then_raise_child_agent = Agent(
+    FunctionModel(_call_child_tool_once),
+    name='enqueue_then_raise_child_workflow_agent',
+    deps_type=type(None),
+    toolsets=[enqueue_then_raise_child_toolset],
+    capabilities=[child_failure_hooks, TemporalDurability()],
+)
+
+
+@workflow.defn
+class EnqueueThenRaiseChildWorkflow:
+    @workflow.run
+    async def run(self, kind: str) -> list[str]:
+        result = await enqueue_then_raise_child_agent.run(kind)
+        return [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart | UserPromptPart)
+        ]
+
+
+@pytest.mark.parametrize('kind', ['value', 'application'])
+async def test_child_workflow_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
+    client: Client, kind: str
+) -> None:
+    """A tool's child workflow that failed after it enqueued delivers the message, as its activity does (#19681).
+
+    Not a VCR test: the model is a `FunctionModel`.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[EnqueueThenRaiseChildWorkflow],
+        plugins=[AgentPlugin(enqueue_then_raise_child_agent)],
+    ):
+        contents = await client.execute_workflow(
+            EnqueueThenRaiseChildWorkflow.run,
+            args=[kind],
+            id=f'test_child_workflow_that_enqueues_then_raises_delivers_its_message-{kind}',
+            task_queue=TASK_QUEUE,
+        )
+
+    failure = 'ServiceDown: The service is down.' if kind == 'application' else 'ValueError: Something broke.'
+    assert contents == [kind, failure, 'The child found the service down.']
 
 
 user_error_toolset = FunctionToolset[None](id='user_error_child_tools')
@@ -1088,21 +1160,36 @@ async def test_parent_cancellation_reaches_child_without_livelock(
         handle = await client.start_workflow(run, id=workflow_id, task_queue=TASK_QUEUE)
         child_type, child_id = await _wait_for_child_start(handle)
         assert child_type.endswith('__call_tool__child_workflow')
+        # Cancel a running child: a cancel that lands while the child is still starting can make the server
+        # reject the parent's workflow task with `UNHANDLED_COMMAND`, which the history records as a failure.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # A passing run leaves this loop only by the `break`, once the child's started event arrives.
+            async for event in handle.fetch_history_events(wait_new_event=True):  # pragma: no branch
+                if event.HasField('child_workflow_execution_started_event_attributes'):
+                    break
 
         await handle.cancel()
-        with anyio.fail_after(10):
-            with pytest.raises(WorkflowFailureError) as parent_error:
-                await handle.result()
-        assert isinstance(parent_error.value.__cause__, TemporalCancelledError)
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                with pytest.raises(WorkflowFailureError) as parent_error:
+                    await handle.result()
+            assert isinstance(parent_error.value.__cause__, TemporalCancelledError)
 
-        child_handle = client.get_workflow_handle(child_id)
-        with anyio.fail_after(10):
-            with pytest.raises(WorkflowFailureError) as child_error:
-                await child_handle.result()
+            child_handle = client.get_workflow_handle(child_id)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                with pytest.raises(WorkflowFailureError) as child_error:
+                    await child_handle.result()
+        # Reached only when cancellation hangs, which a passing run never does.
+        except TimeoutError:  # pragma: no cover
+            history = await handle.fetch_history(rpc_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT))
+            event_types = [EventType.Name(event.event_type) for event in history.events]
+            pytest.fail(f'Cancellation did not finish within {READINESS_WAIT_TIMEOUT}s. Parent history: {event_types}')
 
         parent_history = await handle.fetch_history()
 
-    assert not [event for event in parent_history.events if 'WORKFLOW_TASK_FAILED' in str(event.event_type)]
+    assert not [
+        event for event in parent_history.events if event.event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED
+    ]
     assert any(
         event.HasField('request_cancel_external_workflow_execution_initiated_event_attributes')
         for event in parent_history.events

@@ -65,7 +65,7 @@ def run_code_model(*snippets: str) -> FunctionModel:
             return ModelResponse(
                 parts=[ToolCallPart('run_code', {'code': snippets[step]}, tool_call_id=f'call-{step}')]
             )
-        return ModelResponse(parts=[TextPart('a turn after the code')])  # pragma: no cover
+        return ModelResponse(parts=[TextPart('a turn after the code')])
 
     return FunctionModel(model)
 
@@ -177,6 +177,25 @@ class TestCodeModeFinalOutput:
                 ('submit_invoice', 'Final output submitted.'),
             ]
         )
+
+    async def test_output_function_passed_as_value_stays_undefined(self):
+        """Only session tools bind as values; an output function passed as one keeps the `NameError` (#19083)."""
+        code = (
+            'def apply(fn):\n'
+            "    fn(response='done')\n"
+            'try:\n'
+            '    apply(final_result)\n'
+            '    r = "submitted"\n'
+            'except NameError as e:\n'
+            '    r = str(e)\n'
+            'r'
+        )
+        agent = Agent(run_code_model(code), tools=[load_order], capabilities=[CodeMode(allow_final_output=True)])
+
+        result = await agent.run('Summarize the order.')
+
+        [run_code] = run_code_returns(result.all_messages())
+        assert run_code.content == "name 'final_result' is not defined"
 
     async def test_output_functions_are_in_the_catalog(self):
         catalogs: list[str] = []

@@ -13,6 +13,7 @@ from pydantic_ai_pax.config.api_keys import KeyExistsError, KeyReference, load_k
 from pydantic_ai_pax.pkce import finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 
 _ENTER = 'enter'
 _NONE = 'none'
@@ -61,7 +62,7 @@ async def ask_new_key(
         placeholder = f'Paste the token; it is saved in /keys as {name}'
         if optional:
             placeholder += ', or leave it empty for no key'
-        choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional)
+        choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional, saved_as=name)
         span.set('answer', answer_kind(choice))
     if not choice:
         return None if choice is None else ''
@@ -108,22 +109,28 @@ async def _replace(name: str, dialogs: Dialogs) -> bool:
 
 
 async def ask_key(
-    *, label: str, dialogs: Dialogs, placeholder: str = '', optional: bool = False
+    *, label: str, dialogs: Dialogs, saved_as: str, placeholder: str = '', optional: bool = False
 ) -> KeyReference | str | None:
     """A saved key's name, a typed value, or `''` for "No API key" when `optional`; nothing is saved.
 
-    The picker shows only names, and goes straight to typing when `/keys` is empty.
+    The picker shows only names. A required key goes straight to typing when `/keys` is empty.
+    `saved_as` is the name the caller saves a typed key under.
     """
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if keys:
+    if keys or optional:
+        if keys:
+            description = 'Choose a saved key for this connection. Only key names are displayed.'
+        else:
+            description = f'/keys is empty. A key entered here is saved there for reuse, as {saved_as}.'
+            description = '\n'.join(wrap(description, preview_width()))
         picked = await dialogs.choose(
             title=label,
             options=[
                 *(Option(value=saved, label=saved) for saved in sorted(keys)),
-                Option(value=_ENTER, label='Enter a different API key'),
+                Option(value=_ENTER, label='Enter a different API key' if keys else 'Enter an API key'),
                 *([Option(value=_NONE, label='No API key')] if optional else []),
             ],
-            description='Choose a saved key for this connection. Only key names are displayed.',
+            description=description,
         )
         if picked is None:
             return None

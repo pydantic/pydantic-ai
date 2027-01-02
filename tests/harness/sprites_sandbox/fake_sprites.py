@@ -46,7 +46,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
-_STDOUT, _EXIT, _STDIN_EOF = 1, 3, 4
+_STDIN, _STDOUT, _EXIT, _STDIN_EOF = 0, 1, 3, 4
 
 
 class FakeSocketTransport:
@@ -78,10 +78,10 @@ class FakeExecSocket:
             # `chdir` message on stdout, once the client has attached.
             argv = ['sh', '-c', 'cat >/dev/null; printf "chdir to \\`%s\\`: No such file or directory\\n" "$1"; exit 1']
             argv, cwd = [*argv, 'sh', cwd], str(sprite_transport.root)
-        elif sprite_transport.answer is not None and (reply := sprite_transport.answer(argv[5:])) is not None:
-            # Answered without running it, inside the backend's own wrapper, which is `argv[:5]`.
+        elif sprite_transport.answer is not None and (reply := sprite_transport.answer(argv[6:])) is not None:
+            # Answered without running it, inside the backend's own wrapper, which is `argv[:6]`.
             stdout, stderr, code = reply
-            argv = [*argv[:5], 'sh', '-c', 'printf %s "$1"; printf %s "$2" >&2; exit "$3"', 'sh', stdout, stderr]
+            argv = [*argv[:6], 'sh', '-c', 'printf %s "$1"; printf %s "$2" >&2; exit "$3"', 'sh', stdout, stderr]
             argv.append(str(code))
         self.process = subprocess.Popen(
             argv,
@@ -137,8 +137,15 @@ class FakeExecSocket:
         return frame
 
     async def send(self, message: bytes) -> None:
-        # The backend sends no stdin data, only the EOF the SDK sends once the socket is open.
-        assert message == bytes([_STDIN_EOF]) and self.process.stdin is not None
+        assert self.process.stdin is not None
+        if message[:1] == bytes([_STDIN]):
+            # A command's environment, which the backend sends as stdin data before the EOF.
+            self.sprite_transport.stdin_data.append(message[1:])
+            if not self.sprite_transport.drop_stdin_data:
+                await anyio.to_thread.run_sync(self.process.stdin.write, message[1:])
+            return
+        # Then the EOF the SDK sends once the stdin data, if any, is written.
+        assert message == bytes([_STDIN_EOF])
         if self.sprite_transport.release_stdin_eof is not None:
             await self.sprite_transport.release_stdin_eof.wait()
         self.attached = True
@@ -203,6 +210,9 @@ class SpriteTransport:
         self.url_limit = 40_000
         # Answers a command (without the backend's wrapper) instead of running it, unless it returns `None`.
         self.answer: Callable[[list[str]], tuple[str, str, int] | None] | None = None
+        # The stdin data each exec received, and whether to drop it, as a Sprite that stopped delivering it would.
+        self.stdin_data: list[bytes] = []
+        self.drop_stdin_data = False
         # Seconds each exec handshake takes from now on; a live one takes about two (2026-09-28).
         self.exec_latency = 0.0
         self.fs_writes: list[str] = []

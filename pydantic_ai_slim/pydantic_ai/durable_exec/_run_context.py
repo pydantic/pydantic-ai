@@ -10,6 +10,7 @@ from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._deferred_capabilities import CodeUnloadedCache, context_code_unloaded_capability_ids
+from pydantic_ai._egress import egress_fingerprint
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import (
@@ -24,6 +25,7 @@ from pydantic_ai._usage_reservations import reserved_usage_limits
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
+from pydantic_ai.network import Network
 from pydantic_ai.tools import RunContext, SpanReference, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
@@ -88,7 +90,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit, and
 # `_dispatched_capability` is the live capability that owned it, which a unit doesn't carry either.
 # `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span, and
-# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`.
+# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`. `_run_error` is set only on the
+# context `on_deactivate` gets when the run ends, which runs in workflow code, never inside a unit.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -103,6 +106,7 @@ _NONE_UNLESS_ATTACHED = (
     '_dispatched_capability',
     '_answered_by',
     '_tool_call',
+    '_run_error',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,
@@ -226,6 +230,18 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # unit. Without one (an older payload, a custom serializer, a unit that isn't for a tool), `attributed_to`
         # fails closed.
         return '_tool_capability_id' not in self.__dict__
+
+    def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
+        # The unit names who's enqueuing only by what it carries: the capability its durable operation runs as, or
+        # the tool's capability. Without either, it can't tell a capability's code from the application's, so it
+        # refuses rather than taking what it enqueues as the application's.
+        if self._own_capability() is None and '_tool_capability_id' not in self.__dict__:
+            raise UserError(
+                'Enqueuing here is not supported: this durable unit was dispatched without the capability or tool '
+                "it runs for, so what it enqueues can't be attributed. Enqueue from a capability hook, a capability "
+                'durable operation or a tool instead.'
+            )
+        return super()._enqueue_attribution()
 
     def _dispatched_tool_capability_id(self) -> str | None:
         # Keyed on presence, not value: `None` names an application tool, which may attribute its context.
@@ -419,6 +435,10 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:
             serialized['workspace_ref'] = workspace_ref
+        # An identifier only, never the proxy: its credentials stay out of the payload, and the unit rebuilds the
+        # proxy from the agent's capabilities and checks that it is this one.
+        if ctx.network.proxy is not None:
+            serialized['_egress_fingerprint'] = egress_fingerprint(ctx.network.proxy)
         # Only when set, so a payload for a run without a `user_id` is unchanged.
         if ctx.user_id is not None:
             serialized['user_id'] = ctx.user_id
@@ -485,6 +505,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             ctx.__dict__['agent'] = agent
             ctx.__dict__['root_capability'] = agent.root_capability
             _restore_workspace(ctx, agent, engine_spec)
+        _restore_network(ctx, agent, engine_spec)
         # `pending_messages` isn't serialized across the boundary, and any code running inside a unit
         # (a tool, a `process_tool_call` hook, an `event_stream_handler`) has its result replayed
         # without re-running it, so an enqueue would be dropped.
@@ -505,6 +526,41 @@ class DurableRunContext(RunContext[AgentDepsT]):
         )
         ctx._expose_field('_run_state')
         return ctx
+
+
+def _restore_network(
+    ctx: DurableRunContext[Any], agent: AbstractAgent[Any, Any] | None, engine_spec: DurabilityEngineSpec
+) -> None:
+    """Rebuild `ctx.network` through the worker's capabilities, and refuse a run whose proxy they don't reproduce.
+
+    The proxy itself never crosses the boundary, since it carries credentials. A run under an `Egress` that the
+    worker's agent doesn't have, or has with another proxy, would otherwise download directly or through a
+    different proxy.
+    """
+    carried = ctx.__dict__.pop('_egress_fingerprint', None)
+    network = Network() if agent is None else agent.root_capability._configure_network(ctx, Network())  # pyright: ignore[reportPrivateUsage]
+    if (egress_fingerprint(network.proxy) if network.proxy is not None else None) != carried:
+        if agent is None:
+            raise UserError(
+                f'Under {engine_spec.engine_name}, a durable {engine_spec.durable_unit_noun} that ran under `Egress` '
+                "cannot rebuild its egress proxy without an `agent`: attach the worker's agent when restoring the "
+                'run context.'
+            )
+        if carried is None:
+            raise UserError(
+                f"This worker's agent configures `Egress`, but the {engine_spec.engine_name} "
+                f'{engine_spec.durable_unit_noun} carried no egress fingerprint: either the run started without '
+                '`Egress`, or a custom `DurableRunContext.serialize_run_context` omitted the base fields (call '
+                '`super().serialize_run_context(ctx)`).'
+            )
+        raise UserError(
+            f'Under {engine_spec.engine_name}, `Egress` comes from the capabilities the agent is built with, because '
+            f'each durable {engine_spec.durable_unit_noun} rebuilds it from them. This run used a different egress '
+            "proxy: list `Egress` in the agent's own capabilities, not passed to the run or returned by a capability "
+            'function.'
+        )
+    ctx.__dict__['network'] = network
+    ctx._expose_field('network')  # pyright: ignore[reportPrivateUsage]
 
 
 def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], engine_spec: DurabilityEngineSpec) -> None:

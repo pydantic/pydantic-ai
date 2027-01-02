@@ -109,6 +109,16 @@ path = "pydantic_ai_slim/pydantic_ai/capabilities/model_fallback.py"
 function = "_JudgingSettingsModel.request_stream"
 reason = "`ModelFallback`'s `WrapperModel` that turns setting warnings into errors, then forwards."
 
+[[allow]]
+path = "src/pydantic_ai_pax/pydantic_ai_pax/runtime/model_cooldowns.py"
+function = "CooldownModel.request"
+reason = "Forwards the request to the wrapped model, recording a quota failure."
+
+[[allow]]
+path = "src/pydantic_ai_pax/pydantic_ai_pax/runtime/model_cooldowns.py"
+function = "CooldownModel.request_stream"
+reason = "Forwards the request to the wrapped model, recording a quota failure."
+
 # Models that route a request to another model, or to themselves.
 
 [[allow]]
@@ -251,3 +261,8 @@ reason = "`NativeCompaction` compacts with the conversation's own request to rea
 path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
 function = "InContextCompaction._request_record"
 reason = "Prepares, then sends through `pydantic_ai.direct` to hit the conversation's cached prefix byte for byte."
+
+[[allow]]
+path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
+function = "_counted_over_limit"
+reason = "Counts the record request's input tokens ahead of it under `count_tokens_before_request`, to check the token limits."

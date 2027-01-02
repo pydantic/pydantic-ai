@@ -66,6 +66,10 @@ on:
 permissions:
   contents: read
 
+# The cache keys come from the committed `uv.lock`, which this workflow replaces before installing
+# anything, so a cache would hold the wrong wheels.
+cache-mode: none
+
 # Named literally rather than via `github.workflow`, which resolves to the *caller's* name
 # under `workflow_call` and would put each caller's runs in a group belonging to that caller.
 concurrency:
@@ -263,8 +267,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # No `enable-cache`: the cache key is derived from the committed `uv.lock`, which this
-      # job replaces before installing anything, so the cache would hold the wrong wheels.
+      # `enable-cache: false` matches the workflow's `cache-mode: none`; the default would try to cache.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.7"
@@ -416,11 +419,11 @@ jobs:
           else
             # No `actions: read` to fetch `ci.yml`'s durations baseline, so a missing file splits by module size.
             python3 .github/scripts/shard_durations.py select --durations "${RUNNER_TEMP}/split-by-size.json" \
-              --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "${RUNNER_TEMP}/shard-args.txt"
-            mapfile -t shard_args < "${RUNNER_TEMP}/shard-args.txt"
+              --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec --ignore-file "${RUNNER_TEMP}/shard-ignore.txt"
             uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
               --junit-xml="$junit" -o junit_family=xunit1 \
-              --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" || status=$?
+              --ignore=tests/durable_exec -m "not temporal" \
+              --shard-ignore-file="${RUNNER_TEMP}/shard-ignore.txt" || status=$?
           fi
           echo "exit=$status" >> "$GITHUB_OUTPUT"
           exit "$status"

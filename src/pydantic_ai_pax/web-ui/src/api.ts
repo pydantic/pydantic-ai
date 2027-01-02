@@ -211,7 +211,6 @@ export const api = {
   plugin: (name: string, action: PluginAction) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/${action}`),
   pluginSettings: (name: string, changes: Record<string, JsonValue>, reset: string[] = []) =>
     call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/settings`, { changes, reset }),
-  pluginMenu: (name: string) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/menu`),
   task: (id: string) => call<TaskTranscript>('GET', `/api/tasks/${encodeURIComponent(id)}`),
   taskAction: (id: string, action: 'stop' | 'background' | 'resume') =>
     call<void>('POST', `/api/tasks/${encodeURIComponent(id)}/${action}`),

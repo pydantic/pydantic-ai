@@ -159,6 +159,8 @@ const EntryView = memo(function EntryView({
       return <Markdown className={`assistant ${live ? 'streaming' : ''}`} text={entry.text} live={live} />
     case 'thinking':
       return <Thinking text={entry.text} live={live} />
+    case 'compaction':
+      return <Compaction item={entry} />
     case 'task_report':
       return <TaskReport item={entry} />
     case 'tool':
@@ -182,6 +184,28 @@ const EntryView = memo(function EntryView({
       )
   }
 })
+
+/** A history compaction boundary, collapsed until opened when it carries a readable summary. */
+function Compaction({ item }: { item: Item }) {
+  const [open, setOpen] = useState(false)
+  const running = item.state === 'running'
+  const expandable = !running && item.text.trim().length > 0
+  return (
+    <div className={`compaction ${open ? 'open' : ''}`}>
+      {expandable ? (
+        <button className="row-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <span className="compaction-label">{item.name}</span>
+          <ChevronIcon size={12} className="chevron" />
+        </button>
+      ) : (
+        <div className="compaction-row">
+          <span className={`compaction-label ${running ? 'shimmer' : ''}`}>{item.name}</span>
+        </div>
+      )}
+      {expandable && open && <Markdown className="compaction-body" text={item.text} live={false} />}
+    </div>
+  )
+}
 
 /** A delivered background task report, collapsed to one summary line until opened. */
 function TaskReport({ item }: { item: Item }) {

@@ -16,8 +16,6 @@ JavaScript-rendered SPAs, and interactive multi-step flows.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/playwright/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! note "Which browser capability?"
     This page covers driving the browser from the host model: typed,
     deterministic actions, one tool call at a time. To hand an open-ended goal
@@ -181,8 +179,8 @@ not raised to abort the agent run.
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chromium without a visible window (suits servers and CI). |
-| `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
-| `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `allowed_domains` | `None` | Egress allowlist (or a function of the run context returning one) for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
+| `policy` | `None` | Full `EgressPolicy` (or a function of the run context returning one), for rules the two shorthands cannot express. Mutually exclusive with them. |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, whether written as an IP or reached through a hostname that resolves to one (see [Egress](#egress-and-ssrf)). |
 | `screenshot_on_navigate` | `False` | Attach a screenshot to every `navigate` result. |
 | `max_content_tokens` | `4000` | Approximate token budget for every textual tool result. |
@@ -190,7 +188,7 @@ not raised to abort the agent run.
 | `navigation_timeout_ms` | `60000` | Default deadline for navigation and load settling, and for starting or attaching to the browser. `0` disables it. |
 | `chromium_sandbox` | `True` | Run the launched Chromium with its renderer sandbox. Turn it off only where the sandbox cannot start (a container without the kernel privileges it needs). Ignored when attaching over CDP (`cdp_url`). |
 | `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing. |
-| `storage_state` | `None` | Playwright storage state (cookies + localStorage) loaded at launch; see [Authenticated sites](#authenticated-sites). |
+| `storage_state` | `None` | Playwright storage state (cookies + localStorage), or a function of the run context returning one (or `None`), loaded at launch; see [Authenticated sites](#authenticated-sites). |
 | `cdp_url` | `None` | Attach to a Chromium already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
 | `cdp_context` | `'new'` | Choose `'new'` for an isolated context or `'default'` for the default context's sign-ins and tabs. Only `'default'` requires a CDP endpoint and excludes `storage_state`. |
 
@@ -201,6 +199,10 @@ can be addressed, and lets `defer_loading=True` work without one. Two `Playwrigh
 share it are one browser stated twice: they become one when they agree, and the agent raises a
 `UserError` when it's built if they differ. Merging them instead could widen the egress one of them was given. To keep two, give each its own `id` and wrap them
 in [PrefixTools](../capabilities/prefix-tools.md), since both register the same browser tools.
+
+With `defer_loading=True`, a browser the model loads mid-run is closed when it's unloaded, or at run end, and loading
+it again starts a new session. One loaded in an earlier run, and so in the history from the start of this one, stays
+open until run end even if it's unloaded, and loading it again resumes the same session.
 
 ## Authenticated sites
 
@@ -381,7 +383,74 @@ the provider returns it, and delete or sleep it once `agent.run` returns, as
 above. A spec cannot carry a function, so `from_spec` takes only an endpoint
 string.
 
+### Multi-tenant per-run configuration
+
+`storage_state` accepts a sync or async function of `RunContext[Deps]`, and
+`allowed_domains` and `policy` accept a sync function of `RunContext[Deps]`,
+so one shared `Agent` can serve concurrent tenants with isolated browsers,
+cookies, and egress rules:
+
+```python {run_agent="agent"}
+from dataclasses import dataclass
+
+from playwright.async_api import StorageState
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness.playwright import PlaywrightBrowser
+
+
+@dataclass
+class TenantDeps:
+    tenant_id: str
+    cdp_url: str
+    cookies: StorageState | None
+    allowed_domains: list[str]
+
+
+async def tenant_cdp_url(ctx: RunContext[TenantDeps]) -> str:
+    return ctx.deps.cdp_url
+
+
+async def tenant_storage_state(ctx: RunContext[TenantDeps]) -> StorageState | None:
+    return ctx.deps.cookies
+
+
+def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
+    return ctx.deps.allowed_domains
+
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    deps_type=TenantDeps,
+    capabilities=[
+        PlaywrightBrowser(
+            cdp_url=tenant_cdp_url,
+            storage_state=tenant_storage_state,
+            allowed_domains=tenant_domains,
+        ),
+    ],
+)
+```
+
+For rules beyond an allowlist, pass `policy=lambda ctx: EgressPolicy(...)`
+instead of `allowed_domains`. `allowed_domains` and `policy` are sync-only and
+resolve once per run in `for_run` from `ctx.deps` (with no I/O) so the
+capability's system instructions reflect the run's actual egress policy upfront
+(they also run when `defer_loading=True`). Values returned by `allowed_domains`
+and `policy` appear in the model instructions, so they must come from
+application-controlled data. `cdp_url` and `storage_state` resolve lazily on
+the first browser tool call of a run under the session's launch lock
+(`navigation_timeout_ms` bounds async calls; make `cdp_url` or `storage_state`
+async if it performs I/O). A `storage_state` function may return `None` for an
+unauthenticated context and fails closed with `UserError` on any non-`dict`
+non-`None` value. `cdp_url`, `allowed_domains`, and `policy` functions all fail
+closed with `UserError` if they return `None` or an invalid value (a blank
+string for `cdp_url`; return `[]` from `allowed_domains` to deny all domains).
+
 ## Lifecycle
+
+`PlaywrightBrowser` always uses one session per run (it has no `session_scope` parameter); see
+[session scopes](browser-use.md#session-reuse) to compare with `CDPBrowser` and `BrowserUse`.
 
 Each run gets a
 [`PlaywrightBrowserSession`][pydantic_ai_harness.playwright.PlaywrightBrowserSession]
@@ -523,6 +592,8 @@ redacted whichever tool returned them.
 
 ## Egress and SSRF
 
+Under [`Egress`](../egress.md), `PlaywrightBrowser` raises `UserError`, whether it is attached, deferred, or its toolset is passed to the agent directly: the browser's connections don't go through the run's proxy.
+
 By default the browser refuses non-globally-routable addresses, even without an
 allowlist: `169.254.169.254` (cloud metadata), `127.0.0.1`, `::1`, `localhost`
 and `*.localhost`, and the RFC 1918 private ranges. A hostname is resolved
@@ -599,6 +670,16 @@ These paths stay outside the policy:
   over `cdp_url`. A browser the session launches under an enforced policy sends
   no such reports, unless the session cannot read Playwright's own
   `--disable-features` list from its installed driver.
+- **Links to desktop apps**, such as `mailto:`, in a browser reached over
+  `cdp_url`. The default headless launch opens no desktop apps. With
+  `headless=False` and an enforced policy, a launched browser opens only `http`,
+  `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, so such a
+  link, or one to a `file://` page, leads to an error page. An administrator's
+  `URLBlocklist` and `URLAllowlist` policies each replace only the session's list of
+  the same name, so set both on a machine that has either. With only `URLBlocklist`,
+  entries such as `*` or `http://*` no longer block web pages, while an entry naming
+  a host does, and links to desktop apps open unless that list blocks them. With only
+  `URLAllowlist`, every other URL is refused.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

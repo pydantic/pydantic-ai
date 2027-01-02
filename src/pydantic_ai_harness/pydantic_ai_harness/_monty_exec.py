@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sys
-from collections.abc import Awaitable, Callable, Container, Coroutine, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Container, Coroutine, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -68,6 +68,7 @@ try:
         TurnCall,
         TurnRequest,
         TurnResume,
+        bound_tool_value,
         from_wire,
         oversized,
         settled_data,
@@ -332,6 +333,8 @@ class MontyRunState:
     has_executed_feed: bool = False
     async_sequential: bool | None = None
     """Whether `sequential` tools are `async def` for this run, decided at its first step (see `CodeModeToolset`)."""
+    binds_tool_values: bool | None = None
+    """Whether a tool name used as a value binds for this run, decided at its first `get_tools` (see `CodeModeToolset`)."""
     stored_state: str | None = None
     """The server's record of the session when each turn runs as a durable operation (see `TurnFeed`)."""
     stores_sessions: bool = True
@@ -537,6 +540,9 @@ class TurnFeed:
     read_only_mounts: bool = False
     escaped: bool = False
     """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
+    value_names: Collection[str] = field(default_factory=frozenset[str])
+    """Bound session tools (not output functions), empty when the run predates the gate; carried on each
+    request so a turn binds one used as a value."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
@@ -549,6 +555,8 @@ class TurnFeed:
             type_check_stubs=type_check_stubs,
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
+            # Sorted: a set's order varies per process, and a replay rebuilds this request.
+            value_names=tuple(sorted(self.value_names)),
         )
         return await self._turn(request)
 
@@ -568,6 +576,7 @@ class TurnFeed:
             resume=resume,
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
+            value_names=tuple(sorted(self.value_names)),
         )
         return await self._turn(request)
 
@@ -687,6 +696,9 @@ class MontyExecutor:
 
     dispatch: DispatchFn
     valid_names: Container[str]
+    # Names a lookup may bind as callable values, a subset of `valid_names`; empty keeps every name undefined.
+    # CodeMode passes its replay-gated session tools; every other caller binds nothing.
+    value_names: Container[str] = field(default_factory=frozenset[str])
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
     # Functions resolved inline like sync module functions: a call returns at once instead of a future.
@@ -744,8 +756,12 @@ class MontyExecutor:
             state = await call_monty(self.portal, feed_start)
             while not isinstance(state, MontyComplete | TurnComplete):
                 if isinstance(state, AsyncNameLookupSnapshot):
-                    # Leave the name undefined so the sandbox raises `NameError`.
-                    state = await call_monty(self.portal, state.resume)
+                    if (value := bound_tool_value(state.variable_name, state.object_id, self.value_names)) is not None:
+                        # Bind a tool name used as a value, so a call through it suspends as a direct call.
+                        state = await call_monty(self.portal, partial(state.resume, value=value))
+                    else:
+                        # Leave the name undefined so the sandbox raises `NameError`.
+                        state = await call_monty(self.portal, state.resume)
                 elif isinstance(state, AsyncFunctionSnapshot | TurnFunctionSnapshot):
                     state = await self._handle_function(state)
                 else:

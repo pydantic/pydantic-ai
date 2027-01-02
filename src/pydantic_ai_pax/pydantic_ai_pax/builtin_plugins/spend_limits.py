@@ -176,6 +176,8 @@ class SpendLimitsPlugin(Plugin[SpendLimitsSettings]):
     conversation in a new live session starts them again.
     """
 
+    shapes_context = False
+
     def __init__(self, host: PluginHost[None], settings: SpendLimitsSettings) -> None:
         super().__init__(host, settings)
         self.limits = settings.limits()

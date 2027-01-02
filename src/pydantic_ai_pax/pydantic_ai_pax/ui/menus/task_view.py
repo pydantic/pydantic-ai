@@ -43,7 +43,8 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai_harness.sub_agents import DelegationTask, ParentMessagePart
+from pydantic_ai_harness.sub_agents import DelegationTask, ParentMessagePart, SavedTaskProblem
+from pydantic_ai_harness.sub_agents._errors import error_summary_line
 from pydantic_ai_pax.config.input_bindings import key_label
 from pydantic_ai_pax.plugins import TaskInfo
 from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, Tasks, is_undelivered_report, task_tree
@@ -269,10 +270,12 @@ class TaskView:
         act: Callable[[Action, str, str], str],
         size: Callable[[], tuple[int, int]] | None = None,
         history: Callable[[str], Sequence[ModelMessage]] | None = None,
+        problems: Sequence[SavedTaskProblem] = (),
     ) -> None:
         """`snapshot` reads the tasks, `act` does an action on one, and `history` reads a settled one's history.
 
         All three are called from the view's thread. Without `history`, a settled task shows the history it holds.
+        `problems` are the saved tasks the owner skipped as damaged, which the activity log lists as the view opens.
         """
         self.snapshot = snapshot
         self.act = act
@@ -302,6 +305,10 @@ class TaskView:
         )
         self.app.focus(self.input)
         self.refresh()
+        for problem in problems:
+            self.say(f'Skipped damaged saved task {problem.path.name} ({problem.reason}); its file is kept.')
+        if problems:
+            self._show()  # So the first frame shows the last one over the input too.
 
     @property
     def current(self) -> InspectorRow | None:
@@ -397,6 +404,12 @@ class TaskView:
             return
         info = row.info
         state = info.activity if info.status == 'running' else info.outcome
+        if (
+            info.status != 'running'
+            and info.outcome != 'ok'
+            and (summary := error_summary_line(terminal_text(row.task.error_summary or '')))
+        ):
+            state = f'{state}: {summary}'
         title = ' · '.join(filter(None, [info.agent, info.id[:8], info.model, state]))
         self.transcript.title = terminal_text(title, keep='')
         self._tail.show(
@@ -550,6 +563,12 @@ def _row_lines(row: InspectorRow, *, selected: bool, frame: str, width: int) -> 
         f'{theme.sgr(theme.MUTED)}{gap}{age}{_RESET}'
     )
     state = info.activity if running else info.outcome or info.status
+    if (
+        not running
+        and info.outcome != 'ok'
+        and (summary := error_summary_line(terminal_text(row.task.error_summary or ''), max_len=60))
+    ):
+        state = f'{state}: {summary}'
     mode = ' · bg' if running and info.background else ' · undelivered' if row.undelivered else ''
     tone = theme.sgr(theme.MUTED if running else theme.WARNING if row.undelivered else role)
     return head, f'{indent}    {tone}{terminal_text(state, keep="")}{mode}{_RESET}'
@@ -657,8 +676,11 @@ async def open_tasks(tasks: Tasks, *, run: Callable[[LiveApp], object] = _run) -
     def rows() -> list[InspectorRow]:
         return asyncio.run_coroutine_threadsafe(snapshot(), loop).result()
 
+    # Read on the loop: the owner found them as it opened, and they don't change after.
+    problems = list(tasks.owner.problems)
+
     def view() -> None:
-        run(TaskView(snapshot=rows, act=act, history=history).app)
+        run(TaskView(snapshot=rows, act=act, history=history, problems=problems).app)
 
     await run_worker(view)
     return ''

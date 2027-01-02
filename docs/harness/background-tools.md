@@ -33,8 +33,6 @@ async def slow_research(query: str) -> str:
 
 By default, any tool with `metadata={'background': True}`, or `long_running=True` in its [behavior annotations](../tools.md#behavior-annotations), runs in the background. `BackgroundTools` tells the model how to continue while the tool runs.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Background Tools: slow tools run while the agent keeps working
@@ -215,6 +213,9 @@ When a background tool is called, the model immediately receives a started messa
 When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
 `pydantic_ai_harness.background_tools`), a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart],
 for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
+
+Results of background calls the model made in the same response arrive in the order it made them: a call that
+finishes first waits for the ones made before it, so the history is the same however the calls' timing goes.
 
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI

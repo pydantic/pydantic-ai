@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 1.0 removes the split peers API that #19261 replaced and deprecated (#12997): `PeerConnection`, `PeerInbox`, `LocalPeerInbox`, `InMemoryPeerNetwork.join()`, and `Peers(handle=)`/`Peers(inbox=)`. Use `PeerNetwork`/`PeerEndpoint`, `SqlitePeerNetwork` or `InMemoryPeerNetwork`, and `Peers(network, address=...)`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}

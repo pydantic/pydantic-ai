@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import anyio
 from anyio import CancelScope, create_task_group
@@ -16,6 +16,7 @@ from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
+    CapabilityState,
     NodeResult,
     WrapRunHandler,
     on_event,
@@ -32,13 +33,14 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_from_stack
+from pydantic_ai_harness._report_delivery import answers_request, enqueue_while_open, unregister_from_stack
 from pydantic_ai_harness.shell._capability import Shell
 from pydantic_ai_harness.shell._events import (
     BackgroundShellJob,
     CommandBackgroundedEvent,
     CommandCollectedEvent,
     ShellLaunchTool,
+    StoppableShellJob,
 )
 from pydantic_ai_harness.shell._jobs import POLL_MIN
 from pydantic_ai_harness.shell._toolset import NO_JOB_NOTIFICATION_HINT
@@ -253,6 +255,26 @@ class ShellJobWatcher:
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
         self._drop_in_flight(job_id=job_id, conversation_id=conversation_id)
 
+    def running(self, conversation_id: str) -> list[BackgroundShellJob]:
+        """The jobs of `conversation_id` still watched, oldest first."""
+        return [watched.job for watched in self._watched.values() if watched.conversation_id == conversation_id]
+
+    async def stop(self, job_id: str) -> None:
+        """Kill a watched job and queue its finish notice, for a host whose user stops it.
+
+        A job no longer watched is left alone. One killed before it published an exit code gives no notice.
+        Raises `TypeError` for a job that isn't a `StoppableShellJob`.
+        """
+        watched = self._watched.get(job_id)
+        if watched is None:
+            return
+        if not isinstance(watched.job, StoppableShellJob):
+            raise TypeError(f'Shell job {job_id} has no `kill()`, so it cannot be stopped.')
+        await watched.job.kill()
+        _, exit_code = await watched.job.status()
+        watched.scope.cancel()
+        self._finish(watched, exit_code)
+
     def reports(self) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
         return ShellJobReports(link=self._link)
@@ -365,22 +387,27 @@ class ShellJobWatcher:
                 while True:
                     exit_code, done, last_liveness_check = await self._poll_once(job, last_liveness_check)
                     if done:
-                        if exit_code is None:
-                            return
                         break
                     await anyio.sleep(delay)
                     delay = min(delay * 2, self._poll_max)
-                completion = _CompletedJob(
-                    job_id=job.job_id,
-                    pid=job.pid,
-                    launch_tool=job.launch_tool,
-                    tool_call_id=job.tool_call_id,
-                    output_path=job.output_path,
-                    exit_code=exit_code,
-                )
-                self._record_completion(watched.conversation_id, completion)
+                self._finish(watched, exit_code)
         finally:
             self._watched.pop(job.job_id, None)
+
+    def _finish(self, watched: _WatchedJob, exit_code: int | None) -> None:
+        """End the watch, which `_watch` and `stop` can both reach, and queue one notice if the job has an exit code."""
+        job = watched.job
+        if self._watched.pop(job.job_id, None) is None or exit_code is None:
+            return
+        completion = _CompletedJob(
+            job_id=job.job_id,
+            pid=job.pid,
+            launch_tool=job.launch_tool,
+            tool_call_id=job.tool_call_id,
+            output_path=job.output_path,
+            exit_code=exit_code,
+        )
+        self._record_completion(watched.conversation_id, completion)
 
     async def _poll_once(self, job: BackgroundShellJob, last_liveness_check: float) -> tuple[int | None, bool, float]:
         """Poll `job.status()` once, checking `is_alive()` when `liveness_check_interval` has elapsed."""
@@ -468,6 +495,9 @@ class ShellJobReports(AbstractCapability[object]):
     id: str | None = 'shell_job_reports'
     """Stable capability id: two reports for one conversation are one delivery surface stated twice."""
 
+    _unconfirmed: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+    """Notices delivered into a request the model hasn't answered yet, by enqueue ID (see `answers_request`)."""
+
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[object]]) -> AbstractCapability[object]:
         """Two reports under one `id` are one delivery surface stated twice; two watchers disagree."""
@@ -489,14 +519,29 @@ class ShellJobReports(AbstractCapability[object]):
         node: AgentNode[object],
         result: NodeResult[object],
     ) -> NodeResult[object]:
-        """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
+        """Acknowledge notices once the model answers their request, and queue uncollected ones as the run ends.
+
+        Uncollected mid-turn completion notices are enqueued as `'when_idle'` right before the run ends.
+        """
+        if answers_request(node):
+            self._acknowledge(ctx)
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
             self.link.drain_when_idle(ctx.conversation_id)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        self.link.acknowledge(event.enqueue_id)
+        if event.already_in_history:
+            self.link.acknowledge(event.enqueue_id)
+        else:
+            self._unconfirmed(ctx).append(event.enqueue_id)
+
+    def _acknowledge(self, ctx: RunContext[object]) -> None:
+        """Acknowledge the notices delivered into a request the model hasn't answered yet."""
+        unconfirmed = self._unconfirmed(ctx)
+        for enqueue_id in unconfirmed:
+            self.link.acknowledge(enqueue_id)
+        unconfirmed.clear()
 
     @on_event(CommandCollectedEvent)
     async def job_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
@@ -543,4 +588,8 @@ class ShellJobReports(AbstractCapability[object]):
             deliver=deliver,
             dequeue=ctx.dequeue,
         ):
-            return await handler()
+            result = await handler()
+            # A run that didn't fail returns the history holding what it delivered, also into a request no model
+            # answered, such as one recorded at a pause.
+            self._acknowledge(ctx)
+            return result

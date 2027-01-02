@@ -28,6 +28,7 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 if TYPE_CHECKING:
+    from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
     from pydantic_ai_pax.runtime.session import FamilyDefaults
 
 
@@ -67,6 +68,10 @@ class CommandContext:
     """Told the key `/set` saved or reset, once applied here, so the process's other live sessions can follow."""
     managed: LoadedManaged | None = field(default_factory=load_managed_settings)
     """The managed settings file, read when the session starts; its locked keys cannot be set or reset here."""
+    sole_context: Callable[[], str | None] = lambda: None
+    """The loaded plugin holding off code mode, as it holds off every plugin shaping the context; nothing is saved."""
+    cooldowns: 'ModelCooldowns | None' = None
+    """Process-wide quota cooldowns by model ID, saved in `config.db`, shown beside exhausted models in `/model`."""
 
     def __post_init__(self) -> None:
         """Keep the configured model selectable, including preferences saved before the model list existed."""
@@ -179,22 +184,29 @@ class CommandContext:
         field = SETTING_FIELDS[key]
         if key == PERMISSIONS_SETTING:
             return self.effective_permissions()
+        if self._held_off(key):
+            return False
         return self.settings.model_dump(mode='json', include={field})[field]
+
+    def value(self, key: str) -> Any:
+        """The effective value of `key` as `/set KEY` and the settings menu show it."""
+        return False if self._held_off(key) else self.settings.model_dump()[SETTING_FIELDS[key]]
+
+    def _held_off(self, key: str) -> bool:
+        return key in CODE_MODE_SETTINGS and self.sole_context() is not None
 
     def set_setting(self, args: list[str]) -> str:
         """Validate, persist, and apply a preference to the current conversation."""
         if len(args) == 1 and args[0] in SETTING_FIELDS:
-            return str(
-                self.setting(args[0])
-                if args[0] == PERMISSIONS_SETTING
-                else self.settings.model_dump()[SETTING_FIELDS[args[0]]]
-            )
+            return str(self.setting(args[0]) if args[0] == PERMISSIONS_SETTING else self.value(args[0]))
         if len(args) != 2 or args[0] not in SETTING_FIELDS:
             raise ValueError('Usage: /set SETTING VALUE. Press Tab for suggestions.')
         key, raw = args
         self._refuse_managed(key, raw)
         with self.edits:
             value, settings = self.validate(key, raw)
+            if value is True and (owner := self.sole_context()) is not None and key in CODE_MODE_SETTINGS:
+                raise ValueError(f'{key} is held off by {owner}; disable {owner} to use it.')
             self.store.set(key, value)
             self._apply(key, settings)
         self.saved(key)
@@ -349,6 +361,9 @@ class CommandContext:
         return when
 
 
+CODE_MODE_SETTINGS = frozenset({'run.code_mode', 'run.speculative_code_mode'})
+"""The switches that turn code mode on, which read off while a plugin such as `freehand` holds off the context."""
+
 PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
 
 
@@ -383,9 +398,12 @@ def _project_listing(project: ProjectSettings, stored: dict[Path, dict[str, str]
         lines.append(f'  {SETTING_FIELDS[key]} ({state}): {setting_json(value)}')
     for key, value in project.pending.items():
         lines.append(f'  {SETTING_FIELDS[key]} (waiting for approval): {setting_json(value)}')
+    for key in project.locked:
+        lines.append(f"  {SETTING_FIELDS[key]} (ignored, locked by your organization's managed settings)")
     for rows in stored.values():
         lines.extend(
-            f'  {SETTING_FIELDS.get(key, key)} (approved earlier, the file does not set this value now): {value}'
+            f'  {SETTING_FIELDS.get(key, key)} (approved earlier, '
+            f'{"not applied while locked" if key in project.locked else "the file does not set this value now"}): {value}'
             for key, value in rows.items()
             if key not in project.approved
         )

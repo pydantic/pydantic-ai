@@ -35,7 +35,11 @@ from pydantic_ai_harness import ToolBridge
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), ignore_source_reads_left_open]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-tool-bridge'),
+    ignore_source_reads_left_open,
+]
 
 TEMPORAL_PORT = 7264  # avoid conflict with the other Temporal suites
 TASK_QUEUE = 'pydantic-ai-harness-tool-bridge'

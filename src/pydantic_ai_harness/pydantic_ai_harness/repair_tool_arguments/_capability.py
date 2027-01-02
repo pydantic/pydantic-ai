@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 try:
     import json_repair
@@ -25,6 +25,12 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
 
     Valid JSON and parsed arguments pass through unchanged. Repairs are heuristic;
     normal schema validation and retries still apply after a repair attempt.
+    """
+
+    id: str | None = field(default='repair_tool_arguments', kw_only=True)
+    """Fixed, so two `RepairToolArguments` on one agent, such as one of your own beside `Coder`'s, combine into one.
+
+    A run-level instance replaces the agent's. Pass a distinct `id` to keep them apart.
     """
 
     async def before_tool_validate(

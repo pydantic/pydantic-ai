@@ -13,7 +13,6 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
-from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
 import anyio
@@ -29,7 +28,6 @@ from pydantic_ai_harness._code_tools import NATIVE_IN_CODE_MODE
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START, truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._events import (
     CommandBackgroundedEvent,
@@ -52,7 +50,14 @@ from pydantic_ai_harness.shell._persistent import (
     stop_failed_call,
 )
 from pydantic_ai_harness.shell._policy import is_interactive_command, recoverable, run_model_command
-from pydantic_ai_harness.shell._temporal import unit_abandoned
+from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
+
+_RUN_COMMAND_UNIT_RESERVE = 5.0
+"""Seconds a `run_command` in a Temporal activity leaves before the activity times out, to stop the command and return.
+
+An activity that outlives its timeout is retried, which runs the command again; `run_command` has no job a retry
+could attach to, as the `shell` tool does.
+"""
 
 RUN_SCOPED_TOOL_NAMES: tuple[str, ...] = ('run_command', 'start_command', 'check_command', 'stop_command')
 """The default tools. Background commands keep running until they exit, `stop_command` stops them, or the workspace ends."""
@@ -178,12 +183,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         denied_env_patterns: Sequence[str] = (),
         secret_env: Mapping[str, str] | None = None,
         tools: Sequence[str] = RUN_SCOPED_TOOL_NAMES,
-        cwd: Path | None = None,
         id: str | None = None,
     ) -> None:
         super().__init__(id=id)
-        if cwd is not None:
-            warn_argument_ignored('ShellToolset', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=3)
         # Names this instance's saved directory when the run context has no run ID.
         self._instance_key = uuid.uuid4().hex
         # The run whose directory this instance last saved, to tell a lost state file from a fresh run.
@@ -560,13 +562,18 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: The current agent run context.
             command: The shell command to run.
-            timeout: Maximum seconds to wait (default: 30).
+            timeout: Maximum seconds to wait (default: the configured timeout).
 
         Returns:
             Labeled stdout/stderr output with exit code on non-zero exit.
         """
         self._check_command(command)
         timeout = timeout if timeout is not None else self._default_timeout
+        if (time_left := unit_time_left(ctx)) is not None:
+            # In a Temporal activity, stop the command before the activity times out: Temporal would run it again.
+            # Rounded so the timeout trailer reads `1.0s`, not `0.9987s`. The floor bounds only the activity's share,
+            # so a shorter timeout the caller asked for is kept.
+            timeout = min(timeout, max(0.1, round(time_left - _RUN_COMMAND_UNIT_RESERVE, 1)))
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
         interrupted = False

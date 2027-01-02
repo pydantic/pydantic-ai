@@ -17,7 +17,7 @@ from opentelemetry.trace import NoOpTracer, Tracer
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Egress, EgressProxy
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
 from pydantic_ai.messages import (
@@ -48,6 +48,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
@@ -200,7 +201,7 @@ def _ctx(
         tracer=tracer if tracer is not None else NoOpTracer(),
         trace_include_content=trace_include_content,
         messages=messages or [],
-    )
+    ).with_capability_state()  # The run's capability state, which the hooks keep their coverage in.
 
 
 def _tool_def(name: str = 'danger', *, metadata: dict[str, Any] | None = None) -> ToolDefinition:
@@ -321,6 +322,19 @@ class TestDecisions:
         assert result.output == 'done'
         assert ran == ['danger:1']
         assert [(v.tool_name, v.verdict, v.answer) for v in verdicts] == [('danger', 'allow', 'no')]
+
+    async def test_the_judge_run_takes_the_judged_runs_egress_route(self) -> None:
+        proxies: list[EgressProxy | None] = []
+
+        def allow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        ran: list[str] = []
+        agent = _agent(_judge(FunctionModel(allow)), _outer_model(ToolCallPart('danger', {'x': 1})), ran=ran)
+        await agent.run('go', capabilities=[Egress('http://127.0.0.1:4750')])
+        assert ran == ['danger:1']
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_yes_blocks_the_call_before_the_body_runs(self) -> None:
         ran: list[str] = []
@@ -1219,6 +1233,24 @@ class TestObservability:
             if span.name == 'tool_call_judge coverage'
         ]
         assert counts == [1, 1], 'each run counts its own matches'
+
+    async def test_each_registration_of_one_judge_counts_its_own_matches(self) -> None:
+        """Each registration of one instance keeps its own coverage, so each reports the call it matched."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        judge = _judge(_judge_model('no'))
+        agent = _agent(
+            judge, _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')), ran=[], extra=judge
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        await agent.run('go')
+        counts = [
+            (span.attributes or {})['pydantic_ai.tool_call_judge.matched_calls']
+            for span in exporter.get_finished_spans()
+            if span.name == 'tool_call_judge coverage'
+        ]
+        assert counts == [1, 1]
 
     async def test_the_span_records_the_verdict_and_confidence_without_arguments(self) -> None:
         tracer, exporter = _recording_tracer()

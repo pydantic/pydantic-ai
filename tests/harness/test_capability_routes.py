@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -40,6 +42,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
+from pydantic_ai_harness.code_mode import CodeModeReturnSchemaWarning
 
 from ..append_only import OneCallPerResponse, ToolArgs, ToolCall, drain_events, run_through_ui, ui_imports_successful
 from ..conftest import try_import
@@ -61,6 +64,27 @@ from .capability_runs import (
 
 with try_import() as ipython_installed:
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonKernel
+
+_FROZEN_NOW = datetime(2026, 12, 23, 3, 30, tzinfo=UTC)
+"""The stamp every request in this module carries, so no run crosses an hour boundary another doesn't."""
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        return _FROZEN_NOW.astimezone(tz) if tz is not None else _FROZEN_NOW.replace(tzinfo=None)
+
+
+@pytest.fixture(autouse=True)
+def _freeze_request_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin request stamps (`pydantic_ai._utils.now_utc` reads this `datetime`).
+
+    `LogfireMCP._current_utc` states the hour of the last request's stamp, appended when it changes. The native and
+    routed runs execute one after the other, so an hour boundary inside one run but not the other appends an extra
+    `InstructionDeltaPart` to that run alone (https://github.com/pydantic/pydantic-ai/issues/19568). Frozen, both
+    runs state the same hour.
+    """
+    monkeypatch.setattr('pydantic_ai._utils.datetime', _FrozenDatetime)
 
 
 Route = Literal[
@@ -142,6 +166,10 @@ _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
+    ('ComputerUse', 'ipython_code_mode'): (
+        'refused: an attached workspace with no ref, so `IPythonCodeMode` will not run it on the host',
+        UserError,
+    ),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
@@ -193,7 +221,6 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
 
 _BRIDGED_BY_CODE_MODE = {('CodeMode', 'tool_bridge'), ('ToolBridge', 'code_mode')}
 """Code Mode over `ToolBridge`, whose dispatcher tools declare no return schema, which Code Mode warns about."""
-_BRIDGE_RETURN_SCHEMAS = 'ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning'
 
 
 async def _rebuild_definitions(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -280,9 +307,8 @@ async def _through(
     return RouteRun(result.all_messages(), tools_ran(calls, observer))
 
 
-def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
-    # Each subject's reasons to mark its runs: why they move the cache prefix, and why they launch Python.
-    subjects: dict[str, tuple[str | None, str | None]] = {
+def _subjects_meta() -> dict[str, tuple[str | None, str | None]]:
+    return {
         **{
             name: (case.moves_cache_prefix, case.launches_python)
             for name, case in sorted(CASES.items())
@@ -290,7 +316,27 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
         },
         **{name: (PROBE_MOVES_CACHE_PREFIX.get(name), None) for name in PROBES},
     }
-    for name, (moves_cache_prefix, launches_python) in subjects.items():
+
+
+def _subject_params() -> Iterator[ParameterSet]:
+    for name, (moves_cache_prefix, launches_python) in _subjects_meta().items():
+        if launches_python is not None:
+            # Subjects that spawn a child kernel per run (e.g. `IPythonCodeMode`) fan out per route so each item stays
+            # well under the per-test time budget and runs in parallel across workers.
+            for route in _NON_IPYTHON_ROUTES:
+                marks: list[pytest.MarkDecorator] = [pytest.mark.subprocess(reason=launches_python, conditional=True)]
+                if moves_cache_prefix is not None:  # pragma: no cover
+                    marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+                yield pytest.param(name, (route,), marks=marks, id=f'{name}-{route}')
+            continue
+        marks = []
+        if moves_cache_prefix is not None:
+            marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+        yield pytest.param(name, _NON_IPYTHON_ROUTES, marks=marks, id=name)
+
+
+def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
+    for name, (moves_cache_prefix, launches_python) in _subjects_meta().items():
         for route in routes:
             marks: list[pytest.MarkDecorator] = []
             if (known := KNOWN.get((name, route))) is not None:
@@ -298,47 +344,82 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
                 marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
             if (inapplicable := INAPPLICABLE.get((name, route))) is not None:
                 marks.append(pytest.mark.skip(reason=inapplicable))
-            if route in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
-                marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
-            if route == 'ag_ui':
-                # It loses only what the client sends back; the server-held history this route compares keeps it.
-                marks.append(pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`'))
             if moves_cache_prefix is not None:
                 marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
             if launches_python is not None:
                 # Conditional: a route that refuses the case may do so before the process starts.
                 marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
-            if (name, route) in _BRIDGED_BY_CODE_MODE:
-                marks.append(pytest.mark.filterwarnings(_BRIDGE_RETURN_SCHEMAS))
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')
 
 
 async def _assert_same(
-    name: str, route: Route, directory: Path, kernel: IPythonKernel | None = None, authority: Authority | None = None
+    name: str,
+    route: Route,
+    directory: Path,
+    kernel: IPythonKernel | None = None,
+    authority: Authority | None = None,
+    native_cache: dict[Authority, tuple[RouteRun, Path]] | None = None,
 ) -> None:
     calls = case_calls(name)
     authority = _authority(route) if authority is None else authority
-    native = await run_native(calls, directory / 'native', authority)
-    assert native.ran, 'the calls ran no tool'
+    if native_cache is not None and authority in native_cache:
+        native, native_dir = native_cache[authority]
+    else:
+        native_dir = directory / f'native-{authority}'
+        native = await run_native(calls, native_dir, authority)
+        assert native.ran, 'the calls ran no tool'
+        if native_cache is not None:
+            native_cache[authority] = (native, native_dir)
     routed = await _through(route, calls, native, directory / route, kernel, authority)
     with_content = name in PROBES
-    expected = typed_history(native.messages, with_content=with_content, root=directory / 'native')
+    expected = typed_history(native.messages, with_content=with_content, root=native_dir)
     # A file's path is compared under the directory its run built the capabilities in.
-    routed_root = directory / ('native' if route == 'type_adapter' else route)
+    routed_root = native_dir if route == 'type_adapter' else directory / route
     actual = typed_history(routed.messages, with_content=with_content, root=routed_root)
+    expected_ran = list(native.ran)
     if route == 'background_tools':
         # Background tasks run concurrently, so they end, and report, in any order.
-        native.ran.sort()
+        expected_ran.sort()
         routed.ran.sort()
         expected.sort(key=repr)
         actual.sort(key=repr)
-    assert routed.ran == native.ran, f'on {route} the calls ran {routed.ran}, not {native.ran}'
+    assert routed.ran == expected_ran, f'on {route} the calls ran {routed.ran}, not {expected_ran}'
     assert actual == expected
 
 
-@pytest.mark.parametrize(('name', 'route'), list(_matrix([route for route in ROUTES if route != 'ipython_code_mode'])))
-async def test_calls_reach_the_model_the_same_on_every_route(name: str, route: Route, tmp_path: Path) -> None:
-    await _assert_same(name, route, tmp_path)
+_NON_IPYTHON_ROUTES: tuple[Route, ...] = tuple(route for route in ROUTES if route != 'ipython_code_mode')
+
+
+@pytest.mark.parametrize(('name', 'routes'), list(_subject_params()))
+async def test_calls_reach_the_model_the_same_on_every_route(
+    name: str, routes: tuple[Route, ...], tmp_path: Path
+) -> None:
+    native_cache: dict[Authority, tuple[RouteRun, Path]] = {}
+    ui_ok = ui_imports_successful()
+    skipped: list[str] = []
+    for route in routes:
+        if (name, route) in INAPPLICABLE:
+            continue
+        if route in ('vercel_ai', 'ag_ui') and not ui_ok:  # pragma: lax no cover
+            skipped.append(f'{route}: ui extras not installed')
+            continue
+        with warnings.catch_warnings():
+            if route == 'ag_ui':
+                # It loses only what the client sends back; the server-held history this route compares keeps it.
+                warnings.filterwarnings('ignore', 'ag-ui-protocol .* predates the `encrypted_value`')
+            if (name, route) in _BRIDGED_BY_CODE_MODE:
+                warnings.filterwarnings('ignore', category=CodeModeReturnSchemaWarning)
+            if (known := KNOWN.get((name, route))) is not None:
+                _, raises = known
+                with pytest.raises(raises):
+                    await _assert_same(name, route, tmp_path, native_cache=native_cache)
+            else:
+                try:
+                    await _assert_same(name, route, tmp_path, native_cache=native_cache)
+                except pytest.skip.Exception as exc:
+                    skipped.append(f'{route}: {exc}')
+    if skipped:
+        pytest.skip('; '.join(skipped))
 
 
 @pytest.fixture(scope='module')

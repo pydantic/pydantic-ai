@@ -70,6 +70,58 @@ def test_tabs_carriage_returns_crlf_and_non_sgr_controls() -> None:
     assert '\x1b[2J' not in ''.join(buffer.frame(width=80, height=24).rows)
 
 
+@pytest.mark.parametrize(
+    ('written', 'shown'),
+    [
+        ('a\x1bcb', 'ab'),
+        ('a\x1b7b\x1b8c', 'abc'),
+        ('a\x1b(Bb', 'ab'),
+        ('a\x1b[?25l\x1b[2Jb', 'ab'),
+        ('a\x9b2Jb', 'a2Jb'),
+        ('a\x9d0;t\x9cb', 'a0;tb'),
+        ('a\x1b\x1bcb', 'ab'),
+        ('a\x1b\x9bcb', 'acb'),
+        ('a\x1b[\x1bc2Jb', 'a2Jb'),
+        ('a\x1b]\x1bc0;t\x07b', 'a0;t\x07b'),
+        ('a\x1b]0;t\x1b]0;u\x07b', 'a0;tb'),
+        ('a\x1b\nb', 'a\nb'),
+        ('x\x1b\x9b[1mRED', 'x[1mRED'),
+        ('a\x1b]0;t\x9b', 'a0;t'),
+    ],
+)
+@pytest.mark.parametrize('split', [False, True])
+def test_transcript_drops_other_terminal_controls(*, written: str, shown: str, split: bool) -> None:
+    """Not a VCR test: feeds the transcript buffer directly, with no model request."""
+    buffer = TranscriptBuffer()
+    for chunk in list(written) if split else [written]:
+        buffer.write(chunk)
+    buffer.write('\n')
+    assert '\n'.join(plain(buffer)).rstrip('\n') == shown.replace('\x07', '')
+    rows = ''.join(buffer.frame(width=80, height=24).rows)
+    assert not any(control in rows for control in ('\x1bc', '\x1b7', '\x1b8', '\x1b(', '\x1b[2J', '\x9b', '\x9d'))
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_transcript_keeps_styles_and_hyperlinks_among_dropped_controls(*, split: bool) -> None:
+    """Not a VCR test: feeds the transcript buffer directly, with no model request."""
+    buffer = TranscriptBuffer()
+    value = '\x1bc\x1b[1m\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x1b[0m\x1b7\n'
+    for chunk in list(value) if split else [value]:
+        buffer.write(chunk)
+    text = Text.from_ansi(buffer.frame(width=80, height=24).rows[0])
+    style = text.get_style_at_offset(Console(), 0)
+    assert text.plain == 'link'
+    assert style.bold
+    assert style.link == 'https://example.com'
+
+
+def test_a_malformed_osc_does_not_hide_the_unfinished_line() -> None:
+    """Not a VCR test: feeds the transcript buffer directly, with no model request."""
+    buffer = TranscriptBuffer()
+    buffer.write('a\x1b]0;t\x1b]0;u\x07b')
+    assert plain(buffer) == ['a0;tb']
+
+
 def test_clear_forgets_lines_partial_tail_and_style() -> None:
     buffer = TranscriptBuffer()
     buffer.write('\x1b[1mold\npartial')
@@ -170,6 +222,13 @@ def test_zwj_emoji_sequence_is_one_cluster_in_rows_and_cells() -> None:
     frame = ScreenBuffer(3, 1)
     assert frame.region().ansi(0, 0, rows[1]) == 3
     assert frame.chars == [family, WIDE_TAIL, 'c']
+
+
+def test_replay_keeps_joiners_and_direction_marks_but_not_overrides() -> None:
+    """Not a VCR test: transcript row folding is local rendering with no model request."""
+    buffer = TranscriptBuffer()
+    buffer.write('می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا \u202eevil')
+    assert plain(buffer, width=80) == ['می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا ?evil']
 
 
 def test_rows_fit_by_termflow_width_even_where_rich_measures_wider() -> None:

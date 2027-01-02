@@ -21,6 +21,8 @@ from pydantic_ai import (
     BinaryImage,
     BoolCriteria,
     ModelAPIError,
+    ModelAuthenticationError,
+    ModelConnectionError,
     ModelHTTPError,
     ModelRequest,
     ModelResponse,
@@ -43,7 +45,13 @@ from .._inline_snapshot import snapshot
 from ..conftest import IsStr, RequestCapture, TestEnv, try_import
 
 with try_import() as imports_successful:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
+    from google.genai import Client
     from google.genai.types import PartMediaResolution, PartMediaResolutionLevel
+    from google.oauth2.credentials import Credentials as GoogleCredentials
 
     from pydantic_ai.models.google_decisions import GoogleDecisionsModel
     from pydantic_ai.providers.google import GoogleProvider
@@ -505,6 +513,50 @@ async def test_connection_error(allow_model_requests: None):
 
     with pytest.raises(ModelAPIError, match='connection refused'):
         await agent.run('Server is down')
+
+
+@pytest.mark.parametrize(
+    ('make_error', 'expected'),
+    [
+        pytest.param(
+            lambda: GoogleAuthTransportError('token endpoint unreachable'), ModelConnectionError, id='transport'
+        ),
+        pytest.param(lambda: GoogleAuthRefreshError('missing token file'), ModelAuthenticationError, id='permanent'),
+    ],
+)
+async def test_credential_refresh_error(
+    allow_model_requests: None,
+    make_error: Callable[[], GoogleAuthTransportError | GoogleAuthRefreshError],
+    expected: type[ModelConnectionError | ModelAuthenticationError],
+):
+    """A failed credential refresh raises a `ModelAPIError`, not google-auth's own error (#17379).
+
+    A decision model reaches the Gemini API through a client the caller built, so one built with Google
+    Cloud credentials refreshes them before the request. Nothing is sent, so there is nothing to record.
+    """
+    error = make_error()
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    client = Client(vertexai=True, credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleDecisionsModel(MODEL_NAME, provider=GoogleProvider(client=client))
+    agent = Agent(model, output_type=bool, instructions='Urgent?')
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        await agent.run('Server is down')
+
+    assert type(exc_info.value) is expected
+    assert exc_info.value.message == f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    assert exc_info.value.__cause__ is error
 
 
 def _not_json(request: httpx2.Request) -> httpx2.Response:

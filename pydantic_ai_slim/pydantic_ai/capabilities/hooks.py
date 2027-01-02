@@ -20,6 +20,7 @@ agent = Agent('openai:gpt-5', capabilities=[hooks])
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ from pydantic import ValidationError
 from pydantic_ai import _utils
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._run_context import dispatched_immediately
+from pydantic_ai._utils import validate_before_model_request_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, ToolCallPart
@@ -275,20 +277,71 @@ class HandleDeferredToolCallsHookFunc(Protocol):
 # --- Helpers ---
 
 
-async def _call_entry(entry: _HookEntry[Any], hook_name: str, *args: Any, **kwargs: Any) -> Any:
-    """Call a hook entry's function, with optional timeout and sync auto-wrapping."""
+class _HookDeadline:
+    """A hook function's deadline, paused while the handler of a wrap hook runs.
+
+    The deadline bounds the hook's own work, before and after it calls the handler, not the stage the handler runs.
+    """
+
+    def __init__(self, timeout: float):
+        self.scope = anyio.CancelScope(deadline=anyio.current_time() + timeout)
+        self.handler_timeout: TimeoutError | None = None
+        """The last `TimeoutError` the handler raised, which is the handler's and not this hook's."""
+        self._remaining = timeout
+        self._running_handlers = 0
+
+    def paused_during(self, handler: Callable[..., Any]) -> Callable[..., Any]:
+        """Wrap `handler` so the deadline is paused while it runs, and resumed with the time that was left."""
+
+        async def paused_handler(*args: Any, **kwargs: Any) -> Any:
+            if self._running_handlers == 0:
+                self._remaining = self.scope.deadline - anyio.current_time()
+                # A deadline that already passed stays in place, so the handler is cancelled right away.
+                if self._remaining > 0:
+                    self.scope.deadline = math.inf
+            self._running_handlers += 1
+            try:
+                return await handler(*args, **kwargs)
+            except TimeoutError as error:
+                self.handler_timeout = error
+                raise
+            finally:
+                self._running_handlers -= 1
+                if self._running_handlers == 0:
+                    self.scope.deadline = anyio.current_time() + self._remaining
+
+        return paused_handler
+
+
+async def _call_entry(
+    entry: _HookEntry[Any], hook_name: str, *args: Any, handler: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Call a hook entry's function, with optional timeout and sync auto-wrapping.
+
+    A wrap hook's `handler` is passed on to the function. The timeout excludes the time the handler runs.
+    """
     func = entry.func
-    if entry.timeout is not None:
-        try:
-            with anyio.fail_after(entry.timeout), _utils.abandon_threads_on_cancel():
-                return await _call_func(func, *args, **kwargs)
-        except TimeoutError:
-            raise HookTimeoutError(
-                hook_name=hook_name,
-                func_name=getattr(func, '__name__', repr(func)),
-                timeout=entry.timeout,
-            ) from None
-    return await _call_func(func, *args, **kwargs)
+    if entry.timeout is None:
+        if handler is not None:
+            kwargs['handler'] = handler
+        return await _call_func(func, *args, **kwargs)
+
+    deadline = _HookDeadline(entry.timeout)
+    if handler is not None:
+        kwargs['handler'] = deadline.paused_during(handler)
+    try:
+        with deadline.scope, _utils.abandon_threads_on_cancel():
+            return await _call_func(func, *args, **kwargs)
+    except TimeoutError as error:
+        # A `TimeoutError` from the handler, such as an inner wrap hook's `HookTimeoutError`, isn't this hook's.
+        if error is deadline.handler_timeout:
+            raise
+    # Reached when the deadline cancelled the function, or the function itself raised `TimeoutError`.
+    raise HookTimeoutError(
+        hook_name=hook_name,
+        func_name=getattr(func, '__name__', repr(func)),
+        timeout=entry.timeout,
+    )
 
 
 async def _call_func(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -1181,7 +1234,9 @@ class Hooks(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         for entry in self._get('before_model_request'):
             messages = request_context.messages
-            request_context = await _call_entry(entry, 'before_model_request', ctx, request_context)
+            request_context = validate_before_model_request_context(
+                await _call_entry(entry, 'before_model_request', ctx, request_context)
+            )
             keep_mirroring(messages, request_context)
         return request_context
 

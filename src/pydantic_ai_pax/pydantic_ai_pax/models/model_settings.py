@@ -31,6 +31,9 @@ ULTRAFAST_CODEX_MODELS = frozenset(
 )
 """Codex models that offer the Ultrafast speed, per https://developers.openai.com/codex/speed."""
 
+PERSISTENT_REASONING_NOTICE = 'Persistent reasoning is on for GPT-6.3 Astra. Turn it off in /model settings.'
+"""Shown once per user, on their first turn with persistent reasoning on."""
+
 CodexSpeed = Literal['standard', 'fast', 'ultrafast']
 """A Codex speed, as the Codex CLI's `/fast` and `/ultrafast` select it."""
 
@@ -104,6 +107,10 @@ class ModelSettingsForm(BaseModel):
     )
     openai_text_verbosity: Literal['low', 'medium', 'high'] | None = Field(
         default=None, description='OpenAI answer verbosity.'
+    )
+    openai_persistent_reasoning: bool | None = Field(
+        default=None,
+        description='Persistent reasoning: a turn may reason for up to 24 hours. Replaces reasoning effort.',
     )
     codex_speed: CodexSpeed | None = Field(
         default=None,
@@ -250,6 +257,8 @@ class ModelSettingsForm(BaseModel):
             openai['openai_text_verbosity'] = self.openai_text_verbosity
         if self.codex_speed is not None:
             openai['openai_service_tier'] = _CODEX_SERVICE_TIERS[self.codex_speed]
+        if self.openai_persistent_reasoning is not None:
+            openai['openai_reasoning_deadline'] = '24h' if self.openai_persistent_reasoning else None
         return openai
 
     def _anthropic_settings(self) -> 'AnthropicModelSettings':
@@ -362,6 +371,10 @@ def model_defaults(*, model: str, saved: Mapping[str, JsonValue] | None = None) 
     as older Pax builds also read it; without a saved tier, the Codex models that offer ultrafast use it.
     """
     defaults: dict[str, JsonValue] = {'cache': True, **claude_defaults(model=model), **gpt_defaults(model=model)}
+    if supports_persistent_reasoning(model):
+        defaults['openai_persistent_reasoning'] = (saved or {}).get('openai_reasoning_effort') is None
+        if persistent_reasoning_on(model=model, saved=saved or {}):
+            del defaults['openai_reasoning_effort']
     if provider_of(model) == 'openai-codex':
         tier = (saved or {}).get('service_tier')
         if isinstance(tier, str) and tier in _TIER_SPEEDS:
@@ -377,10 +390,26 @@ def claude_defaults(*, model: str) -> dict[str, JsonValue]:
     Generic `thinking`, which core sends as adaptive thinking on these models, so a capability's own
     thinking or effort still applies and Anthropic's default effort is used otherwise.
     """
-    if provider_of(model) not in ('anthropic', 'gateway/anthropic', 'claude-code'):
+    if provider_of(model) not in ('anthropic', 'gateway/anthropic', 'claude-agent', 'claude-code'):
         return {}
     claude = anthropic_model_profile(_model_name(model)) or {}
     return {'thinking': True} if claude.get('anthropic_supports_adaptive_thinking', False) else {}
+
+
+def supports_persistent_reasoning(model: str) -> bool:
+    """Whether `model` takes `openai_reasoning_deadline`: GPT-6.3 Astra on the OpenAI Responses API.
+
+    The Codex backend refuses its hosted clock tool, and Chat Completions has no deadline.
+    """
+    return provider_of(model) in ('openai', 'openai-responses') and _model_name(model).startswith('gpt-6.3-astra')
+
+
+def persistent_reasoning_on(*, model: str, saved: Mapping[str, JsonValue]) -> bool:
+    """Whether `model` reasons persistently with `saved`: by default, unless a reasoning effort is saved."""
+    return (
+        supports_persistent_reasoning(model)
+        and saved.get('openai_persistent_reasoning', saved.get('openai_reasoning_effort') is None) is True
+    )
 
 
 def gpt_defaults(*, model: str) -> dict[str, JsonValue]:

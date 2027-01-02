@@ -1,6 +1,8 @@
 from __future__ import annotations as _annotations
 
 import re
+from array import array
+from collections.abc import Callable
 from typing import Any, Literal
 
 import pytest
@@ -806,6 +808,107 @@ async def test_section_tags_are_numbered_when_the_frame_of_a_text_file_contains_
     await judge_output([file], 'R', model=model)
 
     assert prompts == [['<Output_1>', file, '</Output_1>', '<Rubric_1>', 'R', '</Rubric_1>']]
+
+
+def _char_view(data: bytes) -> memoryview[bytes]:
+    return memoryview(data).cast('c')
+
+
+def _view_in_list(data: bytes) -> list[memoryview]:
+    return [memoryview(data)]
+
+
+@pytest.mark.parametrize(
+    'buffer_type',
+    [
+        bytes,
+        bytearray,
+        memoryview,
+        pytest.param(_char_view, id='memoryview-c'),
+        pytest.param(_view_in_list, id='memoryview-in-list'),
+    ],
+)
+async def test_a_binary_buffer_reaches_the_judge_as_one_item(
+    buffer_type: Callable[[bytes], bytes | bytearray | memoryview | list[memoryview]],
+) -> None:
+    """A buffer is a `Sequence`, so iterating it would give the judge one item per byte.
+
+    Not a VCR test: cassette matchers don't fail on how the prompt renders its content.
+    """
+    model, prompts = _prompt_capture()
+    await judge_input_output_expected(buffer_type(b'in'), buffer_type(b'fox'), buffer_type(b'ex'), 'R', model=model)
+
+    assert prompts == snapshot(
+        [
+            """\
+<Input>
+"in"
+</Input>
+<Output>
+"fox"
+</Output>
+<ExpectedOutput>
+"ex"
+</ExpectedOutput>
+<Rubric>
+R
+</Rubric>\
+"""
+        ]
+    )
+
+
+@pytest.mark.parametrize('buffer_type', [bytes, bytearray, memoryview])
+async def test_an_undecodable_buffer_reaches_the_judge_as_its_repr(
+    buffer_type: type[bytes] | type[bytearray] | type[memoryview],
+) -> None:
+    """Not a VCR test: cassette matchers don't fail on how the prompt renders its content."""
+    buffer = buffer_type(b'\xff\x00')
+    model, prompts = _prompt_capture()
+    await judge_output(buffer, 'R', model=model)
+
+    # A `memoryview`'s own `repr` is its address, so it renders like the `bytes` it views.
+    expected = repr(bytes(buffer) if isinstance(buffer, memoryview) else buffer)
+    assert prompts == [f'<Output>\n{expected}\n</Output>\n<Rubric>\nR\n</Rubric>']
+
+
+@pytest.mark.parametrize(
+    'view,elements',
+    [
+        pytest.param(memoryview(array('i', [1, 2])), '1\n2', id='int'),
+        pytest.param(memoryview(array('b', [-1, 2])), '-1\n2', id='signed-char'),
+        pytest.param(memoryview(bytes([1, 0])).cast('?'), 'true\nfalse', id='bool'),
+    ],
+)
+async def test_a_memoryview_of_other_formats_reaches_the_judge_as_its_elements(
+    view: memoryview[int] | memoryview[bool], elements: str
+) -> None:
+    """Its bytes would not show the values it holds, so only a `'B'` or `'c'` view is one item.
+
+    Not a VCR test: cassette matchers don't fail on how the prompt renders its content.
+    """
+    model, prompts = _prompt_capture()
+    await judge_output(view, 'R', model=model)
+    # Nested in a list, such a view is not converted to bytes, so it still renders as its `repr`, an address.
+    await judge_output([view], 'R', model=model)
+
+    assert prompts == [
+        f'<Output>\n{elements}\n</Output>\n<Rubric>\nR\n</Rubric>',
+        f'<Output>\n{view!r}\n</Output>\n<Rubric>\nR\n</Rubric>',
+    ]
+
+
+async def test_a_released_memoryview_in_a_list_reaches_the_judge_as_its_repr() -> None:
+    """A released view raises on every attribute access, and grading must still go ahead.
+
+    Not a VCR test: cassette matchers don't fail on how the prompt renders its content.
+    """
+    view = memoryview(b'abc')
+    view.release()
+    model, prompts = _prompt_capture()
+    await judge_output([view], 'R', model=model)
+
+    assert prompts == [f'<Output>\n{view!r}\n</Output>\n<Rubric>\nR\n</Rubric>']
 
 
 async def test_judge_output_mock(mocker: MockerFixture):
