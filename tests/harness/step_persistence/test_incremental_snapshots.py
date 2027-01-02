@@ -829,21 +829,33 @@ class TestSnapshotDeltas:
     whole, as it was when saved.
     """
 
-    async def test_references_grow_with_history_not_snapshots_times_history(self, tmp_path: Path) -> None:
+    # Each size doubles both the initial history and the steps of the run. References stay at one per
+    # message plus one per earlier snapshot, so they roughly double from one size to the next, while full
+    # copies (snapshots times history) grow about 3x, approaching 4x as the sizes grow.
+    @pytest.mark.parametrize(
+        ('turns', 'steps', 'message_count', 'full_copies', 'references'),
+        [
+            (3, 2, 12, 32, 14),
+            (6, 4, 22, 94, 26),
+            (12, 8, 42, 314, 50),
+        ],
+    )
+    async def test_references_grow_with_history_not_snapshots_times_history(
+        self, tmp_path: Path, turns: int, steps: int, message_count: int, full_copies: int, references: int
+    ) -> None:
         db = tmp_path / 'runs.db'
         store = _mirrored(db)
-        history = growing_histories(100)[-1]
-        messages = await _run(store, steps=24, history=history)
+        history = growing_histories(turns)[-1]
+        messages = await _run(store, steps=steps, history=history)
 
         saved = await _saved(store)
-        # A snapshot after each of the 24 tool calls, and one of the final history.
-        assert len(saved) == 25
-        assert len(messages) == 250
-        full_copies = sum(len(snapshot.messages) for snapshot in saved)
-        assert full_copies == 5_674
-        # The newest snapshot's 250 references, plus the one message each earlier snapshot doesn't share:
+        # A snapshot after each tool call, and one of the final history.
+        assert len(saved) == steps + 1
+        assert len(messages) == message_count
+        assert sum(len(snapshot.messages) for snapshot in saved) == full_copies
+        # The newest snapshot's references, plus the one message each earlier snapshot doesn't share:
         # the pending request, which the run stamps before sending.
-        assert _ref_count(db) == 274
+        assert _ref_count(db) == references
         await _assert_reads_match(store, store.mirror)
         assert (await store.latest_snapshot(run_id='r1')) == saved[-1]
 
