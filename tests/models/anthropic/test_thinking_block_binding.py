@@ -25,7 +25,7 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.capabilities import ProcessHistory
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter, sanitize_messages
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.profiles.anthropic import AnthropicEffort
@@ -167,6 +167,60 @@ async def test_anthropic_inference_recovery_survives_serialized_agent_history(al
         {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
     )
     assert _THINKING_BINDING_BETA in request['betas']
+
+
+async def test_anthropic_sanitized_client_history_keeps_sending_the_drop(
+    allow_model_requests: None,
+):
+    """`sanitize_messages` keeps `provider_details`, and later requests read that report back.
+
+    So history the application sanitizes itself keeps sending `drop_block` with no later rejected
+    request.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
+    )
+    history = recovered_thinking_history()
+    response = message(history, ModelResponse, index=1)
+    response.metadata = {'client_key': 'kept'}
+    sanitized = sanitize_messages(history)
+    sanitized_response = message(sanitized, ModelResponse, index=1)
+    assert sanitized_response.metadata == {'client_key': 'kept'}
+    assert sanitized_response.provider_details == snapshot(
+        {
+            'input_transformations': [
+                {'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}
+            ]
+        }
+    )
+    model = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(model).run('Fourth turn', message_history=sanitized)
+
+    request = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert request['extra_body'] == snapshot(
+        {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
+    )
+    assert _THINKING_BINDING_BETA in sent_betas(mock_client)
+
+
+async def test_anthropic_malformed_input_transformations_sends_no_drop(
+    allow_model_requests: None,
+):
+    """A malformed `input_transformations` value is ignored: the run succeeds and no drop is sent."""
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
+    )
+    history = recovered_thinking_history()
+    response = message(history, ModelResponse, index=1)
+    response.provider_details = {'input_transformations': 1}
+    model = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(model).run('Fourth turn', message_history=history)
+
+    request = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert request.get('extra_body') is None
+    assert _THINKING_BINDING_BETA not in sent_betas(mock_client)
 
 
 @pytest.mark.parametrize('model_name', ['claude-fable-5-1', 'claude-fable-5'])
@@ -1167,6 +1221,43 @@ async def test_anthropic_dropped_thinking_blocks_from_message_delta_are_not_dupl
             ],
         }
     )
+
+
+async def test_anthropic_dropped_thinking_blocks_from_message_delta_carry_to_later_turns(
+    allow_model_requests: None,
+):
+    """A drop reported only on `message_delta` is recorded in `provider_details`, and the next request from that history still sends the drop."""
+    mock_client = MockAnthropic.create_stream_mock(
+        [
+            dropped_thinking_stream(delta_transformations=[dropped_thinking_transformation()]),
+            dropped_thinking_stream(),
+        ]
+    )
+    m = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(m)
+
+    async with agent.run_stream('What is 2+2?') as result:
+        await result.get_output()
+
+    history = result.all_messages()
+    response = message(history, ModelResponse, index=-1)
+    assert response.provider_details == snapshot(
+        {
+            'finish_reason': 'end_turn',
+            'input_transformations': [
+                {'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}
+            ],
+        }
+    )
+
+    async with agent.run_stream('And now?', message_history=history) as result:
+        await result.get_output()
+
+    request = get_mock_chat_completion_kwargs(mock_client)[1]
+    assert request['extra_body'] == snapshot(
+        {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
+    )
+    assert _THINKING_BINDING_BETA in request['betas']
 
 
 def dropped_thinking_span_events(capfire: CaptureLogfire) -> list[dict[str, Any]]:
