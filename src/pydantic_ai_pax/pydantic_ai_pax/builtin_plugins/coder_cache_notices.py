@@ -24,7 +24,7 @@ def cache_footer_label(event: CacheBustDetectedEvent, *, sub_agent: bool = False
 
 
 def cache_notice_row(event: CacheBustDetectedEvent, *, sub_agent: str | None = None) -> Text:
-    """Muted single-line transcript notice for a prompt-cache collapse."""
+    """Informational single-line transcript notice for a prompt-cache collapse."""
     source = 'tokens cached in an earlier turn' if event.earlier_run else 'previously cached tokens'
     model = '/'.join(part for part in (event.provider_name, event.model_name) if part)
     suffix = f' ({model})' if model else ''
@@ -33,4 +33,6 @@ def cache_notice_row(event: CacheBustDetectedEvent, *, sub_agent: str | None = N
         f'{prefix} request {event.step} reused {event.cache_read_tokens:,} of '
         f'~{event.established_tokens:,} {source}{suffix}.'
     )
-    return Text(terminal_text(text, keep=''), style=theme.color(theme.MUTED))
+    row = Text(terminal_text(text, keep=''), style=theme.color(theme.INFO))
+    row.stylize('bold', 0, len('Prompt cache'))
+    return row
