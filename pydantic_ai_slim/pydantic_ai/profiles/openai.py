@@ -771,7 +771,9 @@ class OpenAIModelProfile(ModelProfile, total=False):
     so the error is raised if the earlier response is gone too.
 
     It also covers a deleted image generation call: a request answered with 404 naming one it sent is sent once more
-    without image generation calls, keeping any `previous_response_id`. Conversation requests raise the error."""
+    without image generation calls, keeping any `previous_response_id`. Conversation requests raise the error.
+
+    None of these resends runs when `extra_body` sets `previous_response_id`, `input` or `conversation`."""
 
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.
