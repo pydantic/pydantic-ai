@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import InitVar, dataclass, field
 from datetime import date, datetime
 from fractions import Fraction
+from ipaddress import IPv4Address
 from typing import Any, ClassVar, Literal, TypeVar, assert_never, cast
 from uuid import UUID
 
@@ -501,6 +502,16 @@ def _seed_date(seed: int) -> str:
     return date.fromordinal((_SEED_DATE + seed - 1) % date.max.toordinal() + 1).isoformat()
 
 
+def _seed_ipv4_address(seed: int) -> str:
+    """The address `seed` places after 192.0.2.0, wrapping around the IPv4 address space."""
+    return str(IPv4Address((int(IPv4Address('192.0.2.0')) + seed) % 2**32))
+
+
+def _seed_ipv4_network(seed: int) -> str:
+    """The `/24` network `seed` places after 192.0.0.0/24, wrapping around the IPv4 address space."""
+    return f'{IPv4Address((int(IPv4Address("192.0.0.0")) + seed * 256) % 2**32)}/24'
+
+
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
@@ -553,18 +564,31 @@ class _JsonSchemaTestData:
         'email': lambda seed: f'user{seed}@example.com',
         'uri': lambda seed: f'https://example.com/{seed}',
         'uuid': lambda seed: str(UUID(int=seed % (1 << 128))),
-        'ipv4': lambda seed: f'192.0.2.{seed % 256}',
+        'ipv4': _seed_ipv4_address,
         'ipv6': lambda seed: f'2001:db8::{seed % 65536:x}',
-        'ipvanyaddress': lambda seed: f'192.0.2.{seed % 256}',
-        'ipvanyinterface': lambda seed: f'192.0.2.{seed % 256}/24',
-        'ipvanynetwork': lambda seed: f'192.0.{seed % 256}.0/24',
-        'ipv4interface': lambda seed: f'192.0.2.{seed % 256}/24',
+        'ipvanyaddress': _seed_ipv4_address,
+        'ipvanyinterface': lambda seed: f'{_seed_ipv4_address(seed)}/24',
+        'ipvanynetwork': _seed_ipv4_network,
+        'ipv4interface': lambda seed: f'{_seed_ipv4_address(seed)}/24',
         'ipv6interface': lambda seed: f'2001:db8::{seed % 65536:x}/128',
-        'ipv4network': lambda seed: f'192.0.{seed % 256}.0/24',
+        'ipv4network': _seed_ipv4_network,
         'ipv6network': lambda seed: f'2001:db8:{seed % 65536:x}::/64',
         'name-email': lambda seed: f'user{seed}@example.com',
     }
     """A value for each string `format` the generator knows, by seed; any other `format` gets an ordinary string."""
+    _FORMATS_YIELDING_TO_PATTERN: ClassVar[frozenset[str]] = frozenset(
+        {
+            'ipvanyaddress',
+            'ipvanyinterface',
+            'ipvanynetwork',
+            'ipv4interface',
+            'ipv6interface',
+            'ipv4network',
+            'ipv6network',
+            'name-email',
+        }
+    )
+    """The formats a `pattern` beside them overrides: an ordinary string may match the pattern where their value can't."""
 
     def __init__(self, schema: ObjectJsonSchema, seed: int = 0):
         self.schema = schema
@@ -1085,14 +1109,27 @@ class _JsonSchemaTestData:
         data[key] = generated
         return True
 
+    def _format_value(self, schema: dict[str, Any]) -> str | None:
+        """A value of the schema's known `format`, or `None` where an ordinary string has to stand in.
+
+        That's for a value that breaks the length bounds an ordinary string keeps to, and for a format that yields
+        to a `pattern` beside it.
+        """
+        fmt = schema.get('format')
+        if not isinstance(fmt, str) or fmt not in self._FORMATS:
+            return None
+        if 'pattern' in schema and fmt in self._FORMATS_YIELDING_TO_PATTERN:
+            return None
+        value = self._FORMATS[fmt](self.seed)
+        min_length, max_length = self._finite_bound(schema, 'minLength'), self._finite_bound(schema, 'maxLength')
+        if (min_length or 0) <= len(value) <= (len(value) if max_length is None else max_length):
+            return value
+        return None
+
     def _str_gen(self, schema: dict[str, Any]) -> str:
         """Generate a string from a JSON Schema string."""
-        # A value of a known format, unless it breaks the length bounds an ordinary string below keeps to.
-        if isinstance(fmt := schema.get('format'), str) and fmt in self._FORMATS:
-            value = self._FORMATS[fmt](self.seed)
-            min_length, max_length = self._finite_bound(schema, 'minLength'), self._finite_bound(schema, 'maxLength')
-            if (min_length or 0) <= len(value) <= (len(value) if max_length is None else max_length):
-                return value
+        if (formatted := self._format_value(schema)) is not None:
+            return formatted
 
         min_len = None if (bound := self._finite_bound(schema, 'minLength')) is None else math.ceil(bound)
         value = self._char() if min_len is None else self._char() * min_len

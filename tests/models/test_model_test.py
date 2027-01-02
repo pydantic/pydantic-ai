@@ -2125,6 +2125,14 @@ TEST_MODEL_TYPES: dict[str, TypeForm[object]] = {
     'timedelta': timedelta,
     'ipv4': IPv4Address,
     'ipv6': IPv6Address,
+    'ipvanyaddress': IPvAnyAddress,
+    'ipvanyinterface': IPvAnyInterface,
+    'ipvanynetwork': IPvAnyNetwork,
+    'ipv4interface': IPv4Interface,
+    'ipv6interface': IPv6Interface,
+    'ipv4network': IPv4Network,
+    'ipv6network': IPv6Network,
+    'name_email': NameEmail,
     'bytes': bytes,
     'secret': SecretStr,
     'dict_min_length': Annotated[dict[str, int], Field(min_length=2)],
@@ -2606,76 +2614,79 @@ def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expecte
     assert _JsonSchemaTestData(schema, seed=seed).generate() == {'field': expected}
 
 
-class _NetworkFormats(BaseModel):
-    """One field per Pydantic string format that `jsonschema`'s standard-library `FormatChecker` cannot check."""
+@pytest.mark.parametrize(
+    'field_type',
+    [
+        pytest.param(
+            Annotated[set[Annotated[str, Field(json_schema_extra={'format': 'ipvanyaddress'})]], Field(min_length=300)],
+            id='ipvanyaddress-str-set',
+        ),
+        pytest.param(Annotated[set[IPvAnyAddress | str], Field(min_length=600)], id='ipvanyaddress-or-str-set'),
+        pytest.param(
+            Annotated[
+                dict[Annotated[str, Field(json_schema_extra={'format': 'ipvanyaddress'})], int], Field(min_length=300)
+            ],
+            id='ipvanyaddress-str-keys',
+        ),
+        pytest.param(Annotated[set[IPvAnyInterface], Field(min_length=300)], id='ipvanyinterface-set'),
+        pytest.param(Annotated[set[IPvAnyNetwork], Field(min_length=300)], id='ipvanynetwork-set'),
+        pytest.param(Annotated[set[IPv4Interface], Field(min_length=300)], id='ipv4interface-set'),
+        pytest.param(Annotated[set[IPv4Network], Field(min_length=300)], id='ipv4network-set'),
+        pytest.param(Annotated[set[IPv4Address], Field(min_length=300)], id='ipv4-set'),
+        pytest.param(Annotated[dict[IPv4Address, int], Field(min_length=300)], id='ipv4-keys'),
+    ],
+)
+def test_test_model_generates_distinct_ip_values_past_seed_255(field_type: TypeForm[object]):
+    """A set or dict with more than 256 IP addresses or networks gets distinct ones, so it keeps its size.
 
-    ipvanyaddress: IPvAnyAddress
-    ipvanyinterface: IPvAnyInterface
-    ipvanynetwork: IPvAnyNetwork
-    ipv4interface: IPv4Interface
-    ipv6interface: IPv6Interface
-    ipv4network: IPv4Network
-    ipv6network: IPv6Network
-    name_email: NameEmail
-
-
-_NETWORK_FORMAT_ADAPTERS: dict[str, TypeAdapter[object]] = {
-    'ipvanyaddress': TypeAdapter(IPvAnyAddress),
-    'ipvanyinterface': TypeAdapter(IPvAnyInterface),
-    'ipvanynetwork': TypeAdapter(IPvAnyNetwork),
-    'ipv4interface': TypeAdapter(IPv4Interface),
-    'ipv6interface': TypeAdapter(IPv6Interface),
-    'ipv4network': TypeAdapter(IPv4Network),
-    'ipv6network': TypeAdapter(IPv6Network),
-    'name_email': TypeAdapter(NameEmail),
-}
-"""Each such format, and the Pydantic type whose schema carries it."""
-
-
-def _assert_network_formats_validate(arguments: dict[str, Any]) -> None:
-    assert set(arguments) == set(_NETWORK_FORMAT_ADAPTERS)
-    for name, adapter in _NETWORK_FORMAT_ADAPTERS.items():
-        # Tool arguments arrive as JSON, so the values are validated in JSON mode.
-        adapter.validate_json(json.dumps(arguments[name]))
-
-
-def test_pydantic_network_formats_generate_valid_output():
-    """`TestModel` generates an output that Pydantic validates for each network and `NameEmail` format."""
-    result = Agent(TestModel(), output_type=_NetworkFormats).run_sync('generate')
-    _assert_network_formats_validate(result.output.model_dump(mode='json'))
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    adapter = TypeAdapter[object](field_type)
+    field_schema = adapter.json_schema()
+    defs = field_schema.pop('$defs', {})
+    arguments = _JsonSchemaTestData(_arguments_schema(field_schema, defs)).generate()
+    adapter.validate_json(json.dumps(arguments['field']))
 
 
-def test_pydantic_network_format_tool_arguments():
-    """`TestModel` generates tool arguments that Pydantic validates for each network and `NameEmail` format."""
-    received: dict[str, Any] = {}
+@pytest.mark.parametrize(
+    ('fmt', 'expected'),
+    [
+        pytest.param('ipvanyaddress', 'a', id='ipvanyaddress'),
+        pytest.param('ipvanyinterface', 'a', id='ipvanyinterface'),
+        pytest.param('ipvanynetwork', 'a', id='ipvanynetwork'),
+        pytest.param('ipv4interface', 'a', id='ipv4interface'),
+        pytest.param('ipv6interface', 'a', id='ipv6interface'),
+        pytest.param('ipv4network', 'a', id='ipv4network'),
+        pytest.param('ipv6network', 'a', id='ipv6network'),
+        pytest.param('name-email', 'a', id='name-email'),
+        pytest.param('email', 'user0@example.com', id='email'),
+    ],
+)
+def test_test_model_network_format_beside_a_pattern(fmt: str, expected: str):
+    """A network or `name-email` format beside a `pattern` gets an ordinary string, which may match the pattern.
 
-    def network_formats(
-        ipvanyaddress: IPvAnyAddress,
-        ipvanyinterface: IPvAnyInterface,
-        ipvanynetwork: IPvAnyNetwork,
-        ipv4interface: IPv4Interface,
-        ipv6interface: IPv6Interface,
-        ipv4network: IPv4Network,
-        ipv6network: IPv6Network,
-        name_email: NameEmail,
-    ) -> None:
-        received.update(
-            ipvanyaddress=ipvanyaddress,
-            ipvanyinterface=ipvanyinterface,
-            ipvanynetwork=ipvanynetwork,
-            ipv4interface=ipv4interface,
-            ipv6interface=ipv6interface,
-            ipv4network=ipv4network,
-            ipv6network=ipv6network,
-            name_email=name_email,
-        )
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    schema = _arguments_schema({'type': 'string', 'format': fmt, 'pattern': '^[a-z]$'}, {})
+    assert _JsonSchemaTestData(schema).generate() == {'field': expected}
 
-    run_result = Agent(TestModel(), tools=[network_formats]).run_sync('generate')
-    assert set(received) == set(_NETWORK_FORMAT_ADAPTERS)
-    tool_call_args: list[dict[str, Any]] = []
-    for message in run_result.all_messages():
-        for part in message.parts:
-            if isinstance(part, ToolCallPart) and part.tool_name == 'network_formats':
-                tool_call_args.append(part.args_as_dict())
-    assert len(tool_call_args) == 1
-    _assert_network_formats_validate(tool_call_args[0])
+
+class _Contact(BaseModel):
+    host: IPvAnyAddress
+    interface: IPv6Interface
+    network: IPv4Network
+    email: NameEmail
+
+
+def test_testmodel_network_formats_in_output_and_tool_arguments():
+    """A run with network and `NameEmail` fields in its output type and a tool completes.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    calls: list[_Contact] = []
+
+    def save(contact: _Contact) -> None:
+        calls.append(contact)
+
+    result = Agent(TestModel(), output_type=_Contact, tools=[save]).run_sync('generate')
+    assert calls == [result.output]
