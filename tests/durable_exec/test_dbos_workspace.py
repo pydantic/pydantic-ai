@@ -29,7 +29,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import SkipToolExecution, UserError
 from pydantic_ai.messages import (
     CapabilitySource,
     ModelMessage,
@@ -261,6 +261,65 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
             ],
         }
     )
+
+
+crash_after_skip: bool
+
+
+def _skipped_call_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    global crash_after_skip
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('allowed'), ToolCallPart('blocked')])
+    if crash_after_skip:
+        crash_after_skip = False
+        raise _ProcessCrash
+    return ModelResponse(parts=[TextPart('done')])
+
+
+skip_hooks = Hooks[None](id='skip')
+
+
+@skip_hooks.on.before_tool_execute(tools=['blocked'])
+async def _skip(
+    ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+) -> ValidatedToolArgs:
+    raise SkipToolExecution('Not allowed.')
+
+
+skip_agent = Agent(
+    FunctionModel(_skipped_call_model),
+    name='dbos_skipped_call',
+    deps_type=type(None),
+    capabilities=[provider.capability(), skip_hooks, DBOSDurability()],
+)
+
+
+@skip_agent.tool_plain
+def allowed() -> str:
+    return 'ok'
+
+
+@skip_agent.tool_plain
+def blocked() -> str:
+    raise AssertionError('the hook skips this call')  # pragma: no cover
+
+
+@DBOS.workflow()
+async def skipped_call_workflow() -> str:
+    return (await skip_agent.run('Use the tools.')).output
+
+
+async def test_dbos_recovers_a_run_whose_hook_skipped_a_parallel_call(dbos: DBOS) -> None:
+    """DBOS pickles what a unit recorded, `SkipToolExecution` included, so recovery has to rebuild it."""
+    global crash_after_skip
+    crash_after_skip = True
+    workflow_id = f'skipped-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await skipped_call_workflow()
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+
+    assert await handle.get_result() == 'done'
 
 
 in_flight_errors: list[str] = []

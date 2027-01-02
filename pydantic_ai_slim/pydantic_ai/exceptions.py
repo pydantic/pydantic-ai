@@ -1,7 +1,8 @@
 from __future__ import annotations as _annotations
 
+import copyreg
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, cast
@@ -228,6 +229,24 @@ class ApprovalRequired(Exception):
         return self.__class__, (self.metadata,)
 
 
+# Pickles refer to this stdlib function, so any release can load them. Typeshed doesn't declare it.
+_newobj: Callable[..., BaseException] = getattr(copyreg, '__newobj__')
+
+
+def _reduce_without_init(
+    self: BaseException,
+) -> tuple[Callable[..., BaseException], tuple[object, ...], object]:
+    """Rebuild an exception without calling `__init__`, which needs the payload that `args` doesn't hold."""
+    state = object.__getstate__(self)
+    if isinstance(state, tuple):
+        # With `__slots__`, the state is `(__dict__, slot values)`.
+        attributes: dict[str, object] | None
+        slots: dict[str, object]
+        attributes, slots = state  # pyright: ignore[reportUnknownVariableType]
+        state = {**(attributes or {}), **slots}
+    return _newobj, (self.__class__, *self.args), state
+
+
 class SkipModelRequest(Exception):
     """Exception to raise in before/wrap model request hooks to skip the model call.
 
@@ -243,6 +262,12 @@ class SkipModelRequest(Exception):
     def __init__(self, response: ModelResponse):
         self.response = response
         super().__init__()
+
+    def __reduce__(self) -> str | tuple[Any, ...]:
+        # A subclass with its own constructor is rebuilt by calling it, the `BaseException` default.
+        if type(self).__init__ is not SkipModelRequest.__init__:
+            return super().__reduce__()
+        return _reduce_without_init(self)
 
 
 class RetryModelRequest(Exception):
@@ -309,6 +334,12 @@ class SkipToolValidation(Exception):
         self.validated_args = validated_args
         super().__init__()
 
+    def __reduce__(self) -> str | tuple[Any, ...]:
+        # A subclass with its own constructor is rebuilt by calling it, the `BaseException` default.
+        if type(self).__init__ is not SkipToolValidation.__init__:
+            return super().__reduce__()
+        return _reduce_without_init(self)
+
 
 class SkipToolExecution(Exception):
     """Exception to raise in before/wrap tool execute hooks to skip execution.
@@ -321,6 +352,12 @@ class SkipToolExecution(Exception):
     def __init__(self, result: Any):
         self.result = result
         super().__init__()
+
+    def __reduce__(self) -> str | tuple[Any, ...]:
+        # A subclass with its own constructor is rebuilt by calling it, the `BaseException` default.
+        if type(self).__init__ is not SkipToolExecution.__init__:
+            return super().__reduce__()
+        return _reduce_without_init(self)
 
 
 class UserError(RuntimeError):
