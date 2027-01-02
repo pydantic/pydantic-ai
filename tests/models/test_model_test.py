@@ -2544,7 +2544,10 @@ def test_test_model_arguments_validate(name: str, schema: JsonSchema, adapter: T
 
 
 def test_structured_dict_required_key_outside_properties():
-    """`StructuredDict` validates the required key `TestModel` generates from `additionalProperties`."""
+    """`StructuredDict` validates the required key `TestModel` generates from `additionalProperties`.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
     schema: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
     agent = Agent(TestModel(), output_type=StructuredDict(schema, validate=True))
     result = agent.run_sync('go')
@@ -2552,7 +2555,10 @@ def test_structured_dict_required_key_outside_properties():
 
 
 def test_test_model_schema_only_tool_required_key_outside_properties():
-    """A schema-only tool gets the required key `properties` doesn't declare, so its function receives it."""
+    """A schema-only tool gets the required key `properties` doesn't declare, so its function receives it.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
     schema: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
     calls: list[int] = []
 
@@ -2789,12 +2795,17 @@ _EMPTY_OBJECT: dict[str, object] = {}
             [_EMPTY_OBJECT] * 3,
             id='max-properties-with-anchor-ref',
         ),
+        pytest.param(
+            {'type': 'object', 'required': ['x'], 'additionalProperties': False},
+            [_EMPTY_OBJECT] * 3,
+            id='additional-properties-false',
+        ),
     ],
 )
 def test_test_model_other_keywords_leave_out_undeclared_required_key(
     schema: JsonSchema, expected: list[dict[str, object]]
 ):
-    """An object with another keyword, or a declared property under the synthetic name, gets no undeclared key.
+    """Another keyword, `additionalProperties: false`, or a declared synthetic name keeps undeclared keys out.
 
     Not a VCR test: `TestModel` talks to no provider.
     """

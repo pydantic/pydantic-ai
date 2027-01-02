@@ -643,7 +643,9 @@ class _JsonSchemaTestData:
         elif examples := schema.get('examples'):
             return examples[self.seed % len(examples)]
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
-            return self._all_of_gen(schema, all_of)
+            merged, is_choice = self._merge_all_of(schema, all_of)
+            with self._choice(is_choice):
+                return self._gen_any(merged)
         elif ref := schema.get('$ref'):
             return self._ref_gen(ref)
         elif schema.get('anyOf'):
@@ -704,9 +706,10 @@ class _JsonSchemaTestData:
         names = types if _utils.is_list(types) else [types]
         return bool(names) and all(name in ('null', 'string', 'integer', 'number', 'boolean') for name in names)
 
-    def _has_container_rival(self, members: list[Any], index: int) -> bool:
+    @staticmethod
+    def _has_container_rival(members: Sequence[object], index: int) -> bool:
         """Whether a union member other than the one at `index` could describe an object or array."""
-        return not all(self._is_scalar_only(member) for i, member in enumerate(members) if i != index)
+        return not all(_JsonSchemaTestData._is_scalar_only(member) for i, member in enumerate(members) if i != index)
 
     def _resolve_ref(self, ref: str) -> dict[str, Any] | bool:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
@@ -748,12 +751,6 @@ class _JsonSchemaTestData:
             if generated is not _RECURSIVE_REF:
                 return generated
         return _RECURSIVE_REF
-
-    def _all_of_gen(self, schema: dict[str, Any], all_of: list[object]) -> Any:
-        """Generate the merge of `schema` and its `allOf` members."""
-        merged, is_choice = self._merge_all_of(schema, all_of)
-        with self._choice(is_choice):
-            return self._gen_any(merged)
 
     def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> tuple[dict[str, Any], bool]:
         """`schema` without `allOf`, with each member's keywords added.
@@ -909,7 +906,11 @@ class _JsonSchemaTestData:
         return data
 
     def _add_undeclared_required(
-        self, data: dict[str, Any], required: list[object], properties: dict[str, Any], addition_props: Any
+        self,
+        data: dict[str, Any],
+        required: list[object],
+        properties: dict[str, Any],
+        addition_props: dict[str, Any] | bool | None,
     ) -> bool:
         """Add the required keys `properties` doesn't declare, and return whether there are any.
 
