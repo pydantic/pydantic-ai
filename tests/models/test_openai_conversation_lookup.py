@@ -146,7 +146,8 @@ async def test_openai_conversation_id_answers_calls_the_history_lost(
 
     async def stop_at_first_call(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
         async for event in events:  # pragma: no branch
-            if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart):
+            # The first event starts the first call, as the model replies with calls only.
+            if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart):  # pragma: no branch
                 raise _ToolCallStarted
 
     async with AsyncOpenAI(api_key=openai_api_key, http_client=request_capture.client, max_retries=0) as client:
@@ -1830,7 +1831,7 @@ def _lookup_agent(model: OpenAIResponsesModel | FallbackModel) -> Agent[None, st
 
     @agent.tool_plain
     def lookup() -> str:
-        return 'known value'
+        return 'known value'  # pragma: no cover
 
     return agent
 
@@ -1848,7 +1849,7 @@ async def _cut_off_history(
     server.turns.append(_Turn(list(output), response_id=response_id, read=read, stored=stored))
     with capture_run_messages() as messages, pytest.raises(ModelAPIError):
         async with _lookup_agent(model).run_stream('Look up a value', message_history=history) as result:
-            await result.get_output()  # pragma: no cover
+            await result.get_output()
     server.forget_requests()
     return list(messages)
 
@@ -2295,7 +2296,7 @@ async def test_openai_conversation_id_raises_the_first_refusal_when_recovery_fai
             server.listing_reply_after_refusal = httpx2.Response(500, json={'error': {'message': 'Server error'}})
         elif failure == 'unrelated-refusal':
             server.refuse_every_request = 'Unsupported parameter.'
-        elif failure in ('another-clients-call-waits', 'resend-refused'):
+        else:  # 'another-clients-call-waits' and 'resend-refused'
             server.conversations['conv_1'].append(_call_item('call_other'))
         with pytest.raises(ModelHTTPError) as exc_info:
             await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
