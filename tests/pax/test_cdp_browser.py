@@ -132,7 +132,8 @@ async def load_browser(fake_chrome: FakeChrome) -> AsyncGenerator[BrowserLoader]
     plugins: list[LoadedPlugin[None]] = []
 
     def load(host: PluginHost[None]) -> LoadedPlugin[None]:
-        plugins.append(plugin := load_plugin(CDPBrowserPlugin, host))
+        plugin = load_plugin(CDPBrowserPlugin, host)
+        plugins.append(plugin)
         return plugin
 
     yield load
@@ -794,12 +795,12 @@ async def test_network_paths_ask_before_being_resolved(
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_one_browser_for_the_session(fake_chrome: FakeChrome) -> None:
+async def test_one_browser_for_the_session(fake_chrome: FakeChrome, load_browser: BrowserLoader) -> None:
     """Every prompt of a session drives the same Chrome, which closes when the session ends.
 
     Not a VCR test: `FunctionModel` drives the runs and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = load_browser(_host())
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
@@ -819,12 +820,14 @@ async def test_one_browser_for_the_session(fake_chrome: FakeChrome) -> None:
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_unloading_mid_run_keeps_the_browser_until_the_run_ends(fake_chrome: FakeChrome) -> None:
+async def test_unloading_mid_run_keeps_the_browser_until_the_run_ends(
+    fake_chrome: FakeChrome, load_browser: BrowserLoader
+) -> None:
     """A settings edit unloads the plugin, but a run that started with it keeps its Chrome until it ends.
 
     Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = load_browser(_host())
     returns: list[ToolReturnPart] = []
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
