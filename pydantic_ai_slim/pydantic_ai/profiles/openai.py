@@ -728,11 +728,12 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     When `True`, a compaction request carries those of the request about to be sent, so it can read the
     conversation's prompt cache, except in the cases
-    [compaction](https://pydantic.dev/docs/ai/capabilities/compaction/) leaves them out whatever the endpoint. When
-    `False`, it sends none of them. When unset or `None`, they're sent only for `gpt-6.1-sol` and its dated snapshots
-    on `api.openai.com`, by the host of the SDK client's base URL: not for other models, regional hosts such as
-    `eu.api.openai.com`, or services and proxies reached through `OpenAIProvider`, which need `True`. An explicit value
-    wins, set either in the model's `profile=` or in a provider subclass's `model_profile`.
+    [OpenAI's compaction docs](https://pydantic.dev/docs/ai/models/openai/#prompt-cache-on-compaction-requests) list,
+    which leave them out whatever the endpoint. When `False`, it sends none of them. When unset or `None`, the host
+    decides: they're sent to `api.openai.com`, by the host of the SDK client's base URL, and not to regional hosts
+    such as `eu.api.openai.com`, or to services and proxies reached through `OpenAIProvider`, which need `True`. The
+    OpenAI model profile turns the flag off for every model except `gpt-6.1-sol` and its dated snapshots. An explicit
+    value wins, set either in the model's `profile=` or in a provider subclass's `model_profile`.
     """
 
     openai_responses_requires_streaming: bool
@@ -878,6 +879,11 @@ def openai_model_profile(model_name: str) -> ModelProfile:
     )
     if reasoning.efforts is not None:
         profile['openai_reasoning_efforts'] = reasoning.efforts
+    # Without the conversation's `tools`, `reasoning`, `text` and `parallel_tool_calls`, `/responses/compact` misses
+    # the prompt cache. Measured on `gpt-6.1-sol` only: 0 of 5628 input tokens read from the cache without them, and
+    # 5662 of 5763 with them (2027-01-02). Left unset there, for the host to decide, and off for every other model.
+    if not re.fullmatch(r'gpt-6\.1-sol(-\d{4}-\d{2}-\d{2})?', model_name):
+        profile['openai_responses_compact_supports_conversation_fields'] = False
     if model_name.startswith('gpt-oss'):
         # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
         # that pass one through as a native system turn, a user message written to look like an application frame

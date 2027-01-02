@@ -6,7 +6,6 @@ import asyncio
 import functools
 import importlib
 import json
-import re
 import warnings
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -1077,12 +1076,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Whether the endpoint and these settings allow the conversation's fields on a compaction request."""
         supported = self.profile.get('openai_responses_compact_supports_conversation_fields')
         if supported is None:
-            # Default them on only where the cache miss was measured: `gpt-6.1-sol` read 0 of 5628 input tokens from
-            # the cache without the four fields, and 5662 of 5763 with them (2027-01-02).
-            supported = (
-                HTTPX2URL(self.base_url).host == 'api.openai.com'
-                and re.fullmatch(r'gpt-6\.1-sol(-\d{4}-\d{2}-\d{2})?', self.model_name) is not None
-            )
+            # One of the host-based exceptions `models/AGENTS.md` names: an endpoint that rejects the fields fails
+            # the compaction, while leaving them out only misses the prompt cache.
+            supported = HTTPX2URL(self.base_url).host == 'api.openai.com'
         if not supported:
             return False
         # Resolving a `tool_choice` can raise or warn, and a reasoning deadline adds a tool and can raise.

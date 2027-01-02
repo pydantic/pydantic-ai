@@ -600,6 +600,25 @@ Stateless mode [requests compaction](../capabilities/compaction.md#the-compactio
 
 For lower-level use cases, you can call [`compact_messages`][pydantic_ai.models.openai.OpenAIResponsesModel.compact_messages] directly on the model. Its `instructions` replace the agent's instructions for the compaction request.
 
+##### Prompt cache on compaction requests
+
+[`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] compacts through the `/responses/compact` endpoint, and its request follows the request about to be sent, so it can read the prompt cache the conversation wrote. It is sent with the instructions and, by default only for `gpt-6.1-sol` and its dated snapshots on `api.openai.com`, with the tools, reasoning settings, text verbosity and `parallel_tool_calls` of that request. Other models, Azure OpenAI and other OpenAI-compatible endpoints, regional hosts such as `eu.api.openai.com` included, are sent the instructions but none of those four. The [`openai_responses_compact_supports_conversation_fields`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_compact_supports_conversation_fields] profile flag overrides this: `True` sends them to a model or endpoint that takes them, and `False` leaves them out where they're sent by default, which keeps the compaction request's input tokens down at the cost of the cache read.
+
+None of the four is sent, whatever the flag says, when:
+
+- the output is sent as a `text.format`, as native and JSON object output are;
+- `tool_choice` is anything but `'auto'`, or `openai_reasoning_deadline` is set;
+- `extra_body` sets one of the four;
+- any tool is other than a function tool or the computer tool, tool search and OpenAI's own MCP tool ([`MCPServerTool`][pydantic_ai.native_tools.MCPServerTool]) included;
+- a deferred, revealed or newly added tool would be declared in `tools` unlike in the request about to be sent;
+- a `focus` replaces the instructions;
+- `openai_native_tools` isn't a list or tuple of plain dicts, or a tool holds a value that isn't plain JSON;
+- `thinking` holds an unknown value.
+
+When the history holds a computer call's output, the computer tool alone is still sent in each of these cases.
+
+Even with the four fields, the compaction misses the cache after a change of tools, reasoning effort or text verbosity since the last request. Instructions that compaction places elsewhere than the request does also miss the cache.
+
 ### Text phases
 
 Models that support it label each assistant message with a `phase`: `commentary` for the preamble the model writes while it works, and `final_answer` for the answer itself. Pydantic AI surfaces it as `'phase'` in [`TextPart.provider_details`][pydantic_ai.messages.TextPart.provider_details], and on models known to accept the field it also sends it back on the next request so the model keeps the distinction across turns.
