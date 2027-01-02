@@ -9096,6 +9096,8 @@ def _minimax_tool_schema(json_schema: dict[str, object]) -> dict[str, object]:
 def test_bedrock_minimax_writes_out_top_level_refs():
     """A top-level `$ref` is written out with its sibling keywords, unless its definition isn't an object.
 
+    An empty `$ref` names no definition and stays as written.
+
     Not a VCR test: these are schema shapes, which cassette matching would not check.
     """
     node = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
@@ -9110,6 +9112,7 @@ def test_bedrock_minimax_writes_out_top_level_refs():
                 'first_text': {'$ref': '#/$defs/Text'},
                 'second_text': {'$ref': '#/$defs/Text'},
                 'anything': True,
+                'empty': {'$ref': ''},
             },
             '$defs': {'Node': node, 'Text': text},
         }
@@ -9129,6 +9132,7 @@ def test_bedrock_minimax_writes_out_top_level_refs():
             'first_text': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/Text'}}]},
             'second_text': {'$ref': '#/$defs/Text'},
             'anything': True,
+            'empty': {'$ref': ''},
         }
     )
 

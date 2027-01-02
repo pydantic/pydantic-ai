@@ -222,7 +222,7 @@ class _BedrockMiniMaxJsonSchemaTransformer(
     output_object_transformer = _BedrockMiniMaxOutputJsonSchemaTransformer
 
     def walk(self) -> JsonSchema:
-        schema: JsonSchema = super().walk()
+        schema = super().walk()
         # Bedrock rejects a tool schema without `type: 'object'` at its top level, and inlining leaves only `$defs` and
         # a root `$ref` there when a definition is recursive, so the root object is written back to the top level.
         # See https://github.com/pydantic/pydantic-ai/issues/21043.
