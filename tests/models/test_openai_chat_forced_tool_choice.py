@@ -8,9 +8,17 @@ from typing import Any
 
 import httpx2
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, ModelFeatureUnsupportedError, ModelHTTPError, RunContext, ToolOutput
+from pydantic_ai import (
+    Agent,
+    ModelFeatureUnsupportedError,
+    ModelHTTPError,
+    OutputRetriesExceeded,
+    RunContext,
+    ToolOutput,
+)
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.messages import ModelRequest, UserPromptPart
@@ -117,6 +125,20 @@ class AutoOnlyApi:
     @property
     def tool_choices(self) -> list[Any]:
         return [body.get('tool_choice') for body in self.bodies]
+
+
+class TextToolCallsApi(AutoOnlyApi):
+    """An `AutoOnlyApi` whose `'auto'` answer is a tool call written as text."""
+
+    def handle(self, request: httpx2.Request) -> httpx2.Response:
+        response = super().handle(request)
+        if response.status_code != 200:
+            return response
+        content = '[{"name": "get_weather", "parameters": {}}]'
+        choice = {'index': 0, 'message': {'role': 'assistant', 'content': content}, 'finish_reason': 'stop'}
+        return httpx2.Response(
+            200, json={'id': 'c', 'created': 0, 'model': 'm', 'object': 'chat.completion', 'choices': [choice]}
+        )
 
 
 def _force_a_tool_call(ctx: RunContext[None]) -> ModelSettings:
@@ -468,3 +490,19 @@ def test_which_tool_choices_force_a_call(tool_choice: ChatCompletionToolChoiceOp
     can't make a run send the unset, `'none'` or named choices while forcing is rejected.
     """
     assert _forces_a_tool_call(tool_choice) is forces
+
+
+async def test_output_retries_error_leaves_out_forced_tool_choice_once_the_run_stopped_forcing(
+    allow_model_requests: None,
+) -> None:
+    """After the run resends its forced request as `'auto'`, the output retries error doesn't call it forced."""
+    api = TextToolCallsApi()
+    agent = _weather_agent(api.model(), retries={'output': 0})
+
+    with pytest.raises(OutputRetriesExceeded) as exc_info:
+        await agent.run('Weather?')
+
+    assert api.tool_choices == ['required', 'auto']
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (0). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )

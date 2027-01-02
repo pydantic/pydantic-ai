@@ -1695,6 +1695,12 @@ class GraphAgentState:
 
     Nothing in Pydantic AI reads them.
     """
+    last_model_request_forced_tool_choice: bool = False
+    """Internal: whether the latest request attempt is known to have sent a tool choice that Pydantic AI forced itself.
+
+    Only the output retries error message reads it. `False` can also mean it isn't known; see
+    `_sends_forced_tool_choice`.
+    """
     default_output_modes: dict[str, StructuredOutputMode] = dataclasses.field(
         default_factory=dict[str, StructuredOutputMode]
     )
@@ -1784,6 +1790,14 @@ class GraphAgentState:
         if self.output_retries_used > max_output_retries:
             self.check_incomplete_tool_call()
             message = f'Exceeded maximum output retries ({max_output_retries})'
+            if (
+                self.message_history
+                and isinstance(response := self.message_history[-1], _messages.ModelResponse)
+                and (text := response.text) is not None
+            ):
+                forced = self.last_model_request_forced_tool_choice
+                if hint := _output.text_tool_calls_hint(text, forced_tool_choice=forced):
+                    message = f'{message}. {hint}'
             assert isinstance(feedback, _messages.RetryFeedbackPart)
             raise exceptions.OutputRetriesExceeded(
                 message, tool_name=None, max_retries=max_output_retries, last_cause=feedback.retry.cause
@@ -3218,6 +3232,50 @@ def _request_instruction_parts(
 ) -> list[_messages.InstructionPart] | None:
     """The instruction parts a request is built with: the resolved ones, then the loaded capabilities'."""
     return [*(instruction_parts or []), *loaded_instruction_parts] if loaded_instruction_parts else instruction_parts
+
+
+def _can_force_tool_choice(model: models.Model) -> bool:
+    """Whether `model`'s profile lets a forced tool choice that Pydantic AI resolved itself, like an output tool's, be sent.
+
+    Read from the profile alone, so a model that only refuses forcing while it thinks, or whose thinking forcing
+    would turn off, counts as unable to force even on a request that doesn't think. The output retries error then
+    leaves out its forced tool choice advice rather than give it for a request that wasn't forced.
+
+    A `FallbackModel` has no single profile to read, so it counts as unable to force.
+
+    Only the generic profile flags are read, so a model class with its own forcing gate, such as Bedrock's
+    `bedrock_supports_tool_choice`, can count as forcing when it doesn't force.
+    """
+    try:
+        profile = model.profile
+    except NotImplementedError:
+        return False
+    return (
+        profile.get('supports_forced_tool_choice', True)
+        and profile.get('supports_forced_tool_choice_with_thinking', True)
+        and not profile.get('forced_tool_choice_disables_thinking', False)
+    )
+
+
+def _sends_forced_tool_choice(
+    model: models.Model,
+    model_settings: ModelSettings | None,
+    params: models.ModelRequestParameters,
+) -> bool:
+    """Whether a request attempt sends a tool choice that Pydantic AI forced itself, such as to call an output tool.
+
+    A forcing `tool_choice` the user set doesn't count, nor does one the run stopped forcing after the API rejected it.
+    A request whose output mode is still `'auto'` counts as not forced, as only the model knows which mode it resolves
+    to: the first request to a model, one whose kept default output mode the model refused, and any request to a
+    `FallbackModel`, when the `output_type` picks no mode.
+    """
+    if (
+        is_explicit_forcing(model_settings)
+        or params._unforced_tool_choice  # pyright: ignore[reportPrivateUsage]
+        or params.output_mode == 'auto'
+    ):
+        return False
+    return not (params.allow_text_output or params.allow_image_output) and _can_force_tool_choice(model)
 
 
 def _keep_default_output_mode(
@@ -6526,6 +6584,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         ctx.state.last_max_tokens = model_settings.get('max_tokens') if model_settings else None
         ctx.state.last_model_request_parameters = model_request_parameters
+        ctx.state.last_model_request_forced_tool_choice = _sends_forced_tool_choice(
+            model, model_settings, model_request_parameters
+        )
 
         self.last_request_context = request_context
 

@@ -72,6 +72,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
     VideoUrl,
+    _output,
     capture_run_messages,
 )
 from pydantic_ai._agent_graph import ModelRequestNode, _check_continuation_usage  # pyright: ignore[reportPrivateUsage]
@@ -97,6 +98,7 @@ from pydantic_ai.durable_exec._base import construction_toolsets
 from pydantic_ai.exceptions import ContentFilterError, ToolRetryError
 from pydantic_ai.messages import AgentStreamEvent, FunctionToolResultEvent, ModelResponseStreamEvent
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, BuiltinToolCallsReturns, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -3717,6 +3719,211 @@ def test_output_type_union_text_fallback_invalid_kind_exhausts_retries():
     # means the bad `kind` was routed through retry exhaustion, not the old crash path.
     with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
         agent.run_sync('What fruit is it?')
+
+
+TEXT_TOOL_CALLS = '[{"name": "get_weather", "parameters": {"city": "Paris"}}]'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_output_retries_error_says_when_the_model_wrote_tool_calls_as_text(stream: bool):
+    """A host that doesn't parse a model's tool-call format can return the calls as JSON text, which uses up the
+    output retries. The error says so, and points at `supports_forced_tool_choice` as text output isn't allowed.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+
+    def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])
+
+    async def stream_text(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        # A fenced block whose calls carry `arguments` reads the same as a bare list with `parameters`.
+        yield '```json\n' + TEXT_TOOL_CALLS.replace('parameters', 'arguments') + '\n```'
+
+    agent = Agent(
+        FunctionModel(return_text, stream_function=stream_text), output_type=ToolOutput(int), retries={'output': 1}
+    )
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        if stream:
+            async with agent.run_stream('What is the weather in Paris?'):
+                pass
+        else:
+            await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format. Text output isn't allowed, so the request forced a tool call. Some hosts only parse tool calls when none is forced: setting `supports_forced_tool_choice=False` on the model profile stops forcing it."
+    )
+
+
+@pytest.mark.parametrize(
+    'profile,fallback',
+    [
+        pytest.param(ModelProfile(supports_forced_tool_choice=False), False, id='no-forcing'),
+        pytest.param(
+            ModelProfile(supports_forced_tool_choice_with_thinking=False), False, id='no-forcing-while-thinking'
+        ),
+        pytest.param(ModelProfile(forced_tool_choice_disables_thinking=True), False, id='forcing-disables-thinking'),
+        pytest.param(ModelProfile(supports_forced_tool_choice=False), True, id='fallback-model'),
+    ],
+)
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_profile_may_stop_forcing(
+    profile: ModelProfile, fallback: bool
+):
+    """When the profile may keep an output tool's forced choice from being sent, the hint doesn't tell the user to set
+    the flag that stops forcing.
+
+    `supports_forced_tool_choice=False` always keeps it from being sent. The two thinking flags only do so on a request
+    that thinks, but the hint reads the profile alone, so it leaves the advice out for this request too. A
+    `FallbackModel` has no profile of its own to read, so the advice is left out there as well.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    model = FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)]), profile=profile)
+    agent = Agent(FallbackModel(model) if fallback else model, output_type=ToolOutput(int), retries={'output': 1})
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_user_forced_it():
+    """`supports_forced_tool_choice=False` rejects a `tool_choice` the user forced, so the hint doesn't suggest it.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])),
+        output_type=ToolOutput(int),
+        model_settings={'tool_choice': ['final_result']},
+        retries={'output': 1},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
+@pytest.mark.parametrize(
+    ('retries', 'advises'),
+    [pytest.param(1, True, id='kept-mode'), pytest.param(0, False, id='first-request')],
+)
+async def test_output_retries_error_points_at_forced_tool_choice_once_the_default_output_mode_is_known(
+    retries: int, advises: bool
+):
+    """An `output_type` that picks no output mode resolves to Tool Output, whose forced choice the hint points at once
+    the run keeps that mode. On the first request the mode is still `'auto'`, so the advice is left out.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])),
+        output_type=int,
+        retries={'output': retries},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert ('request forced a tool call' in str(exc_info.value)) is advises
+
+
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_output_is_allowed():
+    """With text output allowed, the tool choice isn't forced, so the hint doesn't point at
+    `supports_forced_tool_choice`.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])), retries={'output': 1})
+
+    @agent.output_validator
+    def reject(output: str) -> str:
+        raise ModelRetry('Call the tool instead.')
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_image_output_is_allowed():
+    """With image output allowed, the tool choice isn't forced, so the hint doesn't point at
+    `supports_forced_tool_choice`.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    model = FunctionModel(
+        lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)]),
+        profile=ModelProfile(supports_image_output=True),
+    )
+    agent = Agent(model, output_type=BinaryImage, retries={'output': 1})
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('Draw the weather in Paris.')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        'It is sunny in Paris.',
+        '[]',
+        '{"name": "get_weather", "parameters": {"city": "Paris"}}',
+        '[{"name": "get_weather"}]',
+        '[{"parameters": {"city": "Paris"}}]',
+        '[{"name": "get_weather", "parameters": {}}, "get_time"]',
+        '[{"name": "get_weather", "parameters": {"city": "Paris"}',
+    ],
+)
+async def test_output_retries_error_is_unchanged_for_text_that_is_not_tool_calls(text: str):
+    """Text that isn't a JSON list of tool calls leaves the error as it was.
+
+    No provider can be made to return such text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(text)])),
+        output_type=ToolOutput(int),
+        retries={'output': 1},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == 'Exceeded maximum output retries (1)'
+
+
+async def test_output_retries_error_is_unchanged_when_the_json_parser_hits_its_recursion_limit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """JSON nested deeper than the parser's limit raises `RecursionError`, which must not replace the retry error.
+
+    The limit differs between Python versions and takes a huge input to reach, so the parser is patched to raise.
+    No provider can be made to return such text on demand, so this is a unit test, not a VCR test.
+    """
+
+    def loads(_: str) -> object:
+        raise RecursionError
+
+    monkeypatch.setattr(_output, 'json', SimpleNamespace(loads=loads))
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])),
+        output_type=ToolOutput(int),
+        retries={'output': 1},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == 'Exceeded maximum output retries (1)'
 
 
 def test_output_type_structured_dict_validates_against_schema():
