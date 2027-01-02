@@ -52,7 +52,7 @@ from pydantic_ai._instrumentation import (
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
-from pydantic_ai._utils import UNSET, Unset, validate_model_response
+from pydantic_ai._utils import UNSET, Unset, is_str_mapping, validate_model_response
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -978,7 +978,17 @@ class Instrumentation(AbstractCapability[Any]):
         if tool_call is not None and tool_call.tool_call_id:
             attributes['gen_ai.tool.call.id'] = tool_call.tool_call_id
         if include_content:
-            attributes[names.tool_arguments_attr] = safe_to_json(redact_binary_content(output, self.settings)).decode()
+            arguments = redact_binary_content(output, self.settings)
+            try:
+                encoded_arguments = safe_to_json(arguments)
+            except (TypeError, ValueError):
+                # `bytes` that aren't UTF-8 or a value with no JSON form (`TypeError`), or a circular one
+                # (`ValueError`). A str-keyed mapping is encoded per value, as tool spans encode theirs; any other
+                # value is encoded whole.
+                encoded_arguments = safe_to_json(
+                    serialize_tool_args(arguments) if is_str_mapping(arguments) else serialize_any(arguments)
+                )
+            attributes[names.tool_arguments_attr] = encoded_arguments.decode()
 
         attributes['logfire.json_schema'] = to_json(
             {
