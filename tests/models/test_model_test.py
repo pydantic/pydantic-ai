@@ -2672,12 +2672,28 @@ def test_test_model_schema_only_tool_required_key_outside_properties():
             {},
             id='all-of-only-around-any-of',
         ),
+        pytest.param(
+            {
+                'anyOf': [
+                    {
+                        'type': 'object',
+                        'properties': {'p': {'type': 'object', 'required': ['x']}},
+                        'required': ['p'],
+                    },
+                    {'type': 'object'},
+                ]
+            },
+            {'p': {}},
+            id='nested-object-under-any-of',
+        ),
     ],
 )
 def test_test_model_multi_member_union_leaves_out_undeclared_required_key(
     schema: JsonSchema, expected: dict[str, object]
 ):
-    """Behind an `anyOf` or `oneOf` of two or more non-null members, an undeclared required key stays absent.
+    """Behind a union with another member that could be an object or array, an undeclared required key stays absent.
+
+    That holds for objects nested in the picked member too.
 
     Not a VCR test: `TestModel` talks to no provider.
     """
@@ -2783,6 +2799,18 @@ def test_test_model_other_keywords_leave_out_undeclared_required_key(
     Not a VCR test: `TestModel` talks to no provider.
     """
     assert [_JsonSchemaTestData(schema, seed).generate() for seed in range(3)] == expected
+
+
+def test_test_model_undeclared_discriminator_tag_is_left_out():
+    """A discriminator tag that only the generator requires, and `properties` doesn't declare, stays absent.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    schema: JsonSchema = {
+        'oneOf': [{'type': 'object', 'properties': {'v': {'type': 'integer'}}, 'required': ['v']}],
+        'discriminator': {'propertyName': 'kind'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'v': 0}
 
 
 def test_test_model_pattern_properties_leave_out_undeclared_required_key():
