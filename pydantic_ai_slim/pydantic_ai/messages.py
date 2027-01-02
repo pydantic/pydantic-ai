@@ -10090,22 +10090,16 @@ def _chain_provider_details(
     new: dict[str, Any] | Callable[[dict[str, Any] | None], dict[str, Any]],
 ) -> ProviderDetailsDelta:
     """Combine two `ThinkingPartDelta`s' `provider_details`, `new` applying on top of `existing`."""
-    if callable(new):
-        if callable(existing):
+    if not callable(existing) and not callable(new):
+        return {**(existing or {}), **new}
 
-            def chained_both(d: dict[str, Any] | None) -> dict[str, Any]:
-                return new(existing(d))
+    def chained(d: dict[str, Any] | None) -> dict[str, Any]:
+        first_resolved = existing(d) if callable(existing) else existing
+        intermediate = {**(d or {}), **(first_resolved or {})} or None
+        second_resolved = new(intermediate) if callable(new) else new
+        return {**(intermediate or {}), **(second_resolved or {})}
 
-            return chained_both
-        return new  # pragma: no cover
-    if callable(existing):
-
-        def chained_dict(d: dict[str, Any] | None) -> dict[str, Any]:
-            return {**existing(d), **new}
-
-        return chained_dict
-    existing_dict = existing if isinstance(existing, dict) else {}
-    return {**existing_dict, **new}
+    return chained
 
 
 @dataclass(repr=False, kw_only=True)
