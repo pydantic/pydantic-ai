@@ -4062,6 +4062,25 @@ class _ListKeys(dict[str, object]):
         return list(super().keys())
 
 
+def _compact_response(request: httpx2.Request) -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        json={
+            'id': 'resp_compact',
+            'object': 'response.compaction',
+            'created_at': 0,
+            'output': [{'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'x'}],
+            'usage': {
+                'input_tokens': 1,
+                'output_tokens': 1,
+                'total_tokens': 2,
+                'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
+                'output_tokens_details': {'reasoning_tokens': 0},
+            },
+        },
+    )
+
+
 async def _compaction_body(
     model_name: str = 'gpt-6.1-sol',
     *,
@@ -4073,28 +4092,8 @@ async def _compaction_body(
     focus: str | None = None,
 ) -> dict[str, JsonValue]:
     """The JSON body the compaction request puts on the wire."""
-    bodies: list[dict[str, JsonValue]] = []
-
-    def handle(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(json.loads(request.content))
-        return httpx2.Response(
-            200,
-            json={
-                'id': 'resp_compact',
-                'object': 'response.compaction',
-                'created_at': 0,
-                'output': [{'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'x'}],
-                'usage': {
-                    'input_tokens': 1,
-                    'output_tokens': 1,
-                    'total_tokens': 2,
-                    'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
-                    'output_tokens_details': {'reasoning_tokens': 0},
-                },
-            },
-        )
-
-    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    capture = RequestCapture()
+    http_client = capture.http_client(transport=httpx2.MockTransport(_compact_response))
     if endpoint == 'azure':
         provider = AzureProvider(
             openai_client=AsyncAzureOpenAI(
@@ -4119,7 +4118,7 @@ async def _compaction_body(
         ),
         instructions=focus,
     )
-    (body,) = bodies
+    (body,) = capture.bodies('/responses/compact')
     return body
 
 
@@ -4283,6 +4282,28 @@ async def test_compaction_keeps_the_conversation_fields(
     assert {'tools', 'reasoning', 'text', 'parallel_tool_calls'} <= body.keys()
 
 
+@pytest.mark.parametrize(
+    'params,profile,sent',
+    [
+        (ModelRequestParameters(), None, {'reasoning', 'text'}),
+        (None, {'openai_unsupported_model_settings': ('parallel_tool_calls',)}, {'tools', 'reasoning', 'text'}),
+    ],
+    ids=['no-tools', 'unsupported-by-profile'],
+)
+async def test_compaction_leaves_out_parallel_tool_calls(
+    allow_model_requests: None,
+    params: ModelRequestParameters | None,
+    profile: OpenAIModelProfile | None,
+    sent: set[str],
+):
+    """Not a VCR test: it pins which setting stays out while the other fields go."""
+    # `True`, as `False` warns on a model whose profile drops the setting.
+    settings = _settings(OpenAIResponsesModelSettings(parallel_tool_calls=True))
+    body = await _compaction_body(settings=settings, params=params, profile=profile)
+
+    assert body.keys() == {'model', 'input', *sent}
+
+
 def _computer_history() -> list[ModelMessage]:
     messages: list[ModelMessage] = [
         ModelRequest.user_text_prompt('Look'),
@@ -4314,13 +4335,14 @@ def _computer_history() -> list[ModelMessage]:
     return with_history_digests(messages)
 
 
+@pytest.mark.parametrize('model_name', ['gpt-5.5', 'gpt-6.1-sol'])
 async def test_compaction_of_computer_output_without_the_computer_tool_sends_only_that_tool(
-    allow_model_requests: None,
+    allow_model_requests: None, model_name: str
 ):
     """Not a VCR test: it pins the body of a run that stopped declaring the computer tool."""
     # The server holds the call, so its output goes as a `computer_call_output`, whatever tool is declared.
     body = await _compaction_body(
-        'gpt-5.5',
+        model_name,
         settings=_settings(OpenAIResponsesModelSettings(openai_previous_response_id='auto')),
         messages=_computer_history(),
     )
@@ -4565,13 +4587,14 @@ async def test_compaction_of_a_non_reasoning_model_sends_no_reasoning_or_text(al
     assert body.keys() == {'model', 'input', 'tools'}
 
 
-async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model_requests: None):
+async def test_compaction_in_an_agent_run_repeats_the_request_fields(
+    allow_model_requests: None, request_capture: RequestCapture
+):
     """Not a VCR test: it compares the two bodies of one run, which cassette matching doesn't."""
-    bodies: dict[str, dict[str, JsonValue]] = {}
 
     def handle(request: httpx2.Request) -> httpx2.Response:
-        kind = request.url.path.rsplit('/', 1)[-1]
-        bodies[kind] = json.loads(request.content)
+        if request.url.path.endswith('/compact'):
+            return _compact_response(request)
         message: dict[str, object] = {
             'id': 'msg_1',
             'type': 'message',
@@ -4579,16 +4602,15 @@ async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model
             'status': 'completed',
             'content': [{'type': 'output_text', 'text': 'Yes.', 'annotations': []}],
         }
-        item: dict[str, object] = {'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'x'}
         return httpx2.Response(
             200,
             json={
                 'id': 'resp_1',
-                'object': 'response.compaction' if kind == 'compact' else 'response',
+                'object': 'response',
                 'created_at': 0,
                 'model': 'gpt-6.1-sol',
                 'status': 'completed',
-                'output': [item if kind == 'compact' else message],
+                'output': [message],
                 'parallel_tool_calls': True,
                 'tool_choice': 'auto',
                 'tools': [],
@@ -4602,7 +4624,8 @@ async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model
             },
         )
 
-    client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+    http_client = request_capture.http_client(transport=httpx2.MockTransport(handle))
+    client = AsyncOpenAI(api_key='test', http_client=http_client)
     agent = Agent(
         OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=client)),
         capabilities=[NativeCompaction()],
@@ -4615,10 +4638,10 @@ async def test_compaction_in_an_agent_run_repeats_the_request_fields(allow_model
 
     await agent.run('And parking?', message_history=_HISTORY, compact=True)
 
+    run = request_capture.body('/responses')
+    compaction = request_capture.body('/responses/compact')
     fields = ('tools', 'reasoning', 'text', 'parallel_tool_calls')
-    assert {name: bodies['compact'].get(name) for name in fields} == {
-        name: bodies['responses'][name] for name in fields
-    }
+    assert {name: compaction.get(name) for name in fields} == {name: run[name] for name in fields}
 
 
 @pytest.mark.parametrize(
@@ -4675,30 +4698,11 @@ async def test_compact_history_does_not_raise_on_values_it_never_sent(
     settings: OpenAIResponsesModelSettings | None,
     native_tool: WebSearchTool | FileSearchTool | MCPServerTool | None,
     description: str | None,
+    request_capture: RequestCapture,
 ):
     """Not a VCR test: no request can be recorded for a value that can't be sent."""
-    bodies: list[dict[str, JsonValue]] = []
-
-    def handle(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(json.loads(request.content))
-        return httpx2.Response(
-            200,
-            json={
-                'id': 'resp_compact',
-                'object': 'response.compaction',
-                'created_at': 0,
-                'output': [{'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'x'}],
-                'usage': {
-                    'input_tokens': 1,
-                    'output_tokens': 1,
-                    'total_tokens': 2,
-                    'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
-                    'output_tokens_details': {'reasoning_tokens': 0},
-                },
-            },
-        )
-
-    client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+    http_client = request_capture.http_client(transport=httpx2.MockTransport(_compact_response))
+    client = AsyncOpenAI(api_key='test', http_client=http_client)
     agent = Agent(
         OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=client)),
         capabilities=[NativeCompaction(), *([] if native_tool is None else [NativeTool(native_tool)])],
@@ -4711,7 +4715,7 @@ async def test_compact_history_does_not_raise_on_values_it_never_sent(
 
     await agent.compact_history(_HISTORY)
 
-    (body,) = bodies
+    (body,) = request_capture.bodies('/responses/compact')
     assert body.keys() == {'model', 'input'}
 
 
