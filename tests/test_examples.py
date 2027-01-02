@@ -265,6 +265,8 @@ def find_filter_examples() -> Iterable[ParameterSet]:
                         reason='aws-durable-execution-sdk-python not installed',
                     )
                 )
+            if title == 'temporal_activity.py':
+                marks.append(pytest.mark.skipif(find_spec('pandas') is None, reason='pandas not installed'))
             if title in _MOVES_CACHE_PREFIX:
                 marks.append(pytest.mark.moves_cache_prefix(reason=_MOVES_CACHE_PREFIX[title]))
             if _HEAVY_IMPORTS.search(ex.source):
