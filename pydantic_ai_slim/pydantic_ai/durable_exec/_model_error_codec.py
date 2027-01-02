@@ -18,7 +18,13 @@ from typing import Any, cast
 
 from pydantic_core import to_jsonable_python
 
-from ..exceptions import ModelAPIError, ModelHTTPError, _CategorizedHTTPError  # pyright: ignore[reportPrivateUsage]
+from ..exceptions import (
+    _ATTACHED_ATTR_PREFIX,  # pyright: ignore[reportPrivateUsage]
+    _REDACTED_MESSAGE_ATTR,  # pyright: ignore[reportPrivateUsage]
+    ModelAPIError,
+    ModelHTTPError,
+    _CategorizedHTTPError,  # pyright: ignore[reportPrivateUsage]
+)
 
 __all__ = ('decode_model_error', 'encode_model_error')
 
@@ -41,9 +47,12 @@ def encode_model_error(error: ModelAPIError) -> dict[str, Any] | None:
     state = reduced[2] if len(reduced) > 2 else None
     if isinstance(state, dict):
         # What Pydantic AI attached to the error isn't JSON. An engine carries what has to cross, like the response
-        # a stream produced before failing, next to the encoded error.
+        # a stream produced before failing, next to the encoded error. A redacted message is a string that the error
+        # would otherwise rebuild from `body`, so it crosses with the error.
         state = {
-            key: value for key, value in cast(dict[str, Any], state).items() if not key.startswith('_pydantic_ai_')
+            key: value
+            for key, value in cast(dict[str, Any], state).items()
+            if not key.startswith(_ATTACHED_ATTR_PREFIX) or key == _REDACTED_MESSAGE_ATTR
         }
     encoded: dict[str, Any] = {
         'module': error_type.__module__,

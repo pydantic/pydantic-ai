@@ -130,7 +130,7 @@ def map_api_errors(
     try:
         yield
     except APIStatusError as e:
-        raise api_error(
+        error = api_error(
             model_name,
             model_id_namespace,
             status_code=error_status_code(e.status_code, e.body),
@@ -141,17 +141,19 @@ def map_api_errors(
             in_stream=e.status_code < 400,
             tool_defs=tool_defs,
             url_derived_toolset_ids=url_derived_toolset_ids,
-        ) from e
+        )
+        raise _model_errors.redact_credentials(error, e.request.headers) from e
     except APIConnectionError as e:
         if isinstance(cause := e.__cause__, httpx2.HTTPStatusError):
             # A retrying transport raises this for a status it gave up on, and `anthropic` wraps it as if the
             # connection had failed, though the provider responded.
             response = cause.response
-            body, error, text = _model_errors.transport_error_body(response)
-            if not error:
+            body, error_object, text = _model_errors.transport_error_body(response)
+            if not error_object:
                 # Without an error object in the body, only its status and text say what went wrong.
-                raise _model_errors.transport_status_error(model_name, response) from e
-            raise api_error(
+                error = _model_errors.transport_status_error(model_name, response)
+                raise _model_errors.redact_credentials(error, cause.request.headers) from e
+            error = api_error(
                 model_name,
                 model_id_namespace,
                 status_code=response.status_code,
@@ -161,7 +163,8 @@ def map_api_errors(
                 in_stream=False,
                 tool_defs=tool_defs,
                 url_derived_toolset_ids=url_derived_toolset_ids,
-            ) from e
+            )
+            raise _model_errors.redact_credentials(error, cause.request.headers) from e
         raise _model_errors.connection_error(model_name, e.message, e, timeout=isinstance(e, APITimeoutError)) from e
     except httpx2.TransportError as e:
         # Before 2.17.0, `anthropic` wraps transport failures in `APIConnectionError` only until the response starts, so

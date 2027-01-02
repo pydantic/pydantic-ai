@@ -4,7 +4,7 @@ import base64
 import re
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -21,6 +21,7 @@ from .._http import (
     LegacyHTTPStatusError as _LegacyHTTPStatusError,
     LegacyTimeoutException as _LegacyTimeoutException,
     LegacyTransportError as _LegacyTransportError,
+    legacy_httpx,
 )
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -107,6 +108,11 @@ from . import (
 from ._decode_errors import MapStreamDecodeErrors, map_decode_errors
 from ._tool_choice import ResolvedToolChoice, resolve_tool_choice
 from ._transport_errors import transport_error_message
+
+try:
+    from aiohttp import ClientResponse as _AiohttpResponse
+except ImportError:  # pragma: lax no cover
+    _AiohttpResponse = None
 
 try:
     from google.auth.exceptions import (
@@ -497,7 +503,7 @@ def _map_api_error(
     if isinstance(e, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
         # A retrying transport raises this for a status it gave up on, and `google.genai` lets it through unwrapped.
         body, status, message = _model_errors.google_transport_error_fields(e.response)
-        return _http_error(
+        error = _http_error(
             model_name,
             model_id_namespace,
             status_code=e.response.status_code,
@@ -506,6 +512,7 @@ def _map_api_error(
             body=body,
             headers=dict(e.response.headers),
         )
+        return _model_errors.redact_credentials(error, e.request.headers)
     if isinstance(e, httpx2.TransportError | _LegacyTransportError):
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
         timeout = isinstance(e, httpx2.TimeoutException | _LegacyTimeoutException)
@@ -516,7 +523,7 @@ def _map_api_error(
         headers = dict(e.response.headers) if e.response is not None else None  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
         # An error chunk inside a stream comes with the stream's own 200 response; its `code` is the error's status.
         response_status = getattr(e.response, 'status_code', None)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-        return _http_error(
+        error = _http_error(
             model_name,
             model_id_namespace,
             status_code=status_code,
@@ -526,6 +533,17 @@ def _map_api_error(
             headers=headers,
             in_stream=isinstance(response_status, int) and response_status < 400,
         )
+        if isinstance(e.response, httpx2.Response) or (  # pyright: ignore[reportUnknownMemberType]
+            legacy_httpx is not None and isinstance(e.response, legacy_httpx.Response)  # pyright: ignore[reportUnknownMemberType]
+        ):
+            # Both raise `RuntimeError` for a response that has no request.
+            with suppress(RuntimeError):
+                _model_errors.redact_credentials(error, e.response.request.headers)
+        elif _AiohttpResponse is not None and isinstance(e.response, _AiohttpResponse):  # pyright: ignore[reportUnknownMemberType]
+            # What `google.genai` uses for a user's client that has no `httpx` one. It holds the request as sent here.
+            with suppress(AttributeError):
+                _model_errors.redact_credentials(error, e.response.request_info.headers)
+        return error
     return ModelAPIError(model_name=model_name, message=str(e))
 
 

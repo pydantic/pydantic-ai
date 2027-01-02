@@ -389,6 +389,9 @@ _ATTACHED_ATTR_PREFIX = '_pydantic_ai_'
 
 _RUN_CANCELLED_ATTR = '_pydantic_ai_run_cancelled'
 
+_REDACTED_MESSAGE_ATTR = f'{_ATTACHED_ATTR_PREFIX}redacted_message'
+"""Holds a `ModelAPIError.message` that had a credential redacted from it, so it survives pickling."""
+
 
 class RunCancelled(AgentRunError):
     """Raised when the agent run was cancelled by the application itself.
@@ -1300,6 +1303,9 @@ class ModelHTTPError(ModelAPIError):
             self.message += f'. {self.hint}'
         if self.suggested_model_id is not None or self.hint is not None:
             self.args = (self.message,)
+        if (redacted := getattr(self, _REDACTED_MESSAGE_ATTR, None)) is not None:
+            self.message = redacted
+            self.args = (redacted,)
 
     @staticmethod
     def for_category(

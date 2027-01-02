@@ -6,23 +6,28 @@ provider SDK, using a mock transport where the SDK has an HTTP one and a stub wh
 Mock transports use `localhost` base URLs, which VCR ignores. Exception: the `invalid_tool_name_hint` unit tests below pin matcher
 negatives and its five-tool cap, which are not responses a provider can be made to return; the four positive wordings are recorded
 live in the provider tests.
+The serialized-error tests build their errors, and the tests for a Google response without a request or from `aiohttp`
+patch it into the client, as neither can be recorded.
 """
 
 from __future__ import annotations as _annotations
 
 import binascii
 import json
+import pickle
 import struct
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal, NoReturn, cast
 
 import httpx2
 import pytest
+from pytest_mock import MockerFixture
 
 from pydantic_ai import (
     Agent,
@@ -43,6 +48,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._model_errors import aws_credential_retrieval_errors, invalid_tool_name_hint
 from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.durable_exec._model_error_codec import decode_model_error, encode_model_error
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -56,6 +62,7 @@ from ..conftest import gave_up_on, retrying_client, try_import
 with try_import() as imports_successful:
     import grpc
     import httpx
+    from aiohttp import ClientResponse as AiohttpResponse
     from anthropic import AsyncAnthropic, AsyncAnthropicBedrock
     from botocore.exceptions import (
         BotoCoreError,
@@ -73,7 +80,7 @@ with try_import() as imports_successful:
         RefreshError as GoogleAuthRefreshError,
         TransportError as GoogleAuthTransportError,
     )
-    from google.genai import Client as GoogleClient
+    from google.genai import Client as GoogleClient, errors as google_errors
     from google.genai.types import HttpOptions, HttpRetryOptions
     from google.oauth2.credentials import Credentials as GoogleCredentials
     from groq import AsyncGroq
@@ -100,6 +107,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.groq import GroqProvider
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
+    from pydantic_ai.providers.litellm import LiteLLMProvider
     from pydantic_ai.providers.mistral import MistralProvider
     from pydantic_ai.providers.moonshotai import MoonshotAIProvider
     from pydantic_ai.providers.ollama import OllamaProvider
@@ -142,9 +150,9 @@ _CONTEXT_WINDOW: set[type[ModelAPIError]] = {ModelHTTPError, ModelRequestRejecte
 """A context window overflow is also a rejected request."""
 
 
-def _openai(handler: Handler) -> Model:
+def _openai(handler: Handler, api_key: str = 'test') -> Model:
     client = AsyncOpenAI(
-        api_key='test',
+        api_key=api_key,
         base_url='http://localhost/v1',
         max_retries=0,
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
@@ -152,9 +160,9 @@ def _openai(handler: Handler) -> Model:
     return OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(openai_client=client))
 
 
-def _openai_responses(handler: Handler) -> Model:
+def _openai_responses(handler: Handler, api_key: str = 'test') -> Model:
     client = AsyncOpenAI(
-        api_key='test',
+        api_key=api_key,
         base_url='http://localhost/v1',
         max_retries=0,
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
@@ -172,9 +180,9 @@ def _openrouter(handler: Handler) -> Model:
     return OpenRouterModel('openai/gpt-5.2', provider=OpenRouterProvider(openai_client=client))
 
 
-def _anthropic(handler: Handler) -> Model:
+def _anthropic(handler: Handler, api_key: str = 'test') -> Model:
     client = AsyncAnthropic(
-        api_key='test',
+        api_key=api_key,
         base_url='http://localhost',
         max_retries=0,
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
@@ -255,18 +263,18 @@ def _groq(handler: Handler) -> Model:
     return GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=client))
 
 
-def _google(handler: Handler) -> Model:
+def _google(handler: Handler, api_key: str = 'test') -> Model:
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     return GoogleModel(
         'gemini-2.5-flash',
-        provider=GoogleProvider(api_key='test', http_client=http_client, base_url='http://localhost'),
+        provider=GoogleProvider(api_key=api_key, http_client=http_client, base_url='http://localhost'),
     )
 
 
-def _legacy_google(handler: Handler) -> Model:
+def _legacy_google(handler: Handler, api_key: str = 'test') -> Model:
     """`_google` on a deprecated legacy `httpx.AsyncClient`, whose errors `google.genai` lets through unwrapped."""
     client = GoogleClient(
-        api_key='test',
+        api_key=api_key,
         http_options=HttpOptions(
             base_url='http://localhost',
             httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
@@ -4305,3 +4313,326 @@ async def test_anthropic_tool_name_hint_may_name_tool_choice_filtered_tool(allow
     assert exc_info.value.hint is not None
     assert "'sent.dotted.tool'" in exc_info.value.hint
     assert 'other.dotted.tool' in exc_info.value.hint
+
+
+_API_KEY = 'sk-SECRET-KEY-1234'
+
+
+def _echoed_credential(request: httpx2.Request) -> str:
+    headers = request.headers
+    return headers.get('authorization') or headers.get('x-api-key') or headers['x-goog-api-key']
+
+
+def _echo_error(request: httpx2.Request) -> httpx2.Response:
+    message = f'Incorrect API key: {_echoed_credential(request)}'
+    return httpx2.Response(401, json={'error': {'message': message, 'code': 401}})
+
+
+def _echo_text(request: httpx2.Request) -> httpx2.Response:
+    """A body with no error object."""
+    return httpx2.Response(401, text=f'Incorrect API key: {_echoed_credential(request)}')
+
+
+def _echo_openai_stream_error(request: httpx2.Request) -> httpx2.Response:
+    message = f'Incorrect API key: {_echoed_credential(request)}'
+    return _sse_data({'error': {'message': message, 'code': 401}})(request)
+
+
+def _echo_openai_statusless_stream_error(request: httpx2.Request) -> httpx2.Response:
+    message = f'Incorrect API key: {_echoed_credential(request)}'
+    return _sse_data({'error': {'message': message, 'code': 'invalid_api_key'}})(request)
+
+
+def _echo_openai_responses_stream_error(request: httpx2.Request) -> httpx2.Response:
+    message = f'Incorrect API key: {_echoed_credential(request)}'
+    error = {'type': 'error', 'sequence_number': 0, 'code': 'invalid_api_key', 'message': message, 'param': None}
+    return _sse(('error', error))(request)
+
+
+def _echo_anthropic_stream_error(request: httpx2.Request) -> httpx2.Response:
+    message = f'Incorrect API key: {_echoed_credential(request)}'
+    error = {'type': 'authentication_error', 'message': message}
+    return _sse(('error', {'type': 'error', 'error': error}))(request)
+
+
+@pytest.mark.parametrize(
+    ('model', 'handler', 'stream'),
+    [
+        pytest.param(partial(_openai, api_key=_API_KEY), _echo_error, False, id='openai'),
+        pytest.param(partial(_openai, api_key=_API_KEY), gave_up_on(_echo_error), False, id='openai-transport-gave-up'),
+        pytest.param(partial(_openai, api_key=_API_KEY), _echo_openai_stream_error, True, id='openai-first-event'),
+        pytest.param(partial(_openai_responses, api_key=_API_KEY), _echo_error, False, id='openai-responses'),
+        pytest.param(
+            partial(_openai_responses, api_key=_API_KEY),
+            _echo_openai_stream_error,
+            True,
+            id='openai-responses-first-event',
+        ),
+        pytest.param(partial(_anthropic, api_key=_API_KEY), _echo_error, False, id='anthropic'),
+        pytest.param(
+            partial(_anthropic, api_key=_API_KEY), gave_up_on(_echo_error), False, id='anthropic-transport-gave-up'
+        ),
+        pytest.param(
+            partial(_anthropic, api_key=_API_KEY), gave_up_on(_echo_text), False, id='anthropic-transport-gave-up-text'
+        ),
+        pytest.param(
+            partial(_anthropic, api_key=_API_KEY), _echo_anthropic_stream_error, True, id='anthropic-in-stream'
+        ),
+        pytest.param(partial(_google, api_key=_API_KEY), _echo_error, False, id='google'),
+        pytest.param(partial(_google, api_key=_API_KEY), gave_up_on(_echo_error), False, id='google-transport-gave-up'),
+    ],
+)
+async def test_echoed_credential_redacted(
+    allow_model_requests: None,
+    model: Callable[[Handler], Model],
+    handler: Handler,
+    stream: bool,
+):
+    """A credential a provider's error response echoes is redacted from the error's message, and only from it."""
+    agent = Agent(model(handler))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        if stream:
+            await agent.run_stream('hello').__aenter__()
+        else:
+            await agent.run('hello')
+
+    error = exc_info.value
+    assert _API_KEY not in error.message
+    assert '[redacted]' in error.message
+    assert error.args == (error.message,)
+    assert str(error) == error.message
+    assert _API_KEY in str(error.body)
+
+
+@pytest.mark.parametrize(
+    ('model', 'handler', 'message'),
+    [
+        pytest.param(
+            partial(_openai, api_key=_API_KEY),
+            _echo_openai_statusless_stream_error,
+            'Incorrect API key: Bearer [redacted]',
+            id='chat',
+        ),
+        pytest.param(
+            partial(_openai_responses, api_key=_API_KEY),
+            _echo_openai_responses_stream_error,
+            'invalid_api_key: Incorrect API key: Bearer [redacted]',
+            id='responses',
+        ),
+    ],
+)
+async def test_echoed_credential_redacted_in_statusless_stream_error(
+    allow_model_requests: None,
+    model: Callable[[Handler], Model],
+    handler: Handler,
+    message: str,
+):
+    """A stream error with a string code carries no HTTP status, and its message is redacted too."""
+    agent = Agent(model(handler))
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await agent.run_stream('hello').__aenter__()
+
+    error = exc_info.value
+    assert error.message == message
+    assert error.args == (error.message,)
+
+
+# The 401 of LiteLLM's proxy, up to at least v1.79.0-stable: https://github.com/BerriAI/litellm/blob/8d495f56a9cc46be4a8b475c76cf122f340aa138/litellm/proxy/auth/user_api_key_auth.py
+async def test_echoed_credential_redacted_from_litellm_proxy(allow_model_requests: None):
+    api_key = 'proxy-SECRET-KEY-1234'
+
+    def body(key: str) -> dict[str, str]:
+        message = f"Authentication Error, LiteLLM Virtual Key expected. Received={key}, expected to start with 'sk-'."
+        return {'message': message, 'type': 'auth_error', 'param': 'None', 'code': '401'}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={'error': body(request.headers['authorization'].removeprefix('Bearer '))})
+
+    provider = LiteLLMProvider(
+        api_key=api_key,
+        api_base='http://localhost/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(OpenAIChatModel('gpt-5.2', provider=provider)).run('hello')
+
+    assert exc_info.value.message == f'status_code: 401, model_name: gpt-5.2, body: {body("[redacted]")}'
+    assert exc_info.value.body == body(api_key)
+
+
+async def test_message_without_the_credential_is_unchanged(allow_model_requests: None):
+    body = {'error': {'message': 'Incorrect API key: sk-SEC***1234', 'code': 'invalid_api_key'}}
+    agent = Agent(_openai(_json(401, body), api_key=_API_KEY))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('hello')
+
+    assert exc_info.value.message == f'status_code: 401, model_name: gpt-5.2, body: {body["error"]}'
+
+
+@pytest.mark.parametrize('handler', [_echo_error, gave_up_on(_echo_error)], ids=['status', 'transport-gave-up'])
+@pytest.mark.parametrize('api_key', ['ollama', '1234567'])
+async def test_short_credential_is_not_redacted(allow_model_requests: None, handler: Handler, api_key: str):
+    """A placeholder key, like a local server's, would match ordinary words."""
+    agent = Agent(_openai(handler, api_key=api_key))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('hello')
+
+    assert f'Bearer {api_key}' in exc_info.value.message
+
+
+@pytest.mark.parametrize('handler', [_echo_error, gave_up_on(_echo_error)], ids=['status', 'transport-gave-up'])
+async def test_eight_character_credential_is_redacted(allow_model_requests: None, handler: Handler):
+    agent = Agent(_openai(handler, api_key='12345678'))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('hello')
+
+    assert '12345678' not in exc_info.value.message
+    assert '[redacted]' in exc_info.value.message
+
+
+async def test_echoed_credential_redacted_on_legacy_google_client(allow_model_requests: None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        message = f'Incorrect API key: {request.headers["x-goog-api-key"]}'
+        return httpx.Response(401, json={'error': {'message': message, 'code': 401}})
+
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(_legacy_google(handler, api_key=_API_KEY)).run('hello')
+
+    assert _API_KEY not in exc_info.value.message
+    assert '[redacted]' in exc_info.value.message
+
+
+@pytest.mark.parametrize('status_code', [400, 401], ids=['category-400', 'category-401'])
+async def test_redacted_message_survives_pickling(allow_model_requests: None, status_code: int):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status_code, content=_echo_error(request).content)
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await Agent(_openai(handler, api_key=_API_KEY)).run('hello')
+    error = exc_info.value
+
+    restored = pickle.loads(pickle.dumps(pickle.loads(pickle.dumps(error))))
+
+    assert type(restored) is type(error)
+    assert restored.message == error.message
+    assert restored.args == error.args
+    assert str(restored) == str(error)
+    assert _API_KEY not in str(restored)
+    assert restored.body == error.body
+
+
+# `encode_model_error(error)` of the error in `test_durable_record_of_unredacted_error_is_unchanged`, taken before the
+# record could carry a redacted message. An older worker's record has this shape, and an older worker reads this shape.
+_EARLIER_STATE: dict[str, object] = {
+    'body': {'message': 'no such model'},
+    'provider_error_code': None,
+    'provider_error_type': None,
+    'retry_after': None,
+    'in_stream': False,
+    'headers': None,
+    'suggested_model_id': 'other',
+    'hint': 'A hint.',
+}
+_EARLIER_RECORD: dict[str, object] = {
+    'module': 'pydantic_ai.exceptions',
+    'qualname': 'ModelHTTPError',
+    'args': [404, 'my-model', {'message': 'no such model'}],
+    'state': _EARLIER_STATE,
+}
+
+
+def test_durable_record_of_unredacted_error_is_unchanged():
+    error = ModelHTTPError(404, 'my-model', {'message': 'no such model'}, suggested_model_id='other', hint='A hint.')
+
+    assert encode_model_error(error) == _EARLIER_RECORD
+    restored = decode_model_error(_EARLIER_RECORD)
+
+    assert restored is not None
+    assert restored.message == error.message
+    assert restored.args == error.args
+
+
+@pytest.mark.parametrize('status_code', [400, 401], ids=['category-400', 'category-401'])
+async def test_redacted_message_survives_durable_record(allow_model_requests: None, status_code: int):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status_code, content=_echo_error(request).content)
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await Agent(_openai(handler, api_key=_API_KEY)).run('hello')
+    error = exc_info.value
+
+    record = json.loads(json.dumps(encode_model_error(error)))
+    restored = decode_model_error(record)
+
+    assert restored is not None
+    assert type(restored) is type(error)
+    assert restored.message == error.message
+    assert restored.args == error.args
+    assert str(restored) == str(error)
+    assert _API_KEY not in str(restored)
+    # An older worker reads the same arguments and fields; the redacted message is one extra field to it.
+    assert set(record['state']) - set(_EARLIER_STATE) == {'_pydantic_ai_redacted_message'}
+
+
+async def test_google_error_response_without_a_request(allow_model_requests: None, mocker: MockerFixture):
+    model = _google(_echo_error, api_key=_API_KEY)
+    assert isinstance(model, GoogleModel)
+    body = {'error': {'code': 401, 'message': 'Bad credentials', 'status': 'UNAUTHENTICATED'}}
+    error = google_errors.ClientError(401, body, httpx2.Response(401))
+    mocker.patch.object(model.client.aio.models, 'generate_content', side_effect=error)
+
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(model).run('hello')
+
+    assert exc_info.value.message == f'status_code: 401, model_name: gemini-2.5-flash, body: {body}'
+
+
+@pytest.mark.parametrize(
+    'request_headers',
+    [pytest.param({'X-Goog-Api-Key': _API_KEY}, id='with-request-info'), pytest.param(None, id='without-request-info')],
+)
+async def test_google_aiohttp_error_response(
+    allow_model_requests: None, mocker: MockerFixture, request_headers: dict[str, str] | None
+):
+    """`google.genai` answers with an `aiohttp` response for a user's client that has no `httpx` one."""
+    model = _google(_echo_error, api_key=_API_KEY)
+    assert isinstance(model, GoogleModel)
+    response = mocker.MagicMock(spec=AiohttpResponse)
+    response.headers = {}
+    if request_headers is None:
+        del response.request_info
+    else:
+        response.request_info.headers = request_headers
+    body = {'error': {'code': 401, 'message': f'Incorrect API key: {_API_KEY}', 'status': 'UNAUTHENTICATED'}}
+    error = google_errors.ClientError(401, body, response)
+    mocker.patch.object(model.client.aio.models, 'generate_content', side_effect=error)
+
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(model).run('hello')
+
+    shown_key = '[redacted]' if request_headers else _API_KEY
+    assert exc_info.value.message == (
+        f'status_code: 401, model_name: gemini-2.5-flash, body: {body}'.replace(_API_KEY, shown_key)
+    )
+
+
+@pytest.mark.parametrize('provider', ['anthropic', 'openai'])
+@pytest.mark.parametrize(
+    'api_key',
+    ['abcdefgh 12', 'sk-abcdefgh1234 ', 'proxy-SECRET\\KEY-1234'],
+    ids=['space-inside', 'trailing-space', 'backslash'],
+)
+async def test_key_with_a_space_or_backslash_is_redacted(
+    allow_model_requests: None, provider: Literal['anthropic', 'openai'], api_key: str
+):
+    """A key is redacted as the provider reads it: with a space inside it, and without one that trails it.
+
+    A message that renders a `dict` body shows a backslash escaped, and the key is redacted in that form too.
+    """
+    handler = _json(401, {'error': {'message': f'Incorrect API key: {api_key.strip()}', 'code': 401}})
+    model = (_anthropic if provider == 'anthropic' else _openai)(handler, api_key=api_key)
+    with pytest.raises(ModelAuthenticationError) as exc_info:
+        await Agent(model).run('hello')
+
+    assert repr(api_key.strip())[1:-1] not in exc_info.value.message
+    assert '[redacted]' in exc_info.value.message
