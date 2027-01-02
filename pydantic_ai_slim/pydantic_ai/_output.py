@@ -224,8 +224,8 @@ def build_retried_tool_return(
 
     A `ValidationError`'s details travel as structured tool-result content, serialized the same way a
     [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]'s are, so the two channels show the
-    model the same JSON: `ctx` is dropped by `include_context=False`, and `input` is kept once per
-    distinct value.
+    model the same JSON: `ctx` is dropped by `include_context=False`, and repeated `input`s are dropped
+    as `_dump_error_details` describes.
 
     `cause` defaults to what the error says: `'validation_error'` for a `ValidationError`,
     `'model_retry'` for a `ModelRetry`. The tool manager passes its own for a call it rejects before

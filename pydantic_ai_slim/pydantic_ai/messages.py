@@ -3145,15 +3145,17 @@ model's output, not the person it is talking to (https://github.com/pydantic/pyd
 
 
 def _dump_error_details(errors: list[pydantic_core.ErrorDetails]) -> list[dict[str, Any]]:
-    """Serialize validation error details for a model, carrying each distinct `input` once.
+    """Serialize validation error details for a model, without repeating the arguments in each error.
 
     Root-level errors share one `input` — the whole value that failed — so serializing it into each
     multiplies a large payload by the error count, and a partially complete response can blow the
     context window before the model gets to correct it
     (https://github.com/pydantic/pydantic-ai/issues/7171). The first root-level error keeps it, so the
-    model still sees what it sent; a later one drops it only when it is that same value. A distinct
-    input is information of its own and stays, as does a nested error's, which is the offending
-    sub-value rather than the whole object.
+    model still sees what it sent; a later one drops it when it equals the first one's. A `missing`
+    error's `input` is the object the field is missing from, so later root-level `missing` errors also
+    drop one that equals the first `missing` error's, even when a different error came before it. Any
+    other distinct input is information of its own and stays, as does a nested error's, which is the
+    offending sub-value rather than the whole object.
 
     `ctx` is never included: it holds whatever a validator was handed as context, which is the agent
     author's data rather than anything the model has to correct. A framework-built part never has it
@@ -3168,6 +3170,8 @@ def _dump_error_details(errors: list[pydantic_core.ErrorDetails]) -> list[dict[s
     exclude: dict[int, set[str]] = {index: {'ctx'} for index in range(len(errors))}
     root_input: object = None
     seen_root_error = False
+    missing_input: object = None
+    seen_missing_error = False
     for index, detail in enumerate(errors):
         if len(detail.get('loc', ())) > 1:
             continue
@@ -3176,6 +3180,12 @@ def _dump_error_details(errors: list[pydantic_core.ErrorDetails]) -> list[dict[s
             seen_root_error = True
         elif detail.get('input') == root_input:
             exclude[index].add('input')
+        if detail.get('type') == 'missing':
+            if not seen_missing_error:
+                missing_input = detail.get('input')
+                seen_missing_error = True
+            elif detail.get('input') == missing_input:
+                exclude[index].add('input')
     return error_details_ta.dump_python(errors, mode='json', exclude=exclude)
 
 
