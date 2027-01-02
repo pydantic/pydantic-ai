@@ -3684,7 +3684,7 @@ async def test_dynamic_toolset_delegates_get_tool_for_tool_def():
     assert await resolved.call_tool('echo', {'text': 'hi'}, ctx, tool) == 'hi'
 
 
-@pytest.mark.parametrize('timeout', [0, -1.5])
+@pytest.mark.parametrize('timeout', [0, -1.5, float('nan')])
 def test_function_toolset_rejects_non_positive_timeout(timeout: float):
     """Not a VCR test: construction-time validation makes no model request."""
     with pytest.raises(UserError, match=re.escape(f'timeout must be > 0, got {timeout}')):

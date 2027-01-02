@@ -18244,10 +18244,23 @@ async def test_agent_graph_sleep_streaming_with_delay() -> None:
 # endregion
 
 
-@pytest.mark.parametrize('tool_timeout', [0, -1])
+@pytest.mark.parametrize('tool_timeout', [0, -1, float('nan')])
 def test_agent_rejects_non_positive_tool_timeout(tool_timeout: float):
     with pytest.raises(UserError, match='tool_timeout must be > 0'):
         Agent('test', tool_timeout=tool_timeout)
+
+
+def test_agent_tool_timeout_positive_value():
+    agent = Agent(TestModel(), tool_timeout=0.5)
+    tool_ran: list[bool] = []
+
+    @agent.tool_plain
+    def tool() -> str:
+        tool_ran.append(True)
+        return 'tool ran'
+
+    agent.run_sync('Hello')
+    assert tool_ran
 
 
 def test_system_prompt_sync_function_returning_coroutine():

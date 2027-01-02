@@ -6999,6 +6999,11 @@ def test_tool_rejects_non_positive_timeout():
         Tool(lambda: None, timeout=0)
 
 
+def test_tool_rejects_nan_timeout():
+    with pytest.raises(UserError, match='timeout must be > 0'):
+        Tool(lambda: None, timeout=float('nan'))
+
+
 def test_tool_rejects_negative_timeout():
     with pytest.raises(UserError, match='timeout must be > 0'):
         Tool(lambda: None, timeout=-1)

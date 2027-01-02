@@ -429,7 +429,7 @@ def _validate_max_retries(max_retries: int | None) -> None:
 
 
 def _validate_timeout(timeout: float | None) -> None:
-    if timeout is not None and timeout <= 0:
+    if timeout is not None and not timeout > 0:
         raise UserError(f'timeout must be > 0, got {timeout}')
 
 
