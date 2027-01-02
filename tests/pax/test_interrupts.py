@@ -340,9 +340,11 @@ async def test_an_anyio_cancel_scope_waits_for_cleanup_without_spinning(monkeypa
     waits: list[set[asyncio.Task[None]]] = []
     wait = asyncio.wait
 
-    async def counted(tasks: set[asyncio.Task[None]]) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+    async def counted(
+        tasks: set[asyncio.Task[None]], *, return_when: str = asyncio.ALL_COMPLETED, timeout: float | None = None
+    ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
         waits.append(tasks)
-        return await wait(tasks)
+        return await wait(tasks, return_when=return_when, timeout=timeout)
 
     async def operation() -> None:
         try:

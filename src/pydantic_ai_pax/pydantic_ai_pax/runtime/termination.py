@@ -17,19 +17,12 @@ from typing import TypeVar
 from anyio import CancelScope
 
 from pydantic_ai_pax.plugins import SessionEndReason
-from pydantic_ai_pax.ui.prompt.interrupts import wake_on_signals
+from pydantic_ai_pax.ui.prompt.interrupts import SHUTDOWN_LIMIT, wake_on_signals
 
 if sys.platform != 'win32':  # pragma: no branch
     import termios
 
 T = TypeVar('T')
-
-SHUTDOWN_LIMIT = 8.0
-"""Seconds from the first signal until the process exits, finished or not.
-
-More than the five seconds one stuck cleanup step may take, such as closing the model, and less than the ten
-that `docker stop` waits before it kills.
-"""
 
 
 class Termination:
