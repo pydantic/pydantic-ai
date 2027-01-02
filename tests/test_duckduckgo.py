@@ -15,8 +15,6 @@ from .conftest import try_import
 with try_import() as imports_successful:
     from ddgs.ddgs import DDGS
     from ddgs.exceptions import DDGSException, TimeoutException
-    from ddgs.http_client import HttpClient
-    from ddgs.http_client2 import HttpClient2
 
     from pydantic_ai.common_tools.duckduckgo import duckduckgo_search_tool
 
@@ -80,6 +78,8 @@ async def test_installed_ddgs_reports_no_results_with_the_matched_message(monkey
 
     The tool matches on the exception message, so an upgrade of `ddgs` that changes it must fail here.
     """
+    from ddgs.http_client import HttpClient
+    from ddgs.http_client2 import HttpClient2
 
     class RefusedResponse:
         status_code = 429
