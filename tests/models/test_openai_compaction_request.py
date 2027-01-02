@@ -1,0 +1,343 @@
+"""The body of the OpenAI `/responses/compact` request (#20701).
+
+Not VCR tests: they pin which fields the request omits and requests no recording can be made for (other endpoints,
+settings the API refuses), and cassette matching doesn't reliably compare bodies.
+"""
+
+from __future__ import annotations as _annotations
+
+import json
+import warnings
+from dataclasses import replace
+from typing import Literal
+
+import httpx2
+import pytest
+from pydantic import JsonValue
+
+from pydantic_ai.computer_use import COMPUTER_KIND
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ModelSettingsDeltaPart,
+    TextPart,
+    ToolAvailabilityDeltaPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.output import OutputObjectDefinition
+from pydantic_ai.settings import ToolOrOutput
+from pydantic_ai.tools import ToolDefinition
+
+from ..computer_fakes import FAKE_DISPLAY_SIZE, FAKE_SCREENSHOT
+from ..conftest import try_import
+
+with try_import() as imports_successful:
+    from openai import AsyncAzureOpenAI, AsyncOpenAI
+
+    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.native_tools import ComputerTool
+    from pydantic_ai.native_tools._tool_search import ToolSearchTool
+    from pydantic_ai.providers.azure import AzureProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+pytestmark = [
+    pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
+]
+
+_OPENAI = 'https://api.openai.com/v1'
+_LOOKUP = ToolDefinition(name='lookup', parameters_json_schema={'type': 'object', 'properties': {}})
+_OTHER = ToolDefinition(name='other', parameters_json_schema={'type': 'object', 'properties': {}})
+_HISTORY: list[ModelMessage] = [
+    ModelRequest.user_text_prompt('Hello'),
+    ModelResponse(parts=[TextPart('Hi')]),
+]
+_HISTORY_INPUT: list[JsonValue] = [{'role': 'user', 'content': 'Hello'}, {'role': 'assistant', 'content': 'Hi'}]
+
+
+async def _compaction_body(
+    model_name: str = 'gpt-6-sol',
+    *,
+    settings: OpenAIResponsesModelSettings | None = None,
+    params: ModelRequestParameters | None = None,
+    messages: list[ModelMessage] | None = None,
+    endpoint: str = 'openai',
+) -> dict[str, JsonValue]:
+    """The JSON body the compaction request puts on the wire."""
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'resp_compact',
+                'object': 'response.compaction',
+                'created_at': 0,
+                'output': [{'type': 'compaction', 'id': 'cmp_1', 'encrypted_content': 'x'}],
+                'usage': {
+                    'input_tokens': 1,
+                    'output_tokens': 1,
+                    'total_tokens': 2,
+                    'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0},
+                    'output_tokens_details': {'reasoning_tokens': 0},
+                },
+            },
+        )
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    if endpoint == 'azure':
+        provider = AzureProvider(
+            openai_client=AsyncAzureOpenAI(
+                azure_endpoint='https://example.openai.azure.com',
+                api_version='2025-04-01-preview',
+                api_key='test',
+                http_client=http_client,
+            )
+        )
+    elif endpoint == 'openrouter':
+        provider = OpenRouterProvider(api_key='test', http_client=http_client)
+    else:
+        base_url = _OPENAI if endpoint == 'openai' else endpoint
+        provider = OpenAIProvider(openai_client=AsyncOpenAI(api_key='test', base_url=base_url, http_client=http_client))
+    model = OpenAIResponsesModel(model_name, provider=provider)
+    await model.compact_messages(
+        ModelRequestContext(
+            model=model,
+            messages=_HISTORY if messages is None else messages,
+            model_settings=settings,
+            model_request_parameters=params or ModelRequestParameters(function_tools=[_LOOKUP]),
+        )
+    )
+    (body,) = bodies
+    return body
+
+
+def _settings(extra: OpenAIResponsesModelSettings | None = None) -> OpenAIResponsesModelSettings:
+    """Settings that put something in each of the four fields, and in others compaction doesn't repeat."""
+    settings = OpenAIResponsesModelSettings(
+        openai_reasoning_effort='low',
+        openai_text_verbosity='low',
+        parallel_tool_calls=False,
+        openai_prompt_cache_key='conversation-1',
+        openai_prompt_cache_retention='24h',
+        openai_service_tier='priority',
+    )
+    return {**settings, **(extra or {})}
+
+
+def _names(tools: JsonValue) -> list[JsonValue]:
+    assert isinstance(tools, list)
+    return [tool.get('name', tool['type']) for tool in tools if isinstance(tool, dict)]
+
+
+async def test_compaction_repeats_the_conversation_fields_on_openai(allow_model_requests: None):
+    """Not a VCR test: it pins the whole body, including what is left out."""
+    body = await _compaction_body(settings=_settings())
+
+    assert body == {
+        'model': 'gpt-6-sol',
+        'input': _HISTORY_INPUT,
+        'tools': [
+            {
+                'type': 'function',
+                'name': 'lookup',
+                'description': None,
+                'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+                'strict': False,
+            }
+        ],
+        'reasoning': {'effort': 'low', 'context': 'all_turns'},
+        'text': {'verbosity': 'low'},
+        'parallel_tool_calls': False,
+    }
+
+
+@pytest.mark.parametrize('endpoint', ['azure', 'openrouter', 'https://proxy.example.com/v1'])
+async def test_compaction_is_unchanged_elsewhere(allow_model_requests: None, endpoint: str):
+    """Not a VCR test: these endpoints aren't known to accept the fields, so there is nothing to record."""
+    body = await _compaction_body(settings=_settings(), endpoint=endpoint)
+
+    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+
+
+@pytest.mark.parametrize(
+    'settings,params',
+    [
+        ({'tool_choice': 'required'}, ModelRequestParameters()),
+        ({'tool_choice': ['missing']}, None),
+        ({'tool_choice': ['lookup', 'missing']}, None),
+        ({'tool_choice': 'none'}, None),
+        ({'tool_choice': ToolOrOutput(function_tools=['lookup'])}, None),
+        (
+            {},
+            ModelRequestParameters(function_tools=[_LOOKUP], native_tools=[ToolSearchTool(strategy='bm25')]),
+        ),
+        (
+            {},
+            ModelRequestParameters(
+                function_tools=[
+                    ToolDefinition(
+                        name='computer',
+                        parameters_json_schema={'type': 'object'},
+                        tool_kind=COMPUTER_KIND.id,
+                        defer_loading=True,
+                    )
+                ],
+                native_tools=[ComputerTool(display_size=FAKE_DISPLAY_SIZE)],
+            ),
+        ),
+        ({'openai_reasoning_deadline': '24h'}, None),
+        ({'openai_reasoning_deadline': '24h', 'openai_send_reasoning_ids': False}, None),
+        ({'extra_body': {'text': {'format': {'type': 'json_object'}}}}, None),
+    ],
+    ids=[
+        'required-without-tools',
+        'unknown-tool',
+        'partly-unknown-tools',
+        'no-tools-allowed',
+        'tool-or-output',
+        'bm25-tool-search',
+        'deferred-computer-tool',
+        'deadline-with-effort',
+        'deadline-without-reasoning-ids',
+        'extra-body',
+    ],
+)
+async def test_compaction_is_unchanged_for_a_tool_setting(
+    allow_model_requests: None, settings: OpenAIResponsesModelSettings, params: ModelRequestParameters | None
+):
+    """Not a VCR test: several of these configurations are ones the conversation's own request refuses."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        body = await _compaction_body(settings=_settings(settings), params=params)
+
+    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+    assert [str(warning.message) for warning in caught if 'tool' in str(warning.message)] == []
+
+
+@pytest.mark.parametrize('output_mode', ['native', 'prompted'])
+async def test_compaction_is_unchanged_for_a_structured_output_format(
+    allow_model_requests: None, output_mode: Literal['native', 'prompted']
+):
+    """Not a VCR test: the endpoint isn't known to accept `text.format`, and no request with it is recorded."""
+    params = ModelRequestParameters(
+        function_tools=[_LOOKUP],
+        output_mode=output_mode,
+        output_object=OutputObjectDefinition(json_schema={'type': 'object', 'properties': {}}),
+    )
+
+    body = await _compaction_body(settings=_settings(), params=params)
+
+    assert body.keys() <= {'model', 'input', 'instructions'}
+
+
+async def test_compaction_of_computer_output_without_the_computer_tool_sends_only_that_tool(
+    allow_model_requests: None,
+):
+    """Not a VCR test: it pins the body of a run that stopped declaring the computer tool."""
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Look'),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'computer',
+                    {'actions': [{'type': 'screenshot'}]},
+                    tool_call_id='call_1',
+                    id='cu_1',
+                    provider_name='openai',
+                    tool_kind=COMPUTER_KIND.id,
+                )
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest(
+            parts=[ToolReturnPart('computer', [FAKE_SCREENSHOT], tool_call_id='call_1', tool_kind=COMPUTER_KIND.id)]
+        ),
+    ]
+
+    body = await _compaction_body('gpt-5.5', settings=_settings(), messages=messages)
+
+    assert any(isinstance(item, dict) and item.get('type') == 'computer_call_output' for item in _items(body))
+    assert body.keys() == {'model', 'input', 'tools'}
+    assert body['tools'] == [{'type': 'computer'}]
+
+
+def _items(body: dict[str, JsonValue]) -> list[JsonValue]:
+    items = body['input']
+    assert isinstance(items, list)
+    return items
+
+
+@pytest.mark.parametrize('tool_choice', [None, ['lookup']], ids=['auto', 'named'])
+@pytest.mark.parametrize('model_name', ['gpt-5.4-mini', 'gpt-5.6-sol'])
+async def test_compaction_declares_a_revealed_tool_once(
+    allow_model_requests: None, model_name: str, tool_choice: list[str] | None
+):
+    """Not a VCR test: it counts declarations across `tools` and the history."""
+    settings = (
+        OpenAIResponsesModelSettings()
+        if tool_choice is None
+        else _settings(OpenAIResponsesModelSettings(tool_choice=tool_choice))
+    )
+
+    body = await _compaction_body(
+        model_name,
+        settings=settings,
+        params=ModelRequestParameters(
+            function_tools=[replace(_LOOKUP, defer_loading=True), _OTHER], revealed_tool_names={'lookup'}
+        ),
+        messages=[ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['lookup'])]), *_HISTORY],
+    )
+
+    declared = _names(body.get('tools', []))
+    for item in _items(body):
+        if isinstance(item, dict) and item.get('type') == 'additional_tools':
+            declared += _names(item['tools'])
+    assert declared.count('lookup') == 1
+
+
+async def test_compaction_never_sends_the_opening_effort_after_a_change(allow_model_requests: None):
+    """Not a VCR test: it pins the effort of a body whose history changed it mid-conversation."""
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[ModelSettingsDeltaPart(settings={'thinking': 'low'}, top_level=True), UserPromptPart('Hello')]
+        ),
+        ModelResponse(parts=[TextPart('Hi')]),
+        ModelRequest(parts=[ModelSettingsDeltaPart(settings={'thinking': 'high'}), UserPromptPart('Think harder')]),
+        ModelResponse(parts=[TextPart('Done')]),
+    ]
+
+    body = await _compaction_body(settings=OpenAIResponsesModelSettings(thinking='high'), messages=messages)
+
+    reasoning = body.get('reasoning', {})
+    assert isinstance(reasoning, dict)
+    assert reasoning.get('effort', 'high') == 'high'
+    assert not any(isinstance(item, dict) and item.get('type') == 'configuration_update' for item in _items(body))
+
+
+@pytest.mark.parametrize(
+    'settings',
+    [
+        OpenAIResponsesModelSettings(cache={'messages': False, 'retention': '12h'}),
+        OpenAIResponsesModelSettings(cache={'retention': '12h'}),
+        OpenAIResponsesModelSettings(
+            openai_cache_instructions=True, openai_prompt_cache_options={'mode': 'explicit', 'ttl': '30m'}
+        ),
+        OpenAIResponsesModelSettings(openai_service_tier='priority', openai_prompt_cache_key='conversation-1'),
+    ],
+    ids=['prefix-only', 'whole-12h', 'explicit-with-instructions', 'tier-and-key'],
+)
+async def test_compaction_sends_no_cache_option_or_service_tier(
+    allow_model_requests: None, settings: OpenAIResponsesModelSettings
+):
+    """Not a VCR test: it pins omitted fields."""
+    body = await _compaction_body(settings=settings)
+
+    assert body.keys().isdisjoint(
+        {'prompt_cache_options', 'prompt_cache_retention', 'prompt_cache_key', 'service_tier', 'tool_choice'}
+    )

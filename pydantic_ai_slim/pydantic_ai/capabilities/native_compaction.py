@@ -28,11 +28,14 @@ class NativeCompaction(AbstractCapability[Any]):
     `None`, so the next capability with a
     [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook compacts instead.
 
-    The compaction request is sent with the conversation's own settings, tools and instructions, so it reads the
-    prompt cache the conversation's last request wrote. It summarizes everything before the turn being answered:
-    the request, and the response whose tool calls it answers. The compacted history is the provider's
-    [`CompactionPart`][pydantic_ai.messages.CompactionPart], in the `ModelResponse` it arrived in, followed by
-    that turn.
+    The compaction request follows the conversation's own request, so the provider can read the prompt cache the
+    conversation's last request wrote. On Anthropic, it's sent with the conversation's settings, tools and
+    instructions. On the OpenAI API, it's sent with the instructions, tools, reasoning settings, text verbosity and
+    `parallel_tool_calls`, except in the cases the
+    [compaction docs](https://pydantic.dev/docs/ai/capabilities/compaction/) list. It summarizes everything before
+    the turn being answered: the request, and the response whose tool calls it answers. The compacted history is the
+    provider's [`CompactionPart`][pydantic_ai.messages.CompactionPart], in the `ModelResponse` it arrived in,
+    followed by that turn.
 
     ```python
     from pydantic_ai import Agent
