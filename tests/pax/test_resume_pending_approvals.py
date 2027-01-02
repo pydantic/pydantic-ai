@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -2236,6 +2236,7 @@ async def _stop_then_follow_up(
     cancel: bool = True,
     restart: bool = False,
     code_mode: bool = False,
+    before_cancel: Callable[[str], None] | None = None,
 ) -> PendingDeferred | None:
     """Stop a turn once `stop` is set, by cancelling it unless it fails itself, then ask what happened.
 
@@ -2252,6 +2253,8 @@ async def _stop_then_follow_up(
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await stop.wait()
         row = await store.get(conversation_id)
+        if before_cancel is not None:
+            before_cancel(conversation_id)
         if cancel:
             shell.interrupts.cancel(exit_on_repeat=False)
         if not restart:
@@ -2444,6 +2447,31 @@ async def test_unreadable_tool_effects_keep_unknown_outcome(tmp_path: Path, monk
     await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)])
 
     assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+async def test_malformed_saved_pause_keeps_unknown_outcome(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A saved pause that can't be parsed leaves the cancelled turn saved, and its content out of the log.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+
+    def corrupt(conversation_id: str) -> None:
+        with closing(sqlite3.connect(tmp_path / 'db' / 'sessions.db')) as conn, conn:
+            conn.execute(
+                'UPDATE pending_deferred SET requests_json = ? WHERE conversation_id = ?',
+                ('{"approvals": "record-content"}', conversation_id),
+            )
+
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+    agent = _scripted_agent([_command_tool([])], [[_call('rm a')]], read)
+    await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)], before_cancel=corrupt)
+
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
+    assert "Could not read the stopped turn's pending pause: ValidationError" in caplog.text
+    assert 'Could not save cancelled turn' not in caplog.text
+    assert 'record-content' not in caplog.text
 
 
 async def test_only_the_open_pause_of_a_second_round_did_not_run(tmp_path: Path) -> None:

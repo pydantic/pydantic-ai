@@ -266,8 +266,11 @@ class PendingCheckpoint:
             return frozenset()
         try:
             pending = await self.store.get(self._conversation_id())
-        except sqlite3.Error as exc:
-            logging.getLogger(__name__).warning("Could not read the stopped turn's pending pause: %s", exc)
+        except (sqlite3.Error, ValueError) as exc:
+            # The type only: a `ValidationError`'s text shows its input, here the conversation.
+            logging.getLogger(__name__).warning(
+                "Could not read the stopped turn's pending pause: %s", type(exc).__name__
+            )
             return frozenset()
         # Compared by call ID: metadata does not survive the JSON round trip unchanged.
         if (
