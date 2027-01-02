@@ -1341,7 +1341,8 @@ CASES: dict[str, CapabilityCase] = {
         # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The run
         # asks about each path once as it loads `AGENTS.md`, reads the working directory's `.gitmodules` once, and the
         # nested file costs a `realpath` of itself, the authority of the file it resolves to, and a `stat` of
-        # `src/.git` to tell a submodule or clone apart.
+        # `src/.git` to tell a submodule or clone apart. The case's own `.git` ends the search for the repo root at
+        # the working directory.
         durable_steps=DurableSteps(
             streams=True,
             dbos=(
@@ -1350,15 +1351,15 @@ CASES: dict[str, CapabilityCase] = {
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
                 _STATE_PATCH_STEP,
-                *_workspace_steps(25),
+                *_workspace_steps(20),
             ),
             temporal=(
-                *('capability__workspace__call',) * 12,
+                *('capability__workspace__call',) * 7,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 10,
             ),
             prefect=(
-                *('Capability: workspace.call',) * 12,
+                *('Capability: workspace.call',) * 7,
                 'Call Tool: read_file',
                 *('Capability: workspace.call',) * 10,
             ),
@@ -1368,7 +1369,7 @@ CASES: dict[str, CapabilityCase] = {
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
-                *('capability__workspace.call',) * 11,
+                *('capability__workspace.call',) * 6,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
@@ -1379,7 +1380,7 @@ CASES: dict[str, CapabilityCase] = {
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
                 *('capability__workspace.call.unit',) * 5,
-                *('capability__workspace.call',) * 6,
+                'capability__workspace.call',
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
@@ -1390,12 +1391,12 @@ CASES: dict[str, CapabilityCase] = {
                 _GITMODULES_PATCH_UNIT,
                 _STATE_PATCH_UNIT,
                 *('capability__workspace.call.unit',) * 5,
-                *('capability__workspace.call',) * 6,
+                'capability__workspace.call',
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
             azure_durable_task=(
-                *('capability__workspace.call',) * 12,
+                *('capability__workspace.call',) * 7,
                 'function_toolset__file_system.call_tool',
                 *('capability__workspace.call',) * 10,
             ),
