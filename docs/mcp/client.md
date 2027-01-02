@@ -377,6 +377,24 @@ agent = Agent('{{ openai:medium }}', toolsets=[weather, calculator])
 
 The [`MCP` capability](../capabilities/mcp.md#tool-names) does the same with `tool_prefix='weather'`, or with `tool_prefix=True` to use its explicit `id=` as the prefix.
 
+## Tool order
+
+`MCPToolset` sends the tools in the server's order. If that order changes between listings, the provider's prompt cache can be lost. A server with a stable order needs nothing.
+
+For a server that changes its order, sort the tools with [`.prepared(...)`][pydantic_ai.toolsets.AbstractToolset.prepared]:
+
+```python {title="mcp_tool_order.py"}
+from pydantic_ai import Agent
+from pydantic_ai.mcp import MCPToolset
+
+toolset = MCPToolset('http://localhost:8000/mcp').prepared(
+    lambda ctx, tool_defs: sorted(tool_defs, key=lambda tool_def: tool_def.name)
+)
+agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+```
+
+Starting to sort can itself cost one cache miss. The [`MCP` capability](../capabilities/mcp.md) takes no `prepare` argument, so pass it the sorted toolset as `local=`.
+
 ## Skipping the connection with a kept tool list
 
 By default an `MCPToolset` connects to its server when an agent run starts, and lists its tools, once per run. With many servers, or slow ones, that costs a connection and a listing per server on every run, even when the model uses none of them, as with [deferred](../tools-advanced.md#tool-search) tools that are never loaded.
