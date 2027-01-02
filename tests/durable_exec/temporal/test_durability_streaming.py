@@ -11,6 +11,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
@@ -79,8 +80,10 @@ try:
     from temporalio.client import (
         Client,
         WorkflowFailureError,
+        WorkflowHistory,
     )
     from temporalio.common import RetryPolicy
+    from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.exceptions import (
         ActivityError,
         ApplicationError,
@@ -272,6 +275,31 @@ _backup_streamed: list[str] = []
 def _late_stream_failure_agent(name: str, *, fail_after_output: bool) -> Agent[object, str]:
     """An agent whose model fails partway through a stream, or before it, with a `ModelFallback` to another model."""
 
+    class PrimaryModel(FunctionModel):
+        """The prompt can make the stream report a value its response can't carry across the activity boundary."""
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: RunContext[Any] | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            async with super().request_stream(
+                messages, model_settings, model_request_parameters, run_context
+            ) as stream:
+                prompt = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+                if prompt == 'unwritable':
+                    stream.provider_details = {'a': object()}
+                elif prompt == 'unreadable':
+                    stream.usage.input_tokens = 1.5  # pyright: ignore[reportAttributeAccessIssue]
+                elif prompt == 'no_usable_part':
+                    get = stream.get
+                    part = TextPart('partial', provider_details={'a': object()})
+                    stream.get = lambda: replace(get(), parts=[part])
+                yield stream
+
     async def primary(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         if fail_after_output:
             yield 'partial'
@@ -286,7 +314,7 @@ def _late_stream_failure_agent(name: str, *, fail_after_output: bool) -> Agent[o
             pass
 
     return Agent(
-        FunctionModel(stream_function=primary, model_name='primary'),
+        PrimaryModel(stream_function=primary, model_name='primary'),
         deps_type=object,
         name=name,
         capabilities=[
@@ -325,8 +353,23 @@ class EarlyStreamFailureWorkflow:
         return (await early_stream_failure_agent.run(prompt)).output
 
 
-async def test_durability_stream_failing_after_output_does_not_fall_back(client: Client):
-    """A stream that fails after producing output in its activity is raised, not fallen back from, and its usage counts.
+@pytest.mark.parametrize(
+    'prompt,input_tokens,output_tokens',
+    [
+        pytest.param('hello', 50, 1, id='readable'),
+        pytest.param('unwritable', 50, 1, id='unwritable'),
+        # The usage doesn't validate, so it's left out of what crosses.
+        pytest.param('unreadable', 0, 0, id='unreadable'),
+        pytest.param('no_usable_part', 50, 1, id='no_usable_part'),
+    ],
+)
+@pytest.mark.filterwarnings('ignore:Pydantic serializer warnings')
+async def test_durability_stream_failing_after_output_does_not_fall_back(
+    client: Client, prompt: str, input_tokens: int, output_tokens: int
+):
+    """A stream that fails after producing output in its activity is raised, not fallen back from.
+
+    Its usage counts, unless it holds a value that doesn't validate, which leaves it out.
 
     The activity delivers the output to the event handler before the workflow sees the stream, as outside durable
     execution, where only a stream that fails before its first event falls back. The error crosses the activity
@@ -341,11 +384,11 @@ async def test_durability_stream_failing_after_output_does_not_fall_back(client:
     ):
         result = await client.execute_workflow(
             LateStreamFailureWorkflow.run,
-            args=['hello'],
-            id=LateStreamFailureWorkflow.__name__,
+            args=[prompt],
+            id=f'{LateStreamFailureWorkflow.__name__}-{prompt}',
             task_queue=TASK_QUEUE,
         )
-    assert result == ('raised: stream broke', 50, 1, 1)
+    assert result == ('raised: stream broke', input_tokens, output_tokens, 1)
     assert _backup_streamed == []
 
 
@@ -366,6 +409,35 @@ async def test_durability_stream_failing_before_output_falls_back(client: Client
         )
     assert output == 'from backup'
     assert _backup_streamed == ['durability_early_stream_failure']
+
+
+async def test_durability_stream_stuck_on_an_unreadable_response_gets_the_model_error():
+    """A history recorded before the response was checked, whose workflow task failed reading it, now replays."""
+    from .main_recorded_unreadable_response import (
+        MAIN_RECORDED_UNREADABLE_HISTORY,
+        MAIN_RECORDED_UNREADABLE_WORKFLOW_ID,
+        MainRecordedUnreadableWorkflow,
+        run_errors,
+    )
+
+    run_errors.clear()
+    history = WorkflowHistory.from_json(
+        MAIN_RECORDED_UNREADABLE_WORKFLOW_ID, MAIN_RECORDED_UNREADABLE_HISTORY.read_text()
+    )
+    [failed] = [e for e in history.events if e.HasField('activity_task_failed_event_attributes')]
+    payloads = failed.activity_task_failed_event_attributes.failure.application_failure_info.details.payloads
+    [detail] = pydantic_data_converter.payload_converter.from_payloads(payloads)
+    assert detail['pydantic_ai_streamed_before_failing']['usage']['input_tokens'] == 1.5
+
+    await Replayer(
+        workflows=[MainRecordedUnreadableWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+
+    assert [(type(e), str(e)) for e in run_errors] == [
+        (ModelHTTPError, 'status_code: 503, model_name: fractional-usage, body: None')
+    ]
 
 
 # --- Model errors reach workflow code with their original type ---

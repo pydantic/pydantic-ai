@@ -59,6 +59,7 @@ from pydantic_ai.durable_exec._operation_names import (
     JournalOperationNamer,
 )
 from pydantic_ai.durable_exec._retry_after import model_error_retry_after
+from pydantic_ai.durable_exec._streamed_response import dump_streamed_response, load_streamed_response
 from pydantic_ai.durable_exec._utils import (
     mark_resolved_output_mode,
     mark_streamed_before_failing,
@@ -73,7 +74,6 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.messages import ModelResponse
 from pydantic_ai.workspaces import (
     WorkspaceOutputLimitError,
     WorkspaceReadOnlyError,
@@ -165,8 +165,6 @@ _RETRY_AFTER_MAXIMUM = 60.0
 _ERROR_PREFIX = 'pydantic_ai_error:'
 """Marks a task failure message that holds an encoded error, which the durable task rebuilds."""
 
-_response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
-
 _attempt_timing_adapter: TypeAdapter[AttemptTiming] = TypeAdapter(AttemptTiming)
 
 
@@ -204,7 +202,7 @@ def _model_error_message(error: ModelAPIError) -> str:
     streamed = streamed_before_failing(error)
     model_error: dict[str, JsonValue] = {
         'error': encoded,
-        'streamed': _response_adapter.dump_python(streamed, mode='json') if streamed is not None else None,
+        'streamed': dump_streamed_response(streamed) if streamed is not None else None,
     }
     if (output_mode := resolved_output_mode(error)) is not None:
         # The output mode the stream's answering model resolved `'auto'` to, absent from errors that don't carry one.
@@ -224,7 +222,7 @@ def _rebuild_model_error(model_error: dict[str, Any]) -> BaseException | None:
     """
     rebuilt = decode_model_error(model_error['error'])
     if rebuilt is not None and (streamed := model_error.get('streamed')) is not None:
-        mark_streamed_before_failing(rebuilt, _response_adapter.validate_python(streamed))
+        mark_streamed_before_failing(rebuilt, load_streamed_response(streamed))
     if rebuilt is not None and (output_mode := model_error.get('output_mode')) in ('tool', 'native', 'prompted'):
         mark_resolved_output_mode(rebuilt, output_mode)
     if rebuilt is not None and (timing := model_error.get('attempt_timing')) is not None:

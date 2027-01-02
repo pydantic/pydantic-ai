@@ -150,6 +150,8 @@ A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and qu
 
 A tool call's child task gets the [secret](overview.md#secrets-in-tool-arguments) bytes of a parameter that reads them as `base64` or `hex`, and holds a `Secret` over a `Tag`-labelled or `Discriminator` union of scalar types that doesn't mix `bytes` with another type, in that encoding, where it got them unencoded before. A durable task started before that change, which had already called such a tool, can fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
+A failed streamed model request whose partial response can't be read back now raises the model error, such as [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError], where it raised a `ValidationError` in the durable task. A durable task in flight across the upgrade that caught that `ValidationError`, and had already recorded work after it, can fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
+
 ### Streaming
 
 `event_stream_handler` sees the run's events: model events are handled live inside the model request task, and every other event in a task of its own that the durable task spawns.
