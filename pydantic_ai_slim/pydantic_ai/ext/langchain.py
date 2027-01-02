@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from typing import Any, Protocol
 
 from pydantic.json_schema import JsonSchemaValue
@@ -41,14 +42,27 @@ def tool_from_langchain(langchain_tool: LangChainTool) -> Tool:
     function_name = langchain_tool.name
     function_description = langchain_tool.description
     inputs = langchain_tool.args.copy()
-    required = sorted({name for name, detail in inputs.items() if 'default' not in detail})
-    schema: JsonSchemaValue = langchain_tool.get_input_jsonschema()
-    if 'additionalProperties' not in schema:
-        schema['additionalProperties'] = False
-    if required:
-        schema['required'] = required
-
-    defaults = {name: detail['default'] for name, detail in inputs.items() if 'default' in detail}
+    args_schema = getattr(langchain_tool, 'args_schema', None)
+    if isinstance(args_schema, dict):
+        # LangChain StructuredTool with a raw JSON schema dict (e.g. langchain-mcp-adapters)
+        # falls back to a generic anyOf schema in `get_input_jsonschema()`, so copy the dict directly
+        # and preserve its own `required` list instead of rebuilding it from `args` defaults.
+        schema: JsonSchemaValue = copy.deepcopy(args_schema)
+        if 'additionalProperties' not in schema:
+            schema['additionalProperties'] = False
+        defaults = {
+            name: detail['default']
+            for name, detail in inputs.items()
+            if isinstance(detail, dict) and 'default' in detail
+        }
+    else:
+        required = sorted({name for name, detail in inputs.items() if 'default' not in detail})
+        schema = langchain_tool.get_input_jsonschema()
+        if 'additionalProperties' not in schema:
+            schema['additionalProperties'] = False
+        if required:
+            schema['required'] = required
+        defaults = {name: detail['default'] for name, detail in inputs.items() if 'default' in detail}
 
     # restructures the arguments to match langchain tool run
     def proxy(*args: Any, **kwargs: Any) -> str:

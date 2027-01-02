@@ -252,3 +252,92 @@ def test_simulated_tool_string_input():
     )
     result = tool.run('this string argument')
     assert result == snapshot('I was called with this string argument')
+
+
+def test_langchain_tool_dict_args_schema():
+    """Dict args_schema (e.g. langchain-mcp-adapters) must be used directly instead of get_input_jsonschema()."""
+    dict_schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'city': {'type': 'string'},
+            'units': {'type': 'string'},
+        },
+        'required': ['city'],
+    }
+
+    class SimulatedDictSchemaTool:
+        name = 'lookup'
+        description = 'Look up the weather.'
+        args_schema = dict_schema
+
+        @property
+        def args(self) -> dict[str, JsonSchemaValue]:
+            return dict_schema['properties']
+
+        def get_input_jsonschema(self) -> JsonSchemaValue:
+            # Matches LangChain BaseTool fallback for dict args_schema
+            return {
+                'anyOf': [
+                    {'type': 'string'},
+                    {'additionalProperties': True, 'type': 'object'},
+                ],
+                'title': 'lookup_input',
+            }
+
+        def run(self, *args: Any, **kwargs: Any) -> str:
+            tool_input = args[0] if args else kwargs
+            return f'weather in {dict(sorted(tool_input.items()))}'
+
+    lc_tool = SimulatedDictSchemaTool()
+    pydantic_tool = tool_from_langchain(lc_tool)
+
+    # Original dict must not be mutated
+    assert 'additionalProperties' not in dict_schema
+
+    schema = pydantic_tool.function_schema.json_schema
+    assert 'anyOf' not in schema
+    assert schema['properties'] == dict_schema['properties']
+    assert schema['required'] == ['city']
+    assert schema['additionalProperties'] is False
+
+    agent = Agent('test', tools=[pydantic_tool])
+    result = agent.run_sync('weather?')
+    assert 'weather in' in result.output
+
+
+def test_langchain_tool_dict_args_schema_without_required():
+    """When a dict args_schema omits `required`, tool_from_langchain must not synthesize it from `args`."""
+    dict_schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'query': {'type': 'string'},
+            'limit': {'type': 'integer'},
+        },
+    }
+
+    class SimulatedOptionalDictTool:
+        name = 'search'
+        description = 'Search items.'
+        args_schema = dict_schema
+
+        @property
+        def args(self) -> dict[str, JsonSchemaValue]:
+            return dict_schema['properties']
+
+        def get_input_jsonschema(self) -> JsonSchemaValue:
+            return {'anyOf': [{'type': 'string'}, {'type': 'object'}]}
+
+        def run(self, *args: Any, **kwargs: Any) -> str:
+            tool_input = args[0] if args else kwargs
+            return f'searched {dict(sorted(tool_input.items()))}'
+
+    pydantic_tool = tool_from_langchain(SimulatedOptionalDictTool())
+    schema = pydantic_tool.function_schema.json_schema
+    assert 'required' not in schema
+    assert schema['properties'] == dict_schema['properties']
+    assert schema['additionalProperties'] is False
+
+    toolset = LangChainToolset([SimulatedOptionalDictTool()])
+    agent = Agent('test', toolsets=[toolset])
+    result = agent.run_sync('search?')
+    assert 'searched' in result.output
