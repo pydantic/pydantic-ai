@@ -25,6 +25,7 @@ from pydantic_ai.durable_exec import (
     ToolsetValidateToolArgumentsId,
     conversation_id_from_run_id,
 )
+from pydantic_ai.durable_exec._run_context import restore_tracer
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -176,9 +177,12 @@ class AzureDurableTaskDurability(BaseDurabilityCapability[AgentDepsT]):
                 self._activity_deps.reset(deps_token)
 
     def _restore_context(self, snapshot: ContextSnapshot) -> RunContext[AgentDepsT]:
-        return ActivityRunContext.restore(
+        ctx = ActivityRunContext.restore(
             snapshot.context, deps=self._activity_deps.get(), agent=self._agent, engine_spec=self.engine_spec
         )
+        # The live tracer doesn't cross into the activity: resolve the worker agent's, as the core engines do.
+        restore_tracer(ctx, self._agent)
+        return ctx
 
     def external_event_waiter(self) -> AzureDurableTaskExternalEventWaiter:
         """Wait for external events durably in an orchestration, with an SDK external event the history records."""

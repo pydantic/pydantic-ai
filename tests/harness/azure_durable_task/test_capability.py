@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import NotRequired
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 
@@ -55,6 +58,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset, ToolsetTool
@@ -445,6 +449,48 @@ class TestAzureDurableTaskDurability:
         )
         with registered_agent(durable_worker, agent):
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+
+    @pytest.mark.parametrize('run_content', [False, True])
+    @pytest.mark.parametrize('worker', ['uninstrumented', 'content-off', 'content-on'])
+    def test_tool_activity_traces_with_the_worker_tracer(
+        self, durable_worker: InMemoryWorker, worker: str, run_content: bool
+    ) -> None:
+        """A tool in an activity gets the worker agent's tracer, a no-op one when it isn't instrumented.
+
+        It records content only if both the run and the worker's instrumentation allow it.
+        """
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent(
+            TestModel(custom_output_text='done'),
+            name=f'traced_tool_{worker.replace("-", "_")}_{run_content}',
+            capabilities=[AzureDurableTaskDurability()],
+        )
+        if worker != 'uninstrumented':
+            agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=worker == 'content-on')
+        include_content: list[bool] = []
+
+        @agent.tool
+        async def lookup(ctx: RunContext[object]) -> str:
+            include_content.append(ctx.trace_include_content)
+            with ctx.tracer.start_as_current_span('lookup work'):
+                return 'ok'
+
+        def orchestrator(ctx: task.OrchestrationContext, prompt: str) -> Generator[task.Task[object], object, str]:
+            # The run's own spans go to a provider of their own: the test reads only what the activity traces.
+            settings = InstrumentationSettings(include_content=run_content, tracer_provider=TracerProvider())
+            result = yield from run_durable(
+                ctx, lambda: agent.run(prompt, capabilities=[Instrumentation(settings=settings)])
+            )
+            return result.output
+
+        with registered_agent(durable_worker, agent):
+            durable_worker.add_orchestrator(orchestrator)
+            assert completed(durable_worker, durable_worker.schedule(orchestrator, input='Hi')) == 'done'
+        assert include_content == [run_content and worker == 'content-on']
+        traced = 'lookup work' in [span.name for span in exporter.get_finished_spans()]
+        assert traced == (worker != 'uninstrumented')
 
     def test_parallel_tools_are_scheduled_together(self, durable_worker: InMemoryWorker) -> None:
         calls: list[str] = []
