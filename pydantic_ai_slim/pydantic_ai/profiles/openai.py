@@ -767,7 +767,31 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     It also covers a request in an `openai_conversation_id` conversation refused with a 400 after a cut-off response:
     the function calls of that response that the history lacks are answered as interrupted, and the request is sent
-    once more."""
+    once more.
+
+    Setting some fields in `extra_body` also raises the refusal: `previous_response_id`, `input` or `conversation` for
+    the resend after a cut-off response, and `conversation` or `input` for the conversation one."""
+
+    openai_responses_stored_items_expire: bool
+    """Whether the Responses API can stop having a stored response or item that a request names, because it expired
+    or was deleted. Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` sends such a request once more without naming what's gone:
+
+    - When an `openai_previous_response_id='auto'` request is answered with `previous_response_not_found`, over HTTP
+      or a WebSocket, it is sent with the whole history, no `previous_response_id` and no image generation calls.
+      Over HTTP, a request that continued from a response whose stream was cut off is left to
+      [`openai_responses_rejects_cut_off_previous_response`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_rejects_cut_off_previous_response]
+      instead.
+    - When a request is answered with 404 naming an image generation call it sent, whatever the continuation setting,
+      it is sent without image generation calls, keeping any `previous_response_id`. Conversation requests raise the
+      error.
+
+    Neither runs when `extra_body` sets `previous_response_id`, `input` or `conversation`. `OpenAIProvider` enables
+    it. The Codex, ChatGPT and Gateway Doubleword profiles, and Muse models reached through `OpenAIProvider`, turn it
+    off, and `OpenAIResponsesModel` turns it off for an Azure OpenAI client. `openai_model_profile` leaves it off.
+    `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to OpenAI should; to raise the error instead, pass
+    `profile=OpenAIModelProfile(openai_responses_stored_items_expire=False)`."""
 
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.

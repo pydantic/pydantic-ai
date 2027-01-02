@@ -1,0 +1,398 @@
+version: 1
+interactions:
+- request:
+    method: DELETE
+    uri: >-
+      https://api.openai.com/v1/responses/resp_096b246737cea678006b3881b2bc7c87d291948aa5f5e1ed54
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "98"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_096b246737cea678006b3881b2bc7c87d291948aa5f5e1ed54
+        object: response.deleted
+        deleted: true
+  recorded_at: 2027-01-02T04:48:52.220916+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "186"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Reply with the single word: one."
+        reasoning:
+          context: all_turns
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "1082"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1798865331
+        created_at: 1798865330
+        error: null
+        frequency_penalty: 0.0
+        id: resp_096b246737cea678006b3881b2bc7c87d291948aa5f5e1ed54
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        object: response
+        output:
+        - content: []
+          encrypted_content: >-
+            gAAAAABrOIGztnjORirKVYNnGjBLTsw9V_uPSh5E-rCDHoNz3sqm4k8GHWRMlyuzReRU9BSr0FfXvrla69KhhFa9Y3IGG01nwZK5A-_eldasc8qfMGcOw7WmkDBGacn1UQyB-dQRPzX0ukAN9T1qTaCJkWyQppErWMei3sFMNAqYfxFj39WH50Hyo-rTfDqHZYI_vBH2stKtlHRft8JCRXSvJPXqWSXw0T5qG7v-F9P5sX2O7aH7R4AVxDTdQPwuHOjAJzGTgulWWxcTDAEd9sieGnguBhVsboWWu3HReenjHFR1QF6Kwy5QMQvWXajzAhpWokwHY9JWw1McX5g8zpjIih-e_9OSB2uhs6v19cqGlbOnD2NFDhkVzeEiJFLjvLaY1Q2MmbERmzR5SFwMQXlhoi5eEfikmNq2mCCJAKTAwr9iz8ZAtPrRcstKS_METHDT5yU1YmJx3dPYnmZ7TWaeeoFVCekQ0ppUakTGDw6Mgce5SPOlQ-2BzFZYFpmo46dYTNUHdat9z9LBiIUpxaBJkrTOEfJPddEi4G5pGJtk4lPDEoleXGG_dDgYkKYcJStMFXkLc8Bb2aPsYCMUDLI89wOXbahK-3rzyk0eTVZl0U0ftf5Z2A_aY-tdLzIc76fgC-srFemh-TZrIRvnNwAIngMvWws9_UNxIHP6uKKI0vq3PpskyDxbELHc9gf0NtfHCqSn5Pi_8DB4xhhXYOB3KvsWcX59YD4hfNaXQmPECWtk5aPIAy5vhH3eEPtj6z2cB1Av2kcvK_lJQeuBdW3_DAAq3Ij8GLQu_e8yZye93pzfg9Dvx1psmNM8KIiPFMGphXd9VQDR56dCyUJYdTmdHytUk4ZYciUj-4VPWTkd5Y-esKqWaXgBtoAZ12LYnKd7XCRFjPicd1GEj-D2Tk4_WjtJVcSWBaMwY2UPGp2yl1yYu-TRtwdBnKage0GT-64gE1AFagmVPIv9F3EsDpdvL4PyVSUFYefHPw47rlDD9_mmE7Pdh21I44hXp0M_R_CxECU22znMmEzwJSYdPB4Cym3sMu9wyPRrvZx4L3gbhr65nJ52b45i8yXMoMX_ygMlVMFVBcmdTUAMouAZwkXNYMa9__D-420cnhrnS6OlODxoX4NZN84igljYmo7HEBzOlCMvY8-791TZehs84YvvXIKkKWpOiBOZfR4E5sY9MEH-TR6DmikYASLIjIXr60ZsPNXACK4UlFTun6gvIpT_q-aRsYj7hhmXxT-E7kg1DwS0_Ep2FA7yWim011xtn2Oqn2eJ-S2rMzrAAkurJfIbC6QQ0nLWkKE882kRki4ZT6nFnOr6MCOWC1hXEoRYvlrAoDULq8WGRPrq2svB5ywA0ZJZ-mhiqcHMiYQybJ7h1dQfdBMqUvcnVYyqn-Ko1UU2VAxXpauqbgm0QEAD2fPAvuBvkNFlkFX9n3JDmkdWqb47QG1QSj4pEMqxbwWfDM3inzCgHrxfSiRysr1Gu0MgebHN9-LkUDmdB7X3Cd-hj56wYQi_UsFsKnCn_2VX74hILZ4GKYD0C783XmtjZ2m1y7qICsw50PNR36G7yACSLpiQz1seE0Ep_4uv-sdu35XwJ97k1xsAlwGo3-lZ0RnnSUsQdSDwvLt6FapnVHzWftL9uTAAnkpsiNz8Oek2CQPy9WtmSs2fBk88wWWdcLpeVhjbBFpx1jfV7m49GzAAQkUfcost2Ufqp3gQuY8X_PsEBmZaDiH631BestADtgLTOD5ku0UnI2GMQ1MHf6Nf_BYh9kgWR83qDr7klvN9KnrEj5v0HztU999t252VfvH3I141RSQgYnKf49scVxFxWmec7Fw_SQVIH8rXr7zaM-3Pxk3iJgx7idR0FUJ6rb9h9QgAlEBJLXLIyoXMTTdtfFeQqforZBQpdkO95CHsXgodiOevgax_G04PCjhPUkHtk31FZNqSW3J1qbAFfpscwLQuR8ObgdDiZgfBynscLB5zDxueTDf0viaD-IFV-EJt-9rRlDa8mvf1VjL9kboHzZpK875Lu56X5NmgVCblAHL_xV1-S4qo2uxadyefjvbgJui2lgWbmxb4FiFtMXd1H3dDB-fnwbymVmdZnaUr5wqJ4MlVE_FHZ1Qm5LMlvrjj1pnawZo1vLOLDdU1LGqEW8k5JL4t20IAhqLrtTOyHFodPUBnzzNNOrBn5hjIDf7AlTdbnyxZfVRdQjkPwi2brlkh5dvkenR0ZcJxVojyua-sCpcIi5eBno2kmf_gFuixaEi07dC0XtnwGAfsOt8pfCSpz4N6qCcibFkFRTuWMUL8ZB9smnBnIVI0QaLGd-z5UbDz1xeaQirSbq8RHWm6ZRqFta_xyR8CmFjcNr_yrOV2ngS6Tamo5zdHwNze96WQ5WIc84xqQ0Lbnm_YxgM_sIqzs47_6X_VaTrT_c3zqJIAaX7FxdSj7enuLKhGjqDk4qwM8UPo9_Whf7lATF3PDJo-yFBHuyRAShOGqGRQpV350JwvtaxzzCQX6PPHnUbN5unB1dFjass6o8I9VOvf6zSWtdmcgOk=
+          id: rs_096b246737cea678006b3881b37f1c87d29c26f6c6d330037e
+          summary: []
+          type: reasoning
+        - content:
+          - annotations: []
+            logprobs: []
+            text: one
+            type: output_text
+          id: msg_096b246737cea678006b3881b38afc87d28337c37152216a9d
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools: []
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 14
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 17
+          output_tokens_details:
+            reasoning_tokens: 10
+          total_tokens: 31
+        user: null
+        metadata: {}
+  recorded_at: 2027-01-02T04:48:51.884259+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "376"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Reply with the single word: done."
+        previous_response_id: resp_096b246737cea678006b3881b2bc7c87d291948aa5f5e1ed54
+        prompt_cache_options:
+          comparison_response_id: resp_096b246737cea678006b3881b2bc7c87d291948aa5f5e1ed54
+        reasoning:
+          context: all_turns
+  response:
+    status: 400
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "13"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        error:
+          code: previous_response_not_found
+          message: >-
+            Previous response with id
+            'resp_096b246737cea678006b3881b2bc7c87d291948aa5f5e1ed54' not found.
+          param: previous_response_id
+          type: invalid_request_error
+  recorded_at: 2027-01-02T04:48:52.387136+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "3127"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Reply with the single word: one."
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrOIGztnjORirKVYNnGjBLTsw9V_uPSh5E-rCDHoNz3sqm4k8GHWRMlyuzReRU9BSr0FfXvrla69KhhFa9Y3IGG01nwZK5A-_eldasc8qfMGcOw7WmkDBGacn1UQyB-dQRPzX0ukAN9T1qTaCJkWyQppErWMei3sFMNAqYfxFj39WH50Hyo-rTfDqHZYI_vBH2stKtlHRft8JCRXSvJPXqWSXw0T5qG7v-F9P5sX2O7aH7R4AVxDTdQPwuHOjAJzGTgulWWxcTDAEd9sieGnguBhVsboWWu3HReenjHFR1QF6Kwy5QMQvWXajzAhpWokwHY9JWw1McX5g8zpjIih-e_9OSB2uhs6v19cqGlbOnD2NFDhkVzeEiJFLjvLaY1Q2MmbERmzR5SFwMQXlhoi5eEfikmNq2mCCJAKTAwr9iz8ZAtPrRcstKS_METHDT5yU1YmJx3dPYnmZ7TWaeeoFVCekQ0ppUakTGDw6Mgce5SPOlQ-2BzFZYFpmo46dYTNUHdat9z9LBiIUpxaBJkrTOEfJPddEi4G5pGJtk4lPDEoleXGG_dDgYkKYcJStMFXkLc8Bb2aPsYCMUDLI89wOXbahK-3rzyk0eTVZl0U0ftf5Z2A_aY-tdLzIc76fgC-srFemh-TZrIRvnNwAIngMvWws9_UNxIHP6uKKI0vq3PpskyDxbELHc9gf0NtfHCqSn5Pi_8DB4xhhXYOB3KvsWcX59YD4hfNaXQmPECWtk5aPIAy5vhH3eEPtj6z2cB1Av2kcvK_lJQeuBdW3_DAAq3Ij8GLQu_e8yZye93pzfg9Dvx1psmNM8KIiPFMGphXd9VQDR56dCyUJYdTmdHytUk4ZYciUj-4VPWTkd5Y-esKqWaXgBtoAZ12LYnKd7XCRFjPicd1GEj-D2Tk4_WjtJVcSWBaMwY2UPGp2yl1yYu-TRtwdBnKage0GT-64gE1AFagmVPIv9F3EsDpdvL4PyVSUFYefHPw47rlDD9_mmE7Pdh21I44hXp0M_R_CxECU22znMmEzwJSYdPB4Cym3sMu9wyPRrvZx4L3gbhr65nJ52b45i8yXMoMX_ygMlVMFVBcmdTUAMouAZwkXNYMa9__D-420cnhrnS6OlODxoX4NZN84igljYmo7HEBzOlCMvY8-791TZehs84YvvXIKkKWpOiBOZfR4E5sY9MEH-TR6DmikYASLIjIXr60ZsPNXACK4UlFTun6gvIpT_q-aRsYj7hhmXxT-E7kg1DwS0_Ep2FA7yWim011xtn2Oqn2eJ-S2rMzrAAkurJfIbC6QQ0nLWkKE882kRki4ZT6nFnOr6MCOWC1hXEoRYvlrAoDULq8WGRPrq2svB5ywA0ZJZ-mhiqcHMiYQybJ7h1dQfdBMqUvcnVYyqn-Ko1UU2VAxXpauqbgm0QEAD2fPAvuBvkNFlkFX9n3JDmkdWqb47QG1QSj4pEMqxbwWfDM3inzCgHrxfSiRysr1Gu0MgebHN9-LkUDmdB7X3Cd-hj56wYQi_UsFsKnCn_2VX74hILZ4GKYD0C783XmtjZ2m1y7qICsw50PNR36G7yACSLpiQz1seE0Ep_4uv-sdu35XwJ97k1xsAlwGo3-lZ0RnnSUsQdSDwvLt6FapnVHzWftL9uTAAnkpsiNz8Oek2CQPy9WtmSs2fBk88wWWdcLpeVhjbBFpx1jfV7m49GzAAQkUfcost2Ufqp3gQuY8X_PsEBmZaDiH631BestADtgLTOD5ku0UnI2GMQ1MHf6Nf_BYh9kgWR83qDr7klvN9KnrEj5v0HztU999t252VfvH3I141RSQgYnKf49scVxFxWmec7Fw_SQVIH8rXr7zaM-3Pxk3iJgx7idR0FUJ6rb9h9QgAlEBJLXLIyoXMTTdtfFeQqforZBQpdkO95CHsXgodiOevgax_G04PCjhPUkHtk31FZNqSW3J1qbAFfpscwLQuR8ObgdDiZgfBynscLB5zDxueTDf0viaD-IFV-EJt-9rRlDa8mvf1VjL9kboHzZpK875Lu56X5NmgVCblAHL_xV1-S4qo2uxadyefjvbgJui2lgWbmxb4FiFtMXd1H3dDB-fnwbymVmdZnaUr5wqJ4MlVE_FHZ1Qm5LMlvrjj1pnawZo1vLOLDdU1LGqEW8k5JL4t20IAhqLrtTOyHFodPUBnzzNNOrBn5hjIDf7AlTdbnyxZfVRdQjkPwi2brlkh5dvkenR0ZcJxVojyua-sCpcIi5eBno2kmf_gFuixaEi07dC0XtnwGAfsOt8pfCSpz4N6qCcibFkFRTuWMUL8ZB9smnBnIVI0QaLGd-z5UbDz1xeaQirSbq8RHWm6ZRqFta_xyR8CmFjcNr_yrOV2ngS6Tamo5zdHwNze96WQ5WIc84xqQ0Lbnm_YxgM_sIqzs47_6X_VaTrT_c3zqJIAaX7FxdSj7enuLKhGjqDk4qwM8UPo9_Whf7lATF3PDJo-yFBHuyRAShOGqGRQpV350JwvtaxzzCQX6PPHnUbN5unB1dFjass6o8I9VOvf6zSWtdmcgOk=
+          type: reasoning
+          id: rs_096b246737cea678006b3881b37f1c87d29c26f6c6d330037e
+        - role: assistant
+          id: msg_096b246737cea678006b3881b38afc87d28337c37152216a9d
+          content:
+          - text: one
+            type: output_text
+            annotations: []
+          type: message
+          status: completed
+          phase: final_answer
+        - role: user
+          content: "Reply with the single word: done."
+        reasoning:
+          context: all_turns
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "882"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_096b246737cea678006b3881b482d487d2a4c2a57d27abf31d
+        object: response
+        created_at: 1798865332
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1798865333
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: rs_096b246737cea678006b3881b4e7a887d28db248d95bf55be8
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrOIG1K-T3EJZHGLj8-LIZ5R85tAmuEYp6WljIdK6eCCVm237ko-fg7PS8JZLoftNUFhABvlT70puoqu75q7j1DH5hkO9ssAugtaM1uKKaH8HGL_O-_Idrk8RukKECmIoC4bZYnkoLJEdEej_GFg2Ck4h1Y2j7VT4xAUzHw8x5AjkVgYGMFCwwbayYq6ul5sRuWrpc2BRN4Z0dpcBYXqyddTlXs-_LWEesV3dk3IGYwVsgWKM6P-pp8vUHl05OUXgAuazBQ0rlLcCQU7X_eZxGTqQV2GKgIiSIURXQlNf-nc0hlEyP3FLjlVV0uu00Wbrj7I1ga0c4dZr0bIVRp_c1dZoKgfn1dkAoCTc636DWrUWiMelZsmymsc7T7EAN3nfmmzt3hUgC0AciX6ZN3OVuPxNGhtEnVGPpPa4hK4SPJf4gD_t2YWyyRw7RflkJgmaWEKeTrzwcGNHRviD5I6K-inDNhmvakuKuVx9noTpqIIsYM2VouiCDOdoPn60TK61mtudCj8XML9tba9aYTPZfDMG0U8lfRLrs6rvQRkMdOs4kWtckmdIYLFkjj0r0zQrS43CN0uRIMOmFxxG6Bk9fpT2Uw5VNZFkWCRA5V67-vMwooijXPydXmMTRaSLzIq3N4-aY2iFKcqj4PRN2fiDGnJdbyv4J6_fE69xnHK5A0T_H7diIRHWlzkHEtzIclukrdLNfoZ-NIljOH3DD0ZuUvwVP6P-uLgwBkp8R8RoIfglO4wMhC-33nvjC9gNW9waMoIXcImSdBsxzegAT9ozlmpdVG_vveItAfrqflQDm3e757_6G0mqopb1EH3IwQ5vKGqv2CSL9ioJxVjCeniMB8T_juyAqbs0Qj02-N-lfrLWdI8KgvnmI4zgDcPHoSeEzJlZ70D4OOlQLe3SRW26kdPuJqelzyjuiX3DIFo6byk_rsGCsbRNzkDo_Wu7mUQyTS6MCdX9vr1anzp4CBuAHocaisnP6Jpb-0brrrrgNOm2IBwWGOUHmwKTJyK1-5wvTVnKlGIHgAstycuLBBcVOw8WkDvueca1DLfkd472BIEwrwV6L7txF2OOuZavHAKwOj868XYhIKAz-1gia3uW04qIouoKU1HX5czqEbPsj_Rmy0hR8h0F4PnimM0KVEjdXcGzM61xhVb8sgxIqp4jI1sluF48vIxW_pR0k-maj-5xCPngFlxbWPfY597DkOhvFurwzb8p4LX7q5Pub4jSK5VByyqdz6rHHkVGgK_HJHP7N1TmnZRAoRjVXBEmfk9Kba7W3hMUg5X8l7wTDZK35CFdOqNu0Y5TyGu6kab1ZwnfjA__J_UbwxVxNyoqWY6h2-n01AmxS0uNvRYjNKHypyzPzes9xr33YJ7yteXgu3iz4sOL-d_vvUBx7fejb2_EMc0A8NKzCR-aSxsrngfJhzoWGBH8iaeVCo4Ii9yoljWcjDs3LGin_fc_BRHenqpBfVtQH2s4BjUeFaJ9IiUcbnDOyYgnes6YRfaK9SGcrx3-JZNwlgAjoK5u2FMN1qqv3LtgND8nUNf5lKGRNwTMs6fVSgV5Tk3QBEkd9MCdOMAa_n8-dvr5MN9G-MKt1n1zl0R7UYeAdzLBdBskb1a4CeYXv1qXSqlCdrp6PMPmZ6szwGFhN9Em8hQjQt5LE20bOp2pdIvTtV5jIURGHXJ51t7UpuURgciwH2sFv2r7npnu4EksLCgwticWyrWNuVuD8dH_eJleJ7JiJzWNNf-Z-gKHO-27CvfE8KBiOZhcSMAq6W1FpfU94YVH82txtt7ORniGlajAMJrtkocbi1rp5DBhbAzhV05wv0HKcGLMoE5C6YnUjVrJ7hbtiycQk-dXCpkAVACH0s6bxann1VNC-RlILxQKTnB7JUVwdwyQxYfUmIddNTAQ8LKRogl_YGHpQLHHYe4p6EEL8VbbVs0uWzp0ri89tbcVup8gAj4dfFzi5UgC3etkiY-JmcLsMJ4oYs3YTmElzTvum9wBXwwtH2vYTN3Mxcsjwi2ofe8BSvDYzY9qOzyA9vvTgsrS8dQyydIzi09SY9FyZ40BBxDGiPfU9PGj7I1nA4JMfzlVAyAPqWJ5rptWi2HIF5CQLw95aZlhFMVYkaOcOKz9f_cbgRqOppVQHW50RJ7QRoSRfPxNHV-T23PMCkMDlrnRUlbFOGFsm65DaeojqRq8kFODQSollLKO9Fbhbe3NnlUJW-7JXGh5fxlAiPQXKZErnxOEkfuERN12gkTxjy1cDluICjxKNp5EbWtt1qi0ZkrJgbwh15jSviGo13BRl8fJLnaOfDAL-HXV8rYCxeIOxBeD-1U1OCjKbmLPkzRR5j-F14T560gG3aotOC99UQ53jwxa_ozb-y0ZImLT6KBaCflPJC1tgzZGKGESwNWKTyJ37so5QvJf4WW1eBWujSyxhJJfxMyVP_GuFnUqutBmjPb34DMUj5WM9YEr3g7_NxjD0shvNGJO4c0ShU67awUKsNZcAWi2uj7diZKCko2nU9lk2I2HAA7w4HzvafWWtyDcXOz4qVAL8hrx50XjxqvPZDCSok3r5K8BMP-qWwLRwr4wF3QvpdHz4Hdu_FQRrVriucLlispsrQ5M7O8sk7EL-raOpjKc0cqV4due0r4YeHAGxegKtbkGWT-oO_noiW16LOZoOWpgISgQAQ2mW5_pNwCoSNE3V5eswSF5jOzTT1960i93aVBakbxv-SCsHUs3iNLdr1HI=
+          summary: []
+        - id: msg_096b246737cea678006b3881b4fd5887d2a57b1e08d75d000f
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: done
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools: []
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 45
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 15
+          output_tokens_details:
+            reasoning_tokens: 8
+          total_tokens: 60
+        user: null
+        metadata: {}
+  recorded_at: 2027-01-02T04:48:53.432023+00:00

@@ -31,6 +31,7 @@ DIALECT = {
     'openai_responses_supports_prompt_cache_diagnostics': False,
     'openai_responses_supports_max_reasoning_effort': False,
     'openai_responses_rejects_cut_off_previous_response': False,
+    'openai_responses_stored_items_expire': False,
     'supports_cache': False,
     'supported_cache_retentions': (),
     'default_cache_retention': None,

@@ -240,6 +240,10 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # profiles and the Muse override below turn it off, as `OpenAIResponsesModel` does for an Azure
                 # OpenAI client.
                 openai_responses_rejects_cut_off_previous_response=True,
+                # OpenAI keeps a stored response for a limited time, a response can be deleted, and an image generation
+                # call is looked up by ID. Set here, and turned off, where the flag above is: this was checked on the
+                # OpenAI API only. https://developers.openai.com/api/docs/guides/conversation-state
+                openai_responses_stored_items_expire=True,
                 # Background responses are kept only briefly ([your-data guide](https://developers.openai.com/api/docs/guides/your-data),
                 # checked live 2026-12-21 on gpt-5.6-luna and gpt-6.2-sol): past the cutoff the model replays a background
                 # response without item IDs. Set here rather than in `openai_model_profile` because retention is
@@ -269,9 +273,12 @@ class OpenAIProvider(_OpenAISDKProvider):
             # Meta's API, or Doubleword's vLLM), not from OpenAI. Meta's API rejects a forced `tool_choice` with a 400
             # ("only "auto" is supported"), and Doubleword answers one with the tool call written as text, so forcing
             # falls back to `auto` as on `MetaProvider`. https://github.com/pydantic/pydantic-ai/issues/14996
-            # Nor is the resend of a request refused after a cut-off response reproduced on those routes.
+            # Nor is the resend of a request refused after a cut-off response, or for a stored response or item that's
+            # gone, reproduced on those routes.
             OpenAIModelProfile(
-                supports_forced_tool_choice=False, openai_responses_rejects_cut_off_previous_response=False
+                supports_forced_tool_choice=False,
+                openai_responses_rejects_cut_off_previous_response=False,
+                openai_responses_stored_items_expire=False,
             )
             if _is_muse_model(model_name.rpartition('/')[2])
             else None,

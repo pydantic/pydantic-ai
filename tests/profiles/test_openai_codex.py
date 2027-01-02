@@ -59,6 +59,7 @@ def test_codex_profile_extends_the_standard_openai_profile():
         'openai_responses_supports_prompt_cache_diagnostics',
         'openai_responses_supports_max_reasoning_effort',
         'openai_responses_rejects_cut_off_previous_response',
+        'openai_responses_stored_items_expire',
     }
     assert {k: v for k, v in codex.items() if k not in overridden} == {
         k: v for k, v in base.items() if k not in overridden
@@ -83,6 +84,7 @@ def test_codex_provider_layers_wire_dialect_over_first_party_profile():
         'openai_responses_supports_prompt_cache_diagnostics',
         'openai_responses_supports_max_reasoning_effort',
         'openai_responses_rejects_cut_off_previous_response',
+        'openai_responses_stored_items_expire',
         'supported_native_tools',
     }
 

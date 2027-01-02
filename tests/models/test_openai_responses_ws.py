@@ -35,6 +35,7 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
     RunContext,
     SystemPromptPart,
     TextPart,
@@ -3998,3 +3999,394 @@ async def test_removing_http_auth_can_use_socket_after_profile_cached(
     assert sockets.connect_count == 1
     assert len(socket.sent) == 1
     assert sockets.authorization_headers == ['Bearer static']
+
+
+_GONE: Frame = {
+    'type': 'error',
+    'status': 400,
+    'error': {
+        'type': 'invalid_request_error',
+        'code': 'previous_response_not_found',
+        'message': "Previous response with id 'resp_seed' not found.",
+        'param': 'previous_response_id',
+    },
+}
+_RATE_LIMITED: Frame = {'type': 'error', 'status': 429, 'error': {'type': 'rate_limit_error', 'message': 'slow down'}}
+
+
+def _stored_history() -> list[ModelMessage]:
+    """A turn with an image generation call, whose response a socket request can continue from."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('first'),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_gone', provider_name='openai'),
+                TextPart('answer', id='msg_seed', provider_name='openai'),
+            ],
+            provider_name='openai',
+            provider_url='https://api.openai.com/v1/',
+            provider_response_id='resp_seed',
+            provider_details={'transport': 'websocket', 'store': True},
+        ),
+    ]
+    return with_history_digests(history)
+
+
+def _gone_model(
+    provider: Provider[AsyncOpenAI] | None = None,
+    *,
+    settings: OpenAIResponsesModelSettings | None = None,
+    profile: OpenAIModelProfile | None = None,
+) -> OpenAIResponsesModel:
+    """A socket model that sends item IDs, so a request would name the image generation call unless it left it out."""
+    return websocket_model(provider, settings={'openai_send_reasoning_ids': True, **(settings or {})}, profile=profile)
+
+
+@pytest.fixture
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def sleep(delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(anyio, 'sleep', sleep)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('previous_response_id', [None, 'auto'], ids=['transport-only', 'auto'])
+async def test_gone_response_resends_the_history_on_the_socket(
+    allow_model_requests: None,
+    sockets: SocketHarness,
+    previous_response_id: Literal['auto'] | None,
+    stream: bool,
+):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    settings = (
+        None
+        if previous_response_id is None
+        else OpenAIResponsesModelSettings(openai_previous_response_id=previous_response_id)
+    )
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], text_events(response_id='resp_new'), text_events(response_id='resp_next')])
+    agent = Agent(_gone_model(settings=settings))
+    async with agent:
+        if stream:
+            async with agent.run_stream('second', message_history=_stored_history()) as second:
+                assert await second.get_output() == 'ready'
+        else:
+            second = await agent.run('second', message_history=_stored_history())
+        await agent.run('third', message_history=second.all_messages())
+
+    assert [frame.get('previous_response_id') for frame in socket.sent] == ['resp_seed', None, 'resp_new']
+    assert 'ig_gone' not in str(socket.sent[0]['input'])
+    assert 'ig_gone' not in str(socket.sent[1]['input'])
+    assert 'msg_seed' in str(socket.sent[1]['input'])
+    # Every request used the default lane, so none was left reserved.
+    assert [frame.get('stream_id') for frame in socket.sent] == [None, None, None]
+
+
+async def test_gone_response_with_an_explicit_id_raises(allow_model_requests: None, sockets: SocketHarness):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE]])
+    agent = Agent(_gone_model(settings=OpenAIResponsesModelSettings(openai_previous_response_id='resp_seed')))
+    with pytest.raises(ModelHTTPError):
+        await agent.run('second', message_history=_stored_history())
+    assert len(socket.sent) == 1
+
+
+async def test_gone_response_with_the_input_in_extra_body_raises(allow_model_requests: None, sockets: SocketHarness):
+    """An `input` in `extra_body` replaces the request's, so a resend without the previous response would lose the
+    history.
+
+    Not a VCR test: a scripted error stands in for OpenAI deleting a response.
+    """
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], text_events()])
+    agent = Agent(_gone_model(settings=OpenAIResponsesModelSettings(extra_body={'input': 'second'})))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('second', message_history=_stored_history())
+    assert exc_info.value.provider_error_code == 'previous_response_not_found'
+    assert len(socket.sent) == 1
+
+
+@pytest.mark.parametrize(
+    'failure',
+    [
+        pytest.param(
+            {'type': 'error', 'status': 400, 'error': {'type': 'invalid_request_error', 'message': 'no'}}, id='400'
+        ),
+        pytest.param({'type': 'error', 'error': {'type': 'server_error', 'message': 'no'}}, id='no-status'),
+        pytest.param(_RATE_LIMITED, id='429'),
+    ],
+)
+async def test_gone_response_raises_the_first_error_when_the_resend_fails(
+    allow_model_requests: None, sockets: SocketHarness, failure: Frame
+):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], [failure], text_events()])
+    agent = Agent(_gone_model(settings=OpenAIResponsesModelSettings(max_retries=0)))
+    async with agent:
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('second', message_history=_stored_history())
+        await agent.run('third')
+
+    assert exc_info.value.provider_error_code == 'previous_response_not_found'
+    assert [frame.get('stream_id') for frame in socket.sent] == [None, None, None]
+
+
+async def test_retried_resend_of_a_gone_response_names_no_response(
+    allow_model_requests: None, sockets: SocketHarness, no_backoff: None
+):
+    """Not a VCR test: scripted errors stand in for a deleted response and a rate limit."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], [_RATE_LIMITED], text_events()])
+    agent = Agent(_gone_model(settings=OpenAIResponsesModelSettings(max_retries=1)))
+    await agent.run('second', message_history=_stored_history())
+
+    assert [frame.get('previous_response_id') for frame in socket.sent] == ['resp_seed', None, None]
+    assert all('ig_gone' not in str(frame['input']) for frame in socket.sent[1:])
+
+
+async def test_resend_of_a_gone_response_keeps_the_retry_budget(
+    allow_model_requests: None, sockets: SocketHarness, no_backoff: None
+):
+    """Not a VCR test: scripted errors stand in for a deleted response and rate limits."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[_RATE_LIMITED], [_GONE], [_RATE_LIMITED]])
+    sockets.pending.extend(ScriptedSocket() for _ in range(2))
+    agent = Agent(_gone_model(settings=OpenAIResponsesModelSettings(max_retries=1)))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('second', message_history=_stored_history())
+
+    assert exc_info.value.provider_error_code == 'previous_response_not_found'
+    assert sum(len(opened.sent) for opened in sockets.opened) == 3
+
+
+async def test_cancelled_resend_of_a_gone_response_frees_its_lane(allow_model_requests: None, sockets: SocketHarness):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response, and the run is cancelled on cue."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], []])
+    model = _gone_model()
+    async with model:
+        async with anyio.create_task_group() as tasks:
+
+            async def cancelled_run() -> None:
+                await Agent(model).run('second', message_history=_stored_history())
+
+            tasks.start_soon(cancelled_run)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while len(socket.sent) < 2:
+                    socket.sending = anyio.Event()
+                    await socket.sending.wait()
+                await socket.waiting_for_input.wait()
+            tasks.cancel_scope.cancel()
+        # The response to the cancelled request arrives and is discarded, which frees its lane.
+        socket.push(*text_events('late', response_id='resp_late'))
+        socket.responses.append(text_events(response_id='resp_next'))
+        await Agent(model).run('next')
+        socket.responses.append(text_events(response_id='resp_again'))
+        await Agent(model).run('again')
+
+    assert socket.sent[-1].get('stream_id') is None
+
+
+async def test_gone_response_is_resent_over_http_without_a_socket(
+    allow_model_requests: None, sockets: SocketHarness, http: HTTPResponses, monkeypatch: pytest.MonkeyPatch
+):
+    """Not a VCR test: a scripted error stands in for a deleted response, and no new socket can be opened."""
+
+    class RetiringSocket(ScriptedSocket):
+        async def send(self, data: str | bytes) -> None:
+            monkeypatch.setattr('pydantic_ai.models.openai._responses_websocket.RETIREMENT_AGE', 0)
+            sockets.connect_error = OSError('unreachable')
+            await super().send(data)
+
+    socket = RetiringSocket(responses=deque([[_GONE]]))
+    body = ''.join(
+        f'event: {event["type"]}\ndata: {FRAME_ADAPTER.dump_json(event).decode()}\n\n'
+        for event in text_events('from HTTP', 'resp_http')
+    )
+    http.replies.append(httpx2.Response(200, content=body.encode(), headers={'content-type': 'text/event-stream'}))
+    sockets.pending = deque([socket])
+    agent = Agent(_gone_model(http.provider()))
+    with pytest.warns(UserWarning, match='could not be established'):
+        result = await agent.run('second', message_history=_stored_history())
+
+    assert result.output == 'from HTTP'
+    assert 'previous_response_id' not in http.bodies[0]
+    assert 'ig_gone' not in str(http.bodies[0]['input'])
+
+
+async def test_filtered_http_resend_of_a_gone_response_raises_the_first_error(
+    allow_model_requests: None, sockets: SocketHarness, http: HTTPResponses, monkeypatch: pytest.MonkeyPatch
+):
+    """An Azure content filter refusal of the resend comes back as a response, and the caller still gets the error.
+
+    Not a VCR test: a scripted error stands in for a deleted response, and no new socket can be opened.
+    """
+
+    class RetiringSocket(ScriptedSocket):
+        async def send(self, data: str | bytes) -> None:
+            if self.sent:
+                monkeypatch.setattr('pydantic_ai.models.openai._responses_websocket.RETIREMENT_AGE', 0)
+                sockets.connect_error = OSError('unreachable')
+            await super().send(data)
+
+    sockets.pending = deque([RetiringSocket(responses=deque([text_events(response_id='resp_seed'), [_GONE]]))])
+    http.replies.append(httpx2.Response(400, json={'error': {'code': 'content_filter', 'message': 'Filtered.'}}))
+    client = AsyncAzureOpenAI(
+        api_key='test',
+        azure_endpoint='https://example.openai.azure.com',
+        api_version='2024-12-01-preview',
+        http_client=http.client,
+    )
+    model = _gone_model(
+        AzureProvider(openai_client=client),
+        profile=OpenAIModelProfile(openai_responses_stored_items_expire=True, openai_responses_supports_websocket=True),
+    )
+    agent = Agent(model)
+    async with agent:
+        first = await agent.run('first')
+        with pytest.warns(UserWarning, match='could not be established'), pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('second', message_history=first.all_messages())
+
+    assert exc_info.value.provider_error_code == 'previous_response_not_found'
+    assert len(http.requests) == 1
+
+
+def _image_history() -> list[ModelMessage]:
+    """A turn with an image generation call, whose response a request doesn't continue from."""
+    return [
+        ModelRequest.user_text_prompt('first'),
+        ModelResponse(
+            parts=[NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_gone', provider_name='openai')],
+            provider_name='openai',
+            provider_url='https://api.openai.com/v1/',
+        ),
+    ]
+
+
+async def test_deleted_image_generation_call_is_left_out_on_the_socket(
+    allow_model_requests: None, sockets: SocketHarness
+):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    gone: Frame = {
+        'type': 'error',
+        'status': 404,
+        'error': {'type': 'invalid_request_error', 'message': "Item with id 'ig_gone' not found."},
+    }
+    socket = sockets.pending[0]
+    socket.responses = deque([[gone], text_events()])
+    result = await Agent(_gone_model()).run('second', message_history=_image_history())
+
+    assert result.output == 'ready'
+    assert ['ig_gone' in str(frame['input']) for frame in socket.sent] == [True, False]
+    assert [frame.get('stream_id') for frame in socket.sent] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ('refusal', 'history'),
+    [
+        pytest.param(_GONE, _stored_history, id='previous-response'),
+        pytest.param(
+            {
+                'type': 'error',
+                'status': 404,
+                'error': {'type': 'invalid_request_error', 'message': "Item with id 'ig_gone' not found."},
+            },
+            _image_history,
+            id='image-call',
+        ),
+    ],
+)
+async def test_gone_state_is_raised_on_the_socket_with_the_profile_flag_off(
+    allow_model_requests: None,
+    sockets: SocketHarness,
+    refusal: Frame,
+    history: Callable[[], list[ModelMessage]],
+):
+    """Not a VCR test: scripted errors stand in for OpenAI deleting a response."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[refusal], text_events()])
+    model = _gone_model(
+        settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+        profile=OpenAIModelProfile(openai_responses_stored_items_expire=False),
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await Agent(model).run('second', message_history=history())
+
+    assert exc_info.value.status_code == refusal['status']
+    assert len(socket.sent) == 1
+
+
+async def test_gone_response_is_resent_on_the_socket_with_the_cut_off_flag_off(
+    allow_model_requests: None, sockets: SocketHarness
+):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], text_events()])
+    model = _gone_model(
+        settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+        profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False),
+    )
+    result = await Agent(model).run('second', message_history=_stored_history())
+
+    assert result.output == 'ready'
+    assert [frame.get('previous_response_id') for frame in socket.sent] == ['resp_seed', None]
+
+
+async def test_image_resend_that_falls_back_to_http_is_not_resent_again(
+    allow_model_requests: None, sockets: SocketHarness, http: HTTPResponses, monkeypatch: pytest.MonkeyPatch
+):
+    """The resend continues from a response the run was cut off from, and its refusal gets no third request.
+
+    The image call is in a hand-built response with no provider name, so it comes after the response the request
+    continues from and is still sent by ID.
+
+    Not a VCR test: scripted errors stand in for a deleted response, and no new socket can be opened.
+    """
+
+    class RetiringSocket(ScriptedSocket):
+        async def send(self, data: str | bytes) -> None:
+            monkeypatch.setattr('pydantic_ai.models.openai._responses_websocket.RETIREMENT_AGE', 0)
+            sockets.connect_error = OSError('unreachable')
+            await super().send(data)
+
+    gone: Frame = {
+        'type': 'error',
+        'status': 404,
+        'error': {'type': 'invalid_request_error', 'message': "Item with id 'ig_gone' not found."},
+    }
+    socket = RetiringSocket(responses=deque([[gone]]))
+    sockets.pending = deque([socket])
+    http.replies.append(
+        httpx2.Response(400, json={'error': {'type': 'invalid_request_error', 'message': 'No tool output found.'}})
+    )
+    history = with_history_digests(
+        [
+            ModelRequest.user_text_prompt('first'),
+            ModelResponse(
+                parts=[TextPart('cut')],
+                provider_name='openai',
+                provider_url='https://api.openai.com/v1/',
+                provider_response_id='resp_cut',
+                provider_details={'store': True},
+                state='interrupted',
+            ),
+            ModelRequest.user_text_prompt('second'),
+            ModelResponse(
+                parts=[
+                    NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_gone', provider_name='openai')
+                ],
+            ),
+        ]
+    )
+    agent = Agent(_gone_model(http.provider()))
+    with pytest.warns(UserWarning, match='could not be established'):
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('third', message_history=history)
+
+    assert exc_info.value.status_code == 404
+    assert [frame.get('previous_response_id') for frame in socket.sent] == ['resp_cut']
+    assert 'ig_gone' in str(socket.sent[0]['input'])
+    assert [body.get('previous_response_id') for body in http.bodies] == ['resp_cut']
