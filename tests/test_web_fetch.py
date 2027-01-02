@@ -883,11 +883,11 @@ class TestWebFetchLocalTool:
             ):
                 await tool('https://example.com')
 
-    @pytest.mark.parametrize('charset', ['idna', 'rot_13', 'base64_codec'])
+    @pytest.mark.parametrize('charset', ['undefined', 'rot_13', 'base64_codec'])
     async def test_undecodable_charset_raises_model_retry(self, charset: str):
         """A charset the server picks that can't decode a document is reported as a failed fetch.
 
-        `idna` is a registered codec that rejects the replacement error handler; `rot_13` and
+        `undefined` is a registered codec that fails on any input; `rot_13` and
         `base64_codec` are registered codecs that aren't text encodings at all. An unknown label,
         by contrast, falls back to UTF-8 and never gets here.
         """
