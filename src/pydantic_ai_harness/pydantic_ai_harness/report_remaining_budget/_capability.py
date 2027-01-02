@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, Decimal
 from typing import TYPE_CHECKING
 
+from pydantic_ai._utils import cost_precision
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import InstructionCapabilityPart, ModelRequest, OperatorSource, OperatorText
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -44,7 +45,8 @@ def _tokens(count: int, kind: str) -> str:
 
 
 def _usd(amount: Decimal) -> str:
-    return f'${max(amount, Decimal(0)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)}'
+    with cost_precision():
+        return f'${max(amount, Decimal(0)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)}'
 
 
 def _run_line(ctx: RunContext[AgentDepsT]) -> str | None:
@@ -64,7 +66,8 @@ def _run_line(ctx: RunContext[AgentDepsT]) -> str | None:
         if limit is not None:
             items.append(_tokens(limit - used, kind))
     if limits.cost_limit is not None:
-        items.append(_usd(limits.cost_limit - (usage.cost or 0)))
+        with cost_precision():
+            items.append(_usd(limits.cost_limit - (usage.cost or 0)))
     return f'- this run: {", ".join(items)}' if items else None
 
 

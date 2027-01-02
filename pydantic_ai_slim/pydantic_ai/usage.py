@@ -507,7 +507,10 @@ class RunUsage(UsageBase):
         _add_usage_tokens(new_usage, other, -1)
         new_usage.requests = self.requests - other.requests
         new_usage.tool_calls = self.tool_calls - other.tool_calls
-        new_usage.cost = self.cost - (other.cost or 0) if self.cost is not None and self.cost != other.cost else None
+        with _utils.cost_precision():
+            new_usage.cost = (
+                self.cost - (other.cost or 0) if self.cost is not None and self.cost != other.cost else None
+            )
         return new_usage
 
     @deprecated(
@@ -525,7 +528,8 @@ class RunUsage(UsageBase):
 
 def _incr_usage_cost(slf: RunUsage | RequestUsage, incr_usage: RunUsage | RequestUsage) -> None:
     if incr_usage.cost is not None:
-        slf.cost = (slf.cost or 0) + incr_usage.cost
+        with _utils.cost_precision():
+            slf.cost = (slf.cost or 0) + incr_usage.cost
 
 
 def _incr_usage_tokens(slf: RunUsage | RequestUsage, incr_usage: RunUsage | RequestUsage) -> None:

@@ -307,7 +307,8 @@ def usage_beyond(usage: RequestUsage, baseline: RequestUsage) -> RequestUsage:
     beyond = copy(usage)
     _add_usage_tokens(beyond, baseline, -1)
     if usage.cost is not None and baseline.cost is not None:
-        beyond.cost = usage.cost - baseline.cost
+        with _utils.cost_precision():
+            beyond.cost = usage.cost - baseline.cost
     return beyond
 
 

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, getcontext, localcontext
 
 import pytest
 from genai_prices import Usage as GenaiPricesUsage, calc_price
@@ -2412,6 +2412,119 @@ def test_check_before_request_cost_exceeded():
 
 def test_check_before_request_cost_within_limit():
     UsageLimits(cost_limit=Decimal('0.01')).check_before_request(RunUsage(cost=Decimal('0.005')))
+
+
+# The tests below are not VCR tests: the defect is core's own `Decimal` arithmetic, so a recorded
+# provider response would pin nothing. A `FunctionModel` reports the sub-cent costs a caller's lowered
+# `decimal` precision used to round away, which hid the accumulated cost from `UsageLimits.cost_limit`.
+def test_cost_limit_enforced_under_lowered_decimal_precision() -> None:
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.01004')))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the `cost_limit` of 0.01')):
+            Agent(FunctionModel(model_function)).run_sync('go', usage_limits=UsageLimits(cost_limit=Decimal('0.01')))
+        assert getcontext().prec == 3
+
+
+def test_accumulated_cost_stays_exact_under_lowered_decimal_precision() -> None:
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if sum(isinstance(m, ModelResponse) for m in messages) < 1:
+            return ModelResponse(parts=[ToolCallPart('ping', {})], usage=RequestUsage(cost=Decimal('100.000')))
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.00004')))
+
+    agent = Agent(FunctionModel(model_function))
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    with localcontext() as ctx:
+        ctx.prec = 6
+        result = agent.run_sync('go')
+        assert getcontext().prec == 6
+
+    assert result.usage.cost == Decimal('100.00004')
+
+
+def test_cost_limit_equality_still_allowed_under_lowered_decimal_precision() -> None:
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.01')))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        result = Agent(FunctionModel(model_function)).run_sync(
+            'go', usage_limits=UsageLimits(cost_limit=Decimal('0.01'))
+        )
+        assert getcontext().prec == 3
+
+    assert result.usage.cost == Decimal('0.01')
+
+
+def test_usage_difference_stays_exact_under_lowered_decimal_precision() -> None:
+    before = RunUsage(cost=Decimal('1'))
+    after = RunUsage(cost=Decimal('1.01004'))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        delta = after - before
+        assert getcontext().prec == 3
+        with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the `cost_limit` of 0.0100')):
+            UsageLimits(cost_limit=Decimal('0.0100')).check_cost(delta)
+
+    assert delta.cost == Decimal('0.01004')
+
+
+def test_resumed_response_cost_stays_exact_under_lowered_decimal_precision() -> None:
+    """A run resuming a suspended response counts the merged cost less what the suspended part already cost."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(cost=Decimal('0.01004')))
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('go'),
+        ModelResponse(parts=[TextPart('working')], usage=RequestUsage(cost=Decimal('1')), state='suspended'),
+    ]
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        with pytest.raises(UsageLimitExceeded, match=re.escape('Exceeded the `cost_limit` of 0.0100')):
+            Agent(FunctionModel(model_function)).run_sync(
+                message_history=history, usage_limits=UsageLimits(cost_limit=Decimal('0.0100'))
+            )
+        assert getcontext().prec == 3
+
+
+async def test_streamed_usage_cost_stays_exact_under_lowered_decimal_precision() -> None:
+    """While a response streams, `result.usage` adds its estimated price to the cost the run already has."""
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=stream_function, model_name='gpt-4o'))
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        async with agent.run_stream('go', usage=RunUsage(cost=Decimal('100'))) as result:
+            cost = result.usage.cost
+            assert getcontext().prec == 3
+
+    assert cost is not None
+    assert cost > Decimal('100')
+
+
+def test_higher_decimal_precision_is_kept_for_cost() -> None:
+    """A caller's precision above the floor applies, so a cost needing more than 28 digits stays exact."""
+    with localcontext() as ctx:
+        ctx.prec = 40
+        total = RunUsage(cost=Decimal('1234567890123456789012345678.1'))
+        total.incr(RequestUsage(cost=Decimal('0.2')))
+        delta = total - RunUsage(cost=Decimal('0.1'))
+        assert getcontext().prec == 40
+
+    assert total.cost == Decimal('1234567890123456789012345678.3')
+    assert delta.cost == Decimal('1234567890123456789012345678.2')
 
 
 async def test_calling_usage_like_a_v1_method_warns_and_returns_the_usage():

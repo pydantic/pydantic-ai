@@ -307,7 +307,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 price_context=self.response.provider_details,
             )
             if price is not None:
-                usage.cost = (usage.cost or Decimal(0)) + price.total_price
+                with _utils.cost_precision():
+                    usage.cost = (usage.cost or Decimal(0)) + price.total_price
         return usage
 
     @property

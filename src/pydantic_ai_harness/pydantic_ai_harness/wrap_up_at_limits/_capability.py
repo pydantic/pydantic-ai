@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
-from pydantic_ai._utils import replace_no_init
+from pydantic_ai._utils import cost_precision, replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -301,7 +301,8 @@ def _cost_projected_over(usage: RunUsage, limits: UsageLimits, responses: list[M
     if limits.cost_limit is None or usage.cost is None:
         return False
     costs = [r.usage.cost for r in responses if r.usage.cost is not None]
-    return usage.cost + _next_two_requests(costs) > limits.cost_limit
+    with cost_precision():
+        return usage.cost + _next_two_requests(costs) > limits.cost_limit
 
 
 def _next_two_requests(amounts: list[_Amount]) -> _Amount | int:
