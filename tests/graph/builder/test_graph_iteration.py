@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import anyio.lowlevel
 import pytest
 
 from pydantic_graph import GraphBuilder, StepContext
-from pydantic_graph.graph_builder import EndMarker, GraphTask, GraphTaskRequest
+from pydantic_graph.exceptions import GraphRuntimeError
+from pydantic_graph.graph_builder import EndMarker, Graph, GraphTask, GraphTaskRequest
 from pydantic_graph.id_types import NodeID
 from pydantic_graph.join import reduce_list_append
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -1058,3 +1059,163 @@ async def test_iter_outer_cancel_stops_step_after_caller_timeout():
                 outer.cancel()
     assert outer.cancelled_caught
     assert cancelled.is_set()
+
+
+RaisingNode = Literal['step', 'decision', 'transform']
+
+
+def _stop_async_iteration_graph(node: RaisingNode, error: StopAsyncIteration) -> Graph[None, None, None, int]:
+    """Build a graph in which the given kind of node raises `error`."""
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def first(ctx: StepContext[None, None, None]) -> int:
+        return 1
+
+    def raise_error(ctx: object) -> bool:
+        raise error
+
+    if node == 'step':
+
+        @g.step
+        async def second(ctx: StepContext[None, None, int]) -> int:
+            raise error
+
+        g.add(g.edge_from(first).to(second), g.edge_from(second).to(g.end_node))
+    elif node == 'decision':
+        decision = g.decision().branch(g.match(int, matches=raise_error).to(g.end_node))
+        g.add(g.edge_from(first).to(decision))
+    else:
+        g.add(g.edge_from(first).transform(raise_error).to(g.end_node))
+
+    g.add(g.edge_from(g.start_node).to(first))
+    return g.build()
+
+
+@pytest.mark.parametrize('node', ['step', 'decision', 'transform'])
+async def test_async_for_raises_on_node_stop_async_iteration(node: RaisingNode):
+    """A node's `StopAsyncIteration` must not read as the end of `async for`.
+
+    Not a VCR test: the graph makes no provider requests.
+    """
+    error = StopAsyncIteration('from a node')
+
+    async with _stop_async_iteration_graph(node, error).iter() as run:
+        with pytest.raises(GraphRuntimeError, match='`StopAsyncIteration`') as exc_info:
+            async for _ in run:
+                pass
+        assert exc_info.value.__cause__ is error
+
+        # The second call re-raises from inside the iterator, and later ones find it closed.
+        for _ in range(2):
+            with pytest.raises(GraphRuntimeError, match='`StopAsyncIteration`') as again:
+                await anext(run)
+            assert again.value.__cause__ is error
+
+    assert run.output is None
+
+
+@pytest.mark.parametrize('node', ['step', 'decision', 'transform'])
+async def test_run_raises_node_stop_async_iteration(node: RaisingNode):
+    """`Graph.run()` raises a node's `StopAsyncIteration` unchanged, like any other node error.
+
+    Not a VCR test: the graph makes no provider requests.
+    """
+    error = StopAsyncIteration('from a node')
+
+    with pytest.raises(StopAsyncIteration) as exc_info:
+        await _stop_async_iteration_graph(node, error).run()
+
+    assert exc_info.value is error
+
+
+@pytest.mark.parametrize('node', ['step', 'decision', 'transform'])
+async def test_next_raises_node_stop_async_iteration(node: RaisingNode):
+    """`GraphRun.next()` raises the original error, and Python wraps it when a further call raises it again.
+
+    Not a VCR test: the graph makes no provider requests.
+    """
+    error = StopAsyncIteration('from a node')
+
+    async with _stop_async_iteration_graph(node, error).iter() as run:
+        with pytest.raises(StopAsyncIteration) as exc_info:
+            while True:
+                await run.next()
+        assert exc_info.value is error
+
+        with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as again:
+            await run.next()
+        assert again.value.__cause__ is error
+
+
+async def test_async_for_raises_runtime_error_on_reducer_stop_async_iteration():
+    """A join reducer runs inside the run's async generator, where Python itself converts `StopAsyncIteration`.
+
+    Not a VCR test: the graph makes no provider requests.
+    """
+    error = StopAsyncIteration('from a reducer')
+
+    def reduce(current: int, inputs: int) -> int:
+        raise error
+
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def first(ctx: StepContext[None, None, None]) -> int:
+        return 1
+
+    total = g.join(reduce, initial=0)
+    g.add(
+        g.edge_from(g.start_node).to(first),
+        g.edge_from(first).to(total),
+        g.edge_from(total).to(g.end_node),
+    )
+
+    async with g.build().iter() as run:
+        with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as exc_info:
+            async for _ in run:
+                pass
+
+    assert type(exc_info.value) is RuntimeError
+    assert exc_info.value.__cause__ is error
+
+
+async def test_join_edge_transform_stop_async_iteration_raises_runtime_error():
+    """A transform on an edge leaving a join arrives as a plain `RuntimeError`, like the join's reducer.
+
+    Not a VCR test: the graph makes no provider requests.
+    """
+    error = StopAsyncIteration('from a transform')
+
+    def transform(ctx: StepContext[None, None, list[int]]) -> int:
+        raise error
+
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def first(ctx: StepContext[None, None, None]) -> int:
+        return 1
+
+    total = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(first),
+        g.edge_from(first).to(total),
+        g.edge_from(total).transform(transform).to(g.end_node),
+    )
+    graph = g.build()
+
+    async def iterate() -> None:
+        async with graph.iter() as run:
+            async for _ in run:
+                pass
+
+    async def step_through() -> None:
+        async with graph.iter() as run:
+            while True:
+                await run.next()
+
+    for drive in (iterate, step_through, graph.run):
+        with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as exc_info:
+            await drive()
+        assert type(exc_info.value) is RuntimeError
+        assert exc_info.value.__cause__ is error

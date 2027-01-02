@@ -299,7 +299,9 @@ class Graph(Generic[StateT, DepsT, InputT, OutputT]):
                 try:
                     event = await graph_run.next(event)
                 except StopAsyncIteration:
-                    assert isinstance(event, EndMarker), 'Graph run should end with an EndMarker.'
+                    # Before the `EndMarker`, this is a node's own error rather than the end of the run.
+                    if not isinstance(event, EndMarker):
+                        raise
                     return cast(EndMarker[OutputT], event).value
 
     def run_sync(
@@ -593,9 +595,31 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
             The next execution result from the graph
 
         Raises:
+            GraphRuntimeError: If a node raised `StopAsyncIteration`, which `async for` would read as the end
+                of the run.
             Exception: If a node raised an error and the caller has not recovered via
                 `override_next()`.
         """
+        try:
+            return await self._advance()
+        except (StopAsyncIteration, RuntimeError) as exc:
+            # An exhausted iterator raises `StopAsyncIteration` too, which ends the iteration unless a node's is still
+            # pending. The second call raises a node's again from inside the iterator, where Python turns it into a
+            # `RuntimeError` caused by it, and closes the iterator, so later calls find it exhausted.
+            if (
+                isinstance(self._next, ErrorMarker)
+                and isinstance(self._next.error, StopAsyncIteration)
+                and (isinstance(exc, StopAsyncIteration) or exc.__cause__ is self._next.error)
+            ):
+                raise exceptions.GraphRuntimeError(
+                    '`StopAsyncIteration` was raised by a graph node'
+                ) from self._next.error
+            raise
+        finally:
+            del self
+
+    async def _advance(self) -> EndMarker[OutputT] | Sequence[GraphTask]:
+        """Advance the run, raising a node's error as it is."""
         try:
             if self._next is None:
                 self._next = await anext(self._iterator)
@@ -628,10 +652,10 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
             if self._next is None:
                 # Prevent `TypeError: can't send non-None value to a just-started async generator`
                 # if `next` is called before the `first_node` has run.
-                await anext(self)
+                await self._advance()
             if value is not None:
                 self._set_next(value)
-            return await anext(self)
+            return await self._advance()
         finally:
             # ErrorMarker caches the traceback; completed frames must not retain this run.
             del self
