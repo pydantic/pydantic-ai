@@ -205,7 +205,7 @@ class OpenAIEmbeddingModel(EmbeddingModel):
                 f'The embedding model {self.model_name!r} is not supported by tiktoken',
             ) from e
         # The API counts special-token spellings as ordinary text: `<|endoftext|>` is 7 tokens on
-        # `text-embedding-3-small`, as `test_count_tokens_special_token_text_matches_api` records.
+        # `text-embedding-3-small`, as `TestOpenAI.test_count_tokens` records.
         # `encode` raises `ValueError` for them.
         return len(encoding.encode_ordinary(text))
 

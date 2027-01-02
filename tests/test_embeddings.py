@@ -440,12 +440,14 @@ class TestOpenAI:
         max_input_tokens = await embedder.max_input_tokens()
         assert max_input_tokens == snapshot(8192)
 
-    async def test_count_tokens(self, embedder: Embedder):
+    async def test_count_tokens(self, embedder: Embedder, env: TestEnv):
+        # A cached tiktoken encoding would hide its download from the recording.
+        env.set('TIKTOKEN_CACHE_DIR', '')
+
         count = await embedder.count_tokens('Hello, world!')
         assert count == snapshot(4)
 
-    async def test_count_tokens_special_token_text_matches_api(self, embedder: Embedder):
-        """The API counts a special-token spelling as ordinary text, and the local count matches it."""
+        # The API counts a special-token spelling as ordinary text, and the local count matches it.
         for text, expected in (('<|endoftext|>', 7), ('The document says <|endoftext|>.', 9)):
             result = await embedder.embed_query(text)
             assert result.usage.input_tokens == await embedder.count_tokens(text) == expected
