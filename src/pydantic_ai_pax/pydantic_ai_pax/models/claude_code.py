@@ -512,7 +512,7 @@ async def _wait(
 
     `'cancelled'` when the user dismissed the pasted code, `'timeout'` when the deadline passed.
     """
-    exited = asyncio.ensure_future(to_thread.run_sync(running.process.wait))
+    exited = asyncio.ensure_future(to_thread.run_sync(running.process.wait, abandon_on_cancel=True))
     prompt: asyncio.Task[str | None] | None = None
     try:
         async with asyncio.timeout(timeout):
