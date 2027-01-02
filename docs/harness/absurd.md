@@ -205,6 +205,7 @@ with a different step sequence: let them finish on the previous version before u
   `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of
   the call's arguments as the model or the snippet sent them, before defaults are filled in, so adding an optional
   parameter or changing a default doesn't fail in-flight tasks.
+- A `@durable_operation` model request hook, such as `before_model_request`, records the model settings, so pass [`model_settings['timeout']`][pydantic_ai.settings.ModelSettings.timeout] as a number of seconds rather than an `httpx.Timeout`, which makes the hook fail with `PydanticSerializationError: Unable to serialize unknown type: <class 'httpx.Timeout'>`. To set separate connect and read timeouts, set them on the [HTTP client you pass to the provider](../models/overview.md#configuring-the-http-client) instead.
 - A checkpointed tool's return value is stored as JSON, so it must be JSON-serializable.
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
   re-runs the tool. Keep side effects in tools and in an `event_stream_handler` idempotent.

@@ -480,6 +480,7 @@ arguments](../durable_execution/overview.md#secrets-in-tool-arguments) for when 
 - **JSON inputs and results:** Dependencies, messages, model settings, metadata, tool arguments, events, and
   results must be JSON serializable. `deps_type` defaults to the agent's dependency type. Pass resource IDs
   across the boundary and construct live clients inside workers.
+  Pass [`model_settings['timeout']`][pydantic_ai.settings.ModelSettings.timeout] as a number of seconds rather than an `httpx.Timeout`, which makes the model request fail with `PydanticSerializationError: Unable to serialize unknown type: <class 'httpx.Timeout'>`. To set separate connect and read timeouts, set them on the [HTTP client you pass to the provider](../models/overview.md#configuring-the-http-client) instead.
 - **Task size:** Render limits the total arguments of a task run to [4 MB](https://render.com/docs/workflows-limits#additional-limits),
   including the integration's metadata. An oversized call fails before submission. Store large documents
   externally and pass their IDs or URLs.

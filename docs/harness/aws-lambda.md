@@ -408,6 +408,7 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
   the agent's own capabilities and its implementation of each operation dispatches through that
   capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
+- A `@durable_operation` model request hook, such as `before_model_request`, records the model settings, so pass [`model_settings['timeout']`][pydantic_ai.settings.ModelSettings.timeout] as a number of seconds rather than an `httpx.Timeout`, which makes the hook fail with `PydanticSerializationError: Unable to serialize unknown type: <class 'httpx.Timeout'>`. To set separate connect and read timeouts, set them on the [HTTP client you pass to the provider](../models/overview.md#configuring-the-http-client) instead.
 - **Step results must survive the SDK serializer.** Results are checkpointed through the Lambda
   SDK's serializer. Tool results are encoded by Pydantic first, so structured returns such as
   `ToolReturn` and `BinaryContent` round-trip; a value Pydantic cannot serialize does not.

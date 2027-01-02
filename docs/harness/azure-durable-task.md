@@ -170,6 +170,8 @@ Dependencies must be JSON-serializable: dataclasses, Pydantic models and JSON va
 them from the agent's `deps_type`. Create clients and connections inside the tool or `@durable_operation`
 that uses them.
 
+Model settings are serialized into activities too: pass [`model_settings['timeout']`][pydantic_ai.settings.ModelSettings.timeout] as a number of seconds rather than an `httpx.Timeout`, which makes the model request fail with `PydanticSerializationError: Unable to serialize unknown type: <class 'httpx.Timeout'>`. To set separate connect and read timeouts, set them on the [HTTP client you pass to the provider](../models/overview.md#configuring-the-http-client) instead.
+
 ```python
 from collections.abc import Generator
 from dataclasses import dataclass
