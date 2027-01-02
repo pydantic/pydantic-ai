@@ -1,0 +1,876 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "8428"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.1-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Is breakfast included?
+        instructions: |-
+          You are the concierge of a hotel. Answer in one short sentence.
+          Room 100 is cleaned at 5 and seats 3.
+          Room 101 is cleaned at 6 and seats 4.
+          Room 102 is cleaned at 7 and seats 2.
+          Room 103 is cleaned at 8 and seats 3.
+          Room 104 is cleaned at 9 and seats 4.
+          Room 105 is cleaned at 10 and seats 2.
+          Room 106 is cleaned at 11 and seats 3.
+          Room 107 is cleaned at 12 and seats 4.
+          Room 108 is cleaned at 1 and seats 2.
+          Room 109 is cleaned at 2 and seats 3.
+          Room 110 is cleaned at 3 and seats 4.
+          Room 111 is cleaned at 4 and seats 2.
+          Room 112 is cleaned at 5 and seats 3.
+          Room 113 is cleaned at 6 and seats 4.
+          Room 114 is cleaned at 7 and seats 2.
+          Room 115 is cleaned at 8 and seats 3.
+          Room 116 is cleaned at 9 and seats 4.
+          Room 117 is cleaned at 10 and seats 2.
+          Room 118 is cleaned at 11 and seats 3.
+          Room 119 is cleaned at 12 and seats 4.
+          Room 120 is cleaned at 1 and seats 2.
+          Room 121 is cleaned at 2 and seats 3.
+          Room 122 is cleaned at 3 and seats 4.
+          Room 123 is cleaned at 4 and seats 2.
+          Room 124 is cleaned at 5 and seats 3.
+          Room 125 is cleaned at 6 and seats 4.
+          Room 126 is cleaned at 7 and seats 2.
+          Room 127 is cleaned at 8 and seats 3.
+          Room 128 is cleaned at 9 and seats 4.
+          Room 129 is cleaned at 10 and seats 2.
+          Room 130 is cleaned at 11 and seats 3.
+          Room 131 is cleaned at 12 and seats 4.
+          Room 132 is cleaned at 1 and seats 2.
+          Room 133 is cleaned at 2 and seats 3.
+          Room 134 is cleaned at 3 and seats 4.
+          Room 135 is cleaned at 4 and seats 2.
+          Room 136 is cleaned at 5 and seats 3.
+          Room 137 is cleaned at 6 and seats 4.
+          Room 138 is cleaned at 7 and seats 2.
+          Room 139 is cleaned at 8 and seats 3.
+          Room 140 is cleaned at 9 and seats 4.
+          Room 141 is cleaned at 10 and seats 2.
+          Room 142 is cleaned at 11 and seats 3.
+          Room 143 is cleaned at 12 and seats 4.
+          Room 144 is cleaned at 1 and seats 2.
+          Room 145 is cleaned at 2 and seats 3.
+          Room 146 is cleaned at 3 and seats 4.
+          Room 147 is cleaned at 4 and seats 2.
+          Room 148 is cleaned at 5 and seats 3.
+          Room 149 is cleaned at 6 and seats 4.
+          Room 150 is cleaned at 7 and seats 2.
+          Room 151 is cleaned at 8 and seats 3.
+          Room 152 is cleaned at 9 and seats 4.
+          Room 153 is cleaned at 10 and seats 2.
+          Room 154 is cleaned at 11 and seats 3.
+          Room 155 is cleaned at 12 and seats 4.
+          Room 156 is cleaned at 1 and seats 2.
+          Room 157 is cleaned at 2 and seats 3.
+          Room 158 is cleaned at 3 and seats 4.
+          Room 159 is cleaned at 4 and seats 2.
+          Room 160 is cleaned at 5 and seats 3.
+          Room 161 is cleaned at 6 and seats 4.
+          Room 162 is cleaned at 7 and seats 2.
+          Room 163 is cleaned at 8 and seats 3.
+          Room 164 is cleaned at 9 and seats 4.
+          Room 165 is cleaned at 10 and seats 2.
+          Room 166 is cleaned at 11 and seats 3.
+          Room 167 is cleaned at 12 and seats 4.
+          Room 168 is cleaned at 1 and seats 2.
+          Room 169 is cleaned at 2 and seats 3.
+          Room 170 is cleaned at 3 and seats 4.
+          Room 171 is cleaned at 4 and seats 2.
+          Room 172 is cleaned at 5 and seats 3.
+          Room 173 is cleaned at 6 and seats 4.
+          Room 174 is cleaned at 7 and seats 2.
+          Room 175 is cleaned at 8 and seats 3.
+          Room 176 is cleaned at 9 and seats 4.
+          Room 177 is cleaned at 10 and seats 2.
+          Room 178 is cleaned at 11 and seats 3.
+          Room 179 is cleaned at 12 and seats 4.
+          Room 180 is cleaned at 1 and seats 2.
+          Room 181 is cleaned at 2 and seats 3.
+          Room 182 is cleaned at 3 and seats 4.
+          Room 183 is cleaned at 4 and seats 2.
+          Room 184 is cleaned at 5 and seats 3.
+          Room 185 is cleaned at 6 and seats 4.
+          Room 186 is cleaned at 7 and seats 2.
+          Room 187 is cleaned at 8 and seats 3.
+          Room 188 is cleaned at 9 and seats 4.
+          Room 189 is cleaned at 10 and seats 2.
+          Room 190 is cleaned at 11 and seats 3.
+          Room 191 is cleaned at 12 and seats 4.
+          Room 192 is cleaned at 1 and seats 2.
+          Room 193 is cleaned at 2 and seats 3.
+          Room 194 is cleaned at 3 and seats 4.
+          Room 195 is cleaned at 4 and seats 2.
+          Room 196 is cleaned at 5 and seats 3.
+          Room 197 is cleaned at 6 and seats 4.
+          Room 198 is cleaned at 7 and seats 2.
+          Room 199 is cleaned at 8 and seats 3.
+          Room 200 is cleaned at 9 and seats 4.
+          Room 201 is cleaned at 10 and seats 2.
+          Room 202 is cleaned at 11 and seats 3.
+          Room 203 is cleaned at 12 and seats 4.
+          Room 204 is cleaned at 1 and seats 2.
+          Room 205 is cleaned at 2 and seats 3.
+          Room 206 is cleaned at 3 and seats 4.
+          Room 207 is cleaned at 4 and seats 2.
+          Room 208 is cleaned at 5 and seats 3.
+          Room 209 is cleaned at 6 and seats 4.
+          Room 210 is cleaned at 7 and seats 2.
+          Room 211 is cleaned at 8 and seats 3.
+          Room 212 is cleaned at 9 and seats 4.
+          Room 213 is cleaned at 10 and seats 2.
+          Room 214 is cleaned at 11 and seats 3.
+          Room 215 is cleaned at 12 and seats 4.
+          Room 216 is cleaned at 1 and seats 2.
+          Room 217 is cleaned at 2 and seats 3.
+          Room 218 is cleaned at 3 and seats 4.
+          Room 219 is cleaned at 4 and seats 2.
+          Room 220 is cleaned at 5 and seats 3.
+          Room 221 is cleaned at 6 and seats 4.
+          Room 222 is cleaned at 7 and seats 2.
+          Room 223 is cleaned at 8 and seats 3.
+          Room 224 is cleaned at 9 and seats 4.
+          Room 225 is cleaned at 10 and seats 2.
+          Room 226 is cleaned at 11 and seats 3.
+          Room 227 is cleaned at 12 and seats 4.
+          Room 228 is cleaned at 1 and seats 2.
+          Room 229 is cleaned at 2 and seats 3.
+          Room 230 is cleaned at 3 and seats 4.
+          Room 231 is cleaned at 4 and seats 2.
+          Room 232 is cleaned at 5 and seats 3.
+          Room 233 is cleaned at 6 and seats 4.
+          Room 234 is cleaned at 7 and seats 2.
+          Room 235 is cleaned at 8 and seats 3.
+          Room 236 is cleaned at 9 and seats 4.
+          Room 237 is cleaned at 10 and seats 2.
+          Room 238 is cleaned at 11 and seats 3.
+          Room 239 is cleaned at 12 and seats 4.
+          Room 240 is cleaned at 1 and seats 2.
+          Room 241 is cleaned at 2 and seats 3.
+          Room 242 is cleaned at 3 and seats 4.
+          Room 243 is cleaned at 4 and seats 2.
+          Room 244 is cleaned at 5 and seats 3.
+          Room 245 is cleaned at 6 and seats 4.
+          Room 246 is cleaned at 7 and seats 2.
+          Room 247 is cleaned at 8 and seats 3.
+          Room 248 is cleaned at 9 and seats 4.
+          Room 249 is cleaned at 10 and seats 2.
+          Room 250 is cleaned at 11 and seats 3.
+          Room 251 is cleaned at 12 and seats 4.
+          Room 252 is cleaned at 1 and seats 2.
+          Room 253 is cleaned at 2 and seats 3.
+          Room 254 is cleaned at 3 and seats 4.
+          Room 255 is cleaned at 4 and seats 2.
+          Room 256 is cleaned at 5 and seats 3.
+          Room 257 is cleaned at 6 and seats 4.
+          Room 258 is cleaned at 7 and seats 2.
+          Room 259 is cleaned at 8 and seats 3.
+          Room 260 is cleaned at 9 and seats 4.
+          Room 261 is cleaned at 10 and seats 2.
+          Room 262 is cleaned at 11 and seats 3.
+          Room 263 is cleaned at 12 and seats 4.
+          Room 264 is cleaned at 1 and seats 2.
+          Room 265 is cleaned at 2 and seats 3.
+          Room 266 is cleaned at 3 and seats 4.
+          Room 267 is cleaned at 4 and seats 2.
+          Room 268 is cleaned at 5 and seats 3.
+          Room 269 is cleaned at 6 and seats 4.
+          Room 270 is cleaned at 7 and seats 2.
+          Room 271 is cleaned at 8 and seats 3.
+          Room 272 is cleaned at 9 and seats 4.
+          Room 273 is cleaned at 10 and seats 2.
+          Room 274 is cleaned at 11 and seats 3.
+          Room 275 is cleaned at 12 and seats 4.
+          Room 276 is cleaned at 1 and seats 2.
+          Room 277 is cleaned at 2 and seats 3.
+          Room 278 is cleaned at 3 and seats 4.
+          Room 279 is cleaned at 4 and seats 2.
+          Room 280 is cleaned at 5 and seats 3.
+          Room 281 is cleaned at 6 and seats 4.
+          Room 282 is cleaned at 7 and seats 2.
+          Room 283 is cleaned at 8 and seats 3.
+          Room 284 is cleaned at 9 and seats 4.
+          Room 285 is cleaned at 10 and seats 2.
+          Room 286 is cleaned at 11 and seats 3.
+          Room 287 is cleaned at 12 and seats 4.
+          Room 288 is cleaned at 1 and seats 2.
+          Room 289 is cleaned at 2 and seats 3.
+          Room 290 is cleaned at 3 and seats 4.
+          Room 291 is cleaned at 4 and seats 2.
+          Room 292 is cleaned at 5 and seats 3.
+          Room 293 is cleaned at 6 and seats 4.
+          Room 294 is cleaned at 7 and seats 2.
+          Room 295 is cleaned at 8 and seats 3.
+          Room 296 is cleaned at 9 and seats 4.
+          Room 297 is cleaned at 10 and seats 2.
+          Room 298 is cleaned at 11 and seats 3.
+          Room 299 is cleaned at 12 and seats 4.
+        parallel_tool_calls: false
+        reasoning:
+          effort: low
+          context: all_turns
+        text:
+          verbosity: low
+        tool_choice: auto
+        tools:
+        - name: room_rate
+          parameters:
+            additionalProperties: false
+            properties:
+              room:
+                type: integer
+            required:
+            - room
+            type: object
+          type: function
+          description: The nightly rate of a room.
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "1968"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1798854291
+        created_at: 1798854290
+        error: null
+        frequency_penalty: 0.0
+        id: resp_069d09c4b9489553006b385691d68087d288928cfaf0e36254
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          You are the concierge of a hotel. Answer in one short sentence.
+          Room 100 is cleaned at 5 and seats 3.
+          Room 101 is cleaned at 6 and seats 4.
+          Room 102 is cleaned at 7 and seats 2.
+          Room 103 is cleaned at 8 and seats 3.
+          Room 104 is cleaned at 9 and seats 4.
+          Room 105 is cleaned at 10 and seats 2.
+          Room 106 is cleaned at 11 and seats 3.
+          Room 107 is cleaned at 12 and seats 4.
+          Room 108 is cleaned at 1 and seats 2.
+          Room 109 is cleaned at 2 and seats 3.
+          Room 110 is cleaned at 3 and seats 4.
+          Room 111 is cleaned at 4 and seats 2.
+          Room 112 is cleaned at 5 and seats 3.
+          Room 113 is cleaned at 6 and seats 4.
+          Room 114 is cleaned at 7 and seats 2.
+          Room 115 is cleaned at 8 and seats 3.
+          Room 116 is cleaned at 9 and seats 4.
+          Room 117 is cleaned at 10 and seats 2.
+          Room 118 is cleaned at 11 and seats 3.
+          Room 119 is cleaned at 12 and seats 4.
+          Room 120 is cleaned at 1 and seats 2.
+          Room 121 is cleaned at 2 and seats 3.
+          Room 122 is cleaned at 3 and seats 4.
+          Room 123 is cleaned at 4 and seats 2.
+          Room 124 is cleaned at 5 and seats 3.
+          Room 125 is cleaned at 6 and seats 4.
+          Room 126 is cleaned at 7 and seats 2.
+          Room 127 is cleaned at 8 and seats 3.
+          Room 128 is cleaned at 9 and seats 4.
+          Room 129 is cleaned at 10 and seats 2.
+          Room 130 is cleaned at 11 and seats 3.
+          Room 131 is cleaned at 12 and seats 4.
+          Room 132 is cleaned at 1 and seats 2.
+          Room 133 is cleaned at 2 and seats 3.
+          Room 134 is cleaned at 3 and seats 4.
+          Room 135 is cleaned at 4 and seats 2.
+          Room 136 is cleaned at 5 and seats 3.
+          Room 137 is cleaned at 6 and seats 4.
+          Room 138 is cleaned at 7 and seats 2.
+          Room 139 is cleaned at 8 and seats 3.
+          Room 140 is cleaned at 9 and seats 4.
+          Room 141 is cleaned at 10 and seats 2.
+          Room 142 is cleaned at 11 and seats 3.
+          Room 143 is cleaned at 12 and seats 4.
+          Room 144 is cleaned at 1 and seats 2.
+          Room 145 is cleaned at 2 and seats 3.
+          Room 146 is cleaned at 3 and seats 4.
+          Room 147 is cleaned at 4 and seats 2.
+          Room 148 is cleaned at 5 and seats 3.
+          Room 149 is cleaned at 6 and seats 4.
+          Room 150 is cleaned at 7 and seats 2.
+          Room 151 is cleaned at 8 and seats 3.
+          Room 152 is cleaned at 9 and seats 4.
+          Room 153 is cleaned at 10 and seats 2.
+          Room 154 is cleaned at 11 and seats 3.
+          Room 155 is cleaned at 12 and seats 4.
+          Room 156 is cleaned at 1 and seats 2.
+          Room 157 is cleaned at 2 and seats 3.
+          Room 158 is cleaned at 3 and seats 4.
+          Room 159 is cleaned at 4 and seats 2.
+          Room 160 is cleaned at 5 and seats 3.
+          Room 161 is cleaned at 6 and seats 4.
+          Room 162 is cleaned at 7 and seats 2.
+          Room 163 is cleaned at 8 and seats 3.
+          Room 164 is cleaned at 9 and seats 4.
+          Room 165 is cleaned at 10 and seats 2.
+          Room 166 is cleaned at 11 and seats 3.
+          Room 167 is cleaned at 12 and seats 4.
+          Room 168 is cleaned at 1 and seats 2.
+          Room 169 is cleaned at 2 and seats 3.
+          Room 170 is cleaned at 3 and seats 4.
+          Room 171 is cleaned at 4 and seats 2.
+          Room 172 is cleaned at 5 and seats 3.
+          Room 173 is cleaned at 6 and seats 4.
+          Room 174 is cleaned at 7 and seats 2.
+          Room 175 is cleaned at 8 and seats 3.
+          Room 176 is cleaned at 9 and seats 4.
+          Room 177 is cleaned at 10 and seats 2.
+          Room 178 is cleaned at 11 and seats 3.
+          Room 179 is cleaned at 12 and seats 4.
+          Room 180 is cleaned at 1 and seats 2.
+          Room 181 is cleaned at 2 and seats 3.
+          Room 182 is cleaned at 3 and seats 4.
+          Room 183 is cleaned at 4 and seats 2.
+          Room 184 is cleaned at 5 and seats 3.
+          Room 185 is cleaned at 6 and seats 4.
+          Room 186 is cleaned at 7 and seats 2.
+          Room 187 is cleaned at 8 and seats 3.
+          Room 188 is cleaned at 9 and seats 4.
+          Room 189 is cleaned at 10 and seats 2.
+          Room 190 is cleaned at 11 and seats 3.
+          Room 191 is cleaned at 12 and seats 4.
+          Room 192 is cleaned at 1 and seats 2.
+          Room 193 is cleaned at 2 and seats 3.
+          Room 194 is cleaned at 3 and seats 4.
+          Room 195 is cleaned at 4 and seats 2.
+          Room 196 is cleaned at 5 and seats 3.
+          Room 197 is cleaned at 6 and seats 4.
+          Room 198 is cleaned at 7 and seats 2.
+          Room 199 is cleaned at 8 and seats 3.
+          Room 200 is cleaned at 9 and seats 4.
+          Room 201 is cleaned at 10 and seats 2.
+          Room 202 is cleaned at 11 and seats 3.
+          Room 203 is cleaned at 12 and seats 4.
+          Room 204 is cleaned at 1 and seats 2.
+          Room 205 is cleaned at 2 and seats 3.
+          Room 206 is cleaned at 3 and seats 4.
+          Room 207 is cleaned at 4 and seats 2.
+          Room 208 is cleaned at 5 and seats 3.
+          Room 209 is cleaned at 6 and seats 4.
+          Room 210 is cleaned at 7 and seats 2.
+          Room 211 is cleaned at 8 and seats 3.
+          Room 212 is cleaned at 9 and seats 4.
+          Room 213 is cleaned at 10 and seats 2.
+          Room 214 is cleaned at 11 and seats 3.
+          Room 215 is cleaned at 12 and seats 4.
+          Room 216 is cleaned at 1 and seats 2.
+          Room 217 is cleaned at 2 and seats 3.
+          Room 218 is cleaned at 3 and seats 4.
+          Room 219 is cleaned at 4 and seats 2.
+          Room 220 is cleaned at 5 and seats 3.
+          Room 221 is cleaned at 6 and seats 4.
+          Room 222 is cleaned at 7 and seats 2.
+          Room 223 is cleaned at 8 and seats 3.
+          Room 224 is cleaned at 9 and seats 4.
+          Room 225 is cleaned at 10 and seats 2.
+          Room 226 is cleaned at 11 and seats 3.
+          Room 227 is cleaned at 12 and seats 4.
+          Room 228 is cleaned at 1 and seats 2.
+          Room 229 is cleaned at 2 and seats 3.
+          Room 230 is cleaned at 3 and seats 4.
+          Room 231 is cleaned at 4 and seats 2.
+          Room 232 is cleaned at 5 and seats 3.
+          Room 233 is cleaned at 6 and seats 4.
+          Room 234 is cleaned at 7 and seats 2.
+          Room 235 is cleaned at 8 and seats 3.
+          Room 236 is cleaned at 9 and seats 4.
+          Room 237 is cleaned at 10 and seats 2.
+          Room 238 is cleaned at 11 and seats 3.
+          Room 239 is cleaned at 12 and seats 4.
+          Room 240 is cleaned at 1 and seats 2.
+          Room 241 is cleaned at 2 and seats 3.
+          Room 242 is cleaned at 3 and seats 4.
+          Room 243 is cleaned at 4 and seats 2.
+          Room 244 is cleaned at 5 and seats 3.
+          Room 245 is cleaned at 6 and seats 4.
+          Room 246 is cleaned at 7 and seats 2.
+          Room 247 is cleaned at 8 and seats 3.
+          Room 248 is cleaned at 9 and seats 4.
+          Room 249 is cleaned at 10 and seats 2.
+          Room 250 is cleaned at 11 and seats 3.
+          Room 251 is cleaned at 12 and seats 4.
+          Room 252 is cleaned at 1 and seats 2.
+          Room 253 is cleaned at 2 and seats 3.
+          Room 254 is cleaned at 3 and seats 4.
+          Room 255 is cleaned at 4 and seats 2.
+          Room 256 is cleaned at 5 and seats 3.
+          Room 257 is cleaned at 6 and seats 4.
+          Room 258 is cleaned at 7 and seats 2.
+          Room 259 is cleaned at 8 and seats 3.
+          Room 260 is cleaned at 9 and seats 4.
+          Room 261 is cleaned at 10 and seats 2.
+          Room 262 is cleaned at 11 and seats 3.
+          Room 263 is cleaned at 12 and seats 4.
+          Room 264 is cleaned at 1 and seats 2.
+          Room 265 is cleaned at 2 and seats 3.
+          Room 266 is cleaned at 3 and seats 4.
+          Room 267 is cleaned at 4 and seats 2.
+          Room 268 is cleaned at 5 and seats 3.
+          Room 269 is cleaned at 6 and seats 4.
+          Room 270 is cleaned at 7 and seats 2.
+          Room 271 is cleaned at 8 and seats 3.
+          Room 272 is cleaned at 9 and seats 4.
+          Room 273 is cleaned at 10 and seats 2.
+          Room 274 is cleaned at 11 and seats 3.
+          Room 275 is cleaned at 12 and seats 4.
+          Room 276 is cleaned at 1 and seats 2.
+          Room 277 is cleaned at 2 and seats 3.
+          Room 278 is cleaned at 3 and seats 4.
+          Room 279 is cleaned at 4 and seats 2.
+          Room 280 is cleaned at 5 and seats 3.
+          Room 281 is cleaned at 6 and seats 4.
+          Room 282 is cleaned at 7 and seats 2.
+          Room 283 is cleaned at 8 and seats 3.
+          Room 284 is cleaned at 9 and seats 4.
+          Room 285 is cleaned at 10 and seats 2.
+          Room 286 is cleaned at 11 and seats 3.
+          Room 287 is cleaned at 12 and seats 4.
+          Room 288 is cleaned at 1 and seats 2.
+          Room 289 is cleaned at 2 and seats 3.
+          Room 290 is cleaned at 3 and seats 4.
+          Room 291 is cleaned at 4 and seats 2.
+          Room 292 is cleaned at 5 and seats 3.
+          Room 293 is cleaned at 6 and seats 4.
+          Room 294 is cleaned at 7 and seats 2.
+          Room 295 is cleaned at 8 and seats 3.
+          Room 296 is cleaned at 9 and seats 4.
+          Room 297 is cleaned at 10 and seats 2.
+          Room 298 is cleaned at 11 and seats 3.
+          Room 299 is cleaned at 12 and seats 4.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.1-sol
+        moderation: null
+        object: response
+        output:
+        - content:
+          - annotations: []
+            logprobs: []
+            text: >-
+              I don't have breakfast inclusion details; please check your booking
+              confirmation.
+            type: output_text
+          id: msg_069d09c4b9489553006b385693138c87d2b51f243a4dc92428
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: false
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: low
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: low
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - description: The nightly rate of a room.
+          name: room_rate
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              room:
+                type: integer
+            required:
+            - room
+            type: object
+          strict: true
+          type: function
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 2743
+          input_tokens_details:
+            cache_write_tokens: 2740
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 2740
+            cached_tokens: 0
+          output_tokens: 18
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 2761
+        user: null
+        metadata: {}
+  recorded_at: 2027-01-02T01:44:51.952307+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses/compact
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "8639"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.1-sol
+        input:
+        - role: user
+          content: Is breakfast included?
+        - role: assistant
+          id: msg_069d09c4b9489553006b385693138c87d2b51f243a4dc92428
+          content:
+          - text: >-
+              I don't have breakfast inclusion details; please check your booking
+              confirmation.
+            type: output_text
+            annotations: []
+          type: message
+          status: completed
+          phase: final_answer
+        instructions: |-
+          You are the concierge of a hotel. Answer in one short sentence.
+          Room 100 is cleaned at 5 and seats 3.
+          Room 101 is cleaned at 6 and seats 4.
+          Room 102 is cleaned at 7 and seats 2.
+          Room 103 is cleaned at 8 and seats 3.
+          Room 104 is cleaned at 9 and seats 4.
+          Room 105 is cleaned at 10 and seats 2.
+          Room 106 is cleaned at 11 and seats 3.
+          Room 107 is cleaned at 12 and seats 4.
+          Room 108 is cleaned at 1 and seats 2.
+          Room 109 is cleaned at 2 and seats 3.
+          Room 110 is cleaned at 3 and seats 4.
+          Room 111 is cleaned at 4 and seats 2.
+          Room 112 is cleaned at 5 and seats 3.
+          Room 113 is cleaned at 6 and seats 4.
+          Room 114 is cleaned at 7 and seats 2.
+          Room 115 is cleaned at 8 and seats 3.
+          Room 116 is cleaned at 9 and seats 4.
+          Room 117 is cleaned at 10 and seats 2.
+          Room 118 is cleaned at 11 and seats 3.
+          Room 119 is cleaned at 12 and seats 4.
+          Room 120 is cleaned at 1 and seats 2.
+          Room 121 is cleaned at 2 and seats 3.
+          Room 122 is cleaned at 3 and seats 4.
+          Room 123 is cleaned at 4 and seats 2.
+          Room 124 is cleaned at 5 and seats 3.
+          Room 125 is cleaned at 6 and seats 4.
+          Room 126 is cleaned at 7 and seats 2.
+          Room 127 is cleaned at 8 and seats 3.
+          Room 128 is cleaned at 9 and seats 4.
+          Room 129 is cleaned at 10 and seats 2.
+          Room 130 is cleaned at 11 and seats 3.
+          Room 131 is cleaned at 12 and seats 4.
+          Room 132 is cleaned at 1 and seats 2.
+          Room 133 is cleaned at 2 and seats 3.
+          Room 134 is cleaned at 3 and seats 4.
+          Room 135 is cleaned at 4 and seats 2.
+          Room 136 is cleaned at 5 and seats 3.
+          Room 137 is cleaned at 6 and seats 4.
+          Room 138 is cleaned at 7 and seats 2.
+          Room 139 is cleaned at 8 and seats 3.
+          Room 140 is cleaned at 9 and seats 4.
+          Room 141 is cleaned at 10 and seats 2.
+          Room 142 is cleaned at 11 and seats 3.
+          Room 143 is cleaned at 12 and seats 4.
+          Room 144 is cleaned at 1 and seats 2.
+          Room 145 is cleaned at 2 and seats 3.
+          Room 146 is cleaned at 3 and seats 4.
+          Room 147 is cleaned at 4 and seats 2.
+          Room 148 is cleaned at 5 and seats 3.
+          Room 149 is cleaned at 6 and seats 4.
+          Room 150 is cleaned at 7 and seats 2.
+          Room 151 is cleaned at 8 and seats 3.
+          Room 152 is cleaned at 9 and seats 4.
+          Room 153 is cleaned at 10 and seats 2.
+          Room 154 is cleaned at 11 and seats 3.
+          Room 155 is cleaned at 12 and seats 4.
+          Room 156 is cleaned at 1 and seats 2.
+          Room 157 is cleaned at 2 and seats 3.
+          Room 158 is cleaned at 3 and seats 4.
+          Room 159 is cleaned at 4 and seats 2.
+          Room 160 is cleaned at 5 and seats 3.
+          Room 161 is cleaned at 6 and seats 4.
+          Room 162 is cleaned at 7 and seats 2.
+          Room 163 is cleaned at 8 and seats 3.
+          Room 164 is cleaned at 9 and seats 4.
+          Room 165 is cleaned at 10 and seats 2.
+          Room 166 is cleaned at 11 and seats 3.
+          Room 167 is cleaned at 12 and seats 4.
+          Room 168 is cleaned at 1 and seats 2.
+          Room 169 is cleaned at 2 and seats 3.
+          Room 170 is cleaned at 3 and seats 4.
+          Room 171 is cleaned at 4 and seats 2.
+          Room 172 is cleaned at 5 and seats 3.
+          Room 173 is cleaned at 6 and seats 4.
+          Room 174 is cleaned at 7 and seats 2.
+          Room 175 is cleaned at 8 and seats 3.
+          Room 176 is cleaned at 9 and seats 4.
+          Room 177 is cleaned at 10 and seats 2.
+          Room 178 is cleaned at 11 and seats 3.
+          Room 179 is cleaned at 12 and seats 4.
+          Room 180 is cleaned at 1 and seats 2.
+          Room 181 is cleaned at 2 and seats 3.
+          Room 182 is cleaned at 3 and seats 4.
+          Room 183 is cleaned at 4 and seats 2.
+          Room 184 is cleaned at 5 and seats 3.
+          Room 185 is cleaned at 6 and seats 4.
+          Room 186 is cleaned at 7 and seats 2.
+          Room 187 is cleaned at 8 and seats 3.
+          Room 188 is cleaned at 9 and seats 4.
+          Room 189 is cleaned at 10 and seats 2.
+          Room 190 is cleaned at 11 and seats 3.
+          Room 191 is cleaned at 12 and seats 4.
+          Room 192 is cleaned at 1 and seats 2.
+          Room 193 is cleaned at 2 and seats 3.
+          Room 194 is cleaned at 3 and seats 4.
+          Room 195 is cleaned at 4 and seats 2.
+          Room 196 is cleaned at 5 and seats 3.
+          Room 197 is cleaned at 6 and seats 4.
+          Room 198 is cleaned at 7 and seats 2.
+          Room 199 is cleaned at 8 and seats 3.
+          Room 200 is cleaned at 9 and seats 4.
+          Room 201 is cleaned at 10 and seats 2.
+          Room 202 is cleaned at 11 and seats 3.
+          Room 203 is cleaned at 12 and seats 4.
+          Room 204 is cleaned at 1 and seats 2.
+          Room 205 is cleaned at 2 and seats 3.
+          Room 206 is cleaned at 3 and seats 4.
+          Room 207 is cleaned at 4 and seats 2.
+          Room 208 is cleaned at 5 and seats 3.
+          Room 209 is cleaned at 6 and seats 4.
+          Room 210 is cleaned at 7 and seats 2.
+          Room 211 is cleaned at 8 and seats 3.
+          Room 212 is cleaned at 9 and seats 4.
+          Room 213 is cleaned at 10 and seats 2.
+          Room 214 is cleaned at 11 and seats 3.
+          Room 215 is cleaned at 12 and seats 4.
+          Room 216 is cleaned at 1 and seats 2.
+          Room 217 is cleaned at 2 and seats 3.
+          Room 218 is cleaned at 3 and seats 4.
+          Room 219 is cleaned at 4 and seats 2.
+          Room 220 is cleaned at 5 and seats 3.
+          Room 221 is cleaned at 6 and seats 4.
+          Room 222 is cleaned at 7 and seats 2.
+          Room 223 is cleaned at 8 and seats 3.
+          Room 224 is cleaned at 9 and seats 4.
+          Room 225 is cleaned at 10 and seats 2.
+          Room 226 is cleaned at 11 and seats 3.
+          Room 227 is cleaned at 12 and seats 4.
+          Room 228 is cleaned at 1 and seats 2.
+          Room 229 is cleaned at 2 and seats 3.
+          Room 230 is cleaned at 3 and seats 4.
+          Room 231 is cleaned at 4 and seats 2.
+          Room 232 is cleaned at 5 and seats 3.
+          Room 233 is cleaned at 6 and seats 4.
+          Room 234 is cleaned at 7 and seats 2.
+          Room 235 is cleaned at 8 and seats 3.
+          Room 236 is cleaned at 9 and seats 4.
+          Room 237 is cleaned at 10 and seats 2.
+          Room 238 is cleaned at 11 and seats 3.
+          Room 239 is cleaned at 12 and seats 4.
+          Room 240 is cleaned at 1 and seats 2.
+          Room 241 is cleaned at 2 and seats 3.
+          Room 242 is cleaned at 3 and seats 4.
+          Room 243 is cleaned at 4 and seats 2.
+          Room 244 is cleaned at 5 and seats 3.
+          Room 245 is cleaned at 6 and seats 4.
+          Room 246 is cleaned at 7 and seats 2.
+          Room 247 is cleaned at 8 and seats 3.
+          Room 248 is cleaned at 9 and seats 4.
+          Room 249 is cleaned at 10 and seats 2.
+          Room 250 is cleaned at 11 and seats 3.
+          Room 251 is cleaned at 12 and seats 4.
+          Room 252 is cleaned at 1 and seats 2.
+          Room 253 is cleaned at 2 and seats 3.
+          Room 254 is cleaned at 3 and seats 4.
+          Room 255 is cleaned at 4 and seats 2.
+          Room 256 is cleaned at 5 and seats 3.
+          Room 257 is cleaned at 6 and seats 4.
+          Room 258 is cleaned at 7 and seats 2.
+          Room 259 is cleaned at 8 and seats 3.
+          Room 260 is cleaned at 9 and seats 4.
+          Room 261 is cleaned at 10 and seats 2.
+          Room 262 is cleaned at 11 and seats 3.
+          Room 263 is cleaned at 12 and seats 4.
+          Room 264 is cleaned at 1 and seats 2.
+          Room 265 is cleaned at 2 and seats 3.
+          Room 266 is cleaned at 3 and seats 4.
+          Room 267 is cleaned at 4 and seats 2.
+          Room 268 is cleaned at 5 and seats 3.
+          Room 269 is cleaned at 6 and seats 4.
+          Room 270 is cleaned at 7 and seats 2.
+          Room 271 is cleaned at 8 and seats 3.
+          Room 272 is cleaned at 9 and seats 4.
+          Room 273 is cleaned at 10 and seats 2.
+          Room 274 is cleaned at 11 and seats 3.
+          Room 275 is cleaned at 12 and seats 4.
+          Room 276 is cleaned at 1 and seats 2.
+          Room 277 is cleaned at 2 and seats 3.
+          Room 278 is cleaned at 3 and seats 4.
+          Room 279 is cleaned at 4 and seats 2.
+          Room 280 is cleaned at 5 and seats 3.
+          Room 281 is cleaned at 6 and seats 4.
+          Room 282 is cleaned at 7 and seats 2.
+          Room 283 is cleaned at 8 and seats 3.
+          Room 284 is cleaned at 9 and seats 4.
+          Room 285 is cleaned at 10 and seats 2.
+          Room 286 is cleaned at 11 and seats 3.
+          Room 287 is cleaned at 12 and seats 4.
+          Room 288 is cleaned at 1 and seats 2.
+          Room 289 is cleaned at 2 and seats 3.
+          Room 290 is cleaned at 3 and seats 4.
+          Room 291 is cleaned at 4 and seats 2.
+          Room 292 is cleaned at 5 and seats 3.
+          Room 293 is cleaned at 6 and seats 4.
+          Room 294 is cleaned at 7 and seats 2.
+          Room 295 is cleaned at 8 and seats 3.
+          Room 296 is cleaned at 9 and seats 4.
+          Room 297 is cleaned at 10 and seats 2.
+          Room 298 is cleaned at 11 and seats 3.
+          Room 299 is cleaned at 12 and seats 4.
+        reasoning:
+          effort: low
+          context: all_turns
+        tools:
+        - name: room_rate
+          parameters:
+            additionalProperties: false
+            properties:
+              room:
+                type: integer
+            required:
+            - room
+            type: object
+          type: function
+          description: The nightly rate of a room.
+          strict: true
+        text:
+          verbosity: low
+        parallel_tool_calls: false
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "3699"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_069d09c4b9489553016b385694312087d2aa586cd1d95db9e3
+        object: response.compaction
+        created_at: 1798854295
+        image:
+          context_compression: disabled
+        output:
+        - id: msg_069d09c4b9489553016b3856943be887d290341c33b7d29c27
+          type: message
+          status: completed
+          content:
+          - type: input_text
+            text: Is breakfast included?
+          role: user
+        - id: cmp_069d09c4b9489553016b385695a50087d28023f47f63545933
+          type: compaction
+          encrypted_content: >-
+            gAAAAABrOFaXnIDQ3oc46hCNnyEimTWtfov2oqc81vOPGBYu8fpVMhRQKN9iKengYRq7igCpLsNB-USJQtEVYN0kZeCFHJvfyx6TdG7RHj35_D8aWsnE2bxU4sp3bGannNG6QWYEPgvsofNYtvUTzX1n3yqqEYOBDw41ITnf6Q74iiv5fdJOSCApGp3K2tIVBn7cE2ko5HwnIbUFWgMhtrZbpNTK9k_ZQoiju64waR10HyCkgs_wC-U-TNlRqYx0XyS4MKDRU1OdojCUurOuEYxEeFdDExxL-gozsLlqq-2WRzmFKfEX9szyOwzkpHC3ZQBc0K7N0IHn--dmm4_jmif33MSovDLWqoEgdJzDVxYg-9cRRjHjT-K0b4BhWgAxJL2Apln6-RSrXFHtunbZ1qYA8rjk_KzwTDax4drK_9WxCcPTlltZOIuIrcwnNO8RPEt3dshwis81N_cljMJ1iRA3W2YSiESASjSsnN0-JobmQ0WOMw7j_73PGbP23X0pT97RpIeilmRjWzaay7-fFXPX77qPkJfhYOORoNKnh224Cyx5zuZjXhqme0tT3StMF9fsmf3v9dS5Dx1k0denSdTi6tVj3rsg31-TM-S3LlEZVghf1R6nXwHag8kXvMh4Y9JPvIvh3BIb49uOZW_CSH5rHodZ_qVVndBwBEcjWWP_ZOqwBf-nvclDN_wgAP1vvUBBLb283fgfX6y29aytfn_QuQfn2gtAt_E_eOryt46n3XCtr3JBBTfiEfjpjm0STB5wiW2QUUmWwjxWuBcydnFYFt2AtQvlYht0iBWMg10PCnxbrUvDnLLcsNa3X3jR703eD6mx5ZM9boQjcw-OQKyiT054S0KCb-37FQgAXtOwF6Pj47RS9E8pZhDwdlqWk18-GMjAFu-Kn0fCYodoPArOa97kcHOUeOQ7WrBU_zvALLN9DXczbSQvwWoqIAcMORbWZD2_6aNG6ODWb10E5kl36VKEmD2DvIYFMzu6dzk46QuNdUsSETvNd1iZIL4SyHFhBmw6_2R3wmKktO1O27oa247O3vr0tRLVLpNfJPYiiW0awstqg5IJGEbdTM813b9y8OFCNAuHecAOdw_6PCdxd9Aph2irVmM7PHksvur5ZQBYg4Nn8SAkaQPX8IanhFQMZioX3N2rrrwVxif6m_Y6dkkINfkyCO8mKKHxUczEbFhqi4tVW4VRPngDa4T0FRPUXrDWLRC0FotZbL02YkiDvGTt0pOGHtPX4rVMd-VlVnF_yYVOusb5ZhtIrl_KAA05ftAuO2RS7JyB4WLxKhcuty1OL47_PqSfEcOCjjams8PItbcE5zCbjeOqr829mBP_s_I-hMEf8zjlRTUk4aS0KrGn069D73UWmkQO7FFaNNUkaDIn0WODvawe_Cgz1GOPeUgjpgSc4Y6w5YefbKGBVGvPBVVUnspVhHnh0bP3GM5SFVvsp1gdPwMjqRPt5keLyPfQpiNSQU9-IQAm8T5_eu47vnSy3lws3VQOoPiHnvMk0v9fuSKq9EHZYziO4GgIaPCoiRE4Phd3RSrlVW9O3crV5k-Udmk-37z2PLi7G_zshCGMG2OOzyCBAsHWjyZeild5oVQYyrl6mJiG_4TTxh1NjdOKwOYCyBtVpFgg1Y9FYDyWIiErWGC1A1vZ2NUWeXmXhgPK_xO55kfU7hfwga_nhWuOs7l88r8gD8c6_VHISH-c2ZI516yp7UfCl59R_tsrnseVALNxDdsq3__lopkFDUD5XGQEUwLmWDSvJdK2iQITIX8Pdl6GmTXmTZaRVid77hbi6EueC634lMdFa8uC8gUFlSmJaYj2v-aymUWkFSiKRQLuEoAWuTFIoVuou3koNZWwYlxfz9fOxLPfCr9AEoGhUXz_JefYOLeTX6HtZISCZGn8AWkH2_CNktEDuPm2vSncGwlyzcrk24CLhsrDMU1Qp8WactM2KwSjc4xEX8iK84i9r2pzuAeIt0dYn7qRYuqsidskYy5bXFj3Tnc5m-paiZnubLYOeyMih04A2Krr6qwuSCAlQop1Q7g0WV2vbWcyWO_YQDTWir9UC1ch8h6CTKvGiGBbNlq_-jYIJwbSwe5NeEoS8RMBpsPHmuxRhFdYkQrrNoim3ibduHO_u9evRl8vDUjSewkQySoBITXarrozDxRixDDvKt2V6LKHgIfcoy5tVz5uH5YN3hBph5uOwtRy7kGrpJe4tXYYXxPFjrkpYh3vM05GTRNasVHR_-9oljydKG3NrnnQtkq418d-KjE37liKiGw9nz6Fydtip-NQQ-zIWeYRozq43XmI-2hb3AC1jFyB4_35QGFV2OhTt05WqL8F0S9ZceUpsHdrWy_BFn3Ko0A1KkY7GPmJV_Xin8w7vdPFD-9WjYEin1Qm3mZkIHIXaGjpZAd_pICLOVrdg_bAinfHvuPCFJjIDAiqA7YeYtN5VMjsDl-T48SvYUWBTPh6obG-xlg4Scjhuf4r9Qv9_xZZac17CHfMVrE5nZazScR0IUQaj-k33Bv2n4RTapL_Pc2sw3UT-bLI5cf0muRZUKjeFNbmNtmbkwUxWxlLDLXJM5M_9wMp0-TlqZvnUdtLsqBLGXqbeDa-v1r7iDakCYZNEeMTum-XsxoP7mLebZATjTSc8vCZCt-x9UJxwENCcAtCPG6mNXo3VmHI-i4ksmBPc-V8jS3l2uSOLb5OcFmv4hR1_a-Fcb9tn3N_tMhimn-3PM3HkVyO3qq_fAIj-mRjotdTiePsi_anGR5YpRBTgkVDyokSR4zFJFrgiBVYOc62LinblkwuEwr43o9InQ2NMPgvyYljZVUubfRzx72C0d-U5gIrAmEv33Okeed1lsPF71rqbJ1fWQH4pRTzVsuK3aX3nxmpYTmzXj7O9yHuKov3SxFH1q-duR11ltMvlUr6kNFXDkIhiWNsyrgttU85Ymw4FmYH6wZu8YLEqy95rtAoeqH-Bk0HGi_IXiAVRj0-CT9VgZ-A771zwMlSaffO3vG12mqFplP1BWIyeMQw_AS6gZ4jDY1WQTyv9BnlzPQXibowx-uPWLuMMIr65W7zwujLuwhMHyvRMLo-5W6boKSewKUkT691WfanX29K6dJMWESc_cPNMS9dUT6NstHRE2A4R5VnyLYUgABHR-DqI9Zut4w_fGus0_Vu76dWtYCcU4SbAaPHTiaI0US9bQv01XoBAaBSL1rfoPuWInac6LPsGLlpIp8hltH--JCFG2_r4USV0JVa5qDI00_twM9Wa3ujBb6wzd_dmujBYmHMKt772AtxSPAmjvsOSOJL09tvB1eI-h65GjQhIzo7cNccxStVhkx-OUB7GGbG6d4H6sranlfraM379kuF9wYA7qu680_CQIC7YZv_TSeyyTz5TS-oxbmpU6OwX1TamKFI12pNzHv2-h7QYHHdb3DWphD8np4cnaqL8WZk_F3dOQvYTBco6lZ0jZmMBX-v7rlML-do0kLnzKW5cyOFK9sAetfIORT3ri6r1OUEfWiBlpZIpPghViQhP28y8S5tMdtpjcyYkwiyVo8IdDpSGEdNyHBwFwU0lFOSJhxNEu4OT7vH7VYapaHY7Lg1WMoMjIFP8vUAXL_lkmLD879gmwsIUsg-XiAhACDJP-D6Vpo1zplD7q2PRjNoJNh5bnjYuWq0VRl9I10YbnRNnG7XvNyJC5slvpi2zoYNC1PKr7ZgntD24l4OZE_7VOEn16p5PUzWLsHGu9VS7WSg5GsbPY9ST3JVRYHlEvVYqrGjCXMU1UldDMjM9XxMLaX563cdnB9cMzKwYOMyfLgziHIDAGC6G6F5-MhP0MRtGVGKOSDTbn9CgRiuDoPLcKub5pyQaZjF0z1FFR55Fh-LBlSIG4h-gTVZXQGu2_9MjhTKT7kndI7tfUVShGFQzBx41h0O1NcBWZTIluZZTcuCJksNTo-E6hSC9sWb_gBBLy-8TE73rMnK_C-kGBEot9V6ZhiElRe3YdS6iBVKdlBzJwsDEugGw8RMvkzS1P09cke_rUP_hNLiwaZ_5z4uvtOkrsoDhaLdFtJnZ-PITqtwK02x9Krdws3LRIcgF6Fynu9RPSakw-CHD2c1GU-UgEaOJODF-SqJaqZK3piahE9-5g==
+        safety_identifier: null
+        service_tier: default
+        usage:
+          input_tokens: 2781
+          input_tokens_details:
+            cache_write_tokens: 0
+            cached_tokens: 2668
+          output_tokens: 131
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 2912
+  recorded_at: 2027-01-02T01:44:55.914743+00:00
