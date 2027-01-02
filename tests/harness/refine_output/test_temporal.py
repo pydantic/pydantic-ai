@@ -21,7 +21,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.refine_output import DEFAULT_REFINE_OUTPUT_INSTRUCTIONS, RefineOutput
-from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
+from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from ._drafting_agent import reviews
@@ -29,7 +29,6 @@ from ._drafting_agent import reviews
 pytestmark = [
     pytest.mark.temporal,
     pytest.mark.xdist_group(name='harness-temporal-refine-output'),
-    skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]
 

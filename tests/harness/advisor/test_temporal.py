@@ -26,13 +26,12 @@ from temporalio.worker import Replayer, Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
-from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
+from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
     pytest.mark.xdist_group(name='harness-temporal-advisor'),
-    skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]
 

@@ -6563,7 +6563,7 @@ _CLEARABLE_KIND = ToolKind('test_parts', 'clearable')
 """A kind that declares no shape for its tool's result or metadata, like `read_file`'s."""
 
 
-class _ClearableReturnPart(ToolReturnPart, kind=_CLEARABLE_KIND): ...
+class _ClearableReturnPart(ToolReturnPart, kind=_CLEARABLE_KIND): ...  # pragma: no branch
 
 
 _ClearEdit = Literal['in_place', 'rebuilt', 'tool_name', 'new_return']

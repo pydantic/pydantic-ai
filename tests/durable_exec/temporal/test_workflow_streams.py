@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from contextlib import nullcontext
@@ -83,14 +82,6 @@ try:
     from pydantic_ai.providers.openai import OpenAIProvider
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
-
-if sys.version_info >= (3, 14):  # pragma: lax no cover
-    pytest.skip(
-        'temporalio sandbox is incompatible with Python 3.14: '
-        'sandbox module state accumulates across validation cycles causing import failures after ~22 workflows '
-        '(remove when https://github.com/temporalio/sdk-python/issues/1326 closes)',
-        allow_module_level=True,
-    )
 
 with workflow.unsafe.imports_passed_through():
     from ...models.mock_openai import MockOpenAIResponses, response_stream
@@ -2021,7 +2012,7 @@ async def test_a_reattached_ui_replays_the_whole_run(client: Client) -> None:
         async with _durability.stream_agent_events(
             client, client.get_workflow_handle(workflow_id), output_type=str, poll_cooldown=timedelta(milliseconds=50)
         ) as interrupted:
-            async for chunk in _chat_adapter(body).transform_stream(interrupted):
+            async for chunk in _chat_adapter(body).transform_stream(interrupted):  # pragma: no branch
                 dropped.append(chunk)
                 if len(dropped) == 2:
                     break

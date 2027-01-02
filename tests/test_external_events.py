@@ -925,7 +925,7 @@ class TestInProcess:
     async def test_closing_the_stream_cancels_the_wait(self) -> None:
         agent, asked = build_agent([], [])
         async with agent.run_stream_events('clean up') as events:
-            async for event in events:
+            async for event in events:  # pragma: no branch
                 if isinstance(event, DeferredToolCallsWaitStartEvent):
                     assert asked[0][0] in _pending_events
                     break

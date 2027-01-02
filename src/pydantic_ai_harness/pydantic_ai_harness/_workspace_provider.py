@@ -109,7 +109,7 @@ def lifecycle_span(backend: WorkspaceBackend, provider: str, *, attach: bool) ->
         finally:
             if span.is_recording():
                 span.set_attribute('pydantic_ai.workspace.provider', provider)
-                if (ref := backend.ref) is not None:
+                if (ref := backend.ref) is not None:  # pragma: no branch
                     span.set_attribute('pydantic_ai.workspace.id', ref.id)
 
 

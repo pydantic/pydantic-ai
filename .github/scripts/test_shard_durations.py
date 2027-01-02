@@ -23,9 +23,9 @@ REPO = 'pydantic/pydantic-ai'
 PREFIX = 'test-durations-3.12-all-extras-'
 CREATED_AT = '2026-10-09T12:00:00Z'
 CURRENT_RUN_PATH = f'repos/{REPO}/actions/runs/999'
-HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=100'
+HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=schedule&created=%3C{CREATED_AT}&per_page=100'
 BASELINES: list[tuple[str, int]] = [
-    ('3.11-all-extras', 14),
+    ('3.11-all-extras', 7),
     ('3.11-lowest-versions', 6),
     ('3.12-all-extras', 7),
     ('3.12-lowest-versions', 6),
@@ -34,9 +34,8 @@ BASELINES: list[tuple[str, int]] = [
     ('3.14-all-extras', 8),
     ('3.14-lowest-versions', 6),
     ('3.15-all-extras', 6),
-    ('3.11-durable-exec-locked', 2),
-    ('3.12-durable-exec-locked', 2),
-    ('3.12-durable-exec-lowest', 2),
+    ('3.14-durable-exec-locked', 2),
+    ('3.14-durable-exec-lowest', 2),
 ]
 
 
@@ -349,7 +348,7 @@ def test_baseline_workflow_invocation_and_dependencies(
     assert '&& steps.key.outputs.prefix ||' in restore['with']['restore-keys']
     assert steps['fetch']['if'] == "steps.restore.outputs.cache-matched-key == ''"
     assert save['if'] == (
-        "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' "
+        "github.event_name == 'schedule' && github.run_attempt == '1' "
         "&& steps.fetch.outputs.errors == '0'"
     )
 
@@ -378,7 +377,7 @@ def test_fetch_merges_shards_of_newest_complete_main_run():
     )
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) == (200, {'a': 1.0, 'b': 2.0})
     assert api.paths[0] == (
-        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=100'
+        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=schedule&created=%3C2026-10-09T12:00:00Z&per_page=100'
     )
 
 
@@ -388,7 +387,7 @@ def test_fetch_without_a_complete_run():
 
 
 def test_fetch_paginates_run_artifacts_past_100():
-    # A full `main` push run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
+    # A full scheduled `main` run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
     page1_noise = [_artifact(i, f'coverage-other-{i}') for i in range(1, 101)]
     page2_wanted = [_artifact(101, f'{PREFIX}1'), _artifact(102, f'{PREFIX}2')]
     api = FakeApi(
@@ -503,6 +502,106 @@ def test_fetch_fallback_ignores_runs_with_gaps_or_non_numeric_suffixes():
         raise AssertionError(path)
 
     assert shard_durations.fetch(REPO, PREFIX, 6, '2026-10-09T12:00:00Z', api) is None
+
+
+def test_fetch_skips_already_tested_repeats_and_paginates_across_idle_runs():
+    # 120 repeat runs on `sha-head` span page 1 and page 2; only run 200 (the oldest completed
+    # success/failure run on `sha-head`) should have its artifacts fetched.
+    runs: list[dict[str, object]] = [
+        {'id': 320 - i, 'head_sha': 'sha-head', 'status': 'completed', 'conclusion': 'success'} for i in range(120)
+    ]
+    # Run 200 is the oldest completed run on `sha-head` and uploaded all shards.
+    runs.append({'id': 200, 'head_sha': 'sha-head', 'status': 'completed', 'conclusion': 'failure'})
+    # A cancelled run on `sha-other` does not suppress its completed run.
+    runs.extend(
+        [
+            {'id': 199, 'head_sha': 'sha-other', 'status': 'completed', 'conclusion': 'cancelled'},
+            {'id': 198, 'head_sha': 'sha-other', 'status': 'completed', 'conclusion': 'success'},
+        ]
+    )
+    list_calls: list[str] = []
+    artifact_calls: list[int] = []
+
+    def api(path: str) -> bytes:
+        if '/actions/workflows/' in path:
+            list_calls.append(path)
+            page = 1
+            for param in path.partition('?')[2].split('&'):
+                if param.startswith('page='):
+                    page = int(param.removeprefix('page='))
+            start = (page - 1) * 100
+            return json.dumps({'workflow_runs': runs[start : start + 100]}).encode()
+        if '/artifacts?' in path:
+            run_id = int(path.split('/')[5])
+            artifact_calls.append(run_id)
+            if run_id == 200:
+                return json.dumps(
+                    {'total_count': 2, 'artifacts': [_artifact(20, f'{PREFIX}1'), _artifact(21, f'{PREFIX}2')]}
+                ).encode()
+            return json.dumps({'total_count': 0, 'artifacts': []}).encode()
+        if path.endswith('/20/zip'):
+            return _zip({'a': 1.0})
+        if path.endswith('/21/zip'):
+            return _zip({'b': 2.0})
+        raise AssertionError(path)
+
+    assert shard_durations.fetch(REPO, PREFIX, 2, CREATED_AT, api) == (200, {'a': 1.0, 'b': 2.0})
+    assert list_calls == [HISTORY_PATH, f'{HISTORY_PATH}&page=2']
+    assert artifact_calls == [200]
+
+
+def test_fetch_respects_max_run_pages_and_checks_final_deferred_run():
+    # A run whose `head_sha` fills every page up to MAX_RUN_PAGES is still checked once on the final page.
+    total = shard_durations.MAX_CANDIDATE_RUNS * shard_durations.MAX_RUN_PAGES
+    runs: list[dict[str, object]] = [
+        {'id': total - i, 'head_sha': 'sha-only', 'status': 'completed', 'conclusion': 'success'} for i in range(total)
+    ]
+    list_calls: list[str] = []
+    artifact_calls: list[int] = []
+
+    def api(path: str) -> bytes:
+        if '/actions/workflows/' in path:
+            list_calls.append(path)
+            page = 1
+            for param in path.partition('?')[2].split('&'):
+                if param.startswith('page='):
+                    page = int(param.removeprefix('page='))
+            start = (page - 1) * 100
+            return json.dumps({'workflow_runs': runs[start : start + 100]}).encode()
+        if '/artifacts?' in path:
+            artifact_calls.append(int(path.split('/')[5]))
+            return json.dumps({'total_count': 0, 'artifacts': []}).encode()
+        raise AssertionError(path)
+
+    assert shard_durations.fetch(REPO, PREFIX, 2, CREATED_AT, api) is None
+    assert len(list_calls) == shard_durations.MAX_RUN_PAGES
+    assert artifact_calls == [1]
+
+
+def test_fetch_skips_same_sha_repeats_and_keeps_cancelled_runs_separate():
+    runs: list[dict[str, object]] = [
+        {'id': 400, 'head_sha': 'sha-a', 'status': 'completed', 'conclusion': 'success'},
+        {'id': 399, 'head_sha': 'sha-a', 'status': 'completed', 'conclusion': 'success'},
+        {'id': 398, 'head_sha': 'sha-b', 'status': 'completed', 'conclusion': 'cancelled'},
+        {'id': 397, 'head_sha': 'sha-b', 'status': 'completed', 'conclusion': 'success'},
+    ]
+    artifact_calls: list[int] = []
+
+    def api(path: str) -> bytes:
+        if '/actions/workflows/' in path:
+            return json.dumps({'workflow_runs': runs}).encode()
+        if '/artifacts?' in path:
+            run_id = int(path.split('/')[5])
+            artifact_calls.append(run_id)
+            if run_id == 397:
+                return json.dumps({'total_count': 1, 'artifacts': [_artifact(1, f'{PREFIX}1')]}).encode()
+            return json.dumps({'total_count': 0, 'artifacts': []}).encode()
+        if path.endswith('/1/zip'):
+            return _zip({'a': 1.0})
+        raise AssertionError(path)
+
+    assert shard_durations.fetch(REPO, PREFIX, 1, CREATED_AT, api) == (397, {'a': 1.0})
+    assert artifact_calls == [399, 398, 397]
 
 
 def test_compare_flags_new_slow_and_slower_tests():

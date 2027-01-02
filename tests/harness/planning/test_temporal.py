@@ -31,7 +31,6 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.planning import Planning
-from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.harness.planning.main_recorded_temporal_parallel_plan_call import (
     MAIN_RECORDED_PARALLEL_PLAN_CALL_HISTORY,
     MAIN_RECORDED_PARALLEL_PLAN_CALL_WORKFLOW_ID,
@@ -40,7 +39,7 @@ from tests.harness.planning.main_recorded_temporal_parallel_plan_call import (
 )
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), skip_temporal_sandbox_on_314]
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
 
 
 @pytest.fixture(scope='module')

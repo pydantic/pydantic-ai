@@ -108,6 +108,7 @@ def scan() -> PackageScan:
     return PackageScan(Path(pydantic_ai.__file__).parent)
 
 
+@pytest.mark.slow(reason='counts the steps of every pattern the package compiles, each at growing input sizes')
 def test_scanning_is_linear(scan: PackageScan):
     failures = {
         label: failure

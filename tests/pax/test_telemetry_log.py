@@ -423,6 +423,7 @@ def test_runtime_log_respects_disabled_last_resort_explicit_warning_file_and_nes
         logging.getLogger('logfire').warning('goes to telemetry even when nested inside runtime_log')
         warnings.showwarning('explicit target', UserWarning, 'sample.py', 1, file=explicit_file)
         sys.unraisablehook(_UnraisableArgs(RuntimeError, RuntimeError('no obj'), None, None, None))
+        sys.unraisablehook(_UnraisableArgs(RuntimeError, RuntimeError('with obj'), None, None, 'the object'))
         threading.excepthook(threading.ExceptHookArgs((RuntimeError, RuntimeError('no thread'), None, None)))
 
     assert forwarded == [('explicit target', UserWarning, 'sample.py', 1, explicit_file, None)]
@@ -431,6 +432,8 @@ def test_runtime_log_respects_disabled_last_resort_explicit_warning_file_and_nes
     assert 'goes to telemetry' not in pax_text
     assert 'ERROR pydantic_ai_pax.unraisable: Exception ignored in' in pax_text
     assert 'RuntimeError: no obj' in pax_text
+    assert "ERROR pydantic_ai_pax.unraisable: Exception ignored in: 'the object'" in pax_text
+    assert 'RuntimeError: with obj' in pax_text
     assert 'ERROR pydantic_ai_pax.thread: Exception in thread <unknown>' in pax_text
     assert 'RuntimeError: no thread' in pax_text
 

@@ -82,7 +82,7 @@ jobs:
 
       - uses: $/.github/actions/setup-uv
         with:
-          python-version: '3.13'
+          python-version: '3.14'
           enable-cache: ${{ inputs.use-caches }}
           cache-suffix: clai2-web
 

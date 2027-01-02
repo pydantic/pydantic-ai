@@ -1338,7 +1338,7 @@ async def test_a_cancellation_while_an_abandoned_run_stops_its_work_is_not_repla
     async def abandon() -> None:
         try:
             async with agent.iter('go') as run:
-                async for node in run:
+                async for node in run:  # pragma: no branch
                     if Agent.is_call_tools_node(node):
                         break
         except asyncio.CancelledError as error:
@@ -1907,7 +1907,7 @@ async def test_a_run_that_does_not_finish_stops_its_work_before_the_capabilities
     with no_leaked_tasks():
         if ending == 'abandoned':
             async with agent.iter('go') as run:
-                async for _ in run:
+                async for _ in run:  # pragma: no branch
                     if 'work' in handles:
                         break
         else:

@@ -1,6 +1,6 @@
 # Pax
 
-[![CI](https://github.com/pydantic/pydantic-ai/actions/workflows/ci.yml/badge.svg?event=push)](https://github.com/pydantic/pydantic-ai/actions/workflows/ci.yml?query=branch%3Amain)
+[![CI](https://github.com/pydantic/pydantic-ai/actions/workflows/ci.yml/badge.svg?event=schedule)](https://github.com/pydantic/pydantic-ai/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/pydantic-ai-pax.svg)](https://pypi.python.org/pypi/pydantic-ai-pax)
 [![versions](https://img.shields.io/pypi/pyversions/pydantic-ai-pax.svg)](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_pax)
 [![license](https://img.shields.io/github/license/pydantic/pydantic-ai.svg)](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/LICENSE)

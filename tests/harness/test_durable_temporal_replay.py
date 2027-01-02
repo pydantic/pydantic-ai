@@ -45,7 +45,6 @@ from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, Tem
 
 from ._temporal_cases import RUNNER, temporal_durability
 
-# No 3.14 skip, unlike the sandboxed Temporal suites: the sandbox is what fails there, and this module runs unsandboxed.
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-durable-temporal-replay')]
 
 _AGENTS: dict[str, Agent[None, str]] = {}

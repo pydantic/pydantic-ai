@@ -206,7 +206,7 @@ async def test_run_stream_events_break_while_a_tool_runs_keeps_completed_tool_re
 
     with no_leaked_tasks():
         async with agent.run_stream_events('go') as events:
-            async for event in events:
+            async for event in events:  # pragma: no branch
                 # `fast_tool`'s result: `first_tool` is still running, as it only returns after a long wait.
                 if isinstance(event, FunctionToolResultEvent):
                     break
@@ -2625,7 +2625,7 @@ async def test_iter_break_in_cancelled_scope_cancels_wrap_run_cleanup_like_the_s
             tg.start_soon(_permit_cleanup, cleanup)
             with anyio.CancelScope() as scope:
                 async with agent.iter('go') as agent_run:
-                    async for _node in agent_run:
+                    async for _node in agent_run:  # pragma: no branch
                         scope.cancel()
                         break
 
@@ -2913,7 +2913,7 @@ async def test_iter_break_teardown_propagates_external_cancellation():
 
     async def drive() -> None:
         async with agent.iter('go') as agent_run:
-            async for _node in agent_run:
+            async for _node in agent_run:  # pragma: no branch
                 break
 
     task = asyncio.create_task(drive())

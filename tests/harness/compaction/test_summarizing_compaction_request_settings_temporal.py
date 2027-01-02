@@ -29,13 +29,12 @@ from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
 from pydantic_ai_harness.compaction import SummarizingCompaction
-from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
+from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
     pytest.mark.xdist_group(name='harness-temporal-request-settings'),
-    skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]
 

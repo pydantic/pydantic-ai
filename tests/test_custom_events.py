@@ -968,7 +968,7 @@ def test_forward_referenced_payload_annotation():
     the deferred reference only exists on 3.14+; the classes are built from source to keep this module
     importable everywhere.
     """
-    if sys.version_info < (3, 14):
+    if sys.version_info < (3, 14):  # pragma: lax no cover
         pytest.skip('deferred (PEP 649) annotations require Python 3.14+')
     namespace: dict[str, Any] = {'CustomEvent': CustomEvent, 'dataclass': dataclass}
     try:

@@ -702,7 +702,7 @@ async def test_join_dispatched_mid_run_feeds_downstream_join(skip_step_3: bool):
     saw_step_3 = False
     with fail_after(READINESS_WAIT_TIMEOUT):
         async with g.build().iter() as run:
-            async for batch in run:
+            async for batch in run:  # pragma: no branch
                 if isinstance(batch, EndMarker):
                     break
                 if any(task.node_id == step_3.id for task in batch):

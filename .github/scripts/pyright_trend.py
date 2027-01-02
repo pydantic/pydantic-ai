@@ -1,18 +1,18 @@
 """Report whether Pyright got much slower on `main`.
 
-CI type-checks a `main` push that changes a file Pyright checks, in the `Type-check with Pyright` step of its
+CI's scheduled run type-checks each new head of `main`, in the `Type-check with Pyright` step of its
 `quality checks` job, and no run fails on how long that step took: one shared runner can take twice as long as
-another on the same commit. This compares the step's median duration over the newest `WINDOW` `main` push runs
+another on the same commit. This compares the step's median duration over the newest `WINDOW` scheduled `main` runs
 that ran it with its median over the `WINDOW` runs before those, and reports a slowdown when the newer median is at
 least `SLOWDOWN_FACTOR` times the older one.
 
 A median only moves once most of its runs are slow, so one slow runner never trips this. A slowdown is reported
 from the run that makes it most of the newer window until it is also most of the older one: about `WINDOW`
-consecutive `main` runs, which `pyright-trend.yml` covers by running this hourly. A slowdown fixed within about
-half a window of `main` runs is never reported.
+consecutive `main` runs, which `pyright-trend.yml` covers by running this every two hours. A slowdown fixed within
+about half a window of `main` runs is never reported.
 
 A check judges only when the newest `main` run finished within `FRESH_FOR`, so a window stops being judged `FRESH_FOR`
-after the newest `main` run. `FRESH_FOR` is longer than the hourly schedule because GitHub delays scheduled runs, so
+after the newest `main` run. `FRESH_FOR` is longer than the two-hour schedule because GitHub delays scheduled runs, so
 more than one check can judge the same window.
 
 Usage:
@@ -38,15 +38,45 @@ JOB_NAME = 'quality checks'
 STEP_NAME = 'Type-check with Pyright'
 WINDOW = 20
 SLOWDOWN_FACTOR = 1.5
-FRESH_FOR = timedelta(minutes=90)
-# A push that changes no file Pyright checks skips the step, so this many `main` runs are listed to find
-# `2 * WINDOW` that ran it.
+FRESH_FOR = timedelta(minutes=150)
+# Runs on a commit an earlier run tested skip the step, so paginate up to `MAX_RUN_PAGES` pages of
+# `RUNS_LISTED` completed `main` runs to find `2 * WINDOW` distinct commits that ran it.
 RUNS_LISTED = 100
+MAX_RUN_PAGES = 5
 
 
 def gh_api(arguments: Sequence[str]) -> list[str]:
     """Run `gh api` with `arguments`, which authenticates with `GH_TOKEN`, and return its output lines."""
     return subprocess.run(['gh', 'api', *arguments], check=True, capture_output=True, text=True).stdout.splitlines()
+
+
+def _list_tested_runs(api: GhApi, repo: str) -> list[tuple[str, str]]:
+    """Return `(run_id, updated_at)` for each distinct commit's oldest completed `success`/`failure` run."""
+    oldest_by_sha: dict[str, tuple[int, str]] = {}
+    for page in range(1, MAX_RUN_PAGES + 1):
+        batch = [
+            line.split('\t')
+            for line in api(
+                [
+                    f'repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs'
+                    f'?branch=main&event=schedule&status=completed&per_page={RUNS_LISTED}&page={page}',
+                    '--jq',
+                    '.workflow_runs[] | [.id, .updated_at, .head_sha, .conclusion] | @tsv',
+                ]
+            )
+            if line
+        ]
+        for run_id_text, updated_at, head_sha, conclusion in batch:
+            if conclusion not in ('success', 'failure'):
+                continue
+            # Each commit's oldest completed success/failure run is the one that ran CI; newer
+            # scheduled runs on the same `head_sha` repeat that result and skip `quality checks`.
+            run_id = int(run_id_text)
+            if head_sha not in oldest_by_sha or run_id < oldest_by_sha[head_sha][0]:
+                oldest_by_sha[head_sha] = (run_id, updated_at)
+        if len(batch) < RUNS_LISTED or len(oldest_by_sha) > RUNS_LISTED:
+            break
+    return [(str(run_id), updated_at) for run_id, updated_at in sorted(oldest_by_sha.values(), reverse=True)]
 
 
 def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
@@ -58,17 +88,7 @@ def main(api: GhApi = gh_api, now: datetime | None = None) -> int:
     check instead of passing it unjudged, and `0` otherwise.
     """
     repo = os.environ['GITHUB_REPOSITORY']
-    runs = [
-        line.split('\t')
-        for line in api(
-            [
-                f'repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs'
-                f'?branch=main&event=push&status=completed&per_page={RUNS_LISTED}',
-                '--jq',
-                '.workflow_runs[] | [.id, .updated_at] | @tsv',
-            ]
-        )
-    ]
+    runs = _list_tested_runs(api, repo)
     slower = False
     code = 0
     if not runs or (now or datetime.now(UTC)) - datetime.fromisoformat(runs[0][1]) > FRESH_FOR:

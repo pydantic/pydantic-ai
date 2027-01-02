@@ -981,6 +981,14 @@ def test_copy_state_needs_a_value_pydantic_can_serialize() -> None:
     with pytest.raises(UserError) as exc_info:
         CapabilityState(partial(list[int]), tool_access='copy')
     assert str(exc_info.value) == message
+
+    def unresolvable() -> list[int]:
+        raise NotImplementedError
+
+    unresolvable.__annotations__ = {'return': 'NotDefinedAnywhere'}
+    with pytest.raises(UserError) as exc_info:
+        CapabilityState(unresolvable, tool_access='copy')
+    assert str(exc_info.value) == message
     with pytest.raises(
         UserError, match=r"^`CapabilityState\(\.\.\., tool_access='copy'\)` needs a value Pydantic can serialize"
     ):

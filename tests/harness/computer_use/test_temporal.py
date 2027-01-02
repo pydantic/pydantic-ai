@@ -24,7 +24,6 @@ from temporalio.workflow import ActivityConfig
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.computer_use import ComputerUse
-from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from .display_fakes import ScreenProvider
@@ -32,7 +31,6 @@ from .display_fakes import ScreenProvider
 pytestmark = [
     pytest.mark.temporal,
     pytest.mark.xdist_group(name='harness-temporal-computer-use'),
-    skip_temporal_sandbox_on_314,
 ]
 
 _provider = ScreenProvider(in_unit=activity.in_activity)

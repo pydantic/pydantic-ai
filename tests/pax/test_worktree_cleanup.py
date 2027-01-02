@@ -89,7 +89,8 @@ def test_suppression_failure_keeps_checkout(
         def stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
             if path == launched.path / '.git':
                 raise PermissionError('unreadable checkout identity')
-            return original_stat(path, follow_symlinks=follow_symlinks)
+            # Reached only on Pythons where `Path.exists` calls `Path.stat`.
+            return original_stat(path, follow_symlinks=follow_symlinks)  # pragma: lax no cover
 
         monkeypatch.setattr(Path, 'stat', stat)
     elif failure == 'read':

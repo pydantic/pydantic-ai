@@ -622,7 +622,7 @@ def test_marked_method_named_on_event_rejected() -> None:
             ) -> None: ...
 
     error: BaseException = exc_info.value
-    if type(error) is RuntimeError:
+    if type(error) is RuntimeError:  # pragma: lax no cover
         assert error.__cause__ is not None
         error = error.__cause__
     assert isinstance(error, UserError)

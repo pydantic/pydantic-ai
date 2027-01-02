@@ -128,107 +128,193 @@ fi
     return dict(line.split('=', maxsplit=1) for line in output.read_text(encoding='utf-8').splitlines())
 
 
-def _reuse_step() -> dict[str, object]:
+def _already_tested_step() -> dict[str, object]:
     steps = JOB_STEPS_ADAPTER.validate_python(_workflow()['jobs']['classify'])['steps']
-    (step,) = [step for step in steps if step.get('id') == 'reuse']
+    (step,) = [step for step in steps if step.get('id') == 'already-tested']
     return step
 
 
-def test_reuse_runs_only_on_a_push_to_main():
-    """On a merge group, `reuse` would let `check` skip every test job in the merge queue."""
-    assert _reuse_step()['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+def test_only_the_scheduled_run_skips_a_tested_commit():
+    """On a merge group, `already_tested` would let `check` skip every job in the merge queue."""
+    assert _already_tested_step()['if'] == "github.event_name == 'schedule'"
     job = JOB_ADAPTER.validate_python(_workflow()['jobs']['classify'])
-    # The merge-group run lookup needs it; without it every push runs in full.
+    # The lookup of earlier runs needs `actions: read`; without it every scheduled run tests the commit again.
     assert job['permissions'] == {'actions': 'read', 'contents': 'read', 'pull-requests': 'read'}
 
 
-def _reuse(
-    tmp_path: Path,
-    *,
-    green_runs: str = '1',
-    changed_files: tuple[str, ...] = ('pydantic_ai_slim/pydantic_ai/agent/__init__.py',),
-    before: str = '2026-12-10T13:00:00Z',
-    head: str = '2026-12-10T14:00:00Z',
-    file_count: int | None = None,
-    failing: str = '',
-) -> bool:
-    run = STRING_ADAPTER.validate_python(_reuse_step()['run'])
+@pytest.mark.parametrize(
+    ('runs', 'tested', 'passes'),
+    [
+        pytest.param([], False, True, id='new-commit'),
+        pytest.param([(1, 'success')], True, True, id='passed'),
+        pytest.param([(1, 'failure')], True, False, id='failed'),
+        # Newest first, as the API lists them. The oldest run tested the commit; the newer ones repeat its result.
+        pytest.param([(2, 'failure'), (1, 'success')], True, True, id='failed-then-rerun-green'),
+        pytest.param([(1, 'cancelled')], False, True, id='cancelled'),
+        pytest.param([(2, 'success'), (1, 'cancelled')], True, True, id='cancelled-then-passed'),
+        # The oldest run is on the second page.
+        pytest.param([(3, 'failure'), (2, 'failure'), (1, 'success')], True, True, id='oldest-on-a-later-page'),
+        # A re-run of this run must not read its own earlier attempt.
+        pytest.param([(99, 'failure')], False, True, id='itself'),
+        # A re-run of the oldest run tests again: the newer runs only repeated its result.
+        pytest.param([(101, 'failure'), (100, 'failure')], False, True, id='rerun-of-the-oldest'),
+        pytest.param(None, False, True, id='lookup-fails'),
+    ],
+)
+def test_scheduled_run_repeats_the_result_of_a_tested_commit(
+    tmp_path: Path, runs: list[tuple[int, str]] | None, tested: bool, passes: bool
+):
     gh = tmp_path / 'gh'
     gh.write_text(
         """#!/usr/bin/env bash
-if [[ "$*" == *"event=merge_group&status=success"* ]]; then
-  [[ "$GH_FAILING" != runs ]] || exit 1
-  printf '%s\\n' "$GH_GREEN_RUNS"
-elif [[ "$*" == *"/compare/before...head"* ]]; then
-  [[ "$GH_FAILING" != compare ]] || exit 1
-  printf '%s\\n' "$GH_COMPARE"
-else
-  exit 2
-fi
+[[ "$2" == --paginate && "$3" == *"event=schedule&branch=main&head_sha=head&status=completed"* && "$4" == --jq ]] || exit 2
+[[ -n "$GH_RUNS" ]] || exit 1
+jq -r "$5" <<< "$GH_RUNS"
 """,
         encoding='utf-8',
     )
     gh.chmod(0o755)
     output = tmp_path / 'github-output'
     output.touch()
-    count = len(changed_files) if file_count is None else file_count
+    listed = [
+        {'id': run_id, 'conclusion': result, 'html_url': f'https://runs/{run_id}'} for run_id, result in runs or []
+    ]
+    # Like `gh api --paginate --jq`, the fake applies the filter to each page in turn. A page holds two runs.
+    pages = [json.dumps({'workflow_runs': listed[i : i + 2]}) for i in range(0, max(len(listed), 1), 2)]
     env = {
         **os.environ,
         'PATH': f'{tmp_path}:{os.environ["PATH"]}',
         'GITHUB_OUTPUT': str(output),
         'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
         'GITHUB_SHA': 'head',
-        'BEFORE_SHA': 'before',
-        'GH_GREEN_RUNS': green_runs,
-        'GH_COMPARE': '\n'.join([before, head, str(count), *changed_files]),
-        'GH_FAILING': failing,
+        'GITHUB_RUN_ID': '99',
+        'GH_RUNS': '' if runs is None else '\n'.join(pages),
     }
-    process = subprocess.run(['bash', '-e', '-c', run], env=env, text=True, capture_output=True, check=False)
-    assert process.returncode == 0, process.stderr
-    return output.read_text(encoding='utf-8') == 'reuse=true\n'
-
-
-def test_main_push_reuses_a_green_merge_group(tmp_path: Path):
-    assert _reuse(tmp_path)
+    run = STRING_ADAPTER.validate_python(_already_tested_step()['run'])
+    process = subprocess.run(
+        ['bash', '-e', '-o', 'pipefail', '-c', run], env=env, text=True, capture_output=True, check=False
+    )
+    assert (process.returncode == 0) is passes, process.stdout + process.stderr
+    assert output.read_text(encoding='utf-8') == ('already_tested=true\n' if tested else '')
 
 
 @pytest.mark.parametrize(
-    'changed_file',
+    ('result', 'open_issue', 'other_run', 'expected'),
     [
-        'uv.lock',
-        'pyproject.toml',
-        'pydantic_ai_slim/pyproject.toml',
-        'uv.toml',
-        'pydantic_graph/uv.toml',
-        '.github/scripts/requirements.txt',
-        'requirements.in',
-        'constraints.txt',
-        'constraints.in',
-        '.github/workflows/ci.yml',
-        '.github/actions/setup-uv/action.yml',
-        'src/pydantic_ai_pax/web-ui/package-lock.json',
+        pytest.param('failure', '', None, 'issue create', id='new-failure'),
+        pytest.param('failure', '7', None, 'issue comment 7', id='still-failing'),
+        pytest.param('success', '7', None, 'issue close 7', id='fixed'),
+        pytest.param('success', '', None, '', id='green'),
+        pytest.param('success', '7', (100, 'newer', 'failure'), '', id='rerun-green-on-an-older-commit'),
+        pytest.param('failure', '', (100, 'newer', 'success'), '', id='rerun-red-on-an-older-commit'),
+        pytest.param('success', '7', (100, 'newer', 'cancelled'), 'issue close 7', id='newer-run-cancelled'),
+        # Newer runs on the same commit only repeated this run's earlier result.
+        pytest.param('success', '7', (100, 'head', 'failure'), 'issue close 7', id='rerun-after-a-flake'),
+        pytest.param('success', '7', (98, 'older', 'failure'), 'issue close 7', id='older-run'),
     ],
 )
-def test_main_push_runs_in_full_when_cache_inputs_change(tmp_path: Path, changed_file: str):
-    assert not _reuse(tmp_path, changed_files=('README.md', changed_file))
+def test_scheduled_run_reports_to_one_issue(
+    tmp_path: Path, result: str, open_issue: str, other_run: tuple[int, str, str] | None, expected: str
+):
+    job = JOB_ADAPTER.validate_python(_workflow()['jobs']['report-main-run'])
+    assert "needs.classify.outputs.already_tested != 'true'" in STRING_ADAPTER.validate_python(job['if'])
+    (step,) = JOB_STEPS_ADAPTER.validate_python(job)['steps']
+    gh = tmp_path / 'gh'
+    gh.write_text(
+        """#!/usr/bin/env bash
+case "$*" in
+  api*"/issues?state=open"*) echo "$OPEN_ISSUE" ;;
+  api*"/jobs?"*) echo '- [mypy](https://jobs/1)' ;;
+  api*"status=success"*) echo green ;;
+  api*"event=schedule&branch=main&status=completed"*) jq -r "$4" <<< "$OTHER_RUNS" ;;
+  issue*) echo "$*" >> "$CALLS" ;;
+  *) exit 2 ;;
+esac
+""",
+        encoding='utf-8',
+    )
+    gh.chmod(0o755)
+    calls = tmp_path / 'calls'
+    calls.touch()
+    other_runs: list[dict[str, object]] = []
+    if other_run is not None:
+        run_id, sha, conclusion = other_run
+        other_runs.append(
+            {'id': run_id, 'head_sha': sha, 'conclusion': conclusion, 'html_url': f'https://runs/{run_id}'}
+        )
+    env = {
+        **os.environ,
+        'PATH': f'{tmp_path}:{os.environ["PATH"]}',
+        'CALLS': str(calls),
+        'OPEN_ISSUE': open_issue,
+        'OTHER_RUNS': json.dumps({'workflow_runs': other_runs}),
+        'RESULT': result,
+        'TITLE': 'title',
+        'RUNNER_TEMP': str(tmp_path),
+        'GITHUB_SERVER_URL': 'https://github.com',
+        'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
+        'GITHUB_RUN_ID': '99',
+        'GITHUB_SHA': 'head',
+    }
+    run = STRING_ADAPTER.validate_python(step['run'])
+    process = subprocess.run(
+        ['bash', '-e', '-o', 'pipefail', '-c', run], env=env, text=True, capture_output=True, check=False
+    )
+    assert process.returncode == 0, process.stderr
+    called = calls.read_text(encoding='utf-8')
+    assert called.startswith(expected) and bool(called) is bool(expected)
+    if result == 'failure' and expected:
+        body = (tmp_path / 'body.md').read_text(encoding='utf-8')
+        assert '- [mypy](https://jobs/1)' in body
+        assert 'https://github.com/pydantic/pydantic-ai/compare/green...head' in body
 
 
-def test_main_push_runs_in_full_without_a_green_merge_group(tmp_path: Path):
-    assert not _reuse(tmp_path, green_runs='0')
-
-
-@pytest.mark.parametrize('failing', ['runs', 'compare'])
-def test_main_push_runs_in_full_when_a_lookup_fails(tmp_path: Path, failing: str):
-    assert not _reuse(tmp_path, failing=failing)
-
-
-def test_main_push_runs_in_full_on_a_truncated_file_list(tmp_path: Path):
-    assert not _reuse(tmp_path, file_count=300)
-
-
-@pytest.mark.parametrize('before', ['2026-12-10T11:59:00Z', 'null'])
-def test_main_push_runs_in_full_on_the_first_push_of_a_window(tmp_path: Path, before: str):
-    assert not _reuse(tmp_path, before=before)
+def test_scheduled_run_issue_lookup_excludes_prs_and_avoids_sigpipe(tmp_path: Path):
+    job = JOB_ADAPTER.validate_python(_workflow()['jobs']['report-main-run'])
+    (step,) = JOB_STEPS_ADAPTER.validate_python(job)['steps']
+    gh = tmp_path / 'gh'
+    gh.write_text(
+        """#!/usr/bin/env bash
+case "$*" in
+  api*"/issues?state=open"*) jq -r "$5" "$OPEN_ISSUES_FILE" ;;
+  api*"event=schedule&branch=main&status=completed"*) ;;
+  issue*) echo "$*" >> "$CALLS" ;;
+  *) exit 2 ;;
+esac
+""",
+        encoding='utf-8',
+    )
+    gh.chmod(0o755)
+    calls = tmp_path / 'calls'
+    calls.touch()
+    # A matching PR comes first (must be skipped), followed by enough matching issues to exceed
+    # the 64 KB pipe buffer so `head -n 1` would trigger SIGPIPE under `pipefail`.
+    issues: list[dict[str, object]] = [
+        {'number': 1, 'title': 'title', 'pull_request': {'url': 'https://api.github.com/pulls/1'}},
+        {'number': 7, 'title': 'title'},
+        *[{'number': number, 'title': 'title'} for number in range(100000, 120000)],
+    ]
+    issues_file = tmp_path / 'issues.json'
+    issues_file.write_text(json.dumps(issues), encoding='utf-8')
+    env = {
+        **os.environ,
+        'PATH': f'{tmp_path}:{os.environ["PATH"]}',
+        'CALLS': str(calls),
+        'OPEN_ISSUES_FILE': str(issues_file),
+        'RESULT': 'success',
+        'TITLE': 'title',
+        'RUNNER_TEMP': str(tmp_path),
+        'GITHUB_SERVER_URL': 'https://github.com',
+        'GITHUB_REPOSITORY': 'pydantic/pydantic-ai',
+        'GITHUB_RUN_ID': '99',
+        'GITHUB_SHA': 'head',
+    }
+    run = STRING_ADAPTER.validate_python(step['run'])
+    process = subprocess.run(
+        ['bash', '-e', '-o', 'pipefail', '-c', run], env=env, text=True, capture_output=True, check=False
+    )
+    assert process.returncode == 0, process.stderr
+    assert calls.read_text(encoding='utf-8').startswith('issue close 7')
 
 
 @pytest.mark.parametrize(
@@ -360,7 +446,7 @@ def test_incomplete_pr_file_list_defaults_to_full_ci(
 
 
 def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
-    outputs = _classify(tmp_path, [], event_name='push')
+    outputs = _classify(tmp_path, [], event_name='schedule')
 
     assert outputs == {
         'content_only': 'false',
@@ -747,6 +833,7 @@ def test_python_test_jobs_use_content_only_output():
         'mypy',
         'test',
         'test-all-extras',
+        'test-python-3-13',
         'test-durable-exec',
         'test-render-local-runtime',
         'test-lowest-versions',
@@ -760,13 +847,11 @@ def test_python_test_jobs_use_content_only_output():
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
         assert "needs.classify.outputs.content_only != 'true'" in job['if']
 
-    for name in ('quality', 'workflow-checks'):
+    for name in ('quality', 'workflow-checks', 'complexity'):
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
-        assert job['if'] == "needs.classify.outputs.content_only != 'true'"
-    complexity = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['complexity'])
-    assert complexity['if'] == (
-        "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'"
-    )
+        assert job['if'] == (
+            "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.already_tested != 'true'"
+        )
 
 
 def test_harness_integration_changes_skips_where_no_live_job_can_run():
@@ -820,7 +905,7 @@ def test_aggregate_requires_the_selected_lightweight_job():
     harness_docs_skips = set(branches[3].split(','))
     harness_skips = set(branches[4].split(','))
     tag_skips = set(branches[5].split(','))
-    # `branches[6]` is the `main` push that reuses the merge group (see `test_ci_matrix.py`).
+    # `branches[6]` is the scheduled run on a commit that already passed (see `test_ci_matrix.py`).
     default_skips = set(branches[7].split(','))
     assert len(branches) == 8
 
@@ -973,7 +1058,7 @@ def test_pax_web_workflow_is_gated_on_the_classifier_output():
 
     assert job['if'] == (
         "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_web_changed == 'true'"
-        " && needs.classify.outputs.reuse != 'true'"
+        " && needs.classify.outputs.already_tested != 'true'"
     )
 
 
