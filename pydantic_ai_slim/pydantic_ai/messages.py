@@ -671,7 +671,10 @@ class DocumentUrl(FileUrl):
     @property
     def format(self) -> str:
         """The file format of the document, such as `'pdf'` or `'pptx'`: the extension its media type is known by."""
-        if format := _document_format(_utils.without_media_type_parameters(self.media_type)):
+        # With its parameters first: a parameterized `application/*` type is `'bin'`.
+        if format := _document_format(self.media_type) or _document_format(
+            _utils.without_media_type_parameters(self.media_type)
+        ):
             return format
         raise ValueError(f'Unknown document media type: {self.media_type}')
 
@@ -1005,7 +1008,8 @@ class BinaryContent:
         elif self.is_video:
             format = _video_format_lookup.get(media_type)
         else:
-            format = _document_format(media_type)
+            # With its parameters first: a parameterized `application/*` type is `'bin'`.
+            format = _document_format(self.media_type) or _document_format(media_type)
         if format is None:
             raise ValueError(f'Unknown media type: {self.media_type}')
         return format

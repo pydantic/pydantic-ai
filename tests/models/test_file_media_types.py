@@ -365,7 +365,7 @@ async def test_openai_chat_sends_a_yaml_structured_suffix_document_as_a_file(
 async def test_openai_chat_filename_of_a_document_whose_media_type_has_parameters(
     allow_model_requests: None, source: str
 ):
-    """Chat Completions reads a PDF named `filename.bin`, so the name doesn't change with `format`.
+    """A PDF typed with parameters is sent as `filename.bin`, which Chat Completions reads.
 
     Not a VCR test: it pins the filename on the wire for three sources, which cassette matching doesn't check.
     """

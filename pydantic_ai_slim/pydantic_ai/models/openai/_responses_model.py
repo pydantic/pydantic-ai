@@ -116,6 +116,7 @@ from ...messages import (
     UserPromptPart,
     VideoUrl,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
+    _document_format,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
 )
 from ...native_tools import (
@@ -4202,7 +4203,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 return ResponseInputFileContentParam(
                     type='input_file',
                     file_data=_file_data_uri(downloaded['data_type'], downloaded['data']),
-                    filename=f'filename.{item.format}',
+                    filename=f'filename.{_base_format(item)}',
                 )
             return ResponseInputFileContentParam(
                 type='input_file',
@@ -4423,6 +4424,11 @@ def _file_data_uri(media_type: str, data: str) -> str:
     return f'data:{_utils.without_media_type_parameters(media_type)};base64,{data}'
 
 
+def _base_format(item: BinaryContent | DocumentUrl) -> str:
+    """`item.format` of the media type without its parameters, which the API names the file by."""
+    return _document_format(_utils.without_media_type_parameters(item.media_type)) or item.format
+
+
 def binary_content_to_response_content(
     item: BinaryContent, context: str, *, model_name: str
 ) -> ResponseInputMediaParam:
@@ -4440,7 +4446,7 @@ def binary_content_to_response_content(
         return ResponseInputFileContentParam(
             type='input_file',
             file_data=_file_data_uri(item.media_type, item.base64),
-            filename=f'filename.{item.format}',
+            filename=f'filename.{_base_format(item)}',
         )
     elif item.is_audio:
         # `input_audio` reads the registered media type, such as `audio/wav` for `audio/x-wav`.

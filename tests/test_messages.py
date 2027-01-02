@@ -17,7 +17,9 @@ from enum import Enum
 from pathlib import Path
 from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
+from unittest.mock import patch
 
+import httpx2
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
@@ -106,7 +108,7 @@ from pydantic_ai.messages import (
     narrow_message_parts,
     post_compaction_window,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import ModelRequestParameters, download_item
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from tests.models.conftest import items_serialized_differently_inside_a_list
@@ -598,14 +600,14 @@ def test_binary_content_unknown_media_type():
         ('audio/mpeg;codecs=mp3', 'mp3'),
         ('video/mp4;codecs=avc1', 'mp4'),
         ('text/plain;charset=utf-8', 'txt'),
-        ('application/pdf;charset=binary', 'pdf'),
-        ('application/json;charset=utf-8', 'json'),
-        ('application/custom;charset=utf-8', 'bin'),
+        # A parameterized `application/*` type has the generic format.
+        ('application/pdf;charset=binary', 'bin'),
+        ('application/json;charset=utf-8', 'bin'),
         # Without parameters, the value is looked up as is.
         ('application/pdf ', 'bin'),
     ],
 )
-def test_binary_content_format_ignores_media_type_parameters(media_type: str, format: str):
+def test_binary_content_format_of_media_type_with_parameters(media_type: str, format: str):
     """Not a VCR test: `format` is a property computed from `media_type`, so no request is involved."""
     binary_content = BinaryContent(data=b'Hello, world!', media_type=media_type)
     assert binary_content.format == format
@@ -619,15 +621,24 @@ def test_binary_content_format_ignores_media_type_parameters(media_type: str, fo
         (AudioUrl('https://example.com/a', media_type='audio/mpeg;codecs=mp3'), 'mp3'),
         (VideoUrl('https://example.com/a', media_type='video/mp4;codecs=avc1'), 'mp4'),
         (DocumentUrl('https://example.com/a', media_type='text/plain;charset=utf-8'), 'txt'),
-        (DocumentUrl('https://example.com/a', media_type='application/pdf;charset=binary'), 'pdf'),
-        (DocumentUrl('https://example.com/a', media_type='application/yaml;charset=utf-8'), 'yaml'),
-        (DocumentUrl('https://example.com/a', media_type='application/custom;charset=utf-8'), 'bin'),
+        (DocumentUrl('https://example.com/a', media_type='application/pdf;charset=binary'), 'bin'),
         (UploadedFile(file_id='f', provider_name='openai', media_type='application/pdf;charset=binary'), 'pdf'),
     ],
 )
-def test_file_format_ignores_media_type_parameters(file: FileUrl | UploadedFile, format: str):
+def test_file_format_of_media_type_with_parameters(file: FileUrl | UploadedFile, format: str):
     """Not a VCR test: `format` is a property on each file part, so no request is involved."""
     assert file.format == format
+
+
+async def test_download_item_extension_of_parameterized_application_type():
+    """Not a VCR test: the download is replaced, and only the returned extension is under test."""
+    item = DocumentUrl('https://example.com/a', media_type='application/pdf;charset=binary')
+
+    with patch('pydantic_ai.models._download_within_request_budget') as download:
+        download.return_value = httpx2.Response(200, content=b'%PDF')
+        downloaded = await download_item(item, data_format='base64', type_format='extension')
+
+    assert downloaded['data_type'] == 'bin'
 
 
 def test_binary_content_text_like_is_not_a_document():

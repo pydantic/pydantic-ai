@@ -1562,9 +1562,8 @@ def host_derived_id(url: str) -> str | None:
 
 def without_media_type_parameters(media_type: str) -> str:
     """`media_type` without parameters such as `;charset=utf-8`, for format lookups."""
-    base, separator, _ = media_type.partition(';')
     # A value with no `;` is returned untouched, surrounding whitespace included.
-    return base.rstrip() if separator else media_type
+    return media_type.split(';', 1)[0].strip() if ';' in media_type else media_type
 
 
 def is_text_like_media_type(media_type: str) -> bool:
