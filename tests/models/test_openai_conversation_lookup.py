@@ -20,8 +20,10 @@ import pytest
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    BinaryImage,
     DocumentUrl,
     FinishReason,
+    ImageGenerationTool,
     ModelAPIError,
     ModelHTTPError,
     ModelRequest,
@@ -34,6 +36,7 @@ from pydantic_ai import (
     UsageLimitExceeded,
     capture_run_messages,
 )
+from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
@@ -1904,3 +1907,63 @@ async def test_openai_responses_raises_the_first_error_when_azure_filters_the_re
 
     assert exc_info.value.status_code == 404
     assert len(transport.bodies) == 3
+
+
+async def test_openai_responses_resends_a_generated_image_turn_after_the_response_is_deleted(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+):
+    """OpenAI refuses a generated image's ID once the response that made it is deleted, and accepts the request sent
+    once more without the image generation call.
+    """
+    async with AsyncOpenAI(
+        api_key=openai_api_key, http_client=request_capture.client, max_retries=0, timeout=300
+    ) as client:
+        model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(openai_client=client))
+        agent = Agent(
+            model,
+            # The model sometimes replies to an image request with no text, which only an image output accepts.
+            output_type=[str, BinaryImage],
+            capabilities=[
+                NativeTool(
+                    ImageGenerationTool(
+                        size='1024x1024',
+                        output_format='jpeg',
+                        output_compression=10,
+                        provider_settings={'openai': {'quality': 'low'}},
+                    )
+                )
+            ],
+            model_settings=OpenAIResponsesModelSettings(max_retries=0),
+        )
+        first = await agent.run(
+            'Generate an image of a red circle, then reply with the single word: done.',
+            usage_limits=UsageLimits(request_limit=1),
+        )
+        [image_call] = [
+            part
+            for part in first.response.parts
+            if isinstance(part, NativeToolCallPart) and part.tool_name == ImageGenerationTool.kind
+        ]
+        response_id = first.response.provider_response_id
+        assert response_id is not None
+        await client.responses.delete(response_id)
+
+        second = await agent.run(
+            'Reply with the single word: done.',
+            message_history=first.all_messages(),
+            usage_limits=UsageLimits(request_limit=1),
+        )
+
+    _, refused, resent = request_capture.bodies('/responses')
+    refused_input, resent_input = refused['input'], resent['input']
+    assert isinstance(refused_input, list) and isinstance(resent_input, list)
+    assert 'previous_response_id' not in refused
+    assert [
+        item.get('id')
+        for item in refused_input
+        if isinstance(item, dict) and item.get('type') == 'image_generation_call'
+    ] == [image_call.tool_call_id]
+    assert [
+        item for item in resent_input if isinstance(item, dict) and item.get('type') == 'image_generation_call'
+    ] == []
+    assert second.output == snapshot('done')
