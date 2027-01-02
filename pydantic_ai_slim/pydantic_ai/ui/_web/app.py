@@ -14,6 +14,7 @@ from pydantic_ai import Agent
 from pydantic_ai._utils import atomic_write_bytes, user_cache_dir
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import UsageLimits
 
 from ._hosts import HostValidationMiddleware, normalized_pattern
 from .api import BUNDLED_UI_SDK_VERSION, ModelsParam, create_api_app
@@ -148,6 +149,8 @@ def create_web_app(
     html_source: str | Path | None = None,
     sdk_version: Literal[5, 6, 7] = BUNDLED_UI_SDK_VERSION,
     allowed_hosts: Sequence[str] | None = None,
+    *,
+    usage_limits: UsageLimits | None = None,
 ) -> Starlette:
     """Create a Starlette app that serves a web chat UI for the given agent.
 
@@ -182,6 +185,8 @@ def create_web_app(
             with a `421`, so that a website cannot reach the UI on your machine by pointing a
             hostname it controls at you (DNS rebinding). Pass `['*']` to answer to any host, only
             if something in front of the app already authenticates requests.
+        usage_limits: Optional limits on model request count or token usage, applied to each agent run.
+            Defaults to `UsageLimits()`, which allows 50 model requests per run.
 
     Returns:
         A configured Starlette application ready to be served
@@ -202,6 +207,7 @@ def create_web_app(
         model_settings=model_settings,
         instructions=instructions,
         sdk_version=sdk_version,
+        usage_limits=usage_limits,
     )
 
     routes = [Mount('/api', app=api_app)]
