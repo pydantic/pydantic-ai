@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
 
 from pydantic import Discriminator, Field
 
@@ -1531,6 +1531,8 @@ def _share_metadata(value: object, memo: dict[int, Any]) -> None:
 def says_the_same(a: object, b: object) -> bool:
     """Whether `a` and `b` tell the model the same, comparing every field but `metadata`, which the model doesn't read.
 
+    Fields left out of equality that carry authority (`_AUTHORITY_FIELDS`) are compared too, so an edit to one shows.
+
     A durable hook's return comes back through its engine rebuilt, with application metadata that needn't equal the
     original, such as a tuple that comes back a list, so a hook that changed nothing still compares the same.
     """
@@ -1541,7 +1543,7 @@ def says_the_same(a: object, b: object) -> bool:
         return type(a) is type(b) and all(
             says_the_same(getattr(a, f.name), getattr(b, f.name))
             for f in fields(a)
-            if f.compare and f.name != 'metadata'
+            if _is_said(f.name, compare=f.compare)
         )
     if isinstance(a, list | tuple) and isinstance(b, list | tuple):
         first, second = cast(Sequence[object], a), cast(Sequence[object], b)
@@ -1552,6 +1554,19 @@ def says_the_same(a: object, b: object) -> bool:
             says_the_same(value, second_map[key]) for key, value in first_map.items()
         )
     return _same_scalar(cast(object, a), b)
+
+
+_AUTHORITY_FIELDS: Final = frozenset({'replaced_authority'})
+"""Fields left out of equality that carry authority, so an edit to one in place still counts as a change.
+
+[`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority] says whether the history
+a summary replaced held untrusted content: a capability below `'operator'` that raised it in place would clear that.
+"""
+
+
+def _is_said(name: str, *, compare: bool) -> bool:
+    """Whether `says_the_same` compares a dataclass field: every compared one but `metadata`, and the authority ones."""
+    return (compare and name != 'metadata') or name in _AUTHORITY_FIELDS
 
 
 def _same_scalar(a: object, b: object) -> bool:
@@ -1584,7 +1599,7 @@ def _fingerprint(item: object) -> object:
         # The codec narrows binary content to the class its media type implies, which `says_the_same` ignores.
         kind = BinaryContent if isinstance(item, BinaryContent) else type(item)
         return kind, tuple(
-            _fingerprint(getattr(item, f.name)) for f in fields(item) if f.compare and f.name != 'metadata'
+            _fingerprint(getattr(item, f.name)) for f in fields(item) if _is_said(f.name, compare=f.compare)
         )
     if isinstance(item, list | tuple):
         return tuple(_fingerprint(value) for value in cast(Sequence[object], item))

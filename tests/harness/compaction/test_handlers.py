@@ -237,6 +237,43 @@ class TestHandlers:
         assert all(isinstance(part, SystemPromptPart) for part in ahead)
         assert [p.content for p in ahead if isinstance(p, SystemPromptPart)] == ['Be terse.']
 
+    @pytest.mark.parametrize(
+        'strategy',
+        [
+            pytest.param(ClearToolResults(keep_pairs=1), id='clear'),
+            pytest.param(DeduplicateFileReads(file_key=_file_key), id='dedup'),
+            pytest.param(SlidingWindowCompaction(keep_messages=3), id='sliding'),
+            pytest.param(SummarizingCompaction(_summarizer(), keep_messages=3), id='summarizing'),
+            pytest.param(TieredCompaction(tiers=[ClearToolResults(keep_pairs=1)], target_tokens=1), id='tiered'),
+            pytest.param(FallbackCompaction(fallback_chain=[SlidingWindowCompaction(keep_messages=3)]), id='fallback'),
+        ],
+    )
+    async def test_the_part_records_the_lowest_authority_it_replaced(self, strategy: AbstractCapability[None]) -> None:
+        """Core records it for every handler: the tool results it replaced are data, so the part says `'none'`."""
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=[strategy]).compact_history(_tool_turns(4))
+        [record] = result.compactions
+        assert record.part.replaced_authority == 'none'
+
+    @pytest.mark.parametrize(
+        'strategy',
+        [
+            pytest.param(SlidingWindowCompaction(keep_messages=1), id='sliding'),
+            pytest.param(SummarizingCompaction(_summarizer(), keep_messages=1), id='summarizing'),
+        ],
+    )
+    async def test_a_summary_of_user_turns_records_the_users_authority(
+        self, strategy: AbstractCapability[None]
+    ) -> None:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('Be terse.'), UserPromptPart('Our API uses PostgreSQL 17.')]),
+            _reply('Noted.'),
+            ModelRequest(parts=[UserPromptPart('And pgbouncer in front of it.')]),
+            _reply('Noted too.'),
+        ]
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=[strategy]).compact_history(history)
+        [record] = result.compactions
+        assert record.part.replaced_authority == 'user'
+
     async def test_tiered_reports_its_tiers_and_sums_their_usage(self) -> None:
         tiered = TieredCompaction(
             tiers=[ClearToolResults(keep_pairs=1), SummarizingCompaction(_summarizer(), keep_messages=2)],
