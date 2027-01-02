@@ -8399,6 +8399,153 @@ def test_transformer_untyped_array_explicit_strict_raises():
         OpenAIJsonSchemaTransformer(schema, strict=True).walk()
 
 
+@asynccontextmanager
+async def _capturing_strict_model() -> AsyncGenerator[tuple[OpenAIChatModel, list[bytes]]]:
+    """An `OpenAIChatModel` that records request bodies, so tests can inspect the tool schemas sent."""
+    request_bodies: list[bytes] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        request_bodies.append(request.content)
+        return httpx2.Response(
+            200,
+            json=completion_message(ChatCompletionMessage(content='Done.', role='assistant')).model_dump(mode='json'),
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        yield (
+            OpenAIChatModel(
+                'gpt-4o',
+                provider=OpenAIProvider(base_url='https://gateway.example/v1', api_key='test', http_client=client),
+            ),
+            request_bodies,
+        )
+
+
+def _sent_tool_function(request_bodies: list[bytes], name: str) -> dict[str, JsonValue]:
+    body = TypeAdapter(dict[str, JsonValue]).validate_json(request_bodies[0])
+    tools = cast(list[dict[str, JsonValue]], body['tools'])
+    (tool,) = (tool for tool in tools if cast(dict[str, JsonValue], tool['function'])['name'] == name)
+    return cast(dict[str, JsonValue], tool['function'])
+
+
+@pytest.mark.parametrize(
+    'property_schema',
+    [
+        pytest.param({}, id='empty'),
+        pytest.param(True, id='boolean'),
+        pytest.param({'description': 'anything'}, id='metadata-only'),
+    ],
+)
+def test_untyped_property_not_strict_compatible(property_schema: Any):
+    """An object property without a type-bearing keyword isn't strict-compatible.
+
+    A bare `Any` produces `{}`, a boolean node is untyped, and a metadata-only node like
+    `{'description': ...}` has no type either. OpenAI strict mode rejects all of them, so with
+    `strict=None` we must infer the schema can't be sent in strict mode.
+    """
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'value': property_schema},
+        'required': ['value'],
+    }
+    transformer = OpenAIJsonSchemaTransformer(schema, strict=None)
+    transformer.walk()
+    assert transformer.is_strict_compatible is False
+
+
+def test_untyped_property_explicit_strict_raises():
+    """With `strict=True`, an untyped property can't be repaired, so we raise instead of letting OpenAI 400."""
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'value': {}},
+        'required': ['value'],
+    }
+    with pytest.raises(UserError, match="OpenAI strict mode requires property 'value' to have a type"):
+        OpenAIJsonSchemaTransformer(schema, strict=True).walk()
+
+
+@pytest.mark.parametrize(
+    'property_schema',
+    [
+        pytest.param({'type': 'string'}, id='type'),
+        pytest.param({'$ref': '#/$defs/Foo'}, id='ref'),
+        pytest.param({'anyOf': [{'type': 'string'}, {'type': 'integer'}]}, id='anyOf'),
+        pytest.param({'enum': ['a', 'b']}, id='enum'),
+    ],
+)
+def test_transformer_typed_property_strict_compatible(property_schema: dict[str, Any]):
+    """A property whose schema carries a type-bearing keyword stays strict-compatible."""
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'value': property_schema},
+        'required': ['value'],
+        '$defs': {'Foo': {'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}},
+    }
+    transformer = OpenAIJsonSchemaTransformer(schema, strict=None)
+    transformer.walk()
+    assert transformer.is_strict_compatible is True
+
+
+class _AnyFieldPayload(BaseModel):
+    value: Any
+
+
+@pytest.mark.vcr(ignore_hosts=['gateway.example'])
+async def test_model_parameter_untyped_field_not_strict_compatible(allow_model_requests: None):
+    """A tool taking a model with an `Any` field sends the tool with strict mode disabled."""
+    async with _capturing_strict_model() as (model, request_bodies):
+        agent = Agent(model)
+
+        @agent.tool_plain
+        def echo(payload: _AnyFieldPayload) -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('Hello')
+
+    function = _sent_tool_function(request_bodies, 'echo')
+    assert 'strict' not in function
+    parameters = cast(dict[str, JsonValue], function['parameters'])
+    properties = cast(dict[str, JsonValue], parameters['properties'])
+    # A single model argument is flattened into the tool's own properties.
+    assert properties['value'] == {}
+    assert parameters.get('additionalProperties') is False
+
+
+@pytest.mark.vcr(ignore_hosts=['gateway.example'])
+async def test_typed_property_stays_strict_compatible(allow_model_requests: None):
+    """A tool whose argument has a type still sends `strict: true`."""
+    async with _capturing_strict_model() as (model, request_bodies):
+        agent = Agent(model)
+
+        @agent.tool_plain
+        def echo(value: str) -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('Hello')
+
+    function = _sent_tool_function(request_bodies, 'echo')
+    assert function['strict'] is True
+    parameters = cast(dict[str, JsonValue], function['parameters'])
+    properties = cast(dict[str, JsonValue], parameters['properties'])
+    assert properties['value'] == {'type': 'string'}
+
+
+@pytest.mark.vcr(ignore_hosts=['gateway.example'])
+async def test_array_items_not_strict_compatible(allow_model_requests: None):
+    """A tool taking `list[Any]` still sends the tool with strict mode disabled."""
+    async with _capturing_strict_model() as (model, request_bodies):
+        agent = Agent(model)
+
+        @agent.tool_plain
+        def echo(values: list[Any]) -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('Hello')
+
+    function = _sent_tool_function(request_bodies, 'echo')
+    assert 'strict' not in function
+
+
 _PREFIX_ITEMS_SCHEMAS = [
     pytest.param(
         {

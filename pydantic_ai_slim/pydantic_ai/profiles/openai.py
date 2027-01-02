@@ -1270,6 +1270,20 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
             elif any(k not in schema['required'] for k in schema['properties'].keys()):
                 self.is_strict_compatible = False
 
+        for name, property_schema in schema['properties'].items():
+            # A property is only typed in strict mode when its schema carries a type-bearing keyword; a
+            # boolean node, `{}` (a bare `Any`) or a metadata-only node like `{'description': ...}` is
+            # rejected by the API, and there's no way to repair it without inventing a type.
+            if isinstance(property_schema, dict) and any(key in property_schema for key in _TYPE_BEARING_KEYS):
+                continue
+            if self.strict is True:
+                raise UserError(
+                    f'OpenAI strict mode requires property {name!r} to have a type, but got an untyped schema '
+                    '(e.g. `Any`). Add a type annotation, or set `strict=False`.'
+                )
+            elif self.strict is None:  # pragma: no branch
+                self.is_strict_compatible = False
+
     def _check_array_items(self, schema: JsonSchema) -> None:
         # OpenAI strict mode requires an array to describe its elements' type via `items`. A bare
         # `list` produces an empty `items: {}`, `list[Any]` a boolean `items: true`, and a schema
