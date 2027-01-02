@@ -44,4 +44,5 @@
 ::: pydantic_ai.workspaces.windows
     options:
         members:
+            - make_directory_private
             - powershell_script

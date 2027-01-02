@@ -1052,7 +1052,7 @@ async def _prepare_transcript_path(
     configured_path: str | None,
     conversation_id: str | None,
 ) -> str:
-    """Resolve the workspace path for `transcript.json`, restricting default metadata paths on POSIX."""
+    """Resolve the workspace path for `transcript.json`, restricting default metadata paths on this machine."""
     if configured_path is not None:
         return await workspace.resolve(resolve_transcript_path(configured_path, conversation_id))
     base = await metadata_dir(workspace, DEFAULT_TRANSCRIPT_SUBDIR)

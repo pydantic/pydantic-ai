@@ -18,6 +18,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from subprocess import DEVNULL, PIPE
+from typing import TYPE_CHECKING
 
 import anyio
 import anyio.abc
@@ -27,7 +28,11 @@ from pydantic_ai._utils import run_in_executor
 from ._host import HostWorkspaceBackend
 from .protocol import CommandResult, SupportsPlatform, SupportsRunInDirectory, WorkspaceCommand, WorkspacePlatform
 
-__all__ = ('WindowsWorkspaceBackend', 'powershell_script')
+if TYPE_CHECKING:
+    import ctypes
+    from ctypes import wintypes
+
+__all__ = ('WindowsWorkspaceBackend', 'make_directory_private', 'powershell_script')
 
 _INHERITED_ENV = (
     'PATH',
@@ -93,52 +98,177 @@ _SCRIPT_NAME = 'script.ps1'
 _PRIVATE_DACL = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)'
 """Full control for SYSTEM, Administrators and the owner only, inherited by what the directory holds."""
 
+_OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 
 
-def _make_private(directory: str) -> None:
-    """Replace `directory`'s ACL, which it inherits from the temporary directory, with `_PRIVATE_DACL`.
+def make_directory_private(directory: str | Path) -> bool:
+    """Give only its owner, SYSTEM and Administrators access to `directory` and what it holds, on Windows.
 
-    `mkdtemp` does the same itself since Python 3.11.10, 3.12.4 and 3.13, but not on earlier patch releases.
+    Existing contents lose the access they inherited, but keep any granted on them directly.
+    Raises `PermissionError` when `directory` is a symlink or junction, or belongs to another account.
+    Returns `False`, changing nothing, on a filesystem without ACLs, such as exFAT; else `True`.
     """
+    if not _on_windows():
+        raise NotImplementedError('`make_directory_private` only runs on Windows.')
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32, advapi32 = _file_security_api()
+    get_last_error = getattr(ctypes, 'get_last_error')
+    directory = os.fspath(directory)
+
+    # `READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES`, shared with everyone, `OPEN_EXISTING`,
+    # `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`. One handle, so what is checked is what is changed.
+    opened = kernel32.CreateFileW(directory, 0x60080, 0x7, None, 3, 0x02200000, None)
+    if opened == wintypes.HANDLE(-1).value:
+        raise OSError(None, 'could not open the directory', directory, get_last_error())
+    handle = wintypes.HANDLE(opened)
+    current, private = ctypes.c_void_p(), ctypes.c_void_p()
+    text = wintypes.LPWSTR()
+    try:
+        if not _has_acls(kernel32, handle):
+            return False
+
+        # `FileAttributeTagInfo`: the attributes, then the reparse tag. Only a tag with the name surrogate bit leads
+        # elsewhere; OneDrive's folders have another.
+        tag_info = (wintypes.DWORD * 2)()
+        if not kernel32.GetFileInformationByHandleEx(
+            handle, 9, tag_info, ctypes.sizeof(tag_info)
+        ):  # pragma: no cover - needs a filesystem that doesn't report reparse tags
+            # `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_PARAMETER`: it has no reparse points.
+            if (status := get_last_error()) not in (1, 50, 87):
+                raise OSError(None, 'could not check for a link', directory, status)
+        if tag_info[0] & 0x400 and tag_info[1] & 0x20000000:
+            raise PermissionError(errno.EACCES, 'is a symbolic link or junction; refusing to use it', directory)
+
+        owner = ctypes.c_void_p()
+        information = _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
+        if status := advapi32.GetSecurityInfo(
+            handle, 1, information, ctypes.byref(owner), None, None, None, ctypes.byref(current)
+        ):  # pragma: no cover - the handle has `READ_CONTROL`
+            raise OSError(None, 'could not read the owner', directory, status)
+        if not _is_current_account(advapi32, owner):
+            raise PermissionError(errno.EACCES, 'is not owned by the current user; refusing to use it', directory)
+
+        # A failure leaves `text` null, which counts as not private yet.
+        advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            current, 1, _DACL_SECURITY_INFORMATION, ctypes.byref(text), None
+        )
+        flags, _, entries = (text.value or '').partition('(')
+        if 'P' in flags and entries == _PRIVATE_DACL.partition('(')[2]:
+            return True
+
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            _PRIVATE_DACL, 1, ctypes.byref(private), None
+        ):  # pragma: no cover - the descriptor is fixed
+            raise OSError(errno.EINVAL, 'invalid security descriptor', _PRIVATE_DACL)
+        dacl, present, defaulted = ctypes.c_void_p(), wintypes.BOOL(), wintypes.BOOL()
+        advapi32.GetSecurityDescriptorDacl(private, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted))
+        # Unlike `SetFileSecurityW`, this updates what existing contents inherit: Windows doesn't check a parent
+        # directory's ACL when a file in it is opened by its full path.
+        information = _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION
+        if status := advapi32.SetSecurityInfo(
+            handle, 1, information, None, None, dacl, None
+        ):  # pragma: no cover - the handle has `WRITE_DAC`
+            raise OSError(None, 'could not make the directory private', directory, status)
+        return True
+    finally:
+        for allocated in (text, current, private):
+            kernel32.LocalFree(allocated)
+        kernel32.CloseHandle(handle)
+
+
+def _file_security_api() -> tuple[ctypes.CDLL, ctypes.CDLL]:
+    """`kernel32` and `advapi32`, with the functions `make_directory_private` uses declared."""
     import ctypes
     from ctypes import wintypes
 
     # `WinDLL` exists only on Windows; it is a `CDLL` subclass.
     win_dll: type[ctypes.CDLL] = getattr(ctypes, 'WinDLL')
-    advapi32 = win_dll('advapi32')
-    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)
-    convert.restype = wintypes.BOOL
-    set_security = advapi32.SetFileSecurityW
-    set_security.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p)
-    set_security.restype = wintypes.BOOL
-    local_free = win_dll('kernel32').LocalFree
-    local_free.argtypes = (ctypes.c_void_p,)
+    kernel32, advapi32 = win_dll('kernel32', use_last_error=True), win_dll('advapi32')
+    handle, dword, flag, pointer, text = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.BOOL,
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+    )
+    out_dword, out_flag, out_pointer = ctypes.POINTER(dword), ctypes.POINTER(flag), ctypes.POINTER(pointer)
+    declare = (
+        (kernel32.CreateFileW, handle, (text, dword, dword, pointer, dword, dword, handle)),
+        (kernel32.GetFileInformationByHandleEx, flag, (handle, ctypes.c_int, pointer, dword)),
+        (
+            kernel32.GetVolumeInformationByHandleW,
+            flag,
+            (handle, pointer, dword, pointer, pointer, out_dword, pointer, dword),
+        ),
+        (kernel32.LocalFree, pointer, (pointer,)),
+        (kernel32.CloseHandle, flag, (handle,)),
+        (
+            advapi32.GetSecurityInfo,
+            dword,
+            (handle, ctypes.c_int, dword, out_pointer, out_pointer, out_pointer, out_pointer, out_pointer),
+        ),
+        (advapi32.SetSecurityInfo, dword, (handle, ctypes.c_int, dword, pointer, pointer, pointer, pointer)),
+        (
+            advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW,
+            flag,
+            (pointer, dword, dword, ctypes.POINTER(wintypes.LPWSTR), out_dword),
+        ),
+        (
+            advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            flag,
+            (text, dword, out_pointer, out_dword),
+        ),
+        (advapi32.GetSecurityDescriptorDacl, flag, (pointer, out_flag, out_pointer, out_flag)),
+        (advapi32.GetTokenInformation, flag, (handle, ctypes.c_int, pointer, dword, out_dword)),
+        (advapi32.EqualSid, flag, (pointer, pointer)),
+    )
+    for function, result, arguments in declare:
+        function.restype, function.argtypes = result, arguments
+    return kernel32, advapi32
 
-    descriptor = ctypes.c_void_p()
-    if not convert(_PRIVATE_DACL, 1, ctypes.byref(descriptor), None):  # pragma: no cover - the descriptor is fixed
-        raise OSError(errno.EINVAL, 'invalid security descriptor', _PRIVATE_DACL)
-    try:
-        information = _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION
-        if not set_security(directory, information, descriptor):  # pragma: no cover - the owner can set its ACL
-            raise OSError(errno.EACCES, 'could not make the directory private', directory)
-    finally:
-        local_free(descriptor)
+
+def _has_acls(kernel32: ctypes.CDLL, handle: wintypes.HANDLE) -> bool:
+    """Whether the filesystem `handle` is on stores ACLs; `True` when Windows can't tell."""
+    import ctypes
+    from ctypes import wintypes
+
+    flags = wintypes.DWORD()
+    known = kernel32.GetVolumeInformationByHandleW(handle, None, 0, None, None, ctypes.byref(flags), None, 0)
+    return not known or bool(flags.value & 0x8)  # `FILE_PERSISTENT_ACLS`
+
+
+def _is_current_account(advapi32: ctypes.CDLL, sid: ctypes.c_void_p) -> bool:
+    """Whether `sid` is this process's user, or what owns the files it creates (Administrators, when elevated)."""
+    import ctypes
+    from ctypes import wintypes
+
+    token = wintypes.HANDLE(-6)  # `GetCurrentThreadEffectiveToken()`
+    for token_information in (1, 4):  # `TokenUser`, `TokenOwner`: each starts with a pointer to a SID
+        buffer = ctypes.create_string_buffer(256)
+        size = wintypes.DWORD()
+        if advapi32.GetTokenInformation(
+            token, token_information, buffer, len(buffer), ctypes.byref(size)
+        ) and advapi32.EqualSid(sid, ctypes.c_void_p.from_buffer(buffer)):
+            return True
+    return False
 
 
 def _write_script(script: str) -> str:
     """A new temporary directory holding `powershell_script(script)` as `_SCRIPT_NAME`.
 
     The script may hold secrets, so the directory is for this user alone: `mkdtemp` gives it mode `0o700`, and on
-    Windows it gets `_PRIVATE_DACL` before the script is written. UTF-8 with a BOM, like the harness's `command.ps1`,
-    so the file reads correctly with `-File` too; `ReadAllText` doesn't need it.
+    Windows it gets `_PRIVATE_DACL` before the script is written, unless its filesystem has no ACLs. UTF-8 with a BOM,
+    like the harness's `command.ps1`, so the file reads correctly with `-File` too; `ReadAllText` doesn't need it.
     """
     directory = tempfile.mkdtemp(prefix='pydantic-ai-')
     try:
         if sys.platform == 'win32':
-            _make_private(directory)
+            make_directory_private(directory)
         with open(os.path.join(directory, _SCRIPT_NAME), 'x', encoding='utf-8-sig', newline='') as file:
             file.write(powershell_script(script))
     except BaseException:

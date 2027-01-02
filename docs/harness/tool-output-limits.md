@@ -351,6 +351,10 @@ With a `LocalWorkspace`, or a `LocalWorkspaceBackend` passed as `workspace=`,
 already at the key, which keeps its mode, and the target of a link planted there, which gets the umask mode.
 An existing directory is made owner-only. One that another user owns is refused, and the result is
 handled by the spill's fallback. The store also refuses it when reading.
+With a `WindowsWorkspace`, or a `WindowsWorkspaceBackend` passed as `workspace=`, the directory's ACL is set instead:
+only its owner, SYSTEM and Administrators keep access to the directory and what inherits from it. A junction on the way
+to the spill, or a directory there that another account owns, is refused the same way. A file already at the key keeps
+its owner and any access granted on it directly, and a filesystem without ACLs, such as exFAT, is left as it is.
 
 To keep spills in a different workspace than the run's, pass a backend:
 
