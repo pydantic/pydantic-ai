@@ -35,6 +35,7 @@ async def reply_with_a_cleanup_that_never_finishes(messages: list[ModelMessage],
         await anyio.sleep_forever()
     finally:
         with anyio.CancelScope(shield=True):
+            Path('cleanup-stuck').touch()
             await anyio.sleep_forever()
 
 

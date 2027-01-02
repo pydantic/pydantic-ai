@@ -410,19 +410,8 @@ async def test_closing_the_terminal_during_a_turn_saves_the_reply_and_the_finish
 
 @pytest.mark.subprocess(reason='only a process with a controlling terminal gets `SIGHUP` as that terminal closes')
 @pytest.mark.slow(reason='starts a real session in a fresh interpreter and waits for it to shut down')
-async def test_a_failed_repaint_ends_the_session_when_sighup_is_ignored(tmp_path: Path) -> None:
-    """As under `nohup`, no signal ends the session, so the failure has to.
-
-    Not a VCR test: the turn is a local `FunctionModel` one with no provider request.
-    """
-    _, errors = await close_the_terminal_during_a_turn(tmp_path, 'sighup-ignored')
-    assert (tmp_path / 'repaint-failed').exists(), errors
-
-
-@pytest.mark.subprocess(reason='only a process with a controlling terminal gets `SIGHUP` as that terminal closes')
-@pytest.mark.slow(reason='starts a real session in a fresh interpreter and waits for it to shut down')
 async def test_a_failed_repaint_saves_the_reply_when_sighup_is_ignored(tmp_path: Path) -> None:
-    """With no signal, the failed repaint ends the session, once the cancelled turn is saved.
+    """As under `nohup`, no signal ends the session, so the failure has to, once the cancelled turn is saved.
 
     Not a VCR test: the turn is a local `FunctionModel` one with no provider request.
     """
@@ -445,6 +434,7 @@ async def test_a_stuck_cleanup_does_not_keep_the_session_once_the_terminal_is_go
     """
     status, errors = await close_the_terminal_during_a_turn(tmp_path, 'sighup-ignored', 'stuck-cleanup')
     assert (tmp_path / 'repaint-failed').exists(), errors
+    assert (tmp_path / 'cleanup-stuck').exists(), errors
     assert status == 120, errors
     assert (tmp_path / 'ended').read_text() == 'error'
 
@@ -483,11 +473,14 @@ async def test_only_a_closed_terminal_is_ignored_by_the_interrupt_repaint(
 async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A second `Task.cancel` does not end the wait, which still ends once the terminal is gone.
+    """With a working terminal there is no limit, and a second `Task.cancel` does not end the wait.
+
+    The wait ends once the terminal is gone.
 
     Not a VCR test: the operation is local, with no provider request.
     """
-    monkeypatch.setattr(interrupts_module, 'SHUTDOWN_LIMIT', 0.05)
+    # A limit that started with a working terminal would expire at once.
+    monkeypatch.setattr(interrupts_module, 'SHUTDOWN_LIMIT', 0)
     interrupts = Interrupts(signals=False)
     started, cancelled, release, finished = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
 
@@ -506,7 +499,6 @@ async def test_the_wait_for_a_cancelled_operation_ends_once_the_terminal_is_gone
     running.cancel()
     await cancelled.wait()
     running.cancel()
-    # The terminal still works, so there is no limit that could end the wait here instead.
     await anyio.wait_all_tasks_blocked()
     absorbed = not running.done()
     interrupts.terminal_gone.set()
