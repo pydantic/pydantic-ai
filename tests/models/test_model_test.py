@@ -2687,6 +2687,44 @@ def test_test_model_network_format_in_an_any_of_beside_a_pattern(fmt: str, expec
     assert _JsonSchemaTestData(_arguments_schema(field, {})).generate() == {'field': expected}
 
 
+@pytest.mark.parametrize(
+    'field',
+    [
+        pytest.param({'oneOf': [{'type': 'string', 'format': 'ipvanyaddress'}], 'pattern': '^[a-z]$'}, id='one-of'),
+        pytest.param({'anyOf': [{'$ref': '#/$defs/Host'}], 'pattern': '^[a-z]$'}, id='any-of-ref'),
+        pytest.param({'oneOf': [{'$ref': '#/$defs/Host'}], 'pattern': '^[a-z]$'}, id='one-of-ref'),
+        pytest.param(
+            {'oneOf': [{'$ref': '#/$defs/Host'}], 'discriminator': {'propertyName': 'kind'}, 'pattern': '^[a-z]$'},
+            id='one-of-ref-with-discriminator',
+        ),
+        pytest.param({'$ref': '#/$defs/Host', 'pattern': '^[a-z]$'}, id='ref'),
+        pytest.param({'anyOf': [{'$ref': '#/$defs/HostUnion'}], 'pattern': '^[a-z]$'}, id='ref-to-one-of'),
+    ],
+)
+def test_test_model_pattern_beside_a_union_or_ref_to_a_network_format(field: JsonSchema):
+    """A `pattern` beside a `oneOf`, `anyOf` or `$ref` reaches the network format behind it.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    host: JsonSchema = {'type': 'string', 'format': 'ipvanyaddress'}
+    defs: dict[str, JsonSchema] = {'Host': host, 'HostUnion': {'oneOf': [host]}}
+    assert _JsonSchemaTestData(_arguments_schema(field, defs)).generate() == {'field': 'a'}
+
+
+def test_test_model_pattern_beside_a_property_names_ref():
+    """A `pattern` beside a `propertyNames` `$ref` reaches the network format it points at.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    field: JsonSchema = {
+        'type': 'object',
+        'propertyNames': {'$ref': '#/$defs/Host', 'pattern': '^[a-z]$'},
+        'additionalProperties': {'type': 'integer'},
+    }
+    defs: dict[str, JsonSchema] = {'Host': {'type': 'string', 'format': 'ipvanyaddress'}}
+    assert _JsonSchemaTestData(_arguments_schema(field, defs)).generate() == {'field': {'a': 0}}
+
+
 class _Contact(BaseModel):
     host: IPvAnyAddress
     interface: IPv6Interface

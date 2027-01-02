@@ -660,7 +660,7 @@ class _JsonSchemaTestData:
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
             return self._gen_any(self._merge_all_of(schema, all_of))
         elif ref := schema.get('$ref'):
-            return self._ref_gen(ref)
+            return self._ref_gen(ref, pattern=schema.get('pattern'))
         elif schema.get('anyOf'):
             return self._any_of_gen(schema)
         elif schema.get('oneOf') and 'type' not in schema:
@@ -703,10 +703,11 @@ class _JsonSchemaTestData:
                 return target
         return self.defs[name]
 
-    def _ref_gen(self, ref: str, required: Sequence[Any] = ()) -> Any:
+    def _ref_gen(self, ref: str, required: Sequence[Any] = (), pattern: object = None) -> Any:
         """Generate a referenced schema, stopping when it re-enters the active generation path.
 
-        Extra `required` keys (from a surrounding `oneOf`) are merged into the resolved target.
+        Extra `required` keys (from a surrounding `oneOf`) are merged into the resolved target, and so is a `pattern`
+        beside the `$ref`.
         """
         if ref in self._active_refs:
             return _RECURSIVE_REF
@@ -715,6 +716,8 @@ class _JsonSchemaTestData:
             resolved = self._resolve_ref(ref)
             if required and not isinstance(resolved, bool):
                 resolved = {**resolved, 'required': [*resolved.get('required', []), *required]}
+            if pattern is not None and not isinstance(resolved, bool):
+                resolved = {'pattern': pattern, **resolved}
             return self._gen_any(resolved)
         finally:
             self._active_refs.remove(ref)
@@ -814,6 +817,8 @@ class _JsonSchemaTestData:
             if not _utils.is_str_dict(member):
                 # a boolean subschema has no structure to generate from
                 return self._char()
+            if 'pattern' in schema:
+                member = {'pattern': schema['pattern'], **member}
             generated = self._one_of_member_gen(member, required)
             if generated is not _RECURSIVE_REF:
                 return generated
@@ -828,7 +833,7 @@ class _JsonSchemaTestData:
         if not required:
             return self._gen_any(member)
         if ref := member.get('$ref'):
-            return self._ref_gen(ref, required)
+            return self._ref_gen(ref, required, member.get('pattern'))
         return self._gen_any({**member, 'required': [*member.get('required', []), *required]})
 
     def _object_gen(self, schema: dict[str, Any]) -> Any:
@@ -896,10 +901,12 @@ class _JsonSchemaTestData:
         if not _utils.is_str_dict(property_names):
             return None
         if (ref := property_names.get('$ref')) and isinstance(ref, str):
+            beside = {'pattern': property_names['pattern']} if 'pattern' in property_names else {}
             try:
                 property_names = self._resolve_ref(ref)
             except (KeyError, TypeError):
                 return None
+            property_names = {**beside, **property_names} if _utils.is_str_dict(property_names) else property_names
         if not _utils.is_str_dict(property_names):
             return None
         if 'enum' in property_names or 'const' in property_names or 'format' in property_names:
