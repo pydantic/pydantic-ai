@@ -2218,10 +2218,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """`sent_input` with an interrupted output for each lost call of `response`, or `None` if none is lost.
 
         A lost call is a function call of `response`, according to OpenAI, that waits in the conversation's newest
-        items, and that neither the history holds nor `sent_input` answers. The retrieve is needed because a listed
-        item doesn't say which response made it: a call another client left waiting isn't ours to answer. The
-        response has to belong to the conversation. Outputs the conversation already holds for the retrieved
-        response's calls are left out, as OpenAI takes each only once.
+        100 items, and that neither the history holds nor `sent_input` answers. Only those items are read, so an older
+        waiting call isn't found. The retrieve is needed because a listed item doesn't say which response made it: a
+        call another client left waiting isn't ours to answer. The response has to belong to the conversation. The
+        resend leaves out outputs the conversation already holds for the retrieved response's calls.
         """
         extra_headers, timeout = self._build_request_options(model_settings)
         client = with_max_retries(self.client, model_settings)

@@ -1742,7 +1742,7 @@ class _WaitingCallServer:
             return self.listing_reply_after_refusal
         items = list(reversed(self.conversations.get(request.url.path.split('/')[-2], [])))
         limit = int(request.url.params['limit'])
-        page = {'object': 'list', 'data': items[:limit], 'first_id': None, 'last_id': None}
+        page: dict[str, object] = {'object': 'list', 'data': items[:limit], 'first_id': None, 'last_id': None}
         return httpx2.Response(200, json={**page, 'has_more': len(items) > limit})
 
     def _retrieve(self, response_id: str) -> httpx2.Response:
@@ -1781,7 +1781,11 @@ class _WaitingCallServer:
         if turn.stored:
             self.responses[response_id] = response
             for index, item in enumerate(sent):
-                held = {'type': 'message', 'id': f'item_{self.response_count}_{index}', 'status': 'completed'}
+                held: dict[str, object] = {
+                    'type': 'message',
+                    'id': f'item_{self.response_count}_{index}',
+                    'status': 'completed',
+                }
                 conversation.append({**held, **item})
             conversation.extend(turn.output)
         if not body.get('stream'):
@@ -1790,7 +1794,7 @@ class _WaitingCallServer:
 
 
 def _stream_turn(turn: _Turn, response: dict[str, object]) -> httpx2.Response:
-    in_progress = {**response, 'status': 'in_progress', 'output': list[object]()}
+    in_progress: dict[str, object] = {**response, 'status': 'in_progress', 'output': list[object]()}
     events: list[dict[str, object]] = [{'type': 'response.created', 'response': in_progress}]
     for index, item in enumerate(turn.output[: turn.read]):
         added = item
@@ -1809,7 +1813,7 @@ def _stream_turn(turn: _Turn, response: dict[str, object]) -> httpx2.Response:
                 }
             )
         events.append({'type': 'response.output_item.done', 'output_index': index, 'item': item})
-    headers = {'content-type': 'text/event-stream'}
+    headers: dict[str, str] = {'content-type': 'text/event-stream'}
     if turn.read is None:
         events.append({'type': 'response.completed', 'response': response})
     content = _sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))
@@ -2237,6 +2241,24 @@ async def test_openai_conversation_id_requires_the_response_to_belong_to_the_con
 
     assert exc_info.value.body == {'message': server.refusals[0], 'type': 'invalid_request_error'}
     assert server.requests == ['list', 'create', 'list', 'retrieve']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_does_not_retrieve_a_response_without_an_id(allow_model_requests: None):
+    """For a response without an ID, the first refusal is raised and no retrieve is sent.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
+        history[-1] = replace(message(history, ModelResponse, index=-1), provider_response_id=None)
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert exc_info.value.body == {'message': server.refusals[0], 'type': 'invalid_request_error'}
+    assert server.requests == ['list', 'create', 'list']
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
