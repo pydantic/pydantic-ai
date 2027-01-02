@@ -269,6 +269,36 @@ async def test_compaction_is_unchanged_for_a_structured_output_format(
     assert body.keys() <= {'model', 'input', 'instructions'}
 
 
+@pytest.mark.parametrize(
+    'params,settings,profile',
+    [
+        (None, OpenAIResponsesModelSettings(extra_body={'metadata': {'source': 'test'}}), None),
+        (
+            ModelRequestParameters(
+                function_tools=[_LOOKUP],
+                output_mode='prompted',
+                output_object=OutputObjectDefinition(json_schema={'type': 'object', 'properties': {}}),
+            ),
+            None,
+            OpenAIModelProfile(
+                supports_json_object_output=False, openai_responses_compact_supports_conversation_fields=True
+            ),
+        ),
+    ],
+    ids=['unrelated-extra-body', 'prompted-output-without-json-object'],
+)
+async def test_compaction_keeps_the_conversation_fields(
+    allow_model_requests: None,
+    params: ModelRequestParameters | None,
+    settings: OpenAIResponsesModelSettings | None,
+    profile: OpenAIModelProfile | None,
+):
+    """Not a VCR test: it pins which fields go with settings close to ones that leave them out."""
+    body = await _compaction_body(settings=_settings(settings), params=params, profile=profile)
+
+    assert {'tools', 'reasoning', 'text', 'parallel_tool_calls'} <= body.keys()
+
+
 async def test_compaction_of_computer_output_without_the_computer_tool_sends_only_that_tool(
     allow_model_requests: None,
 ):
@@ -604,7 +634,8 @@ async def test_compaction_sends_the_fields_by_default_for_one_model(
     """Not a VCR test: it pins which models get the fields."""
     body = await _compaction_body(model_name, settings=_settings())
 
-    assert ('tools' in body) is sends_fields
+    fields = {'tools', 'reasoning', 'text', 'parallel_tool_calls'} if sends_fields else set[str]()
+    assert body.keys() == {'model', 'input', *fields}
 
 
 async def test_compaction_does_not_declare_a_tool_the_history_has_not_added(allow_model_requests: None):
