@@ -589,6 +589,12 @@ def alias_kwargs(city: Annotated[str, Field(alias='cityName')], **counts: int) -
     pass
 
 
+def alias_choices_kwargs(
+    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'limit'))] = 10, **filters: int
+) -> None:
+    pass
+
+
 def typed_dict(venue: Venue, guests: int) -> None:
     pass
 
@@ -656,6 +662,16 @@ REVALIDATION_CASES = [
     RevalidationCase('alias-default', alias_default, {}, 'by_name', {'city': 'Paris'}),
     RevalidationCase(
         'alias-kwargs', alias_kwargs, {'cityName': 'Paris', 'nights': 2}, 'by_name', {'city': 'Paris', 'nights': 2}
+    ),
+    RevalidationCase(
+        'alias-choices-kwargs',
+        alias_choices_kwargs,
+        {'maxItems': 3, 'year': 2024},
+        'by_name',
+        {'limit': 3, 'year': 2024},
+    ),
+    RevalidationCase(
+        'alias-choices-kwargs-default', alias_choices_kwargs, {'year': 2024}, 'by_name', {'limit': 10, 'year': 2024}
     ),
     RevalidationCase(
         'typed-dict',
@@ -784,6 +800,20 @@ async def test_revalidate_function_call_reads_aliased_arguments_as_they_were_val
     else:
         with pytest.raises(ValidationError, match='Field required'):
             await revalidate_function_call(toolset, params, engine_spec=SPEC)
+
+
+async def test_alias_choices_schema_shows_the_first_choice():
+    """The model sees the first of the `AliasChoices` names, as the documented workaround says.
+
+    Not a VCR test: the tool's schema is built locally.
+    """
+    toolset = FunctionToolset[None]([alias_choices_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['alias_choices_kwargs']
+
+    assert tool.tool_def.parameters_json_schema['properties'] == snapshot(
+        {'maxItems': {'default': 10, 'type': 'integer'}}
+    )
 
 
 class Creds(BaseModel):

@@ -253,6 +253,11 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A tool that takes `**kwargs` and has an aliased parameter with a default can get the default in the activity in place
+of the value the model sent; see [Aliased tool
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#aliased-tool-arguments) for the
+workaround.
+
 A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
 the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. The value is stored in the
 orchestration history in plaintext, as the model response that requested the call already is. A secret that isn't in the

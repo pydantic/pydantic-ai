@@ -89,6 +89,8 @@ Task inputs and outputs are JSON, so the agent's `deps`, `model_settings`, the [
 
 A tool's child task gets a [`HatchetRunContext`][pydantic_ai.durable_exec.hatchet.HatchetRunContext] with the fields that cross the task boundary. To carry another field, subclass it with your own `serialize_run_context` and pass it as `run_context_type`.
 
+A tool that takes `**kwargs` and has an aliased parameter with a default can get the default in the child task in place of the value the model sent; see [Aliased tool arguments](overview.md#aliased-tool-arguments) for the workaround.
+
 ### Task Access and Retention
 
 The model request, tool, MCP and capability tasks are registered on the Hatchet tenant like any other task, so anyone with an API token for the tenant can run one directly, choosing its input: the tool arguments, `deps` and the serialized run context. That skips the checks your durable task makes before `agent.run()` and the ones the agent loop makes before it calls a tool. Give tenant API tokens only to callers you trust with the worker's tools and credentials, and don't rely on checks in the durable task to authorize a tool call.

@@ -462,6 +462,10 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A tool that takes `**kwargs` and has an aliased parameter with a default can get the default in the task run in place
+of the value the model sent; see [Aliased tool arguments](../durable_execution/overview.md#aliased-tool-arguments) for
+the workaround.
+
 A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
 the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Render stores the value in
 the task run's state in plaintext, as it already stores the model response that requested the call, for the [retention
