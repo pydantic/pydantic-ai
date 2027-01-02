@@ -6541,7 +6541,7 @@ async def test_xai_builtin_tool_failed_without_error_in_history(allow_model_requ
 async def test_xai_builtin_tool_failed_with_encrypted_content_in_history(allow_model_requests: None):
     """The replayed call and its encrypted tool result agree that the call failed.
 
-    Not a VCR test: a live server-side tool call can't be made to fail on demand.
+    Not a VCR test: no recording of a failed result with encrypted content exists, so the history is hand-built.
     """
     mock_client = MockXai.create_mock([create_response(content='I see it failed')])
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
