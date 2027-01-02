@@ -23,7 +23,7 @@ from opentelemetry.context import Context
 from pydantic import ValidationError
 from pydantic_core import SchemaValidator, core_schema
 
-from pydantic_ai import Agent, ConcurrencyLimiter, ModelRetry, RunContext
+from pydantic_ai import Agent, ConcurrencyLimiter, ModelRetry, RunContext, _utils
 from pydantic_ai._agent_graph import resolve_conversation_id
 from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority
 from pydantic_ai._run_context import get_current_run_context
@@ -10792,6 +10792,66 @@ async def test_realtime_cancellation_does_not_wait_for_sync_tool_worker() -> Non
         worker_release.set()
         assert await asyncio.to_thread(worker_finished.wait, 5)
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_realtime_sync_tool_timeout_does_not_wait_for_its_worker() -> None:
+    """Not a VCR test: a recording cannot observe whether the local worker thread outlives its timeout."""
+    worker_release = ThreadEvent()
+    worker_finished = ThreadEvent()
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain(timeout=0.01)  # real-wait: the tool's deadline is what's under test
+    def block() -> None:
+        worker_release.wait(READINESS_WAIT_TIMEOUT)
+        worker_finished.set()
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='block', args='{}'), ResponseDone()])
+    try:
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            events = [event async for event in session]
+        assert not worker_finished.is_set()
+    finally:
+        worker_release.set()
+        assert await anyio.to_thread.run_sync(worker_finished.wait, READINESS_WAIT_TIMEOUT)
+
+    result = next(event for event in events if isinstance(event, FunctionToolResultEvent))
+    assert isinstance(result.part, ToolReturnPart)
+    assert result.part.content == 'Timed out after 0.01 seconds.'
+
+
+async def test_ordinary_run_inside_a_realtime_tool_does_not_abandon_its_sync_tool_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not a VCR test: it reads how worker threads are awaited, which no recording can show.
+
+    Only anyio 4.17 and later waits for a thread on a native cancellation, and `uv.lock` pins an older one, so this
+    asserts what anyio is asked to do.
+    """
+    abandoned_on_cancel: list[bool] = []
+
+    async def run_sync(func: Callable[[], object], *, abandon_on_cancel: bool) -> object:
+        abandoned_on_cancel.append(abandon_on_cancel)
+        return await anyio.to_thread.run_sync(func, abandon_on_cancel=abandon_on_cancel)
+
+    monkeypatch.setattr(_utils, 'run_sync', run_sync)
+    inner = Agent(TestModel())
+
+    @inner.tool_plain
+    def inner_tool() -> None:
+        pass
+
+    outer: Agent[None, str] = Agent()
+
+    @outer.tool_plain
+    def delegate() -> str:
+        return anyio.from_thread.run(inner.run, 'go').output
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='delegate', args='{}'), ResponseDone()])
+    async with outer.realtime(FakeRealtimeModel(conn)).session() as session:
+        _ = [event async for event in session]
+
+    # The realtime tool's thread, then the ordinary run's tool's.
+    assert abandoned_on_cancel == [True, False]
 
 
 async def test_nested_run_cancellation_is_isolated_into_a_failed_tool_return() -> None:

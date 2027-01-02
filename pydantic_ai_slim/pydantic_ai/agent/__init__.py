@@ -2196,7 +2196,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Claimed before any user-supplied code runs in this context, for the run's whole lifetime: a run a hook or
         # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history`.
-        with claim_compaction_only_run() as compaction_only:
+        with claim_compaction_only_run() as compaction_only, _utils.abandon_realtime_tool_threads(False):
             # `for_run()` hooks run during preparation, before the run's state exists.
             with _run_user.bind_user_id(_run_user.resolve_user_id(user_id)):
                 prepared = await self._prepare_run(

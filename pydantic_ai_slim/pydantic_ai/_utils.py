@@ -113,6 +113,9 @@ _in_sync_callback: ContextVar[bool] = ContextVar('_in_sync_callback', default=Fa
 # deadline schedules: `anyio` cannot tell them apart. That is acceptable only because this dial is set
 # tightly around calls that are already armed with a deadline, whose owner asked for a timeout.
 _abandon_on_cancel: ContextVar[bool] = ContextVar('_abandon_on_cancel', default=False)
+# Set around a realtime session's tool calls, which a cancelled session doesn't wait for. Separate from
+# `_abandon_on_cancel` so an ordinary run started inside such a call can clear it without touching a deadline's.
+_abandon_realtime_tool_threads: ContextVar[bool] = ContextVar('_abandon_realtime_tool_threads', default=False)
 
 
 def check_no_nested_sync_run() -> None:
@@ -200,8 +203,9 @@ def abandon_threads_on_cancel() -> Generator[None]:
 
     Inside this context, a cancellation delivered while awaiting a worker thread abandons that thread
     -- it runs to completion in the background and its result is discarded -- instead of waiting for it
-    to finish. Outside it, [`anyio.to_thread.run_sync`][anyio.to_thread.run_sync] shields the await, so
-    the cancellation is only delivered once the thread returns.
+    to finish. Outside it, and outside a realtime tool call,
+    [`anyio.to_thread.run_sync`][anyio.to_thread.run_sync] shields the await, so the cancellation is only delivered
+    once the thread returns.
 
     This is used around calls that carry a deadline, so that [`anyio.fail_after`][anyio.fail_after] can
     actually raise `TimeoutError` when a sync function overruns it, rather than only after it returns.
@@ -214,6 +218,23 @@ def abandon_threads_on_cancel() -> Generator[None]:
         yield
     finally:
         _abandon_on_cancel.reset(token)
+
+
+@contextmanager
+def abandon_realtime_tool_threads(abandon: bool) -> Generator[None]:
+    """Set whether a cancelled realtime tool call abandons the worker threads running its sync functions.
+
+    A realtime session passes `True` around each tool call. An agent run passes `False`, so that one started
+    inside such a call cancels like any other run.
+
+    Yields:
+        None
+    """
+    token = _abandon_realtime_tool_threads.set(abandon)
+    try:
+        yield
+    finally:
+        _abandon_realtime_tool_threads.reset(token)
 
 
 async def run_in_executor(func: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs) -> _R:
@@ -250,7 +271,8 @@ async def run_in_executor(func: Callable[_P, _R], *args: _P.args, **kwargs: _P.k
 
     # AnyIO's worker future retains a raised error in its own traceback. Relay an outcome only here:
     # ThreadPoolExecutor needs a propagated exception to clear its worker frame.
-    outcome = await run_sync(partial(call_with_sync_agent_guard, True), abandon_on_cancel=_abandon_on_cancel.get())
+    abandon_on_cancel = _abandon_on_cancel.get() or _abandon_realtime_tool_threads.get()
+    outcome = await run_sync(partial(call_with_sync_agent_guard, True), abandon_on_cancel=abandon_on_cancel)
     try:
         if outcome[0] is True:
             return outcome[1]

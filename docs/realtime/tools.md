@@ -393,6 +393,11 @@ To abort the run instead, [`ctx.cancel()`](../tools-advanced.md#cancelling-the-r
 works as in a standard run: the call is likewise recorded as interrupted, and the `session()`
 context raises [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] carrying the completed history.
 
+A cancelled session doesn't wait for a synchronous tool. Its thread runs on in the background, the result is
+dropped, and side effects can still land, so don't close a resource it uses, such as one in `deps`, until the tool
+is done. With `anyio` 4.17 or later, the thread keeps its slot in the worker thread limit until it returns, so tools
+that hang can use up the slots other synchronous tools need.
+
 ## Delegating work during a call
 
 Realtime models do not provide structured output and can be weaker at complex reasoning than a
