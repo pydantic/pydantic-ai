@@ -1909,6 +1909,7 @@ async def test_openai_responses_raises_the_first_error_when_azure_filters_the_re
     assert len(transport.bodies) == 3
 
 
+@pytest.mark.moves_cache_prefix(reason='the resend leaves out an image generation call OpenAI no longer has')
 async def test_openai_responses_resends_a_generated_image_turn_after_the_response_is_deleted(
     allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
 ):
@@ -1966,4 +1967,45 @@ async def test_openai_responses_resends_a_generated_image_turn_after_the_respons
     assert [
         item for item in resent_input if isinstance(item, dict) and item.get('type') == 'image_generation_call'
     ] == []
+    assert second.output == snapshot('done')
+
+
+@pytest.mark.moves_cache_prefix(reason='the resend replaces a response OpenAI no longer has with the history')
+async def test_openai_previous_response_id_auto_resends_the_history_after_the_response_is_deleted(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+):
+    """OpenAI answers `previous_response_not_found` for a deleted response, and accepts the whole history.
+
+    A deleted response stands in for one OpenAI no longer keeps.
+    """
+    async with AsyncOpenAI(
+        api_key=openai_api_key, http_client=request_capture.client, max_retries=0, timeout=300
+    ) as client:
+        model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(openai_client=client))
+        agent = Agent(
+            model,
+            model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto', max_retries=0),
+        )
+        first = await agent.run('Reply with the single word: one.', usage_limits=UsageLimits(request_limit=1))
+        response_id = first.response.provider_response_id
+        assert response_id is not None
+        await client.responses.delete(response_id)
+
+        second = await agent.run(
+            'Reply with the single word: done.',
+            message_history=first.all_messages(),
+            usage_limits=UsageLimits(request_limit=1),
+        )
+
+    _, refused, resent = request_capture.bodies('/responses')
+    resent_input = resent['input']
+    assert isinstance(resent_input, list)
+    assert refused['previous_response_id'] == response_id
+    assert 'previous_response_id' not in resent
+    assert [item.get('type', item.get('role')) for item in resent_input if isinstance(item, dict)] == [
+        'user',
+        'reasoning',
+        'message',
+        'user',
+    ]
     assert second.output == snapshot('done')
