@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 from uuid import UUID
@@ -18,6 +19,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelResponse,
     ModelRetry,
+    OutputRetriesExceeded,
     RequestUsage,
     RunCancelled,
     RunContext,
@@ -27,10 +29,12 @@ from pydantic_ai import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, WrapModelRequestHandler
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.exceptions import SkipModelRequest
 from pydantic_ai.messages import ModelRequest, TextPart, UserPromptPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.result import StreamedRunResult
@@ -358,7 +362,10 @@ async def test_settling_a_run_whose_tool_call_failed_after_the_output_is_refused
     )
 
     @agent.tool_plain
-    def record_answer() -> str:
+    async def record_answer() -> str:
+        assert streamed.is_complete
+        with pytest.raises(UserError, match='still finishing'):
+            streamed.result
         raise RuntimeError('Storage is down.')
 
     async with agent.run_stream('Answer') as streamed:
@@ -368,6 +375,112 @@ async def test_settling_a_run_whose_tool_call_failed_after_the_output_is_refused
         assert streamed.is_complete
         with pytest.raises(UserError, match='stopped before it finished'):
             streamed.result
+
+    with pytest.raises(UserError, match='stopped before it finished'):
+        streamed.result
+
+
+@pytest.mark.parametrize(
+    'late, retries',
+    [(False, 1), (True, 1), (True, 0)],
+    ids=['at-eof', 'at-context-exit', 'at-context-exit-with-no-retry-budget'],
+)
+async def test_settling_a_run_after_model_request_rejection_is_refused(late: bool, retries: int) -> None:
+    """A run whose streamed response a model request hook rejected has no settled result, with or without a retry left.
+
+    Not a VCR test: a hook raising `ModelRetry` is local behavior that no provider response can trigger.
+    """
+
+    class RejectAtEOF(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            raise ModelRetry('Reject the response at EOF.')
+
+    class RejectAtContextExit(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            await handler(request_context)
+            raise ModelRetry('Reject the response at context exit.')
+
+    agent = Agent(
+        TestModel(custom_output_text='streamed'),
+        deps_type=type(None),
+        capabilities=[RejectAtContextExit() if late else RejectAtEOF()],
+        retries=retries,
+    )
+    streams: list[StreamedRunResult[None, str]] = []
+    error = UnexpectedModelBehavior if retries else OutputRetriesExceeded
+    match = 'hook rejected the streamed response' if retries else 'maximum output retries'
+    with pytest.raises(error, match=match):
+        async with agent.run_stream('Stream this') as streamed:
+            streams.append(streamed)
+            assert await streamed.get_output() == 'streamed'
+            assert streamed.is_complete
+            if late:
+                assert streamed.result.output == 'streamed'
+            else:
+                with pytest.raises(UserError, match='rejected'):
+                    streamed.result
+
+    [streamed] = streams
+    assert streamed.is_complete
+    with pytest.raises(UserError, match=r'rejected.*all_messages\(\)'):
+        streamed.result
+    assert isinstance(streamed.all_messages()[-1], ModelResponse)
+
+
+def agent_cutting_the_model_stream(replacement: ModelResponse | None) -> Agent[None, str]:
+    """An agent whose hook stops the model stream after its first chunk, then replaces the response or rejects it."""
+    first_chunk_sent = asyncio.Event()
+
+    async def stall_after_first_chunk(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Partial'
+        first_chunk_sent.set()
+        await asyncio.Event().wait()
+
+    class CutStream(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_chunk_sent.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            if replacement is None:
+                raise ModelRetry('Reject the response mid-stream.')
+            raise SkipModelRequest(replacement)
+
+    return Agent(
+        FunctionModel(stream_function=stall_after_first_chunk), deps_type=type(None), capabilities=[CutStream()]
+    )
+
+
+async def test_settling_a_run_rejected_while_the_model_was_streaming_is_refused() -> None:
+    """A `wrap_model_request` hook that stops the model stream to reject it leaves no settled result, even in context.
+
+    Not a VCR test: the hook has to cut the stream between two chunks, which a replayed response can't order.
+    """
+    agent = agent_cutting_the_model_stream(None)
+    with pytest.raises(UnexpectedModelBehavior, match='hook rejected the streamed response'):
+        async with agent.run_stream('Stream this') as streamed:
+            assert await streamed.get_output() == 'Partial'
+            with pytest.raises(UserError, match='rejected'):
+                streamed.result
+
+
+async def test_settling_a_run_whose_response_was_replaced_while_the_model_was_streaming() -> None:
+    """A `wrap_model_request` hook that stops the model stream to replace its response leaves a settled result.
+
+    Not a VCR test: the hook has to cut the stream between two chunks, which a replayed response can't order.
+    """
+    agent = agent_cutting_the_model_stream(ModelResponse(parts=[TextPart('Replaced.')]))
+    async with agent.run_stream('Stream this') as streamed:
+        await streamed.get_output()
+        assert streamed.result.output == 'Replaced.'
+
+    assert streamed.result.output == 'Replaced.'
 
 
 async def test_settling_a_run_cancelled_while_it_finishes_is_refused() -> None:
