@@ -606,7 +606,7 @@ def test_binary_content_unknown_media_type():
     ],
 )
 def test_binary_content_format_ignores_media_type_parameters(media_type: str, format: str):
-    """Unit test: `format` comes from the media type alone, and `media_type` keeps its parameters."""
+    """Not a VCR test: `format` is a property computed from `media_type`, so no request is involved."""
     binary_content = BinaryContent(data=b'Hello, world!', media_type=media_type)
     assert binary_content.format == format
     assert binary_content.media_type == media_type
@@ -626,7 +626,7 @@ def test_binary_content_format_ignores_media_type_parameters(media_type: str, fo
     ],
 )
 def test_file_format_ignores_media_type_parameters(file: FileUrl | UploadedFile, format: str):
-    """Unit test: every file part derives `format` the same way from a media type with parameters."""
+    """Not a VCR test: `format` is a property on each file part, so no request is involved."""
     assert file.format == format
 
 
