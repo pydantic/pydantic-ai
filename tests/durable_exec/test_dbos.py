@@ -255,7 +255,7 @@ from .queued_output import (
     submission_outcomes,
 )
 from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
-from .withdrawn_tool import spent_returns, withdrawn_tool_agent
+from .withdrawn_tool import gate_returns, gate_withdrawn_agent, spent_returns, withdrawn_tool_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
 # These tests exercise the wrapper-agent path on purpose; suppress the warning here
@@ -1256,6 +1256,138 @@ async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_outside_a_w
         'used up',
         "Tool 'spent' is no longer available, so it wasn't run.",
     ]
+
+
+@DBOS.step()
+def _gate_batch_sibling() -> str:
+    """The batch case's native sibling: a real recorded step, so the marker's position among steps is pinned."""
+    return 'ok'
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize(
+    'recorded_before,batch,gone',
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (False, False, True),
+        (True, False, True),
+    ],
+)
+async def test_dbos_gate_runs_a_withdrawn_catalog_tool_only_behind_its_patch(
+    allow_model_requests: None,
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_before: bool,
+    batch: bool,
+    gone: bool,
+) -> None:
+    """A workflow recorded with the gate catalog patch answered False recovers with the refusal it recorded.
+
+    `flip` leaves while native, then comes back below `'operator'` behind the gate. Recorded before the
+    patch, the gated call was refused and no tool unit was recorded for it, so recovery under this code
+    must find the next model request at the patch marker's position, answer False, and refuse it again.
+    Recorded with the patch, recovery finds the marker and runs the tool. Faking `DBOS.patch_async` for
+    just this patch while recording stands in for the code before the upgrade, which never asked it.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+    from pydantic_ai.durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
+
+    agent = gate_withdrawn_agent(
+        'gate_withdrawn_agent', DBOSDurability(), batch=batch, gone=gone, sibling=_gate_batch_sibling if batch else None
+    )
+    crash_armed = threading.Event()
+    workflow_id = f'gate-withdrawn-{uuid.uuid4()}'
+
+    @DBOS.workflow()
+    async def gate_withdrawn_workflow() -> list[str]:
+        returns = await gate_returns(agent)
+        if crash_armed.is_set():
+            crash_armed.clear()
+            raise _ProcessCrash
+        return returns
+
+    async def recorded_steps() -> list[str]:
+        steps = await dbos.list_workflow_steps_async(workflow_id)
+        return [step['function_name'] for step in steps]
+
+    if recorded_before:
+        original_patch_async = DBOS.patch_async
+
+        async def before_the_patch(patch_name: str) -> bool:
+            return (
+                False
+                if patch_name == GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
+                else await original_patch_async(patch_name)
+            )
+
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+
+    crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await gate_withdrawn_workflow()
+    monkeypatch.undo()
+    steps_before = await recorded_steps()
+
+    await asyncio.sleep(0.01)  # real-wait: let DBOS mark the crashed workflow pending before resuming it
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    returns = await handle.get_result()
+
+    marker = f'DBOS.patch-{GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH}'
+    assert await recorded_steps() == steps_before
+    refusal = "Tool 'flip' is no longer available, so it wasn't run."
+    absent = "The toolset has no tool 'flip'. Call one of the tools its catalog lists."
+    last = (
+        [absent]
+        if gone
+        else ['ok', refusal, refusal]
+        if batch and recorded_before
+        else ['ok', 'flip ran', 'flip ran']
+        if batch
+        else [refusal]
+        if recorded_before
+        else ['flip ran']
+    )
+    assert returns == ['flip ran', 'ok', 'ok', 'ok', *last]
+    assert (marker in steps_before) is (not recorded_before and not gone)
+    if batch:
+        # The marker lands during validation of the first divergent call: after the batch's model
+        # request, before its first execution step (the sibling).
+        if recorded_before:
+            assert steps_before == snapshot(
+                [
+                    'gate_withdrawn_agent__model.request',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'DBOS.patch-pydantic_ai:refuse_calls_to_withdrawn_tools',
+                    'gate_withdrawn_agent__model.request',
+                ]
+            )
+        else:
+            assert steps_before == snapshot(
+                [
+                    'gate_withdrawn_agent__model.request',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    'DBOS.patch-pydantic_ai:gate_catalog_tools_not_withdrawn',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                ]
+            )
 
 
 def _relay_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

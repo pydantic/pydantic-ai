@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .._run_context import RunContext
 
 __all__ = (
+    'GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH',
     'WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH',
     'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH',
     'default_sleep_records_timer',
@@ -38,6 +39,16 @@ resolving them runs `get_instructions` again, in durable units a history recorde
 before goes without them for the rest of the run, not only while it replays, since the engine keeps answering that the
 patch wasn't taken, and the prefix leaves them out either way. Asked only for a capability below `'operator'` that has
 such a wrapper.
+"""
+
+
+GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH = 'pydantic_ai:gate_catalog_tools_not_withdrawn'
+"""Patch ID marking durable histories in which a gated catalog tool history records as withdrawn runs when called.
+
+A history recorded before ran no tool unit for such a call: the definition gate's nested manager refused it as
+withdrawn, so its next recorded unit is the following model request's. A run recorded before replays with the
+refusal: see `replay_patched`. Asked during upfront validation, only when a gated call names a catalog tool
+history records as withdrawn, so runs that never withdraw a gated tool record no marker.
 """
 
 
