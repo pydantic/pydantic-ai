@@ -225,6 +225,33 @@ class ConversationStoreContract:
         )
         assert renamed.title == 'Oslo'
 
+    async def test_metadata_round_trip_preserves_lone_surrogate(self, backend: Backend) -> None:
+        store = backend.store
+        conversation = Conversation(messages=[_prompt('one')])
+        await _saved(store, conversation)
+
+        metadata = {'label': 'half a pair: ' + chr(0xD800)}
+        await store.update(conversation.conversation_id, metadata=metadata)
+
+        saved = await store.read_record(conversation.conversation_id)
+        assert saved is not None
+        assert saved.metadata == metadata
+
+    async def test_read_records_lists_rows_with_lone_surrogate_metadata(self, backend: Backend) -> None:
+        store = backend.store
+        plain = Conversation(messages=[_prompt('one')])
+        surrogate = Conversation(messages=[_prompt('two')])
+        await _saved(store, plain)
+        await _saved(store, surrogate)
+
+        metadata = {'label': 'half a pair: ' + chr(0xD800)}
+        await store.update(surrogate.conversation_id, metadata=metadata)
+
+        records = {record.conversation_id: record for record in await store.read_records()}
+        assert set(records) == {plain.conversation_id, surrogate.conversation_id}
+        assert records[surrogate.conversation_id].metadata == metadata
+        assert records[plain.conversation_id].metadata is None
+
     async def test_conversations_list_newest_first_by_scope_and_limit(self, backend: Backend) -> None:
         store = backend.store
         saved_at = datetime(2026, 1, 1, tzinfo=UTC)
