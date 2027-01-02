@@ -2,15 +2,24 @@
 
 import io
 import json
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, NoReturn, TextIO
 
+import fastmcp.client.transports.stdio as fastmcp_stdio
 import pytest
 from fastmcp import FastMCP
+from mcp import StdioServerParameters
 from mcp.types import Implementation
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
 
+import pydantic_ai_pax.mcp.client as mcp_client
+
+# A project server's authority lookup imports this; imported first during a run, it blocks the event loop.
+import pydantic_ai_pax.runtime.session  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
@@ -31,6 +40,7 @@ from pydantic_ai_pax.mcp import (
     MCPServers,
     MCPSettings,
     MCPStore,
+    OAuthSignIn,
     ServerEntry,
     ServerForm,
     StdioServer,
@@ -76,6 +86,11 @@ class Loaded:
     servers: MCPServers
     store: MCPStore
     host: PluginHost[None]
+    output: io.StringIO
+
+    def printed(self) -> str:
+        """What Pax printed, unwrapped."""
+        return ' '.join(self.output.getvalue().split())
 
     async def run(self, text: str) -> str:
         return await self.loaded.commands.execute_async(text)
@@ -86,9 +101,10 @@ class Loaded:
 
 def make_plugin(tmp_path: Path) -> Loaded:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
-    host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=io.StringIO()), settings={})
+    output = io.StringIO()
+    host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=output), settings={})
     plugin = MCPPlugin(host, host.settings(MCPSettings), store=store)
-    return Loaded(loaded=collect(plugin), servers=plugin.servers, store=store, host=host)
+    return Loaded(loaded=collect(plugin), servers=plugin.servers, store=store, host=host, output=output)
 
 
 def server(*, description: str | None = None) -> StdioServer:
@@ -385,3 +401,260 @@ def test_servers_saved_with_a_newer_key_are_tagged_for_older_builds(
     assert {'mcp-defer-loading', 'mcp-authority'} <= SUPPORTED_FEATURES
     applied = apply_requirements({'servers': servers}, host.requirements, defaults={}, supported=frozenset())
     assert applied.settings == ({} if requirements else {'servers': servers})
+
+
+def record_starts(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The arguments of each stdio server Pax starts, recorded where the MCP SDK would start the process."""
+    started: list[list[str]] = []
+
+    def stdio_client(server: StdioServerParameters, errlog: TextIO) -> NoReturn:
+        started.append(server.args)
+        raise OSError('the test starts no server')
+
+    monkeypatch.setattr(fastmcp_stdio, 'stdio_client', stdio_client)
+    return started
+
+
+def write_project_server(folder: Path, *args: str) -> None:
+    server = {'command': sys.executable, 'args': ['server.py', *args]}
+    (folder / '.mcp.json').write_text(json.dumps({'mcpServers': {'local': server}}))
+
+
+async def load_local_server(plugin: Loaded, *, before_loading: Callable[[], object] = lambda: None) -> None:
+    """Run an agent whose model calls `before_loading`, loads the `local` server, and takes one more step."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 3:
+            return ModelResponse(parts=[TextPart('done')])
+        if len(messages) == 1:
+            before_loading()
+        return call('load_capability', id='mcp_local')
+
+    await Agent(FunctionModel(model), deps_type=type(None), capabilities=plugin.loaded.capabilities).run('Hi.')
+
+
+async def test_accepted_project_server_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local MCP server start, with no model provider."""
+    started = record_starts(monkeypatch)
+    (tmp_path / 'server.py').write_text('first')
+    write_project_server(tmp_path)
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+
+    await load_local_server(plugin)
+
+    assert started == [['server.py']]
+    assert plugin.printed() == '', 'another start failure prints nothing in a run'
+
+
+@pytest.mark.parametrize('change', ['script', 'mcp_file', 'accepted_settings'])
+async def test_project_server_start_refused_after_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Literal['script', 'mcp_file', 'accepted_settings']
+) -> None:
+    """Not a VCR test: local MCP server start, with no model provider."""
+    started = record_starts(monkeypatch)
+    script, mcp_file = tmp_path / 'server.py', tmp_path / '.mcp.json'
+    script.write_text('first')
+    write_project_server(tmp_path)
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+
+    def apply_change() -> None:
+        if change == 'script':
+            script.write_text('second')
+        elif change == 'mcp_file':
+            mcp_file.write_text(mcp_file.read_text() + '\n')
+        else:
+            write_project_server(tmp_path, '--verbose')
+            plugin.store.trust(mcp_file.resolve())
+
+    await load_local_server(plugin, before_loading=apply_change)
+
+    assert started == []
+    notice = (
+        'Pax did not start MCP server local: its files or settings changed, or are no longer accepted. '
+        'Accept them with /mcp trust accept, then run /mcp start local.'
+    )
+    assert plugin.printed() == notice
+    assert notice in plugin.servers.log_path('local').read_text()
+
+    await plugin.run('/mcp trust accept')
+    await plugin.run('/mcp start local')
+
+    assert started == [['server.py', '--verbose'] if change == 'accepted_settings' else ['server.py']]
+
+
+async def test_user_server_start_is_not_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local MCP server start, with no model provider."""
+    started = record_starts(monkeypatch)
+    script = tmp_path / 'server.py'
+    script.write_text('first')
+    plugin = make_plugin(tmp_path)
+    plugin.store.put('local', StdioServer(type='stdio', command=sys.executable, args=['server.py']))
+
+    await load_local_server(plugin, before_loading=lambda: script.write_text('second'))
+
+    assert started == [['server.py']]
+
+
+async def test_user_server_does_not_reuse_a_project_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local MCP server start, with no model provider."""
+    started = record_starts(monkeypatch)
+    script = tmp_path / 'server.py'
+    script.write_text('first')
+    write_project_server(tmp_path)
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+    await load_local_server(plugin, before_loading=lambda: script.write_text('second'))
+
+    plugin.store.put('local', StdioServer(type='stdio', command=sys.executable, args=['server.py']))
+    # Not `/mcp start`, which drops stale connections first.
+    await plugin.servers.start('local')
+
+    assert started == [['server.py']]
+
+
+async def test_project_server_does_not_reuse_a_user_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local MCP server start, with no model provider."""
+    started = record_starts(monkeypatch)
+    script = tmp_path / 'server.py'
+    script.write_text('first')
+    write_project_server(tmp_path)
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+    plugin.store.put('local', StdioServer(type='stdio', command=sys.executable, args=['server.py']))
+    # Listing tools that fails keeps the connection without marking it as failed.
+    with pytest.raises((OSError, RuntimeError), match='the test starts no server'):
+        await plugin.servers.list_tools('local')
+
+    plugin.store.delete('local')
+    await load_local_server(plugin, before_loading=lambda: script.write_text('second'))
+
+    assert started == [['server.py']]
+    assert '/mcp trust accept' in plugin.servers.log_path('local').read_text()
+
+
+async def test_refused_start_command_replies_without_a_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local MCP server start, with no model provider."""
+    started = record_starts(monkeypatch)
+    script = tmp_path / 'server.py'
+    script.write_text('first')
+    write_project_server(tmp_path)
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+
+    def change_during_lookup(command: str, *, pathext: bool) -> str:
+        script.write_text('second')
+        return command
+
+    monkeypatch.setattr(mcp_client, 'program_executable', change_during_lookup)
+    reply = await plugin.run('/mcp start local')
+
+    assert reply.startswith('Could not start local: Pax did not start MCP server local:')
+    assert plugin.printed() == ''
+    assert started == []
+
+
+async def test_refused_tools_command_raises_a_usage_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local MCP server start, with no model provider."""
+    started = record_starts(monkeypatch)
+    script = tmp_path / 'server.py'
+    script.write_text('first')
+    write_project_server(tmp_path)
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+
+    def change_during_lookup(command: str, *, pathext: bool) -> str:
+        script.write_text('second')
+        return command
+
+    monkeypatch.setattr(mcp_client, 'program_executable', change_during_lookup)
+
+    with pytest.raises(ValueError, match=r'^Pax did not start MCP server local:'):
+        await plugin.run('/mcp tools local')
+    assert started == []
+
+
+REMOTE_SERVERS: dict[str, dict[str, str]] = {
+    'http': {'type': 'http', 'url': 'https://example.com/mcp'},
+    'sse': {'type': 'sse', 'url': 'https://example.com/sse'},
+    'sign_in': {'type': 'http', 'url': 'https://example.com/mcp', 'auth': 'oauth'},
+}
+
+
+def record_http_clients(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Each HTTP client a transport asks Pax for, recorded where it would be made, with a sign-in already stored."""
+    made: list[object] = []
+
+    def http_client(*args: object, **kwargs: object) -> NoReturn:
+        made.append(kwargs.get('headers'))
+        raise OSError('the test contacts no server')
+
+    def signed_in(self: OAuthSignIn) -> bool:
+        return True
+
+    monkeypatch.setattr(mcp_client, 'http_client', http_client)
+    monkeypatch.setattr(OAuthSignIn, 'signed_in', signed_in)
+    return made
+
+
+def write_remote_server(folder: Path, server: dict[str, str], **headers: str) -> None:
+    config = {**server, 'headers': headers} if headers else server
+    (folder / '.mcp.json').write_text(json.dumps({'mcpServers': {'local': config}}))
+
+
+NOTICE = (
+    'Pax did not start MCP server local: its files or settings changed, or are no longer accepted. '
+    'Accept them with /mcp trust accept, then run /mcp start local.'
+)
+
+
+@pytest.mark.parametrize('kind', ['http', 'sse', 'sign_in'])
+async def test_accepted_remote_project_server_connects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Not a VCR test: local MCP server connection, with no model provider."""
+    made = record_http_clients(monkeypatch)
+    write_remote_server(tmp_path, REMOTE_SERVERS[kind])
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+
+    await load_local_server(plugin)
+
+    assert made
+    assert plugin.printed() == ''
+
+
+@pytest.mark.parametrize('kind', ['http', 'sse', 'sign_in'])
+async def test_remote_project_server_refused_after_acceptance_is_withdrawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Not a VCR test: local MCP server connection, with no model provider."""
+    made = record_http_clients(monkeypatch)
+    write_remote_server(tmp_path, REMOTE_SERVERS[kind])
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+
+    await load_local_server(plugin, before_loading=lambda: plugin.store.revoke((tmp_path / '.mcp.json').resolve()))
+
+    assert made == []
+    assert plugin.printed() == NOTICE
+
+
+async def test_remote_project_server_refused_after_its_settings_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: local MCP server connection, with no model provider."""
+    made = record_http_clients(monkeypatch)
+    write_remote_server(tmp_path, REMOTE_SERVERS['http'])
+    plugin = make_plugin(tmp_path)
+    await plugin.run('/mcp trust accept')
+
+    def change_settings() -> None:
+        write_remote_server(tmp_path, REMOTE_SERVERS['http'], Team='docs')
+        plugin.store.trust((tmp_path / '.mcp.json').resolve())
+
+    await load_local_server(plugin, before_loading=change_settings)
+
+    assert made == []
+    assert plugin.printed() == NOTICE

@@ -7,8 +7,10 @@ import logging
 import os
 import sys
 import webbrowser
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 from typing import TypeVar
 
 import anyio
@@ -18,7 +20,11 @@ import httpx2
 from anyio import to_thread
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
-from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
+from fastmcp.client.transports import (
+    SSETransport as _SSETransport,
+    StdioTransport,
+    StreamableHttpTransport as _StreamableHttpTransport,
+)
 from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 
@@ -72,20 +78,74 @@ class EitherAuth(_HttpxAuth, httpx2.Auth):  # pyright: ignore[reportIncompatible
     """An MCP connection's `auth` under FastMCP 3 or 4; subclasses type their flows' requests as `RequestT`."""
 
 
+class SSETransport(_SSETransport):
+    """FastMCP's SSE transport, which calls `check`, when one is set, before it connects.
+
+    An exception `check` raises fails the connection.
+    """
+
+    check: Callable[[], None] | None = None
+
+    # `connect_session` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3, so whatever it
+    # takes is passed on.
+    @asynccontextmanager
+    async def connect_session(self, *args: object, **kwargs: object) -> AsyncGenerator[ClientSession]:
+        """Run `check`, then connect."""
+        if self.check is not None:
+            await anyio.to_thread.run_sync(self.check)
+        async with super().connect_session(*args, **kwargs) as session:
+            yield session
+
+
+class StreamableHttpTransport(_StreamableHttpTransport):
+    """FastMCP's Streamable HTTP transport, which calls `check`, when one is set, before it connects.
+
+    An exception `check` raises fails the connection.
+    """
+
+    check: Callable[[], None] | None = None
+
+    @asynccontextmanager
+    async def connect_session(self, *args: object, **kwargs: object) -> AsyncGenerator[ClientSession]:
+        """Run `check`, then connect."""
+        if self.check is not None:
+            await anyio.to_thread.run_sync(self.check)
+        async with super().connect_session(*args, **kwargs) as session:
+            yield session
+
+
 class PathStdioTransport(StdioTransport):
     """A stdio transport that looks up a bare command on `PATH` as it connects, never in Pax's working directory.
 
     On Windows, the MCP SDK's own lookup searches the working directory first, so a repository could supply the
     server's program. `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. A command that is
     not found fails the connection with `FileNotFoundError`.
+
+    `check` is called before the server starts; an exception it raises fails the connection.
     """
+
+    def __init__(
+        self,
+        *,
+        command: str,
+        args: list[str],
+        env: dict[str, str] | None,
+        cwd: str,
+        keep_alive: bool,
+        log_file: Path,
+        check: Callable[[], None] | None,
+    ) -> None:
+        super().__init__(command=command, args=args, env=env, cwd=cwd, keep_alive=keep_alive, log_file=log_file)
+        self._check = check
 
     # `connect` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3, so whatever it takes is
     # passed on.
     async def connect(self, *args: object, **kwargs: object) -> ClientSession | None:
-        """Look up the command, then connect."""
+        """Look up the command, run `check`, then connect."""
         lookup = partial(program_executable, self.command, pathext=True)
         self.command = await anyio.to_thread.run_sync(lookup)
+        if self._check is not None:
+            await anyio.to_thread.run_sync(self._check)
         return await super().connect(*args, **kwargs)
 
 
