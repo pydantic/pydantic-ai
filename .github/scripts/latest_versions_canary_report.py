@@ -66,7 +66,6 @@ _OPEN_PAGE_LIMIT = 10
 _CLOSED_SEARCH_LIMIT = 30
 # A maintainer decided these closes; the canary neither refiles them nor reports their passes.
 _SETTLED_CLOSES = frozenset({'not_planned', 'duplicate'})
-_RESOLVE_LEG = 'latest-versions-canary-resolve'
 _LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})-([a-z0-9-]+)')
 LEG_SUITES = frozenset(
     {
@@ -78,6 +77,8 @@ LEG_SUITES = frozenset(
         'harness-temporal',
     }
 )
+# Every `(python, suite)` the canary's matrix runs. A test keeps it in step with the workflow.
+EXPECTED_LEGS = frozenset((python, suite) for python in ('3.11', '3.15') for suite in LEG_SUITES)
 # pytest's traceback location lines: `path:line: ` closing a long entry's source, `path:line: in function`
 # opening a short one, and `path:line: ExceptionName` closing the last entry of each chained traceback.
 _LOCATION = re.compile(r'^(\S+\.py):\d+: (.*)$', re.MULTILINE)
@@ -108,8 +109,6 @@ class LegOutcome(BaseModel):
     legs: int
     # pytest's exit status, when the test step ran: 1 means tests failed and the session finished.
     pytest_exit: int | None = None
-    # `github.run_attempt`: a rerun keeps earlier attempts' reports, and the newest one speaks.
-    attempt: int = 1
 
 
 class Marker(BaseModel):
@@ -159,6 +158,8 @@ class Failure:
     # First lines of failures tied to no test, such as the node a crashed worker was running, and why a report
     # was read only in part. Untrusted too.
     details: list[str] = field(default_factory=list[str])
+    # Legs that showed the failure without naming a test, such as `3.15-harness-temporal`. Safe for comments.
+    legs: set[str] = field(default_factory=set[str])
     # What the legs showed when none reported a failure, though the canary job did not succeed.
     note: str = ''
 
@@ -240,39 +241,24 @@ def _outcome(leg: Path) -> LegOutcome | None:
         return None
 
 
-def _resolve_failures(outcome: LegOutcome | None) -> list[tuple[str, str, str]]:
-    if outcome is None:
-        return [('canary resolve job left no readable report', '', '')]
-    if outcome.resolve == 'cancelled':
-        return [('resolve step times out or is cancelled', '', '')]
-    if outcome.resolve == 'skipped':
-        return [('canary resolve job fails before its resolve step', '', '')]
-    if outcome.resolve == 'failure':
-        return [('dependency resolution fails', '', '')]
-    return [('canary resolve job fails after its resolve step', '', '')]
+def collect(reports: Path, root: Path, resolve_result: str = 'success') -> Observation:
+    """Reduce every leg's uploaded report to failure signatures.
 
-
-def collect(reports: Path, root: Path) -> Observation:
-    """Reduce every leg's uploaded report to failure signatures."""
+    `resolve_result` is the result of the job that resolves the dependencies every leg installs.
+    """
+    if resolve_result in ('failure', 'cancelled'):
+        # No leg ran after this resolution, so any report here is an earlier attempt's.
+        signature = (
+            'dependency resolution fails' if resolve_result == 'failure' else 'resolve step times out or is cancelled'
+        )
+        return Observation(failures={signature: Failure()}, complete=False, reported=[], expected=1)
     children = _children(reports)
     failures: dict[str, Failure] = {}
     legs = [(parsed[0], parsed[1], leg) for leg in children if (parsed := match_leg(leg.name)) is not None]
-    outcomes = {leg.name: _outcome(leg) for _, _, leg in legs}
-    resolve_leg = next((leg for leg in children if leg.name == _RESOLVE_LEG), None)
-    resolved = _outcome(resolve_leg) if resolve_leg else None
-    newest_leg = max((outcome.attempt for outcome in outcomes.values() if outcome), default=0)
-    if resolve_leg and (resolved.attempt if resolved else 1) > newest_leg:
-        for signature, _, message in _resolve_failures(resolved):
-            failure = failures.setdefault(signature, Failure())
-            if message and message not in failure.details:
-                failure.details.append(message)
-        return Observation(failures=failures, complete=False, reported=[], expected=1)
     totals: set[int] = set()
-    suites_by_python: dict[str, set[str]] = {}
     complete = bool(legs)
     for python, suite, leg in legs:
-        suites_by_python.setdefault(python, set()).add(suite)
-        outcome = outcomes[leg.name]
+        outcome = _outcome(leg)
         label = f'{python}-{suite}'
         found = _leg_failures(leg, python, label, outcome, root)
         # A failed session counts only if it finished: an interrupted, internally failed or worker-starved
@@ -289,20 +275,20 @@ def collect(reports: Path, root: Path) -> Observation:
             failure.pythons.add(python)
             if test:
                 failure.tests.setdefault(test, message)
-            elif message and message not in failure.details:
+                continue
+            failure.legs.add(label)
+            if message and message not in failure.details:
                 failure.details.append(message)
     ranked = sorted(
         failures,
         key=lambda signature: (bool(failures[signature].tests), -len(failures[signature].tests), signature),
     )
-    # Every Python version must report the full sharded suite set; a missing shard or an unexpected
-    # directory cannot satisfy completeness.
-    all_sharded = bool(suites_by_python) and all(
-        frozenset(suites) == LEG_SUITES for suites in suites_by_python.values()
-    )
+    # A run counts as complete only when its dependency resolution succeeded and every expected Python version and
+    # suite has reported.
+    expected_reported = {(python, suite) for python, suite, _ in legs} == EXPECTED_LEGS
     return Observation(
         failures={signature: failures[signature] for signature in ranked},
-        complete=complete and totals == {len(legs)} and all_sharded,
+        complete=complete and totals == {len(legs)} and resolve_result == 'success' and expected_reported,
         reported=[leg.name.removeprefix('latest-versions-canary-') for _, _, leg in legs],
         expected=max(totals, default=0),
     )
@@ -466,23 +452,29 @@ def _fenced(lines: list[str]) -> str:
 
 
 def read_moved(reports: Path) -> dict[str, list[str]]:
-    """Each Python version's report of the dependencies that moved past `uv.lock`, an `all-extras` leg's first."""
-    moved: dict[str, list[str]] = {}
-    # The other legs skip `sentence-transformers`, so their reports list it as not installed.
-    for leg in sorted(_children(reports), key=lambda leg: 'all-extras' not in leg.name):
+    """The dependencies that moved past `uv.lock` on each Python version, merged across its `all-extras` shards.
+
+    A version with no `all-extras` report falls back to its other suites'.
+    """
+    # The other suites skip `sentence-transformers`, so their reports list it as not installed.
+    all_extras: dict[str, dict[str, None]] = {}
+    reduced: dict[str, dict[str, None]] = {}
+    for leg in _children(reports):
         if (parsed := match_leg(leg.name)) is None:
             continue
-        python = parsed[0]
-        if python in moved:
-            continue
+        python, suite = parsed
         try:
             lines = _read(leg / 'moved.txt').decode(errors='replace').splitlines()
         except OSError:
             continue
-        kept = [_first_line(line) for line in lines[:_MOVED_LINE_LIMIT]]
+        rows = all_extras if suite.startswith('all-extras') else reduced
+        rows.setdefault(python, {}).update(dict.fromkeys(_first_line(line) for line in lines if line.strip()))
+    moved: dict[str, list[str]] = {}
+    for python, rows in sorted({**reduced, **all_extras}.items()):
+        lines = list(rows)
+        moved[python] = lines[:_MOVED_LINE_LIMIT]
         if len(lines) > _MOVED_LINE_LIMIT:
-            kept.append(f'... and {len(lines) - _MOVED_LINE_LIMIT} more')
-        moved[python] = kept
+            moved[python].append(f'... and {len(lines) - _MOVED_LINE_LIMIT} more')
     return moved
 
 
@@ -511,8 +503,13 @@ def _counts(failure: Failure) -> str:
         return 'the resolve job'
     pythons = ', '.join(sorted(failure.pythons))
     count = len(failure.tests)
-    tests = f'; {count} failing test{"" if count == 1 else "s"}' if count else ''
-    return f'Python {pythons}{tests}'
+    if count:
+        where = f'; {count} failing test{"" if count == 1 else "s"}'
+    elif failure.legs:
+        where = f'; leg{"" if len(failure.legs) == 1 else "s"} {", ".join(sorted(failure.legs))}'
+    else:
+        where = ''
+    return f'Python {pythons}{where}'
 
 
 def _track(client: attention.GitHubClient, repo: str, issue: Issue) -> Tracked | None:
@@ -689,6 +686,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description='File scheduled latest-versions canary failures as issues.')
     parser.add_argument('--reports', type=Path, required=True, help='directory of downloaded leg artifacts')
     parser.add_argument('--result', required=True, help="the canary job's `needs.<job>.result`")
+    parser.add_argument('--resolve-result', required=True, help="the dependency resolution job's result")
     parser.add_argument('--tested-at', type=dt.datetime.fromisoformat, required=True, help='tested commit time')
     args = parser.parse_args()
     result: str = args.result
@@ -708,7 +706,7 @@ def main() -> int:
         server_url=os.environ.get('GITHUB_SERVER_URL', 'https://github.com'),
         tested_at=args.tested_at,
     )
-    observation = collect(args.reports, Path(os.environ.get('GITHUB_WORKSPACE', '.')))
+    observation = collect(args.reports, Path(os.environ.get('GITHUB_WORKSPACE', '.')), args.resolve_result)
     if result == 'success':
         # Only a green run proves every leg passed; a leftover report cannot contradict it.
         observation = Observation(failures={}, complete=True)

@@ -59,10 +59,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CANARY_RESULT: ${{ needs.canary.result }}
+          RESOLVE_RESULT: ${{ needs.canary.outputs.resolve-result }}
         run: >-
           python3 .github/scripts/latest_versions_canary_report.py
           --reports "${RUNNER_TEMP}/canary-reports"
           --result "$CANARY_RESULT"
+          --resolve-result "$RESOLVE_RESULT"
           --tested-at "$(git log -1 --format=%cI)"
 
   alert:

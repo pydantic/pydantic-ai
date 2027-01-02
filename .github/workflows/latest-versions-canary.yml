@@ -48,7 +48,7 @@ name: Latest Versions Canary
 # and identical dependency versions across every shard.
 #
 # Each leg uploads a report: its step outcomes, its JUnit results and the dependencies that
-# moved (and `resolve` uploads a report of its own if resolution fails or cancels).
+# moved. The result of `resolve` is an output of the workflow.
 # The daily run comes from `latest-versions-canary-nightly.yml`, whose report job files new
 # failures as issues. That job lives there because its callers grant this workflow only
 # `contents: read`, and a called workflow cannot request more than its caller grants.
@@ -62,6 +62,10 @@ on:
       - '.github/workflows/latest-versions-canary.yml'
   # `latest-versions-canary-tag.yml` calls this on tag pushes as an advisory check — see the note above.
   workflow_call:
+    outputs:
+      resolve-result:
+        description: The result of the `resolve` job, which the report needs to tell a complete run.
+        value: ${{ jobs.resolve.result }}
 
 permissions:
   contents: read
@@ -91,8 +95,6 @@ jobs:
     name: resolve latest allowed versions
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
-    env:
-      REPORT_NAME: latest-versions-canary-resolve
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,23 +201,7 @@ jobs:
           name: canary-resolved-lock
           path: ${{ runner.temp }}/canary-lock/
           retention-days: 30
-
-      - name: Record resolution failure
-        if: failure() || cancelled()
-        env:
-          RESOLVE: ${{ steps.resolve.outcome }}
-        run: |
-          mkdir -p "${RUNNER_TEMP}/canary-report/${REPORT_NAME}"
-          printf '{"resolve": "%s", "install": "skipped", "test": "skipped", "legs": 1, "pytest_exit": null, "attempt": %s}\n' \
-            "$RESOLVE" "$GITHUB_RUN_ATTEMPT" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
-
-      - name: Upload resolution failure report
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ env.REPORT_NAME }}
-          path: ${{ runner.temp }}/canary-report/
-          retention-days: 7
+          overwrite: true
 
   latest-versions:
     needs: resolve
@@ -446,8 +432,8 @@ jobs:
           PYTEST_EXIT: ${{ steps.test.outputs.exit }}
         run: |
           mkdir -p "${RUNNER_TEMP}/canary-report/${REPORT_NAME}"
-          printf '{"resolve": "%s", "install": "%s", "test": "%s", "legs": %s, "pytest_exit": %s, "attempt": %s}\n' \
-            "$RESOLVE" "$INSTALL" "$TEST" "$LEGS" "${PYTEST_EXIT:-null}" "$GITHUB_RUN_ATTEMPT" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
+          printf '{"resolve": "%s", "install": "%s", "test": "%s", "legs": %s, "pytest_exit": %s}\n' \
+            "$RESOLVE" "$INSTALL" "$TEST" "$LEGS" "${PYTEST_EXIT:-null}" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
 
       # The report sits under a directory named like the artifact, so the report job in
       # `latest-versions-canary-nightly.yml` reads a lone artifact the way it reads several.

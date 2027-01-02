@@ -203,24 +203,15 @@ def write_leg(
     suite: str = 'all-extras-1',
     test: str = 'failure',
     install: str = 'success',
-    resolve: str = 'success',
     legs: int = TOTAL_LEGS,
     pytest_exit: int | None = None,
     cases: list[Case] | None = None,
     moved: str | None = None,
-    attempt: int = 1,
 ) -> None:
     leg = reports / f'latest-versions-canary-{python}-{suite}'
     leg.mkdir(parents=True)
     status = pytest_exit if pytest_exit is not None else {'failure': 1, 'success': 0}.get(test)
-    outcome = {
-        'resolve': resolve,
-        'install': install,
-        'test': test,
-        'legs': legs,
-        'pytest_exit': status,
-        'attempt': attempt,
-    }
+    outcome = {'resolve': 'success', 'install': install, 'test': test, 'legs': legs, 'pytest_exit': status}
     (leg / 'outcome.json').write_text(json.dumps(outcome))
     if cases is not None:
         suite_xml = ElementTree.Element('testsuites')
@@ -246,7 +237,6 @@ def write_python_legs(
     legs: int = TOTAL_LEGS,
     pytest_exit: int | None = None,
     moved: str | None = None,
-    attempt: int = 1,
 ) -> None:
     """Write all six suite legs for one Python version, putting `cases`/`test` on `suite` and passing the rest."""
     for name in SUITES:
@@ -260,10 +250,9 @@ def write_python_legs(
                 pytest_exit=pytest_exit,
                 cases=cases,
                 moved=moved,
-                attempt=attempt,
             )
         else:
-            write_leg(reports, python, suite=name, test='success', legs=legs, moved=moved, attempt=attempt)
+            write_leg(reports, python, suite=name, test='success', legs=legs, moved=moved)
 
 
 @pytest.fixture
@@ -403,51 +392,14 @@ def test_one_cause_is_one_signature_across_modules_and_interpreters(tmp_path: Pa
 
 def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
     reports = tmp_path / 'resolve-fail'
-    resolve_dir = reports / 'latest-versions-canary-resolve'
-    resolve_dir.mkdir(parents=True)
-    (resolve_dir / 'outcome.json').write_text(
-        json.dumps({'resolve': 'failure', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'pytest_exit': None})
-    )
-    obs = report.collect(reports, root)
+    obs = report.collect(reports, root, resolve_result='failure')
     assert list(obs.failures) == ['dependency resolution fails']
     assert not obs.complete
     client = FakeClient()
-    assert run(client, root, reports, 1) == ['#100: filed `dependency resolution fails`']
+    canary = report.Run(REPO, 1, 'a' * 40, 'https://github.com', START)
+    assert report.reconcile(client, canary, obs, {}) == ['#100: filed `dependency resolution fails`']
     assert '(the resolve job).' in str(client.created[0]['body'])
     assert 'raise the floor' in str(client.created[0]['body'])
-
-    cancelled = tmp_path / 'resolve-cancelled'
-    cancelled_dir = cancelled / 'latest-versions-canary-resolve'
-    cancelled_dir.mkdir(parents=True)
-    (cancelled_dir / 'outcome.json').write_text(
-        json.dumps({'resolve': 'cancelled', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'pytest_exit': None})
-    )
-    assert list(report.collect(cancelled, root).failures) == ['resolve step times out or is cancelled']
-
-    after_resolve = tmp_path / 'resolve-upload-fail'
-    after_resolve_dir = after_resolve / 'latest-versions-canary-resolve'
-    after_resolve_dir.mkdir(parents=True)
-    (after_resolve_dir / 'outcome.json').write_text(
-        json.dumps({'resolve': 'success', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'pytest_exit': None})
-    )
-    assert list(report.collect(after_resolve, root).failures) == ['canary resolve job fails after its resolve step']
-
-    # A rerun keeps every attempt's reports: the newest attempt's report wins.
-    cases = [case('tests/models/test_model_settings_support.py', 'test_wire', assertion_text(1180))]
-    rerun = tmp_path / 'resolve-rerun'
-    shutil.copytree(reports / 'latest-versions-canary-resolve', rerun / 'latest-versions-canary-resolve')
-    write_python_legs(rerun, '3.11', cases=cases, attempt=2)
-    write_python_legs(rerun, '3.15', test='success', attempt=2)
-    assert list(report.collect(rerun, root).failures) == [SETTINGS]
-
-    stale_legs = tmp_path / 'resolve-fails-on-rerun'
-    write_python_legs(stale_legs, '3.11', cases=cases)
-    write_python_legs(stale_legs, '3.15', test='success')
-    (stale_legs / 'latest-versions-canary-resolve').mkdir()
-    (stale_legs / 'latest-versions-canary-resolve' / 'outcome.json').write_text(
-        json.dumps({'resolve': 'failure', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'attempt': 2})
-    )
-    assert list(report.collect(stale_legs, root).failures) == ['dependency resolution fails']
 
     reports = tmp_path / 'more'
     write_leg(reports, '3.11', suite='all-extras-1', install='failure', test='skipped')
@@ -580,6 +532,7 @@ class _Step(BaseModel):
     uses: str = ''
     run: str = ''
     settings: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
+    env: dict[str, str] = Field(default_factory=dict[str, str])
 
 
 class _Matrix(BaseModel):
@@ -736,6 +689,8 @@ def test_canary_resolves_once_and_splits_suites_and_shards_without_dropping_test
         if step.uses.startswith('actions/upload-artifact@') and step.settings['name'] == 'canary-resolved-lock'
     ]
     assert len(lock_uploads) == 1
+    # A re-run of all jobs uploads the lock again under the same name.
+    assert lock_uploads[0].settings['overwrite'] == 'true'
 
     job = workflow.jobs['latest-versions']
     assert job.needs == 'resolve'
@@ -772,6 +727,88 @@ def test_canary_resolves_once_and_splits_suites_and_shards_without_dropping_test
     # `select` prints no paths: without both flags every shard would run the whole suite.
     assert '--ignore-file "${RUNNER_TEMP}/shard-ignore.txt"' in test_step.run
     assert '--shard-ignore-file="${RUNNER_TEMP}/shard-ignore.txt"' in test_step.run
+
+
+def test_a_recurring_stage_failure_comment_names_the_leg(tmp_path: Path, root: Path):
+    reports = tmp_path / 'reports'
+    write_python_legs(reports, '3.11', test='success')
+    write_python_legs(reports, '3.15', suite='harness-temporal', test='cancelled')
+    client = FakeClient()
+    client.add_issue('test step times out or is cancelled on Python 3.15')
+
+    run(client, root, reports, 2)
+
+    [(_, comment)] = client.posted
+    assert '(Python 3.15; leg 3.15-harness-temporal).' in comment
+
+
+@pytest.mark.parametrize('result', ['failure', 'cancelled'])
+def test_earlier_reports_prove_nothing_when_the_resolve_job_did_not_succeed(tmp_path: Path, root: Path, result: str):
+    reports = tmp_path / 'reports'
+    write_python_legs(reports, '3.11', test='success')
+    write_python_legs(reports, '3.15', test='success')
+
+    observation = report.collect(reports, root, resolve_result=result)
+
+    signature = {'failure': 'dependency resolution fails', 'cancelled': 'resolve step times out or is cancelled'}
+    assert list(observation.failures) == [signature[result]]
+    assert not observation.complete
+
+
+def test_rerunning_only_the_failed_legs_still_completes_a_run(tmp_path: Path, root: Path):
+    # The legs that passed don't run again: their reports are the earlier attempt's.
+    reports = tmp_path / 'reports'
+    write_python_legs(reports, '3.11', test='success')
+    write_python_legs(reports, '3.15', test='success')
+
+    assert report.collect(reports, root, resolve_result='success').complete
+
+
+def test_the_expected_legs_are_the_workflows_matrix():
+    leg, _ = _step(CANARY, 'latest-versions', 'upload-artifact')
+    assert report.EXPECTED_LEGS == {
+        report.match_leg(_render_report_name(leg.env['REPORT_NAME'], python, suite, shard))
+        for python, suite, shard in _canary_matrix_entries(leg)
+    }
+
+
+def test_an_unknown_resolve_result_does_not_complete_a_run(tmp_path: Path, root: Path):
+    reports = tmp_path / 'reports'
+    write_python_legs(reports, '3.11', test='success')
+    write_python_legs(reports, '3.15', test='success')
+
+    assert not report.collect(reports, root, resolve_result='').complete
+
+
+def test_the_report_job_reads_the_resolve_result_from_the_workflow():
+    canary = yaml.load(CANARY.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    assert canary['on']['workflow_call']['outputs']['resolve-result']['value'] == '${{ jobs.resolve.result }}'
+    nightly = _Workflow.model_validate(yaml.load(NIGHTLY.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
+    [step] = [step for step in nightly.jobs['report'].steps if 'latest_versions_canary_report.py' in step.run]
+    assert step.env['RESOLVE_RESULT'] == '${{ needs.canary.outputs.resolve-result }}'
+    assert '--resolve-result "$RESOLVE_RESULT"' in step.run
+
+
+def test_legs_on_a_python_outside_the_matrix_do_not_complete_a_run(tmp_path: Path, root: Path):
+    reports = tmp_path / 'reports'
+    write_python_legs(reports, '3.11', test='success')
+    write_python_legs(reports, '3.14', test='success')
+
+    assert not report.collect(reports, root).complete
+
+
+def test_moved_dependencies_are_merged_across_the_all_extras_shards(tmp_path: Path):
+    reports = tmp_path / 'reports'
+    write_leg(reports, '3.11', suite='all-extras-1', moved='')
+    write_leg(reports, '3.11', suite='all-extras-2', moved='anthropic  0.60.0 -> 0.70.0\n')
+    write_leg(reports, '3.11', suite='all-extras-3', moved='anthropic  0.60.0 -> 0.70.0\nopenai  2.0.0 -> 3.0.0\n')
+    write_leg(reports, '3.11', suite='durable-exec', moved='sentence-transformers  5.2.0 -> (not installed)\n')
+    write_leg(reports, '3.15', suite='durable-exec', moved='openai  2.0.0 -> 3.0.0\n')
+
+    assert report.read_moved(reports) == {
+        '3.11': ['anthropic  0.60.0 -> 0.70.0', 'openai  2.0.0 -> 3.0.0'],
+        '3.15': ['openai  2.0.0 -> 3.0.0'],
+    }
 
 
 def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Path, root: Path):
@@ -1027,7 +1064,7 @@ def test_main_reports_every_run_but_a_skipped_one(tmp_path: Path, root: Path, mo
         'GITHUB_STEP_SUMMARY': str(summary),
     }.items():
         monkeypatch.setenv(name, value)
-    arguments = ['report', '--reports', str(reports), '--tested-at', '2026-10-27T06:00:00+00:00', '--result']
+    arguments = ['report', '--reports', str(reports), '--tested-at', '2026-10-27T06:00:00+00:00', '--resolve-result', 'success', '--result']
 
     monkeypatch.setattr(sys, 'argv', [*arguments, 'skipped'])
     assert report.main() == 0
@@ -1099,7 +1136,7 @@ def test_main_files_a_cancelled_canary(
         monkeypatch.setenv(name, value)
     monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
     arguments = ['report', '--reports', str(reports), '--tested-at', '2026-10-27T06:00:00+00:00']
-    monkeypatch.setattr(sys, 'argv', [*arguments, '--result', 'cancelled'])
+    monkeypatch.setattr(sys, 'argv', [*arguments, '--resolve-result', 'success', '--result', 'cancelled'])
 
     assert report.main() == 0
     assert [issue['title'] for issue in client.created] == [
