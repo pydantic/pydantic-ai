@@ -113,6 +113,15 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     `None` doesn't wrap up for time. A negative margin is refused, as it would wrap up too late.
     """
 
+    final_answer_retries: int = 0
+    """Requests to keep after the final one, to retry a final answer that gives no output or fails validation.
+
+    A final response holding only thinking gives no output, and a model that plans another tool call under
+    `tool_choice='none'` can leave one. Each retry is a final request too, and the final request comes that many
+    requests earlier. With `0`, no request is left for a retry and the run raises `UsageLimitExceeded`. A negative
+    count is refused.
+    """
+
     id: str | None = field(default='wrap_up_at_limits', kw_only=True)
     """Fixed, so two `WrapUpAtLimits` on one agent combine into one and a run-level instance replaces the agent's.
 
@@ -127,13 +136,18 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         check_operator_text(self.prompt, what='`WrapUpAtLimits.prompt`')
         if self.timeout_margin is not None and self.timeout_margin < 0:
             raise UserError(f'`WrapUpAtLimits.timeout_margin` must not be negative, got {self.timeout_margin}.')
+        if self.final_answer_retries < 0:
+            raise UserError(
+                f'`WrapUpAtLimits.final_answer_retries` must not be negative, got {self.final_answer_retries}.'
+            )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
-        """Combine `WrapUpAtLimits` sharing an id: the later custom `prompt` and the larger `timeout_margin` win.
+        """Combine `WrapUpAtLimits` sharing an id: the later custom `prompt` and the larger reserves win.
 
         A custom `prompt` survives a later plain `WrapUpAtLimits()`, falling back to `DEFAULT_WRAP_UP_PROMPT` only
-        when no instance changed it. The larger margin wraps up earlier, so neither instance's reserve is cut short.
+        when no instance changed it. The larger `timeout_margin` and `final_answer_retries` wrap up earlier, so
+        neither instance's reserve is cut short.
         The combined one doesn't wrap up for time only when no instance does. The merge's other state, such as the
         lowest authority ceiling, is kept.
         """
@@ -149,10 +163,14 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             for capability in capabilities
             if isinstance(capability, WrapUpAtLimits) and capability.timeout_margin is not None
         ]
+        retries = [
+            capability.final_answer_retries for capability in capabilities if isinstance(capability, WrapUpAtLimits)
+        ]
         return replace_no_init(
             merged,
             prompt=prompts[-1] if prompts else DEFAULT_WRAP_UP_PROMPT,
             timeout_margin=max(margins) if margins else None,
+            final_answer_retries=max(retries, default=0),
         )
 
     def get_ordering(self) -> CapabilityOrdering:
@@ -218,7 +236,13 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         time_up = self._record_time_and_check(ctx)
         if ctx.usage_limits is not None:
             prompt_tokens = len(self.prompt) // CHARS_PER_TOKEN
-            limit = _limit_reached(ctx.usage, ctx.usage_limits, _run_responses(messages, ctx.run_id), prompt_tokens)
+            limit = _limit_reached(
+                ctx.usage,
+                ctx.usage_limits,
+                _run_responses(messages, ctx.run_id),
+                prompt_tokens,
+                self.final_answer_retries,
+            )
             if limit is not None:
                 return limit
         return 'timeout' if time_up else None
@@ -227,7 +251,8 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         """Record this request's time left, and say whether it fits this request's step but not a final response.
 
         A step, from one request to the next with its tool calls, is assumed to take as long as the run's
-        longest so far, and the final response as long as its slowest response, since it makes no tool calls.
+        longest so far, and the final response, and each retry kept for it, as long as its slowest response,
+        since they make no tool calls.
         """
         remaining = ctx.remaining_time()
         if self.timeout_margin is None or remaining is None:
@@ -236,7 +261,8 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         if timing.last_remaining is not None:
             timing.longest_step = max(timing.longest_step, timing.last_remaining - remaining)
         timing.last_remaining = remaining
-        return remaining < timing.longest_step + timing.longest_response + self.timeout_margin
+        final_responses = 1 + self.final_answer_retries
+        return remaining < timing.longest_step + final_responses * timing.longest_response + self.timeout_margin
 
 
 def wrapped_up_by(messages: Sequence[ModelMessage]) -> LimitName | None:
@@ -254,16 +280,26 @@ def _run_responses(messages: list[ModelMessage], run_id: str | None) -> list[Mod
 
 
 def _limit_reached(
-    usage: RunUsage, limits: UsageLimits, responses: list[ModelResponse], prompt_tokens: int
+    usage: RunUsage,
+    limits: UsageLimits,
+    responses: list[ModelResponse],
+    prompt_tokens: int,
+    final_answer_retries: int,
 ) -> LimitName | None:
-    """The limit that leaves room for this request but not for a final one after it, if any.
+    """The limit that leaves room for this request but not for a final one after it, and its retries, if any.
 
     A batch of tool calls is assumed to be as large as the largest so far, and the token use and cost
-    of both requests are projected from `responses`, the run's responses so far, plus the final
+    of the requests are projected from `responses`, the run's responses so far, plus the final
     request's `prompt_tokens`. Input grows with the history; each response's output is its own.
+    A retry of the final answer makes no tool calls, so it counts against every limit but `tool_calls_limit`.
     """
+    requests = 2 + final_answer_retries
     reserved = limits_before_parent_request(limits)
-    if reserved is not None and reserved.request_limit is not None and usage.requests >= reserved.request_limit:
+    if (
+        reserved is not None
+        and reserved.request_limit is not None
+        and usage.requests + final_answer_retries >= reserved.request_limit
+    ):
         return 'request_limit'
     largest_batch = max((len(r.tool_calls) for r in responses), default=0)
     if limits.tool_calls_limit is not None and limits.tool_calls_limit - usage.tool_calls < max(1, largest_batch):
@@ -273,40 +309,40 @@ def _limit_reached(
             'input_tokens_limit',
             limits.input_tokens_limit,
             usage.input_tokens,
-            _next_two_requests([r.usage.input_tokens for r in responses]) + prompt_tokens,
+            _next_requests([r.usage.input_tokens for r in responses], requests) + prompt_tokens,
         ),
         (
             'output_tokens_limit',
             limits.output_tokens_limit,
             usage.output_tokens,
-            2 * max((r.usage.output_tokens for r in responses), default=0),
+            requests * max((r.usage.output_tokens for r in responses), default=0),
         ),
         (
             'total_tokens_limit',
             limits.total_tokens_limit,
             usage.total_tokens,
-            _next_two_requests([r.usage.total_tokens for r in responses]) + prompt_tokens,
+            _next_requests([r.usage.total_tokens for r in responses], requests) + prompt_tokens,
         ),
     )
     for name, limit, used, projected in projections:
         if limit is not None and used + projected > limit:
             return name
-    if _cost_projected_over(usage, limits, responses):
+    if _cost_projected_over(usage, limits, responses, requests):
         return 'cost_limit'
     return None
 
 
-def _cost_projected_over(usage: RunUsage, limits: UsageLimits, responses: list[ModelResponse]) -> bool:
-    """Whether the cost of this request and a final one is projected to go over `cost_limit`."""
+def _cost_projected_over(usage: RunUsage, limits: UsageLimits, responses: list[ModelResponse], requests: int) -> bool:
+    """Whether the cost of `requests` more requests, this one included, is projected to go over `cost_limit`."""
     if limits.cost_limit is None or usage.cost is None:
         return False
     costs = [r.usage.cost for r in responses if r.usage.cost is not None]
-    return usage.cost + _next_two_requests(costs) > limits.cost_limit
+    return usage.cost + _next_requests(costs, requests) > limits.cost_limit
 
 
-def _next_two_requests(amounts: list[_Amount]) -> _Amount | int:
-    """The tokens or cost of two more requests, each growing by as much as the last response grew over the one before."""
+def _next_requests(amounts: list[_Amount], requests: int) -> _Amount | int:
+    """The tokens or cost of `requests` more requests, each growing by as much as the last response grew over the one before."""
     if not amounts:
         return 0
     growth = max(amounts[-1] - amounts[-2], 0) if len(amounts) > 1 else 0
-    return 2 * amounts[-1] + 3 * growth
+    return requests * amounts[-1] + requests * (requests + 1) // 2 * growth

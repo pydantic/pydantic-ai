@@ -1282,12 +1282,15 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
   responses), and the run's `timeout=` (`'timeout'`). `per_request_input_tokens_limit` is not projected.
   `timeout_margin` (default `0.0`) keeps extra seconds in reserve; `None` turns the time trigger off. A larger batch that goes over
   `tool_calls_limit` still raises. With no `usage_limits`, the default `request_limit=50` applies.
+- `final_answer_retries` (default `0`) keeps requests after the final one, to retry a final answer that gives
+  no output (thinking only) or fails validation; the final request comes that many requests earlier. With `0`,
+  such an answer raises `UsageLimitExceeded`.
 - `wrapped_up_by(result.new_messages())` returns the `LimitName` that cut the run short, or `None`; it reads
   the `WrapUpPart` on the final request, found by type.
 - With tool output, it sets `tool_choice=ToolOrOutput(function_tools=[])`, which sends only the output
   tools, so a structured result can still be given; otherwise `tool_choice='none'` (text, native and
   prompted output answer in text). Anthropic caches messages per `tool_choice`.
-- Two on one agent combine into one: the later custom `prompt` and the larger `timeout_margin` win; one passed to a run replaces the agent's. Pass a distinct `id` to keep them apart.
+- Two on one agent combine into one: the later custom `prompt`, and the larger `timeout_margin` and `final_answer_retries`, win; one passed to a run replaces the agent's. Pass a distinct `id` to keep them apart.
 - List it after capabilities that spend from the run's usage before a request, so it sees what they spent.
 - For a sub-agent, give it its own `SubAgent.usage_limits`; sharing the parent's budget spends the parent's
   last request.
