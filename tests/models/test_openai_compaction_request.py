@@ -73,7 +73,8 @@ _HISTORY_INPUT: list[JsonValue] = [{'role': 'user', 'content': 'Hello'}, {'role'
 class _ListKeys(dict[str, object]):
     """A mapping whose `keys()` isn't a set view."""
 
-    def keys(self) -> list[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+    # Never called: compaction asks for membership only, as this class's test shows.
+    def keys(self) -> list[str]:  # pragma: no cover  # pyright: ignore[reportIncompatibleMethodOverride]
         return list(super().keys())
 
 
@@ -337,8 +338,11 @@ async def test_compaction_declares_a_revealed_tool_once(
             function_tools=[replace(_LOOKUP, defer_loading=True), _OTHER], revealed_tool_names={'lookup'}
         ),
         messages=[ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['lookup'])]), *_HISTORY],
+        profile=OpenAIModelProfile(openai_responses_compact_supports_conversation_fields=True),
     )
 
+    # A named `tool_choice` leaves the conversation's fields out.
+    assert ('tools' in body) is (tool_choice is None)
     declared = _names(body.get('tools', []))
     for item in _items(body):
         if isinstance(item, dict) and item.get('type') == 'additional_tools':
@@ -700,9 +704,10 @@ async def test_compaction_after_a_run_against_the_api(
         return 100  # pragma: no cover
 
     result = await agent.run('Is breakfast included?')
-    await agent.compact_history(result.all_messages())
+    compacted = await agent.compact_history(result.all_messages())
 
     (run,) = request_capture.bodies('/responses')
     (compaction,) = request_capture.bodies('/responses/compact')
     fields = ('tools', 'reasoning', 'text', 'parallel_tool_calls')
     assert {name: compaction.get(name) for name in fields} == {name: run[name] for name in fields}
+    assert compacted.usage.cache_read_tokens == 2668

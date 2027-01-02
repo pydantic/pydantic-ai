@@ -1138,12 +1138,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         native_settings = model_settings.get('openai_native_tools', ())
         if not isinstance(native_settings, (list, tuple)):
             return None
-        try:
-            function_tools, _ = self._get_responses_tool_choice('auto', model_settings, model_request_parameters)
-            tools: list[responses.ToolParam] = [*native_settings, *function_tools]
-        except UserError:
-            # A tool the conversation's requests can't send is their error to raise, not compaction's.
-            return None
+        function_tools, _ = self._get_responses_tool_choice('auto', model_settings, model_request_parameters)
+        tools: list[responses.ToolParam] = [*native_settings, *function_tools]
         if any(not _utils.is_body_mapping(tool) or tool.get('type') not in ('function', 'computer') for tool in tools):
             return None
         return tools

@@ -52,7 +52,7 @@ OpenAI also gets none of the four, whatever the flag says, when:
 - the output is sent as a `text.format`, as native and JSON object output are;
 - `tool_choice` is anything but `'auto'`, or `openai_reasoning_deadline` is set;
 - `extra_body` sets one of the four;
-- any tool is other than a function tool or the computer tool, tool search and OpenAI's own MCP tool ([`MCPServerTool`][pydantic_ai.native_tools.MCPServerTool]) included, or is one the conversation's own request would refuse;
+- any tool is other than a function tool or the computer tool, tool search and OpenAI's own MCP tool ([`MCPServerTool`][pydantic_ai.native_tools.MCPServerTool]) included;
 - a deferred, revealed or newly added tool would be declared in `tools` unlike in the request about to be sent;
 - a `focus` replaces the instructions;
 - `openai_native_tools` isn't a list or tuple of plain dicts, or a tool holds a value that isn't plain JSON;
