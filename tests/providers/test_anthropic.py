@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import httpx2
 import pytest
 
 from ..conftest import TestEnv, try_import
@@ -57,6 +58,49 @@ def test_anthropic_provider_with_env_base_url(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv('ANTHROPIC_BASE_URL', custom_base_url)
     provider = AnthropicProvider(api_key='api-key')
     assert provider.base_url.rstrip('/') == custom_base_url.rstrip('/')
+
+
+@pytest.mark.parametrize(
+    ('base_url', 'custom'),
+    [
+        ('https://llm.example.com', True),
+        ('http://api.anthropic.com', True),
+        ('https://api.anthropic.com:443', False),
+        (None, False),
+    ],
+)
+async def test_anthropic_provider_env_custom_headers(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None, custom: bool
+) -> None:
+    """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the client's own key header.
+
+    Protocol headers such as `anthropic-version` and `x-stainless-*` keep their override everywhere, as they carry no
+    credential.
+
+    Not a cassette test: cassettes scrub `authorization` and `x-` headers, so a mock transport records what was sent.
+    """
+    monkeypatch.setenv(
+        'ANTHROPIC_CUSTOM_HEADERS',
+        'Authorization: Bearer env-token\nx-api-key: other-key\nX-Api-Key: env-key\nX-Tenant: acme\nAnthropic-Version: env\nUser-Agent: env\nX-Stainless-Lang: env',
+    )
+    sent: list[httpx2.Headers] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers)
+        return httpx2.Response(200, json={'input_tokens': 0})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        provider = AnthropicProvider(api_key='api-key', base_url=base_url, http_client=http_client)
+        client = provider.client
+        assert isinstance(client, AsyncAnthropic)
+        await client.messages.count_tokens(model='claude', messages=[])
+
+    env = {'x-api-key': 'env-key', 'authorization': 'Bearer env-token', 'x-tenant': 'acme'}
+    # SDK 1.x sends the key as `X-Api-Key` and 2.x as `Authorization`.
+    own = {name.lower(): value for name, value in client.auth_headers.items()}
+    expected = {**dict.fromkeys(env), **own} if custom else env
+    protocol = dict.fromkeys(['anthropic-version', 'user-agent', 'x-stainless-lang'], 'env')
+    assert {name: sent[0].get(name) for name in [*env, *protocol]} == {**expected, **protocol}
 
 
 @pytest.mark.parametrize(
