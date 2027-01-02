@@ -588,6 +588,29 @@ def test_binary_content_unknown_media_type():
     assert other.is_document is False
     with pytest.raises(ValueError, match='Unknown media type: model/custom'):
         other.format
+    # Without parameters, the value is looked up as is, so a trailing space is not trimmed.
+    with pytest.raises(ValueError, match='Unknown media type: image/png '):
+        BinaryContent(data=b'Hello, world!', media_type='image/png ').format
+
+
+@pytest.mark.parametrize(
+    'media_type,format',
+    [
+        ('image/png;charset=utf-8', 'png'),
+        ('image/png ; charset=utf-8', 'png'),
+        ('audio/mpeg;codecs=mp3', 'mp3'),
+        ('video/mp4;codecs=avc1', 'mp4'),
+        ('text/plain;charset=utf-8', 'txt'),
+        # A parameterized `application/*` type has the generic format.
+        ('application/pdf;charset=binary', 'bin'),
+        ('application/json;charset=utf-8', 'bin'),
+    ],
+)
+def test_binary_content_format_of_media_type_with_parameters(media_type: str, format: str):
+    """Not a VCR test: `format` is a property computed from `media_type`, so no request is involved."""
+    binary_content = BinaryContent(data=b'Hello, world!', media_type=media_type)
+    assert binary_content.format == format
+    assert binary_content.media_type == media_type
 
 
 def test_binary_content_text_like_is_not_a_document():

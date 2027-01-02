@@ -19,6 +19,7 @@ from unittest.mock import patch
 import httpx2
 import pytest
 from pydantic import TypeAdapter
+from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AudioUrl, BinaryContent, messages as _messages
@@ -39,6 +40,10 @@ with try_import() as openai_available:
     from pydantic_ai.providers.openai import OpenAIProvider
 
     from .mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
+
+with try_import() as bedrock_available:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -317,6 +322,56 @@ async def test_openai_chat_sends_a_yaml_structured_suffix_document_as_a_file(
                         },
                         'type': 'file',
                     },
+                ],
+            }
+        ]
+    )
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_openai_chat_filename_of_a_document_whose_media_type_has_parameters(allow_model_requests: None):
+    """A PDF typed with parameters is sent as `filename.bin`, which Chat Completions reads.
+
+    Not a VCR test: it pins the filename on the wire, which cassette matching doesn't check.
+    """
+    document = BinaryContent(b'%PDF', media_type='application/pdf;charset=binary')
+    mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
+
+    await Agent(model).run(['What is this file?', document])
+
+    [message] = get_mock_chat_completion_kwargs(mock_client)[0]['messages']
+    assert [part['file']['filename'] for part in message['content'] if part['type'] == 'file'] == ['filename.bin']
+
+
+@pytest.mark.skipif(not bedrock_available(), reason='bedrock not installed')
+async def test_bedrock_sends_media_with_a_parameterized_type_in_its_base_format(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+):
+    """Not a VCR test: it pins the `format` on the request blocks, which cassette matching doesn't check."""
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+    mock_converse = mocker.patch.object(model.client, 'converse')
+    mock_converse.return_value = {
+        'output': {'message': {'role': 'assistant', 'content': [{'text': 'ok'}]}},
+        'stopReason': 'end_turn',
+        'usage': {'inputTokens': 1, 'outputTokens': 1},
+        'ResponseMetadata': {'HTTPStatusCode': 200},
+    }
+
+    await Agent(model).run(
+        [
+            BinaryContent(data=b'image data', media_type='image/png;x=1'),
+            BinaryContent(data=b'video data', media_type='video/mp4;codecs=avc1'),
+        ]
+    )
+
+    assert mock_converse.call_args.kwargs['messages'] == snapshot(
+        [
+            {
+                'role': 'user',
+                'content': [
+                    {'image': {'format': 'png', 'source': {'bytes': b'image data'}}},
+                    {'video': {'format': 'mp4', 'source': {'bytes': b'video data'}}},
                 ],
             }
         ]

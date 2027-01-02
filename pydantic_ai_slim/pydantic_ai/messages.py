@@ -997,14 +997,19 @@ class BinaryContent:
     @property
     def format(self) -> str:
         """The file format of the binary content."""
+        # The base type of a value with parameters, such as `;charset=utf-8`. A value without any is looked up as is.
+        media_type = self.media_type
+        if ';' in media_type:
+            media_type = media_type.split(';', 1)[0].strip()
         if self.is_audio:
-            format = _audio_format_lookup.get(self.media_type)
+            format = _audio_format_lookup.get(media_type)
         elif self.is_image:
-            format = _image_format_lookup.get(self.media_type)
+            format = _image_format_lookup.get(media_type)
         elif self.is_video:
-            format = _video_format_lookup.get(self.media_type)
+            format = _video_format_lookup.get(media_type)
         else:
-            format = _document_format(self.media_type)
+            # The full value first, with the base type as the fallback: a parameterized `application/*` type stays `'bin'`.
+            format = _document_format(self.media_type) or _document_format(media_type)
         if format is None:
             raise ValueError(f'Unknown media type: {self.media_type}')
         return format
