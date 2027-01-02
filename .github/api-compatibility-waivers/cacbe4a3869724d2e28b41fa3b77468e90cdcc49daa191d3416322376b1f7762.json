@@ -1,0 +1,5 @@
+{
+  "against": "v2.85.0",
+  "reason": "`Agent.from_spec` now defaults `output_type` to `None` instead of `str`, so an explicit `str` overrides the spec's `output_schema` as documented.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/21120"
+}
