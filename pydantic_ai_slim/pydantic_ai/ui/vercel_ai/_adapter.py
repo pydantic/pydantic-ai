@@ -390,6 +390,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             manage_system_prompt=self.manage_system_prompt,
         )
 
+    def _client_answers_approvals(self) -> bool:
+        return self.sdk_version >= 6
+
     @cached_property
     def deferred_tool_results(self) -> DeferredToolResults | None:
         """Extract deferred tool results from Vercel AI messages with approval responses.
