@@ -157,11 +157,13 @@ class InstrumentationSettings:
                 Calling `logfire.configure()` sets the global meter provider, so most users don't need this.
             include_binary_content: Whether to include binary file data in the instrumentation events:
                 user prompts, files in model responses, tool returns, the agent's output, and run and
-                tool deferral metadata. The media type is recorded either way. This setting doesn't
-                affect tool call arguments: binary data in them is recorded, `BinaryContent` and raw
-                `bytes` alike, unless `include_content=False` leaves the arguments out. That includes
-                the model's call to an output function. Only the output function's own span leaves out
-                a `BinaryContent` the function receives, though not raw `bytes`.
+                tool deferral metadata. The media type is recorded either way. Raw `bytes` aren't left out: they are
+                recorded in tool returns, the agent's output and metadata, unless `include_content=False` leaves
+                that content out. Run metadata is recorded even then. This setting doesn't affect tool call
+                arguments: binary data in them is recorded, a `BinaryContent` included, unless
+                `include_content=False` leaves the arguments out. That includes the model's call to an output
+                function and the calls in a `DeferredToolRequests` output. Only the output function's own span
+                leaves out a `BinaryContent` the function receives.
                 Binary content is found inside dictionaries, lists and
                 `ToolReturn`s, but not inside your own types: a `BinaryContent` held as a field of a
                 model or dataclass you define is still recorded in full. The agent's
