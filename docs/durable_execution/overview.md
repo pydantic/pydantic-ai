@@ -201,6 +201,24 @@ Whoever resolves a wait's resume token decides the pending calls: approvals, `ov
 
 Authorize the approver in the code that resolves the token, and protect the engine API or state store accordingly.
 
+## Aliased tool arguments
+
+Temporal, Hatchet, Render Workflows and Azure Durable Task validate a function tool's arguments again on the worker. There, a tool that takes `**kwargs` and has a parameter with a `Field(alias=...)` and a default can get the default in place of the value the model sent. Use `Field(validation_alias=AliasChoices('maxItems', 'limit'))` in place of `Field(alias='maxItems')`:
+
+```python
+from typing import Annotated
+
+from pydantic import AliasChoices, Field
+
+
+def search(
+    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'limit'))] = 10,
+    **filters: int,
+) -> str: ...
+```
+
+The model still sees `maxItems`, and the worker accepts both names, so a caller can use either one. Don't send both at once: which one wins differs between Pydantic versions.
+
 ## Secrets in tool arguments
 
 Temporal, Azure Durable Task, Render Workflows and Hatchet run a function tool in another process and send its arguments there as JSON, which writes a `SecretStr`, `SecretBytes` or `Secret[T]` as `'**********'`. So each one is sent with its value instead, and the tool gets the secret, as it would outside a durable engine. The bytes of a `SecretBytes` or `Secret[bytes]` are written in the `val_json_bytes` encoding of the model, dataclass or `TypedDict` that holds them, so the worker reads them back. That encoding is `utf8` unless that type sets `val_json_bytes` to `base64` or `hex` (a standard-library dataclass or `TypedDict` without a config of its own takes the enclosing one's, a model or Pydantic dataclass never does), so set one of those where the bytes may not be valid UTF-8. This holds for a parameter built only of models, dataclasses, `TypedDict`s, and lists, tuples and dicts of them, whose other fields are scalars such as `str`, `int`, `bytes`, `datetime`, `Decimal`, `UUID`, enums and literals, and whose secret bytes all read with the same `base64` or `hex`. Any other type in the parameter sends its secret bytes as UTF-8: a union (other than a `Secret` over a union of scalar types, such as `str | int`, that doesn't mix `bytes` with another type), a `NamedTuple`, a set, `Any`, a validator function, extra fields, a type with a validator or schema of its own such as `Path` or `HttpUrl`, a secret type with a schema of its own, a type the arguments use more than once or recursively, or secrets that read with different encodings. Where that happens, a type that sets `base64` or `hex` isn't read back intact: take the secret as a parameter of its own, or give the type a `utf8` encoding. The engine stores the value in its history in plaintext, as it already stores the model response that requested the call. A secret that isn't in that response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, newly lands in history. Encrypt that history where the engine supports it, as Temporal does with a [payload codec](../harness/temporal.md#tool-argument-validation), and give a tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) or the worker's environment rather than tool arguments, so the model never sees or chooses them. The other engines that ship in Pydantic AI and Pydantic AI Harness run a function tool in the process that validated its arguments, and pass them on unchanged. Each engine's page says how it stores the value.

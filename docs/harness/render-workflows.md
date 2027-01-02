@@ -462,24 +462,9 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
-A tool that takes `**kwargs` and has a parameter with a `Field(alias=...)` and a default can get the default in the
-task run in place of the value the model sent. Use `Field(validation_alias=AliasChoices('maxItems', 'limit'))` in
-place of `Field(alias='maxItems')`:
-
-```python
-from typing import Annotated
-
-from pydantic import AliasChoices, Field
-
-
-def search(
-    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'limit'))] = 10,
-    **filters: int,
-) -> str: ...
-```
-
-The model still sees `maxItems`, and the task run accepts both names, so a caller can use either one. Don't send both
-at once: which one wins differs between Pydantic versions.
+A tool that takes `**kwargs` and has an aliased parameter with a default can get the default in the task run in place
+of the value the model sent; see [Aliased tool arguments](../durable_execution/overview.md#aliased-tool-arguments) for
+the workaround.
 
 A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
 the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Render stores the value in

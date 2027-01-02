@@ -220,7 +220,7 @@ against the tool's schema (which validates by alias). If a field serializes unde
 validation does not accept, a required field fails validation and an optional field is dropped or
 takes its default.
 
-Three cases need explicit configuration:
+Two cases need explicit configuration:
 
 **Aliased `TypedDict` or standard-library dataclass** (outside a Pydantic model or dataclass):
 these serialize by Python attribute name, while the activity validates by alias. Enable
@@ -253,25 +253,10 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
-**Aliased parameter next to `**kwargs`**: A tool that takes `**kwargs` and has a parameter with a
-`Field(alias=...)` and a default can get the default in the activity in place of the value the model
-sent. Use `Field(validation_alias=AliasChoices('maxItems', 'limit'))` in place of
-`Field(alias='maxItems')`:
-
-```python
-from typing import Annotated
-
-from pydantic import AliasChoices, Field
-
-
-def search(
-    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'limit'))] = 10,
-    **filters: int,
-) -> str: ...
-```
-
-The model still sees `maxItems`, and the activity accepts both names, so a caller can use either
-one. Don't send both at once: which one wins differs between Pydantic versions.
+A tool that takes `**kwargs` and has an aliased parameter with a default can get the default in the activity in place
+of the value the model sent; see [Aliased tool
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#aliased-tool-arguments) for the
+workaround.
 
 A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
 the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. The value is stored in the
