@@ -24,6 +24,7 @@ from pydantic_ai.durable_exec._operation import (
     ModelCancelSuspendedResponseParams,
     ModelCompactMessagesId,
     ModelCompactMessagesParams,
+    ModelCountTokensId,
     ModelRequestId,
     ModelRequestParams,
     OperationConfigRole,
@@ -51,7 +52,12 @@ ParamsT = TypeVar('ParamsT')
 WireT = TypeVar('WireT')
 ResultT = TypeVar('ResultT')
 
-_MODEL_OPERATION_IDS = (ModelRequestId, ModelCompactMessagesId, ModelCancelSuspendedResponseId)
+_MODEL_OPERATION_IDS = (
+    ModelRequestId,
+    ModelCountTokensId,
+    ModelCompactMessagesId,
+    ModelCancelSuspendedResponseId,
+)
 
 _RETRY_AFTER_KEY = 'pydantic_ai_retry_after'
 """Marks what a model step returns instead of failing when a model error asked to wait before its next attempt."""
