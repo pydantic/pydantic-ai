@@ -41,6 +41,7 @@ from pydantic_ai import (
     RequestUsage,
     RetryFeedbackPart,
     RetryInfo,
+    RetryModelRequest,
     RunContext,
     RunUsage,
     SystemPromptPart,
@@ -53,6 +54,7 @@ from pydantic_ai import (
     UserPromptPart,
     WebSearchTool,
 )
+from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     BatchModelRequests,
@@ -71,6 +73,7 @@ from pydantic_ai.capabilities.abstract import (
     ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import (
+    ModelAPIError,
     ModelHTTPError,
     ModelSchemaTooComplexError,
     SkipModelRequest,
@@ -122,6 +125,7 @@ try:
         NondeterminismError,
     )
 
+    from pydantic_ai.durable_exec._base import STREAMED_RETRY_UNLOADS_PATCH
     from pydantic_ai.durable_exec._toolset import unwrap_tool_call_result
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
@@ -1437,6 +1441,201 @@ async def test_durability_refuses_a_call_to_a_withdrawn_still_defined_tool_behin
 
         monkeypatch.setattr(TemporalDurability, '_refuses_calls_to_withdrawn_tools', ungated)
         replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
+        assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+_streamed_unload_hooks = Hooks[None]()
+
+
+@_streamed_unload_hooks.on.after_model_request
+async def _unload_refunds_and_retry(
+    ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+) -> ModelResponse:
+    if ctx.run_step == 1 and request_context.attempt == 1:
+        ctx.unload_capability('refunds')
+        raise RetryModelRequest()
+    return response
+
+
+async def _call_refund_status_once(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    # Any message: an unload applied on the next step is recorded in a request after the call's return.
+    if any(isinstance(part, ToolReturnPart) and part.tool_call_id == 'refund' for m in messages for part in m.parts):
+        yield 'done'
+    else:
+        yield {0: DeltaToolCall(name='refund_status', json_args='{}', tool_call_id='refund')}
+
+
+async def _drain_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+def refund_status() -> str:
+    return 'refunded'
+
+
+_streamed_unload_agent = Agent(
+    FunctionModel(stream_function=_call_refund_status_once),
+    name='durability_streamed_unload_agent',
+    deps_type=NoneType,
+    capabilities=[
+        Capability(id='refunds', description='Refunds.', tools=[refund_status], defer_loading=True),
+        _streamed_unload_hooks,
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_drain_events),
+    ],
+)
+
+
+async def _run_with_refunds_loaded(agent: Agent[None, str]) -> list[str]:
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='load')]),
+    ]
+    result = await agent.run('Status?', message_history=history)
+    return [
+        str(part.content)
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'refund'
+    ]
+
+
+@workflow.defn
+class StreamedUnloadWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await _run_with_refunds_loaded(_streamed_unload_agent)
+
+
+_reopened_unload_hooks = Hooks[None]()
+_reopened_unload_tool_contexts: list[RunContext[None]] = []
+_reopened_unload_requests: list[None] = []
+
+
+@_reopened_unload_hooks.on.after_tool_execute
+async def _keep_tool_context(
+    ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object], result: object
+) -> object:
+    _reopened_unload_tool_contexts.append(ctx)
+    return result
+
+
+@_reopened_unload_hooks.on.model_request_error
+async def _unload_refunds_and_reopen(
+    ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+) -> ModelResponse:
+    # An error hook can't unload, but a context kept from earlier in the run can, as a tool that outlived its step.
+    _reopened_unload_tool_contexts[-1].unload_capability('refunds')
+    raise RetryModelRequest()
+
+
+async def _fail_to_open_once(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    _reopened_unload_requests.append(None)
+    if len(_reopened_unload_requests) == 1:
+        yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='note')}
+    elif len(_reopened_unload_requests) == 2:
+        raise ModelAPIError('function', 'overloaded')
+    else:
+        async for event in _call_refund_status_once(messages, info):
+            yield event
+
+
+def note() -> str:
+    return 'noted'
+
+
+_reopened_unload_agent = Agent(
+    FunctionModel(stream_function=_fail_to_open_once),
+    name='durability_reopened_unload_agent',
+    deps_type=NoneType,
+    tools=[note],
+    capabilities=[
+        Capability(id='refunds', description='Refunds.', tools=[refund_status], defer_loading=True),
+        _reopened_unload_hooks,
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_drain_events),
+    ],
+)
+
+
+@workflow.defn
+class ReopenedUnloadWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await _run_with_refunds_loaded(_reopened_unload_agent)
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+@pytest.mark.parametrize(
+    ['agent', 'workflow_class'],
+    [(_streamed_unload_agent, StreamedUnloadWorkflow), (_reopened_unload_agent, ReopenedUnloadWorkflow)],
+    ids=['rejected response', 'stream that failed to open'],
+)
+async def test_durability_applies_an_unload_before_a_streamed_retry_behind_a_patch(
+    client: Client,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: Agent[None, str],
+    workflow_class: type[StreamedUnloadWorkflow | ReopenedUnloadWorkflow],
+    patched: bool,
+) -> None:
+    """Only a history with the patch marker applies a queued unload before retrying a streamed request.
+
+    A history recorded before retried with the capability still loaded, so the retried response's call to its tool ran
+    in a tool call activity, and replaying it has to run it too. Faking `workflow.patched` off for this patch stands
+    in for the code before the upgrade. Unsandboxed, so the fake reaches workflow code.
+
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    """
+    # Runs in progress hold this ID in their history, so renaming it breaks their replay.
+    assert STREAMED_RETRY_UNLOADS_PATCH == 'pydantic_ai:streamed_retry_unloads'
+
+    real_patched = workflow.patched
+
+    def before_the_patch(asked: str) -> bool:
+        return asked != STREAMED_RETRY_UNLOADS_PATCH and real_patched(asked)
+
+    def with_the_patch(asked: str) -> bool:
+        return asked == STREAMED_RETRY_UNLOADS_PATCH or real_patched(asked)
+
+    if not patched:
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    _reopened_unload_requests.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[workflow_class],
+        plugins=[AgentPlugin(agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            workflow_class.run,
+            id=f'{workflow_class.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        returns = await handle.result()
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    tool_call = f'agent__{agent.name}__toolset__refunds__call_tool'
+    assert (tool_call in scheduled_activity_types(history)) is not patched
+    refusal = (
+        "Tool 'refund_status' is not available yet: it belongs to capability 'refunds'. Call `load_capability` for it "
+        "first, then call the tool again once you've read the capability's instructions."
+    )
+    assert returns == ([refusal] if patched else ['refunded'])
+
+    replayer = Replayer(
+        workflows=[workflow_class],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    )
+    assert (await replayer.replay_workflow(history)).replay_failure is None
+
+    if not patched:
+        monkeypatch.setattr(workflow, 'patched', with_the_patch)
+        replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
         assert isinstance(replay.replay_failure, NondeterminismError)
 
 

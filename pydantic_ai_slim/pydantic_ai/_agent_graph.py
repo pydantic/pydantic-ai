@@ -1360,6 +1360,8 @@ class _StreamAttempt:
     """What the `compact_history` hooks did for the attempt."""
     retry_overflow: _OverflowRetry | None
     """How to compact and send it again if the model rejects it for exceeding its context window, once."""
+    baseline: _AttemptBaseline
+    """What the attempt was prepared from, which an unload applied before a retry replaces for the later attempts."""
     resend: bool = False
     """Whether it's to be sent again, compacted after a context overflow."""
 
@@ -4492,6 +4494,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                             handoff=handoff,
                         )
                         described_attempts = failed.log.attempts
+                        # An unload applied while opening the stream holds for the attempts after this one too.
+                        baseline = attempt.baseline
                         self._did_stream = True
                         agent_stream = self._hand_over_stream(
                             ctx,
@@ -4547,7 +4551,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 agent_stream._response_usage_recorded = True  # pyright: ignore[reportPrivateUsage]
                 accounted_responses.append(response)
                 capture_model_response_span_context(req_ctx, response, time_to_first_chunk)
-                response = await self._judge_streamed(
+                response, baseline = await self._judge_streamed(
                     ctx,
                     run_context,
                     req_ctx,
@@ -5011,13 +5015,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         baseline: _AttemptBaseline,
         failed: _FailedAttempts,
         verdict: _HandlerVerdict,
-    ) -> _messages.ModelResponse | None:
+    ) -> tuple[_messages.ModelResponse | None, _AttemptBaseline]:
         """Run `after_model_request` on `response`, which the consumer streamed as `streamed`, and act on its verdict.
 
         A [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] on a response the consumer read to the end
         rejects it for another attempt, as for a request that isn't streamed: the attempt is recorded as failed, the
-        stream reports the rejection, and `None` is returned for the caller to stream the next attempt after it. Giving
-        up on a fallback chain is reported the same way, before the `FallbackExceptionGroup` ends the request.
+        stream reports the rejection, and `None` is returned for the caller to stream the next attempt after it, from
+        the returned baseline. Giving up on a fallback chain is reported the same way, before the
+        `FallbackExceptionGroup` ends the request.
         """
         start = self._attempt_start
         assert start is not None
@@ -5026,24 +5031,36 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             verdict.attempt.awaited and verdict.reattempts and response.state != 'interrupted'
         )
         try:
-            return validate_model_response(
+            accepted = validate_model_response(
                 await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
             )
+            return accepted, baseline
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, response, start, retry)
-            verdict.reject(
-                _rejected_response_event(ctx, streamed, failed.log.attempts[-1], attempt=request_context.attempt)
-            )
-            if response.state == 'suspended':
-                # Nothing continues a rejected response, so its provider-side job is cancelled, as for one that isn't
-                # streamed.
+            # Asked before `reject()` releases the consumer, whose event handler runs in a durable unit of its own.
+            apply_unloads = await self._takes_streamed_retry_unloads(run_context)
+            baseline.rewind_suspended()
+            # Nothing continues a rejected response, so its provider-side job is cancelled, as for one that isn't
+            # streamed: before an unload is applied, so that failing to apply it can't leave the job running.
+            suspended = response.state == 'suspended'
+            if suspended and apply_unloads:
+                await _cancel_interrupted_job(request_context, response)
+            try:
+                if apply_unloads:
+                    # Before the rejection is reported, so the event goes out with the capability already unloaded.
+                    baseline = await self._apply_unloads_before_retry(ctx, run_context, request_context, baseline)
+            finally:
+                verdict.reject(
+                    _rejected_response_event(ctx, streamed, failed.log.attempts[-1], attempt=request_context.attempt)
+                )
+            # With no unload to apply, the cancel stays after the report, where a recorded durable run has it.
+            if suspended and not apply_unloads:
                 await _cancel_interrupted_job(request_context, response)
             # The next attempt is wrapped afresh, for whichever model serves it.
             request_context.model = attempt.model
             request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
-            baseline.rewind_suspended()
             await self._start_next_attempt(ctx, request_context, retry)
-            return None
+            return None, baseline
         except exceptions.FallbackExceptionGroup as unrecovered:
             attempts = len(failed.log.attempts)
             failed.record_exhausted(request_context, response, start, unrecovered)
@@ -5215,6 +5232,31 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             compaction.commit(ctx)
             return response
 
+    async def _takes_streamed_retry_unloads(self, run_context: RunContext[DepsT]) -> bool:
+        """Whether a streamed request applies the unloads queued before its retry.
+
+        A durable run recorded before it did keeps them queued for the next step, so the patch is asked only when
+        there is an unload to apply: see `replay_patched`.
+        """
+        if not _enqueue.run_queue(run_context).queued_capability_unloads():
+            return False
+        from .durable_exec._base import STREAMED_RETRY_UNLOADS_PATCH
+        from .durable_exec._patches import replay_patched
+
+        return await replay_patched(run_context, STREAMED_RETRY_UNLOADS_PATCH)
+
+    async def _apply_unloads_before_reopening(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        baseline: _AttemptBaseline,
+    ) -> _AttemptBaseline:
+        """Apply the queued unloads before retrying a stream that failed to open, and return the retry's baseline."""
+        if not await self._takes_streamed_retry_unloads(run_context):
+            return baseline
+        return await self._apply_unloads_before_retry(ctx, run_context, request_context, baseline)
+
     async def _apply_unloads_before_retry(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -5222,7 +5264,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context: ModelRequestContext,
         baseline: _AttemptBaseline,
     ) -> _AttemptBaseline:
-        """Record the unloads an `after_model_request` hook queued before asking for another attempt, and return its baseline.
+        """Record the unloads queued when a hook asks for another attempt, and return that attempt's baseline.
 
         The next attempt is the request that follows the unload, so it takes effect there, as one from
         `before_model_request` does on the request it prepares: recorded on this step's request, which the attempt
@@ -6835,6 +6877,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     request_context.model = attempt_model
                     request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
                     baseline.rewind_suspended()
+                    baseline = await self._apply_unloads_before_reopening(ctx, run_context, request_context, baseline)
                     await self._start_next_attempt(ctx, request_context, retry)
                     continue
                 except Exception as error:
@@ -6892,7 +6935,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             self._raise_usage_limit_exceeded(ctx, unrecovered)
             raise
         return _StreamAttempt(
-            attempt_model, compaction, self._overflow_retry(ctx, run_context, request_context, prepared, compaction)
+            attempt_model,
+            compaction,
+            self._overflow_retry(ctx, run_context, request_context, prepared, compaction),
+            baseline,
         )
 
     def _record_primed_usage(
