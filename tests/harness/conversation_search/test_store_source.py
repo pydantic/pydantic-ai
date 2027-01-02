@@ -1068,3 +1068,21 @@ async def test_indexed_state_resolution_bounded_by_query_terms() -> None:
         assert len([sql for sql in pool.statements if '/* pai:state_owners */' in sql]) == 1
     finally:
         pool.close()
+
+
+async def test_indexed_search_reflects_moved_conversation_scope_immediately(
+    indexed_pair: tuple[ConversationStore, ConversationStore],
+) -> None:
+    """`store.move` updates search-index visibility immediately without reindexing."""
+    indexed, _ = indexed_pair
+    await _save(indexed, 'movable', _turn('unique_move_wombat_needle', 'stored'), scope='alice')
+
+    alice_source = ConversationStoreHistorySource(indexed, conversation_scope='alice')
+    bob_source = ConversationStoreHistorySource(indexed, conversation_scope='bob')
+    assert [m.conversation_id for m in await _find(alice_source, 'unique_move_wombat_needle', limit=5)] == ['movable']
+    assert await _find(bob_source, 'unique_move_wombat_needle', limit=5) == []
+
+    await indexed.move('movable', source_scope='alice', scope='bob')
+
+    assert await _find(alice_source, 'unique_move_wombat_needle', limit=5) == []
+    assert [m.conversation_id for m in await _find(bob_source, 'unique_move_wombat_needle', limit=5)] == ['movable']

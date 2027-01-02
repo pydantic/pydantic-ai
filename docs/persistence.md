@@ -142,6 +142,30 @@ async def main():
     #> 1
 ```
 
+To move an existing conversation to another scope (such as moving a thread into a shared channel or another user's scope), call [`move`][pydantic_ai.conversation_store.ConversationStore.move] with both its current `source_scope=` and its new `scope=`. Unlike `fork`, `source_scope=None` matches only unscoped conversations rather than any scope, and `scope=None` clears the scope. Moving advances the conversation's revision so any [`Conversation`][pydantic_ai.conversation.Conversation] the app was holding is now stale and will conflict under either scope; reload it with `load(conversation_id, scope=<new scope>)` before the next run. Moving changes only that conversation's record, so any fork created before the move keeps its own scope and shared history prefix. Move conversations between runs (so an in-progress run's final `save` doesn't conflict), and always derive both scopes from your application's authenticated session or authorization policy rather than untrusted request input:
+
+```python {title="conversation_store_move.py"}
+from pydantic_ai import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelRequest
+
+
+async def main():
+    store = InMemoryConversationStore()
+    conversation = Conversation(conversation_id='support-42', messages=[ModelRequest.user_text_prompt('Hello!')])
+    await store.save(conversation, scope='alice')
+
+    moved = await store.move('support-42', source_scope='alice', scope='shared:support-42')
+    print(moved.scope)
+    #> shared:support-42
+    try:
+        await store.move('support-42', source_scope='alice', scope='bob')
+    except UserError as e:
+        print(e)
+        #> Conversation 'support-42' is not in the store.
+```
+
 A conversation's record also has a [`title`][pydantic_ai.conversation_store.ConversationRecord.title], for a list of conversations to show, and [`metadata`][pydantic_ai.conversation_store.ConversationRecord.metadata] for anything else the app keeps about it. Set them with [`update`][pydantic_ai.conversation_store.ConversationStore.update]. An update doesn't change the conversation's revision, so it never makes the next save conflict, and a save never undoes it. `metadata` is replaced whole, and of two updates at once the last one written wins, so keep a value that several writers change at once in a field of its own.
 
 An agent that titles a conversation after its first turn passes `expected_title=None`, so the title is written only while the conversation has none, and a title the user set is never replaced:
@@ -159,7 +183,7 @@ To regenerate a reply or edit an earlier turn, [`branch`][pydantic_ai.conversati
 
 Each stored message is a [`ConversationEntry`][pydantic_ai.conversation_store.ConversationEntry] with an [`id`][pydantic_ai.conversation_store.ConversationEntry.id] of its own, which is what to tie a rating or a billing row to. `save` returns the entries it stored, and [`load_entries`][pydantic_ai.conversation_store.ConversationStore.load_entries] loads a conversation's history with them.
 
-[`InMemoryConversationStore`][pydantic_ai.conversation_store.InMemoryConversationStore] is for tests and examples. For SQLite, PostgreSQL or MongoDB, use the [stores from Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/conversation-store/). For any other database, subclass `ConversationStore`: it implements the loading, saving and forking on five storage primitives, so a backend only reads and writes records and entries. To support [`update`][pydantic_ai.conversation_store.ConversationStore.update], a backend also implements [`write_details`][pydantic_ai.conversation_store.ConversationStore.write_details], writing only the keys in the [`ConversationDetails`][pydantic_ai.conversation_store.ConversationDetails] it is passed, and only while the stored record has the `expected` values, in one step. It also keeps the stored `title` and `metadata` when `write_record` replaces a record.
+[`InMemoryConversationStore`][pydantic_ai.conversation_store.InMemoryConversationStore] is for tests and examples. For SQLite, PostgreSQL or MongoDB, use the [stores from Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/conversation-store/). For any other database, subclass `ConversationStore`: it implements the loading, saving and forking on five storage primitives, so a backend only reads and writes records and entries. To support [`update`][pydantic_ai.conversation_store.ConversationStore.update], a backend also implements [`write_details`][pydantic_ai.conversation_store.ConversationStore.write_details], writing only the keys in the [`ConversationDetails`][pydantic_ai.conversation_store.ConversationDetails] it is passed, and only while the stored record has the `expected` values, in one step. It also keeps the stored `title` and `metadata` when `write_record` replaces a record, and updates any stored or indexed `scope` column whenever `write_record` changes `record.scope` so [`move`][pydantic_ai.conversation_store.ConversationStore.move] takes effect immediately in `read_records` and search indexes.
 
 To have a [UI adapter](ui/overview.md#saving-to-a-conversation-store) load and save each chat request's conversation through a store, pass it as `conversation_store`. The client is sent a [`UserError`][pydantic_ai.exceptions.UserError] your store raises as is, so keep queries, hostnames and credentials out of it: for any other exception, the adapter warns on the server and sends a generic message.
 
