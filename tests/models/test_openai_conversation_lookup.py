@@ -20,6 +20,7 @@ import pytest
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    DocumentUrl,
     FinishReason,
     ModelAPIError,
     ModelHTTPError,
@@ -1120,6 +1121,47 @@ async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_th
     assert exc_info.value.status_code == 400
     assert exc_info.value.body == _REFUSALS['not-stored'][1]
     assert len(transport.bodies) == 3
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_previous_response_id_auto_raises_the_first_refusal_when_a_file_is_gone_for_the_resend(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+):
+    """The resend holds the cut-off turn's file, which the refused request left out, so it's downloaded again. When
+    that fails, the caller gets the refusal, and a `FallbackModel` moves on.
+
+    Not a VCR test: no real provider drops a stream on demand, or expires a file link between two requests.
+    """
+    downloads: list[DocumentUrl] = []
+
+    async def download_once(item: DocumentUrl, **kwargs: object) -> dict[str, str]:
+        downloads.append(item)
+        if len(downloads) > 1:
+            request = httpx2.Request('GET', item.url)
+            raise httpx2.HTTPStatusError('Link expired', request=request, response=httpx2.Response(403))
+        return {'data': 'data:text/plain;base64,aGk=', 'data_type': 'txt'}
+
+    monkeypatch.setattr('pydantic_ai.models.openai._responses_model._download_item', download_once)
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn('text'), _refusal('not-stored'), _refusal('not-stored')], conversation_items=[]
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+        prompt = ['Summarize this', DocumentUrl('https://example.com/notes.txt', force_download=True)]
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream(prompt, model=model) as result:
+                await result.get_output()
+
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('Continue', model=model, message_history=history)
+        fallback = FallbackModel(model, TestModel(custom_output_text='fell back'))
+        continued = await agent.run('Continue', model=fallback, message_history=history)
+
+    assert exc_info.value.body == _REFUSALS['not-stored'][1]
+    assert continued.output == 'fell back'
+    assert len(downloads) == 3
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_cut', 'resp_cut']
 
 
 @pytest.mark.vcr(ignore_hosts=['test.openai.azure.com'])

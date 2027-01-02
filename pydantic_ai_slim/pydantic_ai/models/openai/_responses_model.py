@@ -793,9 +793,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
         compaction. Azure clients lose the text form of a cut-off reasoning item, the resend after a refused
-        cut-off response, and the background-item expiry replay. Azure clients and every provider class except `OpenAIProvider` and `BedrockMantleProvider` lose
-        the native `ComputerTool`. The check is on the
-        provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
+        cut-off response, and the background-item expiry replay. Azure clients and every provider class except
+        `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the provider
+        class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
 
@@ -2137,6 +2137,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
             resent = await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
         except Exception:
+            # Broad, because the resend can fail where the refused request didn't, such as downloading an earlier file.
             # The caller gets the refusal of the request they made, not the failure of this attempt to recover.
             raise refusal
         # An Azure content filter refusal comes back as a response rather than an exception.
