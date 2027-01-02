@@ -302,7 +302,7 @@ def _field_problems(
             return ()
         properties = {}
     required: list[str] = schema.get('required') or []
-    # A number or `true` can't be searched for a field, so no field is reported as not required.
+    # A non-zero number or `true` can't be searched for a field, so no field is reported as not required.
     if isinstance(schema.get('required') or [], (int, float)):
         required = declared.get('required', [])
     field = 'parameter' if payload == 'args' else 'field'

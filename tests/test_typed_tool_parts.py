@@ -1165,6 +1165,7 @@ _UNREADABLE_RETURNS: dict[str, dict[str, object]] = {
         pytest.param('args', _takes({}, required=5), None, id='args-required-number'),
         pytest.param('args', {'properties': 5}, None, id='args-properties-number'),
         pytest.param('args', {'properties': ['sku']}, None, id='args-properties-list'),
+        pytest.param('content', _returns(True, required=[]), "'in_stock' field is not required", id='not-required'),
         pytest.param('content', _ref(True, type='string'), 'it returns string, not object', id='ref-sibling-type'),
         pytest.param('content', _returns({'type': 'string'}, required=5), 'of type string, not boolean', id='type'),
         pytest.param('args', _takes({'type': 'integer'}, required=5), 'of type integer, not string', id='args-type'),
@@ -1173,7 +1174,7 @@ _UNREADABLE_RETURNS: dict[str, dict[str, object]] = {
 async def test_the_kind_check_leaves_an_unreadable_part_unchecked(
     payload: Literal['args', 'content'], schema: dict[str, object], problem: str | None
 ) -> None:
-    """A boolean or malformed part of a schema is not checked, and the readable parts still are.
+    """A part the check can't read, such as a boolean subschema, is not checked, and the readable parts still are.
 
     Not a VCR test: the check runs before any model request, on schemas set locally.
     """
