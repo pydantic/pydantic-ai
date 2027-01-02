@@ -440,9 +440,12 @@ class TestOpenAI:
         max_input_tokens = await embedder.max_input_tokens()
         assert max_input_tokens == snapshot(8192)
 
-    async def test_count_tokens(self, embedder: Embedder, env: TestEnv):
-        # A cached tiktoken encoding would hide its download from the recording.
+    async def test_count_tokens(self, embedder: Embedder, env: TestEnv, monkeypatch: pytest.MonkeyPatch):
+        import tiktoken.registry
+
+        # A cached tiktoken encoding, on disk or in process, would hide its download from the recording.
         env.set('TIKTOKEN_CACHE_DIR', '')
+        monkeypatch.setattr(tiktoken.registry, 'ENCODINGS', {})
 
         count = await embedder.count_tokens('Hello, world!')
         assert count == snapshot(4)
